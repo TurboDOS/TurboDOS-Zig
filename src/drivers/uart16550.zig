@@ -32,6 +32,9 @@ var rx_head: usize = 0;
 var rx_tail: usize = 0;
 var rx_irq_enabled: bool = false;
 var rx_paused: bool = false;
+var atn_char: ?u8 = null;
+var atn_seen: bool = false;
+var stashed_rx: ?u8 = null;
 
 var tx_buf: [TX_BUF_SIZE]u8 = @splat(0);
 var tx_head: usize = 0;
@@ -60,6 +63,9 @@ pub fn init(base_addr: usize) void {
     rx_tail = 0;
     rx_irq_enabled = false;
     rx_paused = false;
+    atn_char = null;
+    atn_seen = false;
+    stashed_rx = null;
     tx_head = 0;
     tx_tail = 0;
     tx_active = false;
@@ -83,9 +89,25 @@ pub fn enableRxInterrupt() void {
     updateIer();
 }
 
+/// Configures the attention character (e.g. Ctrl-S) recognized even when RX is full.
+/// Caller must hold interrupts disabled.
+pub fn setAttentionCharLocked(ch: u8) void {
+    atn_char = ch;
+    atn_seen = false;
+}
+
+/// Returns and clears whether `atn_char` was intercepted in the UART ISR.
+/// Caller must hold interrupts disabled.
+pub fn takeAttentionFlagLocked() bool {
+    const seen = atn_seen;
+    atn_seen = false;
+    return seen;
+}
+
 /// Called from the external interrupt handler (PLIC IRQ).
-/// When the RX ring is full, masks ERBFI without reading RBR so hardware/QEMU
-/// applies back-pressure instead of dropping input bytes.
+/// When the RX ring is full, consumes `atn_char` if present in RBR (setting `atn_seen`
+/// and signaling `rx_ready`), or stashes one byte and masks ERBFI without dropping input
+/// so hardware/QEMU applies back-pressure until drained.
 /// When TX is active, drains up to 16 bytes into the 16550A FIFO and clears ETBEI
 /// once the software TX ring is empty, preserving ERBFI via `updateIer()`.
 pub fn handleInterrupt() IrqEvents {
@@ -97,11 +119,36 @@ pub fn handleInterrupt() IrqEvents {
         const tail = @atomicLoad(usize, &rx_tail, .acquire);
         const next = (head + 1) & RX_BUF_MASK;
         if (next == tail) {
+            if (stashed_rx != null) {
+                rx_paused = true;
+                updateIer();
+                break;
+            }
+            const b = regPtr(REG_RBR).*;
+            if (atn_char != null and b == atn_char.?) {
+                atn_seen = true;
+                events.rx_ready = true;
+                continue;
+            }
+            stashed_rx = b;
             rx_paused = true;
             updateIer();
             break;
         }
-        rx_buf[head] = regPtr(REG_RBR).*;
+        if (stashed_rx) |sb| {
+            rx_buf[head] = sb;
+            stashed_rx = null;
+            @atomicStore(usize, &rx_head, next, .release);
+            events.rx_ready = true;
+            continue;
+        }
+        const b = regPtr(REG_RBR).*;
+        if (atn_char != null and b == atn_char.?) {
+            atn_seen = true;
+            events.rx_ready = true;
+            continue;
+        }
+        rx_buf[head] = b;
         @atomicStore(usize, &rx_head, next, .release);
         events.rx_ready = true;
     }
@@ -139,6 +186,14 @@ pub fn tryReadLocked() ?u8 {
     const tail = @atomicLoad(usize, &rx_tail, .monotonic);
     const head = @atomicLoad(usize, &rx_head, .acquire);
     if (tail == head) {
+        if (stashed_rx) |sb| {
+            stashed_rx = null;
+            if (rx_paused and uart_base != 0) {
+                rx_paused = false;
+                updateIer();
+            }
+            return sb;
+        }
         if (rx_paused and uart_base != 0) {
             rx_paused = false;
             updateIer();
@@ -146,8 +201,19 @@ pub fn tryReadLocked() ?u8 {
         return null;
     }
     const ch = rx_buf[tail];
-    @atomicStore(usize, &rx_tail, (tail + 1) & RX_BUF_MASK, .release);
-    if (rx_paused and uart_base != 0) {
+    const new_tail = (tail + 1) & RX_BUF_MASK;
+    @atomicStore(usize, &rx_tail, new_tail, .release);
+
+    if (stashed_rx) |sb| {
+        const next_head = (head + 1) & RX_BUF_MASK;
+        if (next_head != new_tail) {
+            rx_buf[head] = sb;
+            stashed_rx = null;
+            @atomicStore(usize, &rx_head, next_head, .release);
+        }
+    }
+
+    if (rx_paused and stashed_rx == null and uart_base != 0) {
         rx_paused = false;
         updateIer();
     }

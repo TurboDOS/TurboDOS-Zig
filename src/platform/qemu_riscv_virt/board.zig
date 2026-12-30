@@ -208,6 +208,18 @@ pub fn consoleTryRead() ?u8 {
     return uart.tryReadLocked();
 }
 
+pub fn setAttentionChar(ch: u8) void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    uart.setAttentionCharLocked(ch);
+}
+
+pub fn takeAttentionFlag() bool {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.takeAttentionFlagLocked();
+}
+
 pub fn consoleTryWrite(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);

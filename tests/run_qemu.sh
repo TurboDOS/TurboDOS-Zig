@@ -15,10 +15,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/9] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr & netreq) ==="
+echo "=== [1/10] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs & cmdint) ==="
 (cd "${ROOT}" && "${ZIG}" build test)
 
-echo "=== [2/9] Running negative .GEN / .PAR build checks ==="
+echo "=== [2/10] Running negative .GEN / .PAR build checks ==="
 cat > "${TMP_DIR}/BAD_KEY.GEN" <<'EOF'
 ARCH_RV64
 PLAT_QEMU_VIRT
@@ -85,7 +85,7 @@ grep -qi "planned but not built" "${TMP_DIR}/unbuilt.log" || {
 }
 echo "Negative test PASS: planned-but-unbuilt .GEN module rejected."
 
-echo "=== [3/9] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
+echo "=== [3/10] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
@@ -97,7 +97,7 @@ readelf -S "${RV32_ELF}" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par miss
 ls -l "${RV64_ELF}" "${RV32_ELF}"
 size "${RV64_ELF}" "${RV32_ELF}"
 
-echo "=== [4/9] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
+echo "=== [4/10] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
 python3 - "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import subprocess
@@ -239,7 +239,7 @@ for name, cmd, expected_strings, echo_payload in cases:
         raise
 PYEOF
 
-echo "=== [5/9] Building -Dtest_dspchr=true, -Dtest_link=true & -Dtest_netreq=true RV64 & RV32 kernels ==="
+echo "=== [5/10] Building -Dtest_dspchr=true, -Dtest_link=true & -Dtest_netreq=true RV64 & RV32 kernels ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_dspchr=true)
 cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-dspchr.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_dspchr=true)
@@ -259,7 +259,7 @@ cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-netreq.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
-echo "=== [6/9] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
+echo "=== [6/10] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
 python3 - "${TMP_DIR}/tdos-rv64-dspchr.elf" "${TMP_DIR}/tdos-rv32-dspchr.elf" <<'PYEOF'
 import os
 import subprocess
@@ -309,7 +309,7 @@ for name, cmd in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== [7/9] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
+echo "=== [7/10] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
 python3 - "${RV64_ELF}" <<'PYEOF'
 import subprocess
 import sys
@@ -330,7 +330,7 @@ if "-global virtio-mmio.force-legacy=false" not in res.stdout:
 print("Legacy VirtIO-MMIO v1 rejection PASS")
 PYEOF
 
-echo "=== [8/9] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
+echo "=== [8/10] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
 TDFSD_BIN="${TDFSD_BIN:-${ROOT}/../tdfsd/tdfsd}"
 if [[ ! -x "${TDFSD_BIN}" ]]; then
     echo "ERROR: executable tdfsd binary not found at ${TDFSD_BIN}." >&2
@@ -510,7 +510,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             tdfsd_log.close()
 PYEOF
 
-echo "=== [9/9] Running Step 1.4 live private-tdfsd -t netreq/netmgr test & trace verification (RV64 & RV32) ==="
+echo "=== [9/10] Running Step 1.4 live private-tdfsd -t netreq/netmgr test & trace verification (RV64 & RV32) ==="
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${TMP_DIR}/tdos-rv64-netreq.elf" "${TMP_DIR}/tdos-rv32-netreq.elf" <<'PYEOF'
 import os
 import re
@@ -705,4 +705,313 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== All Step 1.1, Step 1.2, Step 1.3 & Step 1.4 checks passed ==="
+echo "=== [10/10] Running Step 1.5 live cmdint shell test (RV64 & RV32) ==="
+python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+tmp_dir, tdfsd_bin, rv64_elf, rv32_elf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def alloc_free_port(kind):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+rv32_bios_args = []
+if not os.path.exists("/usr/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin"):
+    deb_fw = "/usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin"
+    if os.path.exists(deb_fw):
+        rv32_bios_args = ["-bios", deb_fw]
+
+def wait_for_since(proc, buf, start_idx, needle, timeout_s, label):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        try:
+            chunk = proc.stdout.read(4096)
+            if chunk:
+                buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        text = buf[start_idx:].decode("utf-8", errors="replace")
+        if "*** KERNEL PANIC ***" in text or "[TRAP]" in text:
+            raise RuntimeError(f"{label}: kernel panic/trap:\n{text}")
+        if needle in text:
+            return text
+        if proc.poll() is not None:
+            raise RuntimeError(f"{label}: QEMU exited prematurely ({proc.returncode}) waiting for {needle!r}:\n{text}")
+        time.sleep(0.01)
+    text = buf[start_idx:].decode("utf-8", errors="replace")
+    raise RuntimeError(f"{label}: timed out waiting for {needle!r}:\n{text}")
+
+def run_cmd(proc, buf, cmd_str, prompt="0A}", timeout_s=8.0, label="shell"):
+    start = len(buf)
+    proc.stdin.write(cmd_str.encode("ascii") + b"\r")
+    proc.stdin.flush()
+    return wait_for_since(proc, buf, start, prompt, timeout_s, f"{label} ({cmd_str})")
+
+cases = [
+    ("RV64", "qemu-system-riscv64", [], rv64_elf, "52:54:00:00:04:05"),
+    ("RV32", "qemu-system-riscv32", rv32_bios_args, rv32_elf, "52:54:00:00:04:06"),
+]
+
+for name, qemu_bin, extra_args, elf_path, mac in cases:
+    print(f"--- Running Step 1.5 live cmdint shell test on {name} ---")
+    work_dir = os.path.join(tmp_dir, f"cmdint_{name.lower()}")
+    sys_dir = os.path.join(work_dir, "sys")
+    drv_a = os.path.join(work_dir, "A")
+    os.makedirs(sys_dir, exist_ok=True)
+    os.makedirs(drv_a, exist_ok=True)
+
+    with open(os.path.join(drv_a, "HELLO.TXT"), "wb") as f:
+        f.write(b"Hello from TurboDOS-Zig Step 1.5!\r\nSecond line of HELLO.TXT.\r\n")
+    with open(os.path.join(drv_a, "TEMP.TXT"), "wb") as f:
+        f.write(b"Temporary file for rename and delete.\r\n")
+    for wname in ("W1.TMP", "W2.TMP", "W3.TMP"):
+        with open(os.path.join(drv_a, wname), "wb") as f:
+            f.write(b"wildcard test\r\n")
+    with open(os.path.join(drv_a, "BIG.TXT"), "wb") as f:
+        for i in range(1000):
+            f.write(f"LINE {i:04d}: TurboDOS-Zig Step 1.5 interruptible output stream test\r\n".encode("ascii"))
+        f.write(b"BIG_TXT_END_MARKER\r\n")
+
+    tcp_port = alloc_free_port(socket.SOCK_STREAM)
+    tdfsd_udp = alloc_free_port(socket.SOCK_DGRAM)
+    qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+    while qemu_udp == tdfsd_udp:
+        qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+
+    conf_path = os.path.join(work_dir, "tdfsd.conf")
+    log_path = os.path.join(work_dir, "tdfsd.log")
+    with open(conf_path, "w") as f:
+        f.write(
+            f"listen = 127.0.0.1:{tcp_port}\n"
+            f"node = 0x0101\n"
+            f"sysdir = {sys_dir}\n"
+            f"drive A = {drv_a}\n"
+            f"ether = udp:127.0.0.1:{tdfsd_udp}\n"
+            f"mac = 02:00:54:44:46:53\n"
+            f"assign = 0x0120-0x01FE\n"
+            f"nodefile = {os.path.join(work_dir, 'nodes')}\n"
+        )
+
+    tdfsd_log = open(log_path, "wb")
+    tdfsd_proc = subprocess.Popen(
+        [tdfsd_bin, "-v", "-c", conf_path],
+        stdout=tdfsd_log,
+        stderr=subprocess.STDOUT,
+    )
+    qemu_proc = None
+    try:
+        time.sleep(0.15)
+        if tdfsd_proc.poll() is not None:
+            tdfsd_log.close()
+            raise RuntimeError(f"private tdfsd exited early ({tdfsd_proc.returncode})")
+
+        cmd = [
+            qemu_bin,
+            "-machine", "virt",
+            "-m", "128",
+            "-nographic",
+            "-global", "virtio-mmio.force-legacy=false",
+            *extra_args,
+            "-kernel", elf_path,
+            "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={qemu_udp},remote.type=inet,remote.host=127.0.0.1,remote.port={tdfsd_udp}",
+            "-device", f"virtio-net-device,netdev=n0,mac={mac}",
+        ]
+        qemu_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        os.set_blocking(qemu_proc.stdout.fileno(), False)
+        buf = bytearray()
+
+        # 1. Boot to 0A}
+        wait_for_since(qemu_proc, buf, 0, "0A}", 15.0, name)
+
+        # 2. DIR
+        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 8.0, name)
+        assert "HELLO   .TXT" in out and "BIG     .TXT" in out, f"{name} DIR output missing files:\n{out}"
+
+        # 3. TYPE HELLO.TXT
+        out = run_cmd(qemu_proc, buf, "TYPE HELLO.TXT", "0A}", 8.0, name)
+        assert "Hello from TurboDOS-Zig Step 1.5!" in out and "Second line of HELLO.TXT." in out, f"{name} TYPE output mismatch:\n{out}"
+
+        # 4. DATE (and DATE SET error)
+        out = run_cmd(qemu_proc, buf, "DATE", "0A}", 8.0, name)
+        assert re.search(r"20\d\d-\d\d-\d\d\s+\d\d:\d\d:\d\d", out), f"{name} DATE output invalid:\n{out}"
+        out = run_cmd(qemu_proc, buf, "DATE SET", "0A}", 8.0, name)
+        assert "DATE: setting date/time not supported yet" in out, f"{name} DATE SET message missing:\n{out}"
+
+        # 5. USER 1 -> 1A} -> USER 31 -> 31A} -> USER 0 -> 0A}
+        run_cmd(qemu_proc, buf, "USER 1", "1A}", 5.0, name)
+        run_cmd(qemu_proc, buf, "USER 31", "31A}", 5.0, name)
+        run_cmd(qemu_proc, buf, "USER 0", "0A}", 5.0, name)
+
+        # 6. DRIVE
+        out = run_cmd(qemu_proc, buf, "DRIVE", "0A}", 8.0, name)
+        assert "Drive A:" in out, f"{name} DRIVE output mismatch:\n{out}"
+
+        # 7. MKDIR SUB, CD SUB, CD -> \SUB, CD \, RMDIR SUB
+        run_cmd(qemu_proc, buf, "MKDIR SUB", "0A}", 8.0, name)
+        assert os.path.isdir(os.path.join(drv_a, "SUB")), f"{name} SUB directory not created on host"
+        run_cmd(qemu_proc, buf, "CD SUB", "0A}", 8.0, name)
+        out = run_cmd(qemu_proc, buf, "CD", "0A}", 8.0, name)
+        assert "\\SUB" in out, f"{name} CD did not print \\SUB:\n{out}"
+        run_cmd(qemu_proc, buf, "CD \\", "0A}", 8.0, name)
+        out = run_cmd(qemu_proc, buf, "CD", "0A}", 8.0, name)
+        assert "A:\\" in out and "\\SUB" not in out, f"{name} CD \\ did not return to root:\n{out}"
+        run_cmd(qemu_proc, buf, "RMDIR SUB", "0A}", 8.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "SUB")), f"{name} SUB directory not removed on host"
+
+        # 8. RENAME, DELETE (single + DEL rejected + wildcard Y/N + ;N)
+        out = run_cmd(qemu_proc, buf, "DEL TEMP.TXT", "0A}", 8.0, name)
+        assert "Command not found" in out and os.path.exists(os.path.join(drv_a, "TEMP.TXT")), f"{name} DEL alias should be removed:\n{out}"
+        run_cmd(qemu_proc, buf, "RENAME TEMP.TXT RENAMED.TXT", "0A}", 8.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "TEMP.TXT")) and os.path.exists(os.path.join(drv_a, "RENAMED.TXT")), f"{name} RENAME (old new) failed on host"
+        run_cmd(qemu_proc, buf, "RENAME BACK.TXT=RENAMED.TXT", "0A}", 8.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "RENAMED.TXT")) and os.path.exists(os.path.join(drv_a, "BACK.TXT")), f"{name} RENAME (new=old) failed on host"
+        out = run_cmd(qemu_proc, buf, "DELETE BACK.TXT", "0A}", 8.0, name)
+        assert "BACK.TXT" in out and not os.path.exists(os.path.join(drv_a, "BACK.TXT")), f"{name} DELETE failed on host"
+
+        # Wildcard DELETE with individual Y/N confirmation: delete 1, keep 2, then ;N deletes rest.
+        w_start = len(buf)
+        qemu_proc.stdin.write(b"DELETE W?.TMP\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, w_start, "Ambiguous filename: confirm individual files (y/n)? ", 8.0, name)
+        p_idx = len(buf)
+        qemu_proc.stdin.write(b"y")
+        qemu_proc.stdin.flush()
+        for k in range(3):
+            wait_for_since(qemu_proc, buf, p_idx, "(y/n)? ", 8.0, name)
+            p_idx = len(buf)
+            qemu_proc.stdin.write(b"y" if k == 0 else b"n")
+            qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, p_idx, "0A}", 8.0, name)
+        remaining_tmp = [f for f in ("W1.TMP", "W2.TMP", "W3.TMP") if os.path.exists(os.path.join(drv_a, f))]
+        assert len(remaining_tmp) == 2, f"{name} expected 2 remaining .TMP files, got {remaining_tmp}"
+        out = run_cmd(qemu_proc, buf, "DELETE W?.TMP;N", "0A}", 8.0, name)
+        remaining_tmp = [f for f in ("W1.TMP", "W2.TMP", "W3.TMP") if os.path.exists(os.path.join(drv_a, f))]
+        assert len(remaining_tmp) == 0, f"{name} DELETE W?.TMP;N left files behind: {remaining_tmp}\n{out}"
+
+        # 9. TYPE BIG.TXT: Ctrl-S (0x13) pauses + bell, Ctrl-Q (0x11) resumes, second Ctrl-S + Ctrl-C aborts!
+        big_start = len(buf)
+        qemu_proc.stdin.write(b"TYPE BIG.TXT\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, big_start, "LINE 0000:", 8.0, name)
+        qemu_proc.stdin.write(b"\x13")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, big_start, "\x07", 5.0, name)
+        time.sleep(0.25)
+        while True:
+            try:
+                chunk = qemu_proc.stdout.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            except BlockingIOError:
+                break
+        paused_len = len(buf)
+        time.sleep(0.30)
+        try:
+            chunk = qemu_proc.stdout.read(4096)
+            if chunk:
+                buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        assert len(buf) == paused_len, f"{name} output continued while paused by Ctrl-S!"
+        assert "0A}" not in buf[big_start:].decode("utf-8", errors="replace"), f"{name} returned to prompt on Ctrl-S!"
+
+        # Resume with Ctrl-Q (0x11)
+        qemu_proc.stdin.write(b"\x11")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, paused_len, "LINE ", 5.0, name)
+
+        # Second Ctrl-S (0x13) + Ctrl-C (0x03) aborts cleanly back to 0A}
+        qemu_proc.stdin.write(b"\x13\x03")
+        qemu_proc.stdin.flush()
+        big_out = wait_for_since(qemu_proc, buf, big_start, "0A}", 8.0, name)
+        assert "BIG_TXT_END_MARKER" not in big_out, f"{name} TYPE BIG.TXT was not aborted before end!"
+
+        # 10. Paste ~50 commands (~650 bytes) while TYPE BIG.TXT runs — zero commands lost!
+        paste_start = len(buf)
+        qemu_proc.stdin.write(b"TYPE BIG.TXT\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, paste_start, "LINE 0000:", 8.0, name)
+
+        pasted_cmds = [f"USER {(i % 31) + 1:02d}     \r" for i in range(49)]
+        pasted_cmds.append("USER 0      \r")
+        paste_bytes = "".join(pasted_cmds).encode("ascii")
+        assert len(paste_bytes) == 650
+        qemu_proc.stdin.write(paste_bytes)
+        qemu_proc.stdin.flush()
+
+        wait_for_since(qemu_proc, buf, paste_start, "BIG_TXT_END_MARKER", 20.0, name)
+        # Wait for all 50 pasted USER commands to finish and return to 0A}
+        end_pos = len(buf)
+        t_paste = time.monotonic()
+        expected_prompts = [f"{(i % 31) + 1}A}}" for i in range(49)] + ["0A}"]
+        while time.monotonic() - t_paste < 15.0:
+            try:
+                chunk = qemu_proc.stdout.read(4096)
+                if chunk:
+                    buf.extend(chunk)
+            except BlockingIOError:
+                pass
+            tail_text = buf[paste_start:].decode("utf-8", errors="replace")
+            marker_idx = tail_text.find("BIG_TXT_END_MARKER")
+            if marker_idx >= 0:
+                after = tail_text[marker_idx + len("BIG_TXT_END_MARKER"):]
+                scan_pos = after.find("0A}")
+                if scan_pos >= 0:
+                    scan_pos += 3
+                    matched = True
+                    for ep in expected_prompts:
+                        found = after.find(ep, scan_pos)
+                        if found < 0:
+                            matched = False
+                            break
+                        scan_pos = found + len(ep)
+                    if matched:
+                        break
+            if qemu_proc.poll() is not None:
+                raise RuntimeError(f"{name}: QEMU exited during paste test")
+            time.sleep(0.02)
+        else:
+            raise RuntimeError(f"{name}: lost pasted commands during TYPE BIG.TXT!\nTail:\n{buf[end_pos:].decode('utf-8', errors='replace')}")
+
+        # 11. Bare Ctrl-D at empty prompt does NOT shut down; SHUTDOWN command shuts down cleanly.
+        ctrl_d_start = len(buf)
+        qemu_proc.stdin.write(b"\x04\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, ctrl_d_start, "0A}", 5.0, name)
+        assert qemu_proc.poll() is None, f"{name}: bare Ctrl-D unexpectedly shut down shell!"
+
+        qemu_proc.stdin.write(b"SHUTDOWN\r")
+        qemu_proc.stdin.flush()
+        os.set_blocking(qemu_proc.stdout.fileno(), True)
+        rest, _ = qemu_proc.communicate(timeout=5.0)
+        if rest:
+            buf.extend(rest)
+        if qemu_proc.returncode != 0:
+            raise RuntimeError(f"{name}: QEMU exited with code {qemu_proc.returncode}\n{buf.decode('utf-8', errors='replace')}")
+        assert "Shutting down." in buf.decode("utf-8", errors="replace")
+
+        print(f"{name} Step 1.5 PASS (all shell commands + wildcard DELETE + Ctrl-S/Ctrl-Q/Ctrl-C + 650B paste + SHUTDOWN, exit=0)")
+    finally:
+        if qemu_proc is not None and qemu_proc.poll() is None:
+            qemu_proc.kill()
+            qemu_proc.wait(timeout=2)
+        if tdfsd_proc.poll() is None:
+            tdfsd_proc.terminate()
+            tdfsd_proc.wait(timeout=3.0)
+        if not tdfsd_log.closed:
+            tdfsd_log.close()
+PYEOF
+
+echo "=== All Step 1.1, Step 1.2, Step 1.3, Step 1.4 & Step 1.5 checks passed ==="
