@@ -548,9 +548,40 @@ const DriveState = struct {
     dev_idx: u8 = 0,
     part_sel: u16 = 0,
     mount: MountState = .unprobed,
-    cwd_cluster: u32 = 0, // 0 = root (even on FAT32)
-    cwd_path: [124]u8 = initRootPath(),
-    cwd_len: usize = 1,
+};
+
+pub const DriveCwd = struct {
+    cluster: u32 = 0, // 0 = root (even on FAT32)
+    path: [124]u8 = initRootPath(),
+    len: usize = 1,
+
+    pub fn reset(self: *DriveCwd) void {
+        self.cluster = 0;
+        self.path = initRootPath();
+        self.len = 1;
+    }
+};
+
+pub const LastSearch = struct {
+    active: bool = false,
+    drv: u8 = 0,
+    dir_cluster: u32 = 0,
+    next_idx: u32 = 0,
+    pat11: [11]u8 = @splat('?'),
+    wild_user: bool = false,
+};
+
+pub const SessionFsState = struct {
+    session_id: u16 = 0,
+    cwds: [MAX_DRIVES]DriveCwd = @splat(.{}),
+    last_search: LastSearch = .{},
+    kernel_open_mode: bool = false,
+
+    pub fn reset(self: *SessionFsState) void {
+        for (&self.cwds) |*c| c.reset();
+        self.last_search = .{};
+        self.kernel_open_mode = false;
+    }
 };
 
 fn initRootPath() [124]u8 {
@@ -582,6 +613,7 @@ const OpenHandle = struct {
     kernel_owned: bool = false,
     writable: bool = false,
     drv: u8 = 0,
+    owner_session: u16 = 0,
     gen: u16 = 0,
     shared_idx: u8 = 0,
     cur_cluster: u32 = 0,
@@ -589,25 +621,68 @@ const OpenHandle = struct {
     seen_chain_gen: u16 = 0,
 };
 
-const LastSearch = struct {
-    active: bool = false,
-    drv: u8 = 0,
-    dir_cluster: u32 = 0,
-    next_idx: u32 = 0,
-    pat11: [11]u8 = @splat('?'),
-    wild_user: bool = false,
-};
+pub const SessionFsProvider = *const fn () ?*SessionFsState;
+pub const SessionFsVisitor = *const fn (ctx: *anyopaque, state: *SessionFsState) bool;
+pub const SessionFsIter = *const fn (ctx: *anyopaque, visit: SessionFsVisitor) void;
 
 var block_ops: BlockOps = default_block_ops;
 var clock_fn: ?ClockFn = null;
 var drives: [MAX_DRIVES]DriveState = @splat(.{});
 var shared_files: [MAX_OPEN_FILES]SharedFile = @splat(.{});
 var open_handles: [MAX_OPEN_FILES]OpenHandle = @splat(.{});
-var last_search: LastSearch = .{};
-var kernel_open_mode: bool = false;
+var default_fs_state: SessionFsState = .{};
+var session_fs_provider: ?SessionFsProvider = null;
+var session_fs_iter: ?SessionFsIter = null;
 var next_gen: u16 = 1;
 var dir_ids: [MAX_DIR_IDS]DirIdEntry = @splat(.{});
 var dir_id_rr: usize = 0;
+
+pub fn setSessionFsProvider(p: ?SessionFsProvider) void {
+    session_fs_provider = p;
+}
+
+pub fn setSessionFsIter(it: ?SessionFsIter) void {
+    session_fs_iter = it;
+}
+
+fn currentFs() *SessionFsState {
+    return if (session_fs_provider) |f| (f() orelse &default_fs_state) else &default_fs_state;
+}
+
+fn visitAllFs(ctx: *anyopaque, visit: SessionFsVisitor) void {
+    if (session_fs_iter) |it| {
+        it(ctx, visit);
+    } else {
+        _ = visit(ctx, currentFs());
+    }
+}
+
+fn resetDriveCwdVisitor(raw_ctx: *anyopaque, fs: *SessionFsState) bool {
+    const drv_ptr: *const u8 = @ptrCast(raw_ctx);
+    fs.cwds[drv_ptr.*].reset();
+    return false;
+}
+
+fn resetDriveCwdAllSessions(drv_idx: u8) void {
+    default_fs_state.cwds[drv_idx].reset();
+    if (session_fs_iter) |it| {
+        var drv = drv_idx;
+        it(&drv, resetDriveCwdVisitor);
+    }
+}
+
+fn resetSessionFsVisitor(_: *anyopaque, fs: *SessionFsState) bool {
+    fs.reset();
+    return false;
+}
+
+fn resetAllSessionsFs() void {
+    default_fs_state.reset();
+    if (session_fs_iter) |it| {
+        var dummy: u8 = 0;
+        it(&dummy, resetSessionFsVisitor);
+    }
+}
 
 pub fn setClockFn(f: ?ClockFn) void {
     clock_fn = f;
@@ -619,7 +694,7 @@ fn getDosDateTime() DosDateTime {
 }
 
 pub fn setKernelOpenMode(enabled: bool) void {
-    kernel_open_mode = enabled;
+    currentFs().kernel_open_mode = enabled;
 }
 
 pub fn setBlockOps(ops: BlockOps) void {
@@ -639,10 +714,8 @@ pub fn configureDrive(drv_idx: u8, dev_idx: u8, part_sel: u16) void {
         .dev_idx = dev_idx,
         .part_sel = part_sel,
         .mount = .unprobed,
-        .cwd_cluster = 0,
-        .cwd_path = initRootPath(),
-        .cwd_len = 1,
     };
+    resetDriveCwdAllSessions(drv_idx);
 }
 
 fn releaseHandle(handle: *OpenHandle) void {
@@ -656,10 +729,13 @@ fn releaseHandle(handle: *OpenHandle) void {
     handle.* = .{};
 }
 
-fn closeOpenFilesFiltered(program_only: bool) void {
+fn closeOpenFilesFiltered(program_only: bool, session_filter: ?u16) void {
     var flushed_drives: u16 = 0;
     for (&open_handles) |*handle| {
-        if (handle.used and (!program_only or !handle.kernel_owned)) {
+        if (handle.used and
+            (!program_only or !handle.kernel_owned) and
+            (session_filter == null or handle.owner_session == session_filter.?))
+        {
             const sf = &shared_files[handle.shared_idx];
             if (sf.dirty_meta) {
                 flushSharedFile(sf) catch {};
@@ -685,11 +761,15 @@ fn closeOpenFilesFiltered(program_only: bool) void {
 }
 
 pub fn closeAllOpenFiles() void {
-    closeOpenFilesFiltered(false);
+    closeOpenFilesFiltered(false, null);
 }
 
 pub fn closeProgramOpenFiles() void {
-    closeOpenFilesFiltered(true);
+    closeOpenFilesFiltered(true, currentFs().session_id);
+}
+
+pub fn closeSessionOpenFiles(session_id: u16) void {
+    closeOpenFilesFiltered(false, session_id);
 }
 
 pub fn openFileCount() usize {
@@ -703,12 +783,9 @@ pub fn openFileCount() usize {
 pub fn unmountAll() void {
     for (&drives) |*d| {
         d.mount = .unprobed;
-        d.cwd_cluster = 0;
-        d.cwd_path = initRootPath();
-        d.cwd_len = 1;
     }
     closeAllOpenFiles();
-    last_search = .{};
+    resetAllSessionsFs();
     dir_ids = @splat(.{});
     dir_id_rr = 0;
     invalidateCache();
@@ -978,9 +1055,7 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
         try computeFreeClusters(&vol, &bpb_copy, interactive);
 
         d.mount = .{ .mounted = vol };
-        d.cwd_cluster = 0;
-        d.cwd_path = initRootPath();
-        d.cwd_len = 1;
+        resetDriveCwdAllSessions(drv_idx);
         return switch (d.mount) {
             .mounted => |*v| v,
             else => unreachable,
@@ -1639,7 +1714,7 @@ fn resolveParentAndLeaf(
     }
     if (path.len == 0) return error.AccessDenied;
 
-    var cur_cl = drives[drv].cwd_cluster;
+    var cur_cl = currentFs().cwds[drv].cluster;
     if (path[0] == '/' or path[0] == '\\') {
         cur_cl = 0;
     }
@@ -1713,7 +1788,7 @@ fn internDirId(drv: u8, cluster: u32) u16 {
 }
 
 fn resolveDirId(drv: u8, dir_id: u16) ?u32 {
-    if (dir_id == 0xFFFF) return drives[drv].cwd_cluster;
+    if (dir_id == 0xFFFF) return currentFs().cwds[drv].cluster;
     if (dir_id == 0) return 0;
     const idx: usize = dir_id - 1;
     if (idx >= MAX_DIR_IDS) return null;
@@ -1800,12 +1875,14 @@ fn allocateOpenHandle(
     const gen = next_gen;
     next_gen +%= 1;
     if (next_gen == 0) next_gen = 1;
+    const fs = currentFs();
 
     open_handles[h_idx] = .{
         .used = true,
-        .kernel_owned = kernel_open_mode,
+        .kernel_owned = fs.kernel_open_mode,
         .writable = writable,
         .drv = drv,
+        .owner_session = fs.session_id,
         .gen = gen,
         .shared_idx = sf_idx,
         .cur_cluster = sf.first_cluster,
@@ -1908,7 +1985,7 @@ fn lookupOpenHandle(drv: u8, fcb: *const [36]u8) ?*OpenHandle {
     if (fcb[19] != drv) return null;
     const gen = std.mem.readInt(u16, fcb[20..22], .little);
     const handle = &open_handles[idx];
-    if (!handle.used or handle.drv != drv or handle.gen != gen) return null;
+    if (!handle.used or handle.drv != drv or handle.gen != gen or handle.owner_session != currentFs().session_id) return null;
     return handle;
 }
 
@@ -1923,9 +2000,10 @@ pub fn chdir(drv: u8, raw_path: []const u8) Error!u8 {
     }
     if (path.len == 0) return 0;
 
-    var work_cl = drives[drv].cwd_cluster;
-    var work_path = drives[drv].cwd_path;
-    var work_len = drives[drv].cwd_len;
+    const cwd = &currentFs().cwds[drv];
+    var work_cl = cwd.cluster;
+    var work_path = cwd.path;
+    var work_len = cwd.len;
 
     if (path[0] == '/' or path[0] == '\\') {
         work_cl = 0;
@@ -1977,17 +2055,18 @@ pub fn chdir(drv: u8, raw_path: []const u8) Error!u8 {
         work_cl = next_cl;
     }
 
-    drives[drv].cwd_cluster = work_cl;
-    drives[drv].cwd_path = work_path;
-    drives[drv].cwd_len = work_len;
+    cwd.cluster = work_cl;
+    cwd.path = work_path;
+    cwd.len = work_len;
     return 0;
 }
 
 pub fn getcwdInfo(drv: u8, out_path: *[124]u8) Error!tdfsd_fs.GetcwdInfo {
     _ = try ensureMounted(drv);
+    const cwd = &currentFs().cwds[drv];
     @memset(out_path, 0);
-    const len = @min(drives[drv].cwd_len, 123);
-    @memcpy(out_path[0..len], drives[drv].cwd_path[0..len]);
+    const len = @min(cwd.len, 123);
+    @memcpy(out_path[0..len], cwd.path[0..len]);
     return .{
         .al = 0,
         .is_fat = true,
@@ -2054,7 +2133,7 @@ pub fn fatdirAttr(drv: u8, dh: u8, rec: *[128]u8) Error!u8 {
     var name11: [11]u8 = undefined;
     for (0..11) |i| name11[i] = std.ascii.toUpper(rec[i]);
 
-    const dir_cluster = drives[drv].cwd_cluster;
+    const dir_cluster = currentFs().cwds[drv].cluster;
     const found = (try findExactWithIdxInDir(vol, dir_cluster, &name11, true)) orelse return 2;
 
     if (dh == 0) {
@@ -2116,6 +2195,55 @@ pub fn fatdirMkdir(drv: u8, raw_path: []const u8) Error!u8 {
     return 0;
 }
 
+const RmdirCwdCtx = struct {
+    vol: *const FatVolume,
+    drv: u8,
+    target_cl: u32,
+    blocked: bool = false,
+    err: ?Error = null,
+};
+
+fn checkRmdirCwdVisitor(raw_ctx: *anyopaque, fs: *SessionFsState) bool {
+    const ctx: *RmdirCwdCtx = @ptrCast(@alignCast(raw_ctx));
+    if (isClusterInAncestry(ctx.vol, ctx.target_cl, fs.cwds[ctx.drv].cluster)) |in_anc| {
+        if (in_anc) {
+            ctx.blocked = true;
+            return true;
+        }
+    } else |e| {
+        ctx.err = e;
+        return true;
+    }
+    return false;
+}
+
+const RenameCwdCtx = struct {
+    vol: *const FatVolume,
+    drv: u8,
+    moved_dir_cl: u32,
+    err: ?Error = null,
+};
+
+fn resetMovedCwdVisitor(raw_ctx: *anyopaque, fs: *SessionFsState) bool {
+    const ctx: *RenameCwdCtx = @ptrCast(@alignCast(raw_ctx));
+    const cwd = &fs.cwds[ctx.drv];
+    if (cwd.cluster != 0) {
+        if (isClusterInAncestry(ctx.vol, ctx.moved_dir_cl, cwd.cluster)) |in_anc| {
+            if (in_anc) cwd.reset();
+        } else |e| {
+            ctx.err = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn resetMovedCwdAllSessions(vol: *const FatVolume, drv: u8, moved_dir_cl: u32) Error!void {
+    var ctx: RenameCwdCtx = .{ .vol = vol, .drv = drv, .moved_dir_cl = moved_dir_cl };
+    visitAllFs(&ctx, resetMovedCwdVisitor);
+    if (ctx.err) |e| return e;
+}
+
 pub fn fatdirRmdir(drv: u8, raw_path: []const u8) Error!u8 {
     const vol = try ensureMountedMut(drv);
     if (vol.read_only) return 5;
@@ -2133,7 +2261,10 @@ pub fn fatdirRmdir(drv: u8, raw_path: []const u8) Error!u8 {
     const target_cl = normalizeDirCluster(vol, entryFirstCluster(vol, &found.entry));
     if (target_cl < 2) return 5;
 
-    if (try isClusterInAncestry(vol, target_cl, drives[drv].cwd_cluster)) return 5;
+    var rmdir_ctx: RmdirCwdCtx = .{ .vol = vol, .drv = drv, .target_cl = target_cl };
+    visitAllFs(&rmdir_ctx, checkRmdirCwdVisitor);
+    if (rmdir_ctx.err) |e| return e;
+    if (rmdir_ctx.blocked) return 5;
     for (shared_files) |sf| {
         if (sf.ref_count > 0 and sf.drv == drv and sf.dir_cluster == target_cl) return 5;
     }
@@ -2187,10 +2318,8 @@ pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u
         const loc = (try getDirEntryMut(vol, src.parent_cl, src_found.idx)) orelse return error.CorruptFat;
         @memcpy(loc.slot.data[loc.off .. loc.off + 11], &dst.leaf11);
         markDirty(loc.slot, .dir);
-        if (is_dir and drives[drv].cwd_cluster != 0 and try isClusterInAncestry(vol, moved_dir_cl, drives[drv].cwd_cluster)) {
-            drives[drv].cwd_cluster = 0;
-            drives[drv].cwd_path = initRootPath();
-            drives[drv].cwd_len = 1;
+        if (is_dir) {
+            try resetMovedCwdAllSessions(vol, drv, moved_dir_cl);
         }
     } else {
         if (is_dir) {
@@ -2230,11 +2359,7 @@ pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u
                 std.mem.writeInt(u16, dd_loc.slot.data[dd_loc.off + 26 ..][0..2], @truncate(new_parent), .little);
                 markDirty(dd_loc.slot, .dir);
             }
-            if (drives[drv].cwd_cluster != 0 and try isClusterInAncestry(vol, moved_dir_cl, drives[drv].cwd_cluster)) {
-                drives[drv].cwd_cluster = 0;
-                drives[drv].cwd_path = initRootPath();
-                drives[drv].cwd_len = 1;
-            }
+            try resetMovedCwdAllSessions(vol, drv, moved_dir_cl);
         }
     }
 
@@ -2252,7 +2377,7 @@ fn fOpenCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8, write_len: b
     if (parsed.has_wild) return 0xFF;
 
     try flushAllOpenFilesOnDrive(drv);
-    const dir_cluster = drives[drv].cwd_cluster;
+    const dir_cluster = currentFs().cwds[drv].cluster;
     const found = (try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, false)) orelse return 0xFF;
     const ent = found.entry;
     const existing_sf_idx = findSharedFileIdx(drv, dir_cluster, found.idx);
@@ -2296,7 +2421,7 @@ fn fMakeCommon(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
     const parsed = extractFcbName11(fcb);
     if (parsed.has_wild or !validateShortName11(&parsed.name11)) return 0xFF;
 
-    const dir_cluster = drives[drv].cwd_cluster;
+    const dir_cluster = currentFs().cwds[drv].cluster;
     if ((try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, true)) != null) return 0xFF;
     if (!hasFreeOpenSlot()) return 0xFF;
 
@@ -2351,6 +2476,7 @@ fn fSearchAt(
     dma_out: *[128]u8,
     is_first: bool,
 ) Error!u8 {
+    const fs = currentFs();
     var target_drv = drv;
     var pat11: [11]u8 = undefined;
     var start_idx: u32 = 0;
@@ -2360,14 +2486,14 @@ fn fSearchAt(
         _ = try ensureMounted(target_drv);
         const wild_user = (fcb[0] & 0x7F) == '?';
         if (!wild_user and current_user != 0) {
-            last_search = .{};
+            fs.last_search = .{};
             return 0xFF;
         }
         const parsed = extractFcbName11(fcb);
         pat11 = parsed.name11;
-        dir_cluster = drives[target_drv].cwd_cluster;
+        dir_cluster = fs.cwds[target_drv].cluster;
         start_idx = 0;
-        last_search = .{
+        fs.last_search = .{
             .active = true,
             .drv = target_drv,
             .dir_cluster = dir_cluster,
@@ -2386,13 +2512,13 @@ fn fSearchAt(
             start_idx = saved_idx;
             const dir_id = std.mem.readInt(u16, fcb[21..23], .little);
             dir_cluster = resolveDirId(target_drv, dir_id) orelse return 0xFF;
-        } else if (last_search.active) {
-            target_drv = last_search.drv;
+        } else if (fs.last_search.active) {
+            target_drv = fs.last_search.drv;
             _ = try ensureMounted(target_drv);
-            if (!last_search.wild_user and current_user != 0) return 0xFF;
-            pat11 = last_search.pat11;
-            dir_cluster = last_search.dir_cluster;
-            start_idx = last_search.next_idx;
+            if (!fs.last_search.wild_user and current_user != 0) return 0xFF;
+            pat11 = fs.last_search.pat11;
+            dir_cluster = fs.last_search.dir_cluster;
+            start_idx = fs.last_search.next_idx;
         } else {
             return 0xFF;
         }
@@ -2400,13 +2526,13 @@ fn fSearchAt(
 
     const vol = try ensureMounted(target_drv);
     var cur = (try DirCursor.initAt(vol, dir_cluster, start_idx)) orelse {
-        last_search.active = false;
+        fs.last_search.active = false;
         return 0xFF;
     };
     while (try cur.next()) |item| {
         const ent = item.entry;
         if (ent.name[0] == 0x00) {
-            last_search.active = false;
+            fs.last_search.active = false;
             return 0xFF;
         }
         if (ent.name[0] == 0xE5) continue;
@@ -2426,7 +2552,7 @@ fn fSearchAt(
         dma_out[15] = @intCast(@min(recs, 128));
 
         const next_idx32 = item.idx + 1;
-        last_search.next_idx = next_idx32;
+        fs.last_search.next_idx = next_idx32;
         fcb[16] = SEARCH_MAGIC_0;
         fcb[17] = SEARCH_MAGIC_1;
         fcb[18] = target_drv;
@@ -2435,7 +2561,7 @@ fn fSearchAt(
         std.mem.writeInt(u16, fcb[21..23], internDirId(target_drv, dir_cluster), .little);
         return 0;
     }
-    last_search.active = false;
+    fs.last_search.active = false;
     return 0xFF;
 }
 
@@ -2528,7 +2654,7 @@ pub fn fSize(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     const parsed = extractFcbName11(fcb);
     if (parsed.has_wild) return 0xFF;
 
-    const dir_cluster = drives[drv].cwd_cluster;
+    const dir_cluster = currentFs().cwds[drv].cluster;
     const found = (try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, false)) orelse return 0xFF;
     const existing_sf = findSharedFileIdx(drv, dir_cluster, found.idx);
     const live_attr = if (existing_sf) |idx| shared_files[idx].attr else found.entry.attr;
@@ -2850,7 +2976,7 @@ pub fn fDelete(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
     try flushDevice(drv, vol.dev_idx);
 
     const parsed = extractFcbName11(fcb);
-    const dir_cluster = drives[drv].cwd_cluster;
+    const dir_cluster = currentFs().cwds[drv].cluster;
     var cur = (try DirCursor.initAt(vol, dir_cluster, 0)) orelse return 0xFF;
     var deleted_count: u32 = 0;
     while (try cur.next()) |item| {
@@ -2897,7 +3023,7 @@ pub fn fRename(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
     if (!validateShortName11(&new_name11)) return 0xFF;
 
     try flushAllOpenFilesOnDrive(drv);
-    const dir_cluster = drives[drv].cwd_cluster;
+    const dir_cluster = currentFs().cwds[drv].cluster;
     const old_found = (try findExactWithIdxInDir(vol, dir_cluster, &old_parsed.name11, false)) orelse return 0xFF;
     if ((try findExactWithIdxInDir(vol, dir_cluster, &new_name11, true)) != null) return 0xFF;
 
@@ -2917,7 +3043,7 @@ pub fn fAttrib(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
     const parsed = extractFcbName11(fcb);
     if (parsed.has_wild) return 0xFF;
 
-    const dir_cluster = drives[drv].cwd_cluster;
+    const dir_cluster = currentFs().cwds[drv].cluster;
     const found = (try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, false)) orelse return 0xFF;
 
     var new_attr: u8 = found.entry.attr & ATTR_HIDDEN;
@@ -4781,4 +4907,192 @@ test "fDelete fails cleanly and preserves directory entry when FAT sector read f
     try std.testing.expectEqual(@as(u8, 0), try fReadSeq(0, &chk, &rdma));
     try std.testing.expect(std.mem.allEqual(u8, &rdma, 0x42));
     try std.testing.expectEqual(@as(u8, 0), try fClose(0, &chk));
+}
+
+test "multi-session fat_fs isolation: CWDs, last_search, cross-session RMDIR/RENAME, and handle ownership" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    // Minimal FAT12 superfloppy on B: (drv = 1): spc=1, rsvd=1, nfats=2, root_ents=64, fat_sz=2
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    img[512 + 0] = 0xF8;
+    img[512 + 1] = 0xFF;
+    img[512 + 2] = 0xFF;
+    @memcpy(img[3 * 512 ..][0..512], img[512..1024]);
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+
+    const MultiSessEnv = struct {
+        var s1: SessionFsState = .{ .session_id = 1 };
+        var s2: SessionFsState = .{ .session_id = 2 };
+        var cur: ?*SessionFsState = null;
+
+        fn provide() ?*SessionFsState {
+            return cur;
+        }
+
+        fn iter(ctx: *anyopaque, visit: SessionFsVisitor) void {
+            if (visit(ctx, &s1)) return;
+            _ = visit(ctx, &s2);
+        }
+    };
+    MultiSessEnv.s1 = .{ .session_id = 1 };
+    MultiSessEnv.s2 = .{ .session_id = 2 };
+    MultiSessEnv.cur = &MultiSessEnv.s1;
+
+    reset();
+    setBlockOps(.{
+        .readSectors = mockReadSectors,
+        .writeSectors = mockWriteSectors,
+        .flush = mockFlush,
+        .sectorCount = mockSectorCount,
+        .sectorSize = mockSectorSize,
+        .isReadOnly = mockIsReadOnly,
+    });
+    setSessionFsProvider(MultiSessEnv.provide);
+    setSessionFsIter(MultiSessEnv.iter);
+    defer {
+        setSessionFsProvider(null);
+        setSessionFsIter(null);
+        resetBlockOps();
+    }
+
+    configureDrive(1, 0, 0); // B:
+
+    // Create shared file in root plus DIR1 (A1.TXT, A2.TXT) and DIR2 (B1.TXT, B2.TXT).
+    var shared_fcb = makeFcb(2, "SHARED  TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &shared_fcb));
+    var dma_init: [128]u8 = @splat('0');
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &shared_fcb, &dma_init));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &shared_fcb));
+
+    try std.testing.expectEqual(@as(u8, 0), try fatdirMkdir(1, "DIR1"));
+    try std.testing.expectEqual(@as(u8, 0), try fatdirMkdir(1, "DIR2"));
+
+    try std.testing.expectEqual(@as(u8, 0), try chdir(1, "DIR1"));
+    for ([_]*const [11]u8{ "A1      TXT", "A2      TXT" }) |nm| {
+        var f = makeFcb(2, nm);
+        try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &f));
+        try std.testing.expectEqual(@as(u8, 0), try fClose(1, &f));
+    }
+
+    // Session 2 starts at root while Session 1 is in \DIR1.
+    MultiSessEnv.cur = &MultiSessEnv.s2;
+    var cwd_buf: [124]u8 = undefined;
+    _ = try getcwdInfo(1, &cwd_buf);
+    try std.testing.expectEqualStrings("\\", std.mem.sliceTo(&cwd_buf, 0));
+
+    // Session 2 CDs into DIR2 and creates B1.TXT, B2.TXT.
+    try std.testing.expectEqual(@as(u8, 0), try chdir(1, "DIR2"));
+    _ = try getcwdInfo(1, &cwd_buf);
+    try std.testing.expectEqualStrings("\\DIR2", std.mem.sliceTo(&cwd_buf, 0));
+    for ([_]*const [11]u8{ "B1      TXT", "B2      TXT" }) |nm| {
+        var f = makeFcb(2, nm);
+        try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &f));
+        try std.testing.expectEqual(@as(u8, 0), try fClose(1, &f));
+    }
+
+    // Session 1's CWD on B: is still \DIR1.
+    MultiSessEnv.cur = &MultiSessEnv.s1;
+    _ = try getcwdInfo(1, &cwd_buf);
+    try std.testing.expectEqualStrings("\\DIR1", std.mem.sliceTo(&cwd_buf, 0));
+
+    // Cross-session RMDIR refusal: Session 2 cannot RMDIR /DIR1 while Session 1 is in it.
+    MultiSessEnv.cur = &MultiSessEnv.s2;
+    try std.testing.expectEqual(@as(u8, 5), try fatdirRmdir(1, "/DIR1"));
+
+    // Cross-session RENAME on directory resets Session 1's CWD to root.
+    try std.testing.expectEqual(@as(u8, 0), try fatdirRename(1, "/DIR1", "/DIR1X"));
+    MultiSessEnv.cur = &MultiSessEnv.s1;
+    _ = try getcwdInfo(1, &cwd_buf);
+    try std.testing.expectEqualStrings("\\", std.mem.sliceTo(&cwd_buf, 0));
+    // Restore DIR1 and move Session 1 back into it for search & open-handle tests.
+    try std.testing.expectEqual(@as(u8, 0), try fatdirRename(1, "/DIR1X", "/DIR1"));
+    try std.testing.expectEqual(@as(u8, 0), try chdir(1, "/DIR1"));
+
+    // Independent last_search across sessions (interleaved Search First / Search Next without magic FCB).
+    var s1_srch = makeFcb(2, "????????TXT");
+    var srch_dma: [128]u8 = undefined;
+    try std.testing.expectEqual(@as(u8, 0), try fSearchAt(1, 0, &s1_srch, &srch_dma, true));
+    try std.testing.expectEqualStrings("A1      ", srch_dma[1..9]);
+
+    MultiSessEnv.cur = &MultiSessEnv.s2;
+    var s2_srch = makeFcb(2, "????????TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fSearchAt(1, 0, &s2_srch, &srch_dma, true));
+    try std.testing.expectEqualStrings("B1      ", srch_dma[1..9]);
+
+    // Call fSearchAt next using a blank FCB (no SEARCH_MAGIC) so it relies strictly on per-session last_search.
+    var blank_fcb: [36]u8 = @splat(0);
+    MultiSessEnv.cur = &MultiSessEnv.s1;
+    try std.testing.expectEqual(@as(u8, 0), try fSearchAt(1, 0, &blank_fcb, &srch_dma, false));
+    try std.testing.expectEqualStrings("A2      ", srch_dma[1..9]);
+
+    MultiSessEnv.cur = &MultiSessEnv.s2;
+    blank_fcb = @splat(0);
+    try std.testing.expectEqual(@as(u8, 0), try fSearchAt(1, 0, &blank_fcb, &srch_dma, false));
+    try std.testing.expectEqualStrings("B2      ", srch_dma[1..9]);
+
+    // Handle ownership isolation on the SAME shared file (\SHARED.TXT).
+    MultiSessEnv.cur = &MultiSessEnv.s1;
+    try std.testing.expectEqual(@as(u8, 0), try chdir(1, "/"));
+    var fcb_s1 = makeFcb(2, "SHARED  TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &fcb_s1));
+    var w1: [128]u8 = @splat('1');
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &fcb_s1, &w1));
+
+    MultiSessEnv.cur = &MultiSessEnv.s2;
+    try std.testing.expectEqual(@as(u8, 0), try chdir(1, "/"));
+    var fcb_s2_prog = makeFcb(2, "SHARED  TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &fcb_s2_prog));
+    var w2: [128]u8 = @splat('2');
+    fcb_s2_prog[33] = 1;
+    fcb_s2_prog[34] = 0;
+    fcb_s2_prog[35] = 0;
+    try std.testing.expectEqual(@as(u8, 0), try fWriteRand(1, &fcb_s2_prog, &w2));
+
+    // Also open a kernel-owned handle in Session 2.
+    setKernelOpenMode(true);
+    var fcb_s2_kern = makeFcb(2, "SHARED  TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &fcb_s2_kern));
+    setKernelOpenMode(false);
+
+    try std.testing.expectEqual(@as(usize, 3), openFileCount());
+
+    // Session 1 cannot use Session 2's handle token.
+    MultiSessEnv.cur = &MultiSessEnv.s1;
+    var rd: [128]u8 = undefined;
+    try std.testing.expectEqual(@as(u8, 0xFF), try fReadSeq(1, &fcb_s2_prog, &rd));
+
+    // closeProgramOpenFiles() as Session 2 closes ONLY Session 2's non-kernel handle.
+    MultiSessEnv.cur = &MultiSessEnv.s2;
+    closeProgramOpenFiles();
+    try std.testing.expectEqual(@as(usize, 2), openFileCount());
+    try std.testing.expectEqual(@as(u8, 0xFF), try fReadSeq(1, &fcb_s2_prog, &rd));
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb_s2_kern, &rd));
+    try std.testing.expect(std.mem.allEqual(u8, &rd, '1'));
+
+    // closeSessionOpenFiles(2) closes Session 2's remaining kernel handle, leaving Session 1 untouched.
+    closeSessionOpenFiles(2);
+    try std.testing.expectEqual(@as(usize, 1), openFileCount());
+    try std.testing.expectEqual(@as(u8, 0xFF), try fReadSeq(1, &fcb_s2_kern, &rd));
+
+    MultiSessEnv.cur = &MultiSessEnv.s1;
+    fcb_s1[33] = 0;
+    fcb_s1[34] = 0;
+    fcb_s1[35] = 0;
+    try std.testing.expectEqual(@as(u8, 0), try fReadRand(1, &fcb_s1, &rd));
+    try std.testing.expect(std.mem.allEqual(u8, &rd, '1'));
+    fcb_s1[33] = 1;
+    try std.testing.expectEqual(@as(u8, 0), try fReadRand(1, &fcb_s1, &rd));
+    try std.testing.expect(std.mem.allEqual(u8, &rd, '2'));
+    var w3: [128]u8 = @splat('3');
+    fcb_s1[33] = 2;
+    try std.testing.expectEqual(@as(u8, 0), try fWriteRand(1, &fcb_s1, &w3));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb_s1));
+    try std.testing.expectEqual(@as(usize, 0), openFileCount());
 }

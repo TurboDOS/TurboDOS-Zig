@@ -139,26 +139,37 @@ pub const LineState = struct {
     }
 };
 
-var line_state: LineState = .{};
+var default_line_state: LineState = .{};
+
+pub const LineStateProvider = *const fn () ?*LineState;
+var line_state_provider: ?LineStateProvider = null;
+
+pub fn setLineStateProvider(p: ?LineStateProvider) void {
+    line_state_provider = p;
+}
+
+fn activeLineState() *LineState {
+    return if (line_state_provider) |f| (f() orelse &default_line_state) else &default_line_state;
+}
 
 pub fn saveCommandLine() bool {
-    return line_state.saveCommandLine();
+    return activeLineState().saveCommandLine();
 }
 
 pub fn clearSavedLines() void {
-    line_state.clear();
+    activeLineState().clear();
 }
 
 pub fn setRestoreFlag() void {
-    line_state.setRestoreFlag();
+    activeLineState().setRestoreFlag();
 }
 
 pub fn sendCommandLine(line: []const u8) bool {
-    return line_state.sendCommandLine(line);
+    return activeLineState().sendCommandLine(line);
 }
 
 pub fn hasPendingOrSaved() bool {
-    return line_state.hasPendingOrSaved();
+    return activeLineState().hasPendingOrSaved();
 }
 
 pub const FcbParseError = error{
@@ -502,7 +513,7 @@ fn tryOpenOnDriveWithRootFallback(fcb: *[36]u8, target_drv: u8, cur_drv: u8, try
 
 fn cancelDoAndLines() void {
     domgr.cancelAll();
-    line_state.clear();
+    activeLineState().clear();
 }
 
 noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
@@ -578,17 +589,14 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
 
     try populateBasePage(args);
 
-    osntry.state.user_dma_addr = 0x1080;
-    osntry.state.return_code = 0;
-    osntry.state.string_delim = '$';
-    osntry.state.last_lock_count_m1 = 0;
+    osntry.resetProgramState();
     conmgr.clearAbort();
 
     const user_sp = elf_load.TPA_BASE + tpa_size;
     const exit = hal.enterUser(entry, user_sp);
     switch (exit) {
         .exited => |code| {
-            osntry.state.return_code = code;
+            osntry.setReturnCode(code);
         },
         .fault => |f| {
             const n = hal.fault_names;
@@ -647,7 +655,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
         dspchr.delay(1);
     }
 
-    osntry.init();
+    osntry.initSession();
     _ = netreq.currentSession() catch {};
     osntry.syncLocalClockFromMaster();
 
@@ -659,7 +667,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
     var line_buf: [MAX_LINE_LEN]u8 = undefined;
     while (true) {
         conmgr.clearAbort();
-        if (line_state.nextPendingCommand()) |split| {
+        if (activeLineState().nextPendingCommand()) |split| {
             executeSingleCommand(split) catch |err| {
                 switch (err) {
                     error.Aborted, error.ServerAbort => {
@@ -685,11 +693,11 @@ pub fn shellProc(_: usize) callconv(.c) void {
             continue;
         }
 
-        if (line_state.popRestoredLine()) {
+        if (activeLineState().popRestoredLine()) {
             continue;
         }
 
-        line_state.cur_quiet = false;
+        activeLineState().cur_quiet = false;
         printPrompt();
         const len = conmgr.readLine(&line_buf) catch |err| {
             switch (err) {
@@ -701,7 +709,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
                 error.EndOfInput => continue,
             }
         };
-        line_state.setLine(line_buf[0..len]);
+        activeLineState().setLine(line_buf[0..len]);
     }
 }
 

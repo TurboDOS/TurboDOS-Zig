@@ -223,7 +223,7 @@ fn kernelSetRestoreFlag() void {
     cmdint.setRestoreFlag();
 }
 
-const kernel_ops: Ops = .{
+pub const kernel_ops: Ops = .{
     .currentDrive = kernelCurrentDrive,
     .currentUser = kernelCurrentUser,
     .setUser = kernelSetUser,
@@ -235,22 +235,67 @@ const kernel_ops: Ops = .{
     .setRestoreFlag = kernelSetRestoreFlag,
 };
 
-var mgr: DoManager = DoManager.init(kernel_ops);
+fn noopU8() u8 {
+    return 0;
+}
+fn noopSetU8(_: u8) void {}
+fn noopFcb(_: u8, _: *[36]u8) u8 {
+    return 0xFF;
+}
+fn noopFcbDma(_: u8, _: *[36]u8, _: *[128]u8) u8 {
+    return 0xFF;
+}
+fn noopBool() bool {
+    return false;
+}
+fn noopVoid() void {}
+
+const test_noop_ops: Ops = .{
+    .currentDrive = noopU8,
+    .currentUser = noopU8,
+    .setUser = noopSetU8,
+    .fcbOpen = noopFcb,
+    .fcbReadSeq = noopFcbDma,
+    .fcbClose = noopFcb,
+    .saveCommandLine = noopBool,
+    .clearSavedLines = noopVoid,
+    .setRestoreFlag = noopVoid,
+};
+
+pub fn kernelOps() Ops {
+    return if (builtin.is_test) test_noop_ops else kernel_ops;
+}
+
+pub fn initKernelManager() DoManager {
+    return DoManager.init(kernelOps());
+}
+
+var default_mgr: DoManager = initKernelManager();
+pub const ManagerProvider = *const fn () ?*DoManager;
+var mgr_provider: ?ManagerProvider = null;
+
+pub fn setManagerProvider(p: ?ManagerProvider) void {
+    mgr_provider = p;
+}
+
+fn activeMgr() *DoManager {
+    return if (mgr_provider) |f| (f() orelse &default_mgr) else &default_mgr;
+}
 
 pub fn isActive() bool {
-    return mgr.isActive();
+    return activeMgr().isActive();
 }
 
 pub fn cancelAll() void {
-    mgr.cancelAll();
+    activeMgr().cancelAll();
 }
 
 pub fn activate(fcb12: *const [12]u8) u8 {
-    return mgr.activate(fcb12);
+    return activeMgr().activate(fcb12);
 }
 
 pub fn nextChar() u8 {
-    return mgr.nextChar();
+    return activeMgr().nextChar();
 }
 
 // --- Host unit tests ---

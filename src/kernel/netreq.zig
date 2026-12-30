@@ -145,13 +145,21 @@ pub const DeviceTarget = union(enum) {
     },
 };
 
+pub const SessionProvider = *const fn () ?*Session;
+
 var sessions: [MAX_SESSIONS]Session = @splat(.{});
+var session_provider: ?SessionProvider = null;
 var disk_error_handler: ?DiskErrorHandler = null;
+
+pub fn setSessionProvider(p: ?SessionProvider) void {
+    session_provider = p;
+}
 
 pub fn init() void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     sessions = @splat(.{});
+    session_provider = null;
     disk_error_handler = null;
     dspchr.setProcessExitHook(releaseSession);
 }
@@ -197,6 +205,16 @@ pub fn promptDiskError(info: *const DiskErrorInfo, server_node: u16) ?u8 {
 }
 
 pub fn currentSession() Error!*Session {
+    if (session_provider) |f| {
+        if (f()) |s| {
+            const irq = hal.disableInterrupts();
+            defer hal.restoreInterrupts(irq);
+            if (!s.in_use) {
+                s.* = Session.initFromConfig(dspchr.currentPid(), sysgen_par.readConfig());
+            }
+            return s;
+        }
+    }
     const pid = dspchr.currentPid();
     return sessionForPid(pid);
 }

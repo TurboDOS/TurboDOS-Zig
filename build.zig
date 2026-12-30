@@ -570,6 +570,14 @@ pub fn build(b: *std.Build) void {
     const domgr_tests = b.addTest(.{
         .root_module = domgr_test_mod,
     });
+    const session_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/session.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const session_tests = b.addTest(.{
+        .root_module = session_test_mod,
+    });
     const user_mem_test_mod = b.createModule(.{
         .root_source_file = b.path("src/arch/riscv/user_mem.zig"),
         .target = b.graph.host,
@@ -718,6 +726,7 @@ pub fn build(b: *std.Build) void {
     const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
     const run_domgr_tests = b.addRunArtifact(domgr_tests);
+    const run_session_tests = b.addRunArtifact(session_tests);
     const run_user_mem_tests = b.addRunArtifact(user_mem_tests);
     const run_elf_load_tests = b.addRunArtifact(elf_load_tests);
     const run_par_tool_tests = b.addRunArtifact(par_tool_tests);
@@ -747,6 +756,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
     test_step.dependOn(&run_domgr_tests.step);
+    test_step.dependOn(&run_session_tests.step);
     test_step.dependOn(&run_user_mem_tests.step);
     if (b.graph.host.result.cpu.arch == .x86_64) {
         test_step.dependOn(&b.addRunArtifact(user_mem_x64_tests).step);

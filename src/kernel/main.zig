@@ -15,6 +15,7 @@ const vfs = @import("vfs.zig");
 const conmgr = @import("conmgr.zig");
 const osntry = @import("osntry.zig");
 const cmdint = @import("cmdint.zig");
+const session = @import("session.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -90,7 +91,7 @@ fn onUserSyscall(func: usize, a0: usize, a1: usize, a2: usize) hal.SyscallResult
             conmgr.checkAttention() catch return .aborted;
             return .{ .continue_with_result = @bitCast(val) };
         },
-        .terminated => return .{ .exit = osntry.state.return_code },
+        .terminated => return .{ .exit = osntry.lastReturnCode() },
         .aborted => return .aborted,
     }
 }
@@ -180,9 +181,14 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         netmgr.start();
         netreq.init();
         vfs.init();
+        osntry.initSystem();
         conmgr.init(cfg.atnchr);
-        _ = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
+        session.init();
+        const s1 = session.create() catch @panic("failed to create primary session");
+        conmgr.attachUart(&s1.console, cfg.atnchr);
+        const proc = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
             @panic("failed to create cmdint process");
+        dspchr.setProcessSessionCtx(proc, s1);
     } else {
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");
