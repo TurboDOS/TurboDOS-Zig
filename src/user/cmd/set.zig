@@ -292,9 +292,9 @@ fn runSetCore(
 
         var ok = false;
         if (caps.kind == .fat) {
-            var new_dos: u8 = t.dos_attr & ~@as(u8, 0x31);
+            var new_dos: u8 = t.dos_attr & ~@as(u8, 0x25);
             if (t.attr_t1) new_dos |= 0x01;
-            if (t.attr_f2) new_dos |= 0x10;
+            if (t.attr_t2) new_dos |= 0x04;
             if (t.attr_t3) new_dos |= 0x20;
             ok = ops.fatdirAttr(ops.ctx, drv, &t.name11, true, new_dos, null) == 0;
         } else {
@@ -663,4 +663,105 @@ test "SET handles >512 files, ;+D/;-D, ;+G, and drive R/O without cap" {
     const drv_rw = try tdos.prompt.parseArgs("B: ;-R", 1, set_allowed);
     try std.testing.expectEqual(@as(usize, 0), runSetCore(ctx.ops(), std.testing.allocator, drv_rw.positional[0], drv_rw.flags));
     try std.testing.expectEqual(@as(u16, 0), ctx.ro_mask);
+}
+
+test "SET on FAT drive updates ATTR_SYSTEM (0x04) for ;+G and preserves ATTR_DIRECTORY (0x10)" {
+    const FatMock = struct {
+        attr_seen: [2]u8 = .{ 0x20, 0x10 }, // [0] = FILE.TXT (A), [1] = SUBDIR (D)
+        find_idx: usize = 0,
+
+        fn getDrive(_: *anyopaque) u8 {
+            return 0;
+        }
+        fn setDrive(_: *anyopaque, _: u8) u16 {
+            return 0;
+        }
+        fn getUser(_: *anyopaque) u8 {
+            return 0;
+        }
+        fn getLoginMask(_: *anyopaque) u16 {
+            return 1;
+        }
+        fn getRoMask(_: *anyopaque) u16 {
+            return 0;
+        }
+        fn drvWriteProtect(_: *anyopaque) u8 {
+            return 0;
+        }
+        fn drvReset(_: *anyopaque, _: u16) u8 {
+            return 0;
+        }
+        fn probeDrive(_: *anyopaque, _: u8) tdos.fs_cap.DriveCaps {
+            return .{ .kind = .fat, .has_fatdir = true, .has_subdirs = true, .has_users = false };
+        }
+        fn fatdirGetcwd(_: *anyopaque, _: u8, out_path: *[124]u8) tdos.tdos.GetcwdResult {
+            out_path[0] = '\\';
+            return .{ .al = 0, .is_fat = true };
+        }
+        fn fatdirChdir(_: *anyopaque, _: u8, _: []const u8) u8 {
+            return 0;
+        }
+        fn fatdirFind(raw: *anyopaque, _: u8, pos: u16, _: u8, _: *const [11]u8, _: u16, out: *tdos.tdos.FatDirEntry) u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (pos >= 2) return 0xFF;
+            out.* = .{};
+            out.pos = pos + 1;
+            out.name11 = if (pos == 0) "FILE    TXT".* else "SUBDIR     ".*;
+            out.attr = self.attr_seen[pos];
+            return 0;
+        }
+        fn fatdirAttr(raw: *anyopaque, _: u8, name11: *const [11]u8, set: bool, new_attr: u8, _: ?*tdos.tdos.FatDirEntry) u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!set) return 0xFF;
+            if (std.mem.eql(u8, name11, "FILE    TXT")) {
+                self.attr_seen[0] = new_attr;
+            } else {
+                self.attr_seen[1] = new_attr;
+            }
+            return 0;
+        }
+        fn cpmSearch(_: *anyopaque, _: u8, _: *const [11]u8, _: *[128]u8) u8 {
+            return 0xFF;
+        }
+        fn setAttrib(_: *anyopaque, _: *[36]u8) u8 {
+            return 0xFF;
+        }
+        fn confirmWildcard(_: *anyopaque, _: bool, _: bool, _: bool) tdos.prompt.ConfirmMode {
+            return .all;
+        }
+        fn askYesNo(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+        fn writeStr(_: *anyopaque, _: []const u8) void {}
+    };
+
+    var fm: FatMock = .{};
+    const ops: Ops = .{
+        .ctx = &fm,
+        .getDrive = FatMock.getDrive,
+        .setDrive = FatMock.setDrive,
+        .getUser = FatMock.getUser,
+        .getLoginMask = FatMock.getLoginMask,
+        .getRoMask = FatMock.getRoMask,
+        .drvWriteProtect = FatMock.drvWriteProtect,
+        .drvReset = FatMock.drvReset,
+        .probeDrive = FatMock.probeDrive,
+        .fatdirGetcwd = FatMock.fatdirGetcwd,
+        .fatdirChdir = FatMock.fatdirChdir,
+        .fatdirFind = FatMock.fatdirFind,
+        .fatdirAttr = FatMock.fatdirAttr,
+        .cpmSearchFirst = FatMock.cpmSearch,
+        .cpmSearchNext = FatMock.cpmSearch,
+        .setAttrib = FatMock.setAttrib,
+        .confirmWildcard = FatMock.confirmWildcard,
+        .askYesNo = FatMock.askYesNo,
+        .writeStr = FatMock.writeStr,
+    };
+
+    // Set +G +R -A on all entries including directories (+D)
+    const p1 = try tdos.prompt.parseArgs("*.* ;+G +R -A +D ;N", 1, set_allowed);
+    try std.testing.expectEqual(@as(usize, 0), runSetCore(ops, std.testing.allocator, p1.positional[0], p1.flags));
+    // FILE.TXT must get 0x05 (R | G), NOT 0x10 (DIR); SUBDIR must keep 0x10 (DIR) + 0x05 (R | G)!
+    try std.testing.expectEqual(@as(u8, 0x05), fm.attr_seen[0]);
+    try std.testing.expectEqual(@as(u8, 0x15), fm.attr_seen[1]);
 }

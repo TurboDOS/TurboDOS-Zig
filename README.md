@@ -34,10 +34,11 @@ It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 1 GB of R
 
 ## Local FAT Drives (`VFS_FAT32`)
 
-Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-only FAT12/16/32 support on VirtIO block devices (Phase 2 Step 1):
+Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives):
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
 ```
 
 - Partitioning: recognises MBR partition tables (`1..4` or auto-selected first FAT partition) and unpartitioned superfloppy volumes; GPT partition tables are not yet recognised.

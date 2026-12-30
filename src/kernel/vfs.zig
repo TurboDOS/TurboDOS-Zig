@@ -89,6 +89,12 @@ pub fn closeProgramHandles() void {
     }
 }
 
+pub fn flushAll() void {
+    if (comptime has_vfs_fat32) {
+        fat_fs.flushAll();
+    }
+}
+
 pub fn setKernelOpenMode(enabled: bool) void {
     if (comptime has_vfs_fat32) {
         fat_fs.setKernelOpenMode(enabled);
@@ -248,11 +254,13 @@ pub fn openLen(current_drive: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
     return try tdfsd_fs.openLen(fcb);
 }
 
-pub fn makeLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
+pub fn makeLen(current_drive: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (isDriveRo(drv)) return 0xFF;
     if (drive_table[drv] == .local) {
-        if (comptime has_vfs_fat32) return 0xFF; // Step 1 read-only
+        if (comptime has_vfs_fat32) {
+            return try fat_fs.makeLen(drv, current_user, fcb);
+        }
         return error.LocalDriveNotImplemented;
     }
     return try tdfsd_fs.makeLen(fcb);
@@ -262,7 +270,9 @@ pub fn setLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (isDriveRo(drv)) return 0xFF;
     if (drive_table[drv] == .local) {
-        if (comptime has_vfs_fat32) return 0xFF; // Step 1 read-only
+        if (comptime has_vfs_fat32) {
+            return try fat_fs.setLen(drv, fcb);
+        }
         return error.LocalDriveNotImplemented;
     }
     return try tdfsd_fs.setLen(fcb);
@@ -337,9 +347,11 @@ pub fn fatdirFind(drv_idx: u8, rec: *[128]u8) Error!u8 {
 
 pub fn mkdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
-    if (isDriveRo(resolved.drv)) return 0xFF;
+    if (isDriveRo(resolved.drv)) return 5;
     if (drive_table[resolved.drv] == .local) {
-        if (comptime has_vfs_fat32) return 5; // Step 1 read-only
+        if (comptime has_vfs_fat32) {
+            return try fat_fs.fatdirMkdir(resolved.drv, resolved.rel_path);
+        }
         return error.LocalDriveNotImplemented;
     }
     return try tdfsd_fs.fatdirPathOp(resolved.drv, 3, resolved.rel_path);
@@ -347,9 +359,11 @@ pub fn mkdir(current_drive: u8, path: []const u8) Error!u8 {
 
 pub fn rmdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
-    if (isDriveRo(resolved.drv)) return 0xFF;
+    if (isDriveRo(resolved.drv)) return 5;
     if (drive_table[resolved.drv] == .local) {
-        if (comptime has_vfs_fat32) return 5; // Step 1 read-only
+        if (comptime has_vfs_fat32) {
+            return try fat_fs.fatdirRmdir(resolved.drv, resolved.rel_path);
+        }
         return error.LocalDriveNotImplemented;
     }
     return try tdfsd_fs.fatdirPathOp(resolved.drv, 4, resolved.rel_path);
@@ -420,11 +434,29 @@ pub fn localUserFunc(
                 return regs;
             };
         },
-        3 => { // MKDIR (read-only in Step 1)
-            regs.al = fat_fs.fatdirMkdir(drv, "");
+        3 => { // MKDIR
+            if (isDriveRo(drv)) {
+                regs.al = 5;
+                return regs;
+            }
+            const b = buf orelse return regs;
+            const end = std.mem.indexOfScalar(u8, b, 0) orelse b.len;
+            regs.al = fat_fs.fatdirMkdir(drv, b[0..end]) catch |err| {
+                if (err == error.ServerAbort) return err;
+                return regs;
+            };
         },
-        4 => { // RMDIR (read-only in Step 1)
-            regs.al = fat_fs.fatdirRmdir(drv, "");
+        4 => { // RMDIR
+            if (isDriveRo(drv)) {
+                regs.al = 5;
+                return regs;
+            }
+            const b = buf orelse return regs;
+            const end = std.mem.indexOfScalar(u8, b, 0) orelse b.len;
+            regs.al = fat_fs.fatdirRmdir(drv, b[0..end]) catch |err| {
+                if (err == error.ServerAbort) return err;
+                return regs;
+            };
         },
         5 => { // DOFIND
             const b = buf orelse return regs;
@@ -434,14 +466,28 @@ pub fn localUserFunc(
             };
         },
         6 => { // DOATTR
+            if (dh != 0 and isDriveRo(drv)) {
+                regs.al = 5;
+                return regs;
+            }
             const b = buf orelse return regs;
             regs.al = fat_fs.fatdirAttr(drv, dh, b) catch |err| {
                 if (err == error.ServerAbort) return err;
                 return regs;
             };
         },
-        7 => { // RENAME (read-only in Step 1)
-            regs.al = fat_fs.fatdirRename(drv, "", "");
+        7 => { // RENAME
+            if (isDriveRo(drv)) {
+                regs.al = 5;
+                return regs;
+            }
+            const b = buf orelse return regs;
+            const end1 = std.mem.indexOfScalar(u8, b[0..64], 0) orelse 64;
+            const end2 = std.mem.indexOfScalar(u8, b[64..128], 0) orelse 64;
+            regs.al = fat_fs.fatdirRename(drv, b[0..end1], b[64 .. 64 + end2]) catch |err| {
+                if (err == error.ServerAbort) return err;
+                return regs;
+            };
         },
         else => {
             regs.al = 0xFF;
@@ -485,4 +531,107 @@ test "vfs drive table population from DSKAST" {
     try std.testing.expectError(error.InvalidDrive, setDriveRo(2));
     clearRoMask(1);
     try std.testing.expect(!isDriveRo(0));
+}
+
+test "vfs local FAT write routing (makeLen, setLen, mkdir, rmdir, T-41 BL=3,4,6,7) and RO mask" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    // Format minimal FAT12 superfloppy: spc=1, rsvd=1, nfats=2, root_ents=64, fat_sz=2
+    img[0] = 0xEB;
+    img[1] = 0x58;
+    img[2] = 0x90;
+    std.mem.writeInt(u16, img[11..13], 512, .little);
+    img[13] = 1;
+    std.mem.writeInt(u16, img[14..16], 1, .little);
+    img[16] = 2;
+    std.mem.writeInt(u16, img[17..19], 64, .little);
+    std.mem.writeInt(u16, img[19..21], total_secs, .little);
+    img[21] = 0xF8;
+    std.mem.writeInt(u16, img[22..24], 2, .little);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[512 + 0] = 0xF8;
+    img[512 + 1] = 0xFF;
+    img[512 + 2] = 0xFF;
+    @memcpy(img[3 * 512 ..][0..512], img[512..1024]);
+
+    const LocalMock = struct {
+        const BlkError = @import("blkdev.zig").Error;
+        var data: []u8 = &.{};
+        fn readSectors(_: usize, lba: u64, count: usize, buf: []u8) BlkError!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(buf, data[off .. off + count * 512]);
+        }
+        fn writeSectors(_: usize, lba: u64, count: usize, buf: []const u8) BlkError!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(data[off .. off + count * 512], buf);
+        }
+        fn flush(_: usize) BlkError!void {}
+        fn sectorCount(_: usize) u64 {
+            return data.len / 512;
+        }
+        fn sectorSize(_: usize) u32 {
+            return 512;
+        }
+        fn isReadOnly(_: usize) bool {
+            return false;
+        }
+    };
+    LocalMock.data = img;
+
+    var cfg = sysgen_par.SysConfig.defaultConfig();
+    cfg.dskast[1] = .{ .flag = 0x00, .target = 0x0000 }; // B: local vd0
+    initFromConfig(cfg);
+    resetRoVector();
+    fat_fs.setBlockOps(.{
+        .readSectors = LocalMock.readSectors,
+        .writeSectors = LocalMock.writeSectors,
+        .flush = LocalMock.flush,
+        .sectorCount = LocalMock.sectorCount,
+        .sectorSize = LocalMock.sectorSize,
+        .isReadOnly = LocalMock.isReadOnly,
+    });
+    defer fat_fs.resetBlockOps();
+
+    // Direct vfs.mkdir / vfs.rmdir
+    try std.testing.expectEqual(@as(u8, 0), try mkdir(1, "B:SUBDIR"));
+    try std.testing.expectEqual(@as(u8, 0), try rmdir(1, "B:SUBDIR"));
+
+    // T-41 localUserFunc sub 3 (MKDIR), sub 6 (DOATTR), sub 7 (RENAME), sub 4 (RMDIR)
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..4], "DIRA");
+    try std.testing.expectEqual(@as(u8, 0), (try localUserFunc(1, 4, 1, &buf)).al); // sub=3 MKDIR
+    @memset(&buf, 0);
+    @memcpy(buf[0..4], "DIRA");
+    @memcpy(buf[64..68], "DIRB");
+    try std.testing.expectEqual(@as(u8, 0), (try localUserFunc(1, 8, 1, &buf)).al); // sub=7 RENAME
+    @memset(&buf, 0);
+    @memcpy(buf[0..11], "DIRB       ");
+    buf[11] = fat_fs.ATTR_READ_ONLY;
+    try std.testing.expectEqual(@as(u8, 0), (try localUserFunc(1, 7, 0x0101, &buf)).al); // sub=6 DOATTR set
+    buf[11] = 0;
+    try std.testing.expectEqual(@as(u8, 0), (try localUserFunc(1, 7, 0x0101, &buf)).al); // clear R/O
+    @memset(&buf, 0);
+    @memcpy(buf[0..4], "DIRB");
+    try std.testing.expectEqual(@as(u8, 0), (try localUserFunc(1, 5, 1, &buf)).al); // sub=4 RMDIR
+
+    // makeLen / setLen / flushAll
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 2; // B:
+    @memcpy(fcb[1..12], "VFS     BIN");
+    try std.testing.expectEqual(@as(u8, 0), try makeLen(1, 0, &fcb));
+    std.mem.writeInt(u32, fcb[32..36], 512, .little);
+    try std.testing.expectEqual(@as(u8, 0), try setLen(1, &fcb));
+    flushAll();
+
+    // Drive R/O vector refuses write ops
+    try setDriveRo(1);
+    defer resetRoVector();
+    try std.testing.expectEqual(@as(u8, 5), try mkdir(1, "B:RODIR"));
+    try std.testing.expectEqual(@as(u8, 5), (try localUserFunc(1, 4, 1, &buf)).al);
+    try std.testing.expectEqual(@as(u8, 0xFF), try makeLen(1, 0, &fcb));
 }

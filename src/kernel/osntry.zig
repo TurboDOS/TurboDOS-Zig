@@ -140,6 +140,7 @@ pub fn checkAbort() Error!void {
 /// ignoring errors if no printer) and `T-0` (`netreq.resetSession()`).
 pub fn endProgramCleanup() void {
     vfs.closeProgramHandles();
+    vfs.flushAll();
     var regs: netreq.Regs = .{ .cl = 28 };
     netreq.callTFunction(&regs, null, null, null) catch {};
     netreq.resetSession() catch {};
@@ -577,7 +578,8 @@ pub fn tdosOpenLen(fcb: *[36]u8) Error!u16 {
 
 pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
-    return try vfs.makeLen((try netreq.currentSession()).current_drive, fcb);
+    const sess = try netreq.currentSession();
+    return try vfs.makeLen(sess.current_drive, sess.user, fcb);
 }
 
 pub fn tdosSetLen(fcb: *[36]u8) Error!u16 {
@@ -612,6 +614,7 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 return 0;
             },
             2 => {
+                vfs.flushAll();
                 netreq.resetSession() catch {};
                 hal.shutdown();
             },
