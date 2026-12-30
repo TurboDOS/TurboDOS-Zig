@@ -9,6 +9,8 @@ const sysgen_par = @import("sysgen_par.zig");
 const memmgr = @import("memmgr.zig");
 const dspchr = @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
+const netmgr = @import("netmgr.zig");
+const netreq = @import("netreq.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -125,6 +127,10 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         const link_test = @import("link_test.zig");
         _ = dspchr.createProcess("link_test", link_test.runnerProc, 0) catch
             @panic("failed to create link_test process");
+    } else if (build_options.test_netreq) {
+        const netreq_test = @import("netreq_test.zig");
+        _ = dspchr.createProcess("netreq_test", netreq_test.runnerProc, 0) catch
+            @panic("failed to create netreq_test process");
     } else {
         if (build_options.has_cktvio and hal.linkAvailable()) {
             link_v3.init(.{
@@ -132,6 +138,9 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
                 .default_peer_node = cfg.defdid,
             });
             link_v3.start();
+            netmgr.init();
+            netmgr.start();
+            netreq.init();
         }
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");

@@ -519,6 +519,13 @@ pub fn readyCount() usize {
     return disp.ready_queue.len;
 }
 
+pub fn currentPid() u8 {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (disp.current) |proc| return proc.id;
+    return 0;
+}
+
 export fn dspchr_process_exit() callconv(.c) noreturn {
     _ = hal.disableInterrupts();
     const curr = disp.current orelse @panic("dspchr_process_exit with no current process");

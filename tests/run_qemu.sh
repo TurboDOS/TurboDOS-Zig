@@ -15,10 +15,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/8] Running host unit tests (sysgen_par, memmgr & link_v3) ==="
+echo "=== [1/9] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr & netreq) ==="
 (cd "${ROOT}" && "${ZIG}" build test)
 
-echo "=== [2/8] Running negative .GEN / .PAR build checks ==="
+echo "=== [2/9] Running negative .GEN / .PAR build checks ==="
 cat > "${TMP_DIR}/BAD_KEY.GEN" <<'EOF'
 ARCH_RV64
 PLAT_QEMU_VIRT
@@ -85,7 +85,7 @@ grep -qi "planned but not built" "${TMP_DIR}/unbuilt.log" || {
 }
 echo "Negative test PASS: planned-but-unbuilt .GEN module rejected."
 
-echo "=== [3/8] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
+echo "=== [3/9] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
@@ -97,7 +97,7 @@ readelf -S "${RV32_ELF}" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par miss
 ls -l "${RV64_ELF}" "${RV32_ELF}"
 size "${RV64_ELF}" "${RV32_ELF}"
 
-echo "=== [4/8] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
+echo "=== [4/9] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
 python3 - "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import subprocess
@@ -239,7 +239,7 @@ for name, cmd, expected_strings, echo_payload in cases:
         raise
 PYEOF
 
-echo "=== [5/8] Building -Dtest_dspchr=true and -Dtest_link=true RV64 & RV32 kernels ==="
+echo "=== [5/9] Building -Dtest_dspchr=true, -Dtest_link=true & -Dtest_netreq=true RV64 & RV32 kernels ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_dspchr=true)
 cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-dspchr.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_dspchr=true)
@@ -250,11 +250,16 @@ cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-link.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_link=true)
 cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-link.elf"
 
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_netreq=true)
+cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-netreq.elf"
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_netreq=true)
+cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-netreq.elf"
+
 # Restore normal kernels in zig-out/bin/
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
-echo "=== [6/8] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
+echo "=== [6/9] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
 python3 - "${TMP_DIR}/tdos-rv64-dspchr.elf" "${TMP_DIR}/tdos-rv32-dspchr.elf" <<'PYEOF'
 import os
 import subprocess
@@ -304,7 +309,7 @@ for name, cmd in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== [7/8] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
+echo "=== [7/9] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
 python3 - "${RV64_ELF}" <<'PYEOF'
 import subprocess
 import sys
@@ -325,7 +330,7 @@ if "-global virtio-mmio.force-legacy=false" not in res.stdout:
 print("Legacy VirtIO-MMIO v1 rejection PASS")
 PYEOF
 
-echo "=== [8/8] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
+echo "=== [8/9] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
 TDFSD_BIN="${TDFSD_BIN:-/home/jrl/src/turbodos-lab/tdfsd/tdfsd}"
 if [[ ! -x "${TDFSD_BIN}" ]]; then
     echo "ERROR: tdfsd binary not found at ${TDFSD_BIN}" >&2
@@ -494,4 +499,192 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             tdfsd_log.close()
 PYEOF
 
-echo "=== All Step 1.1, Step 1.2 & Step 1.3 checks passed ==="
+echo "=== [9/9] Running Step 1.4 live private-tdfsd -t netreq/netmgr test & trace verification (RV64 & RV32) ==="
+python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${TMP_DIR}/tdos-rv64-netreq.elf" "${TMP_DIR}/tdos-rv32-netreq.elf" <<'PYEOF'
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+tmp_dir, tdfsd_bin, rv64_elf, rv32_elf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def alloc_free_port(kind):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+rv32_bios_args = []
+if not os.path.exists("/usr/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin"):
+    deb_fw = "/usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin"
+    if os.path.exists(deb_fw):
+        rv32_bios_args = ["-bios", deb_fw]
+
+def parse_trace_data_frames(trace_path):
+    with open(trace_path, "r", errors="replace") as f:
+        lines = f.read().splitlines()
+    frames = []
+    i = 0
+    hdr_re = re.compile(r"link\d+\s+([RT])\s+(\S+)\s+seq=(\d+)\s+len=(\d+)")
+    while i < len(lines):
+        m = hdr_re.search(lines[i])
+        i += 1
+        if not m:
+            continue
+        direction, ftype, seq_s, len_s = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        hex_bytes = []
+        while i < len(lines) and lines[i].startswith("    "):
+            hex_bytes.extend(int(tok, 16) for tok in lines[i].strip().split())
+            i += 1
+        if ftype == "DATA":
+            frames.append((direction, seq_s, len_s, bytes(hex_bytes)))
+    return frames
+
+cases = [
+    ("RV64", "qemu-system-riscv64", [], rv64_elf, "52:54:00:00:04:03"),
+    ("RV32", "qemu-system-riscv32", rv32_bios_args, rv32_elf, "52:54:00:00:04:04"),
+]
+
+expected_tx_rec = bytes(((idx * 7 + 0x35) & 0xFF) for idx in range(128))
+
+for name, qemu_bin, extra_args, elf_path, mac in cases:
+    print(f"--- Running Step 1.4 live netreq/tdfsd -t test on {name} ---")
+    work_dir = os.path.join(tmp_dir, f"netreq_{name.lower()}")
+    sys_dir = os.path.join(work_dir, "sys")
+    drv_a = os.path.join(work_dir, "A")
+    os.makedirs(sys_dir, exist_ok=True)
+    os.makedirs(drv_a, exist_ok=True)
+    with open(os.path.join(drv_a, "ALPHA.TXT"), "wb") as f:
+        f.write(b"Alpha file\r\n")
+    with open(os.path.join(drv_a, "BETA.BIN"), "wb") as f:
+        f.write(b"\x01\x02\x03\x04")
+    with open(os.path.join(drv_a, "HELLO.TXT"), "wb") as f:
+        f.write(b"Hello Step 1.4!\r\n")
+
+    tcp_port = alloc_free_port(socket.SOCK_STREAM)
+    tdfsd_udp = alloc_free_port(socket.SOCK_DGRAM)
+    qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+    while qemu_udp == tdfsd_udp:
+        qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+
+    conf_path = os.path.join(work_dir, "tdfsd.conf")
+    trace_path = os.path.join(work_dir, "trace.log")
+    log_path = os.path.join(work_dir, "tdfsd.log")
+    with open(conf_path, "w") as f:
+        f.write(
+            f"listen = 127.0.0.1:{tcp_port}\n"
+            f"node = 0x0101\n"
+            f"sysdir = {sys_dir}\n"
+            f"drive A = {drv_a}\n"
+            f"ether = udp:127.0.0.1:{tdfsd_udp}\n"
+            f"mac = 02:00:54:44:46:53\n"
+            f"assign = 0x0120-0x01FE\n"
+            f"nodefile = {os.path.join(work_dir, 'nodes')}\n"
+        )
+
+    tdfsd_log = open(log_path, "wb")
+    tdfsd_proc = subprocess.Popen(
+        [tdfsd_bin, "-v", "-t", trace_path, "-c", conf_path],
+        stdout=tdfsd_log,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        time.sleep(0.15)
+        if tdfsd_proc.poll() is not None:
+            tdfsd_log.close()
+            raise RuntimeError(f"private tdfsd exited early ({tdfsd_proc.returncode})")
+
+        cmd = [
+            qemu_bin,
+            "-machine", "virt",
+            "-m", "128",
+            "-nographic",
+            "-global", "virtio-mmio.force-legacy=false",
+            *extra_args,
+            "-kernel", elf_path,
+            "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={qemu_udp},remote.type=inet,remote.host=127.0.0.1,remote.port={tdfsd_udp}",
+            "-device", f"virtio-net-device,netdev=n0,mac={mac}",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=25.0)
+        if res.returncode != 0:
+            raise RuntimeError(f"{name}: QEMU exited with {res.returncode}\n{res.stdout}\n{res.stderr}")
+        for needle in (
+            "NETREQ_TEST: [1/4] C-17/C-18 directory listing PASS",
+            "NETREQ_TEST: [2/4] C-22/C-21/C-16/C-15/C-20/C-19 file lifecycle PASS",
+            "NETREQ_TEST: [3/4] T-10 & T-0 resetSession (FCD_LAST) PASS",
+            "NETREQ_TEST: [4/4] NOSVC incoming request bounce PASS",
+            "NETREQ_TEST_PASS",
+        ):
+            if needle not in res.stdout:
+                raise RuntimeError(f"{name}: missing {needle!r} in output:\n{res.stdout}")
+    finally:
+        if tdfsd_proc.poll() is None:
+            tdfsd_proc.terminate()
+            tdfsd_proc.wait(timeout=3.0)
+        if not tdfsd_log.closed:
+            tdfsd_log.close()
+
+    # Verify tdfsd -t trace bytes match exact TurboDOS 8086 NETREQ.A wire layout!
+    frames = parse_trace_data_frames(trace_path)
+    rx_msgs = [msg for direction, _, l, msg in frames if direction == "R" and l == len(msg)]
+    if not rx_msgs:
+        raise RuntimeError(f"{name}: no R DATA frames recorded in {trace_path}")
+
+    def find_cfn(fn_num):
+        return [m for m in rx_msgs if (m[10] & 0x80) == 0 and (m[18] & 0x20) == 0 and m[12] == fn_num]
+
+    def find_tfn(fn_num):
+        return [m for m in rx_msgs if (m[10] & 0x80) == 0 and (m[18] & 0x20) != 0 and m[12] == fn_num]
+
+    # C-17 Search First (first message -> FCD = 0x68 | 0x01 = 0x69, len = 56)
+    c17 = find_cfn(17)
+    assert len(c17) == 1 and len(c17[0]) == 56 and c17[0][0] == 56, f"{name} bad C-17: {c17}"
+    assert c17[0][10] == 0x69, f"{name} C-17 FCD=0x{c17[0][10]:02x} != 0x69"
+    assert c17[0][19] == 1 and c17[0][55] == 0x80, f"{name} C-17 FCB drv/compat mismatch"
+
+    # C-18 Search Next (subsequent -> FCD = 0x68, len = 56)
+    c18 = find_cfn(18)
+    assert len(c18) >= 3 and all(len(m) == 56 and m[0] == 56 and m[10] == 0x68 and m[19] == 1 for m in c18), f"{name} bad C-18"
+
+    # C-22 Make File (FCD = 0x28, len = 56, FCB drv=1, name='WRTEST  DAT')
+    c22 = find_cfn(22)
+    assert len(c22) == 1 and len(c22[0]) == 56 and c22[0][10] == 0x28, f"{name} bad C-22"
+    assert c22[0][19] == 1 and c22[0][20:31] == b"WRTEST  DAT" and c22[0][55] == 0x80
+
+    # C-21 Write Sequential (FCD = 0x38, len = 184, 128B record at [56:184])
+    c21 = find_cfn(21)
+    assert len(c21) == 1 and len(c21[0]) == 184 and c21[0][0] == 184 and c21[0][10] == 0x38, f"{name} bad C-21"
+    assert c21[0][19] == 1 and c21[0][55] == 0x80 and c21[0][56:184] == expected_tx_rec
+
+    # C-16 Close File (FCD = 0x28, len = 56)
+    c16 = find_cfn(16)
+    assert len(c16) == 2 and all(len(m) == 56 and m[10] == 0x28 for m in c16), f"{name} bad C-16"
+
+    # C-15 Open File (FCD = 0x28, len = 56)
+    c15 = find_cfn(15)
+    assert len(c15) == 2 and all(len(m) == 56 and m[10] == 0x28 and m[19] == 1 for m in c15), f"{name} bad C-15"
+
+    # C-20 Read Sequential (FCD = 0x68, len = 56)
+    c20 = find_cfn(20)
+    assert len(c20) == 1 and len(c20[0]) == 56 and c20[0][10] == 0x68 and c20[0][19] == 1, f"{name} bad C-20"
+
+    # C-19 Delete File (FCD = 0x08, len = 56)
+    c19 = find_cfn(19)
+    assert len(c19) == 1 and len(c19[0]) == 56 and c19[0][10] == 0x08 and c19[0][19] == 1, f"{name} bad C-19"
+
+    # T-0 resetSession (FCD = FCD_LAST = 0x02, len = 19, USR_TFN bit 0x20 set)
+    t0 = find_tfn(0)
+    assert len(t0) == 1 and len(t0[0]) == 19 and t0[0][0] == 19 and t0[0][10] == 0x02, f"{name} bad T-0"
+
+    # NOSVC reply sent over live link (FCD_REPLY=0x80 set, FCD_CONT=0x04 clear, AL=0xFF)
+    nosvc_msgs = [m for m in rx_msgs if (m[10] & 0x80) != 0 and len(m) == 19 and m[11] == 0xFF]
+    assert len(nosvc_msgs) >= 1 and (nosvc_msgs[0][10] & 0x04) == 0, f"{name} missing NOSVC in trace"
+
+    print(f"{name} Step 1.4 PASS (tdfsd -t trace verified: {len(rx_msgs)} R DATA messages, exit=0)")
+    for line in res.stdout.splitlines():
+        if line.startswith(("NETREQ_TEST:", "NETREQ_TEST_PASS")):
+            print(f"  {line}")
+PYEOF
+
+echo "=== All Step 1.1, Step 1.2, Step 1.3 & Step 1.4 checks passed ==="
