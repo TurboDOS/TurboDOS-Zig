@@ -7,15 +7,24 @@ const build_options = @import("build_options");
 
 pub const InterruptSource = enum {
     console_rx,
+    console_tx,
     timer,
     link,
 };
 
 pub const InterruptHandler = *const fn () void;
+pub const TxWaitHandler = *const fn () void;
+pub const Context = impl.Context;
+pub const ProcessEntry = impl.ProcessEntry;
 
 pub const MemRange = struct {
     start: usize,
     size: usize,
+};
+
+pub const PhysRange = struct {
+    start: u64,
+    size: u64,
 };
 
 pub const arch_ext: []const u8 = switch (build_options.arch) {
@@ -48,8 +57,24 @@ pub fn consoleTryRead() ?u8 {
     return impl.consoleTryRead();
 }
 
+pub fn consoleTryWrite(ch: u8) bool {
+    return impl.consoleTryWrite(ch);
+}
+
+pub fn consoleTxReady() bool {
+    return impl.consoleTxReady();
+}
+
+pub fn setTxWaitHandler(handler: ?TxWaitHandler) void {
+    impl.setTxWaitHandler(handler);
+}
+
 pub fn setInterruptHandler(source: InterruptSource, handler: ?InterruptHandler) void {
     impl.setInterruptHandler(source, handler);
+}
+
+pub fn enableInterrupts() void {
+    impl.enableInterrupts();
 }
 
 pub fn disableInterrupts() usize {
@@ -80,12 +105,48 @@ pub fn dtbRange() MemRange {
     return impl.dtbRange();
 }
 
+pub fn kernelRange() MemRange {
+    return impl.kernelRange();
+}
+
+pub fn reservedRanges() []const PhysRange {
+    return impl.reservedRanges();
+}
+
+pub fn contextInit(ctx: *Context, stack_top: usize, entry: ProcessEntry, arg: usize) void {
+    impl.contextInit(ctx, stack_top, entry, arg);
+}
+
+pub inline fn contextSwitch(from: *Context, to: *const Context) void {
+    impl.contextSwitch(from, to);
+}
+
 pub fn consoleDeviceAddr() usize {
     return impl.consoleDeviceAddr();
 }
 
 pub fn timebaseFrequency() u64 {
     return impl.timebaseFrequency();
+}
+
+pub fn linkAvailable() bool {
+    return impl.linkAvailable();
+}
+
+pub fn linkMac() [6]u8 {
+    return impl.linkMac();
+}
+
+pub fn linkSend(frame: []const u8) bool {
+    return impl.linkSend(frame);
+}
+
+pub fn linkTryReceive(buf: []u8) ?usize {
+    return impl.linkTryReceive(buf);
+}
+
+pub fn bootEntropy() u32 {
+    return impl.bootEntropy();
 }
 
 pub fn shutdown() noreturn {

@@ -52,6 +52,7 @@ pub inline fn writeSstatus(val: usize) void {
     asm volatile ("csrw sstatus, %[val]"
         :
         : [val] "r" (val),
+        : .{ .memory = true }
     );
 }
 
@@ -59,6 +60,7 @@ pub inline fn setSstatus(mask: usize) usize {
     return asm volatile ("csrrs %[old], sstatus, %[mask]"
         : [old] "=r" (-> usize),
         : [mask] "r" (mask),
+        : .{ .memory = true }
     );
 }
 
@@ -66,6 +68,7 @@ pub inline fn clearSstatus(mask: usize) usize {
     return asm volatile ("csrrc %[old], sstatus, %[mask]"
         : [old] "=r" (-> usize),
         : [mask] "r" (mask),
+        : .{ .memory = true }
     );
 }
 
@@ -138,7 +141,19 @@ pub inline fn readTime() u64 {
 }
 
 pub inline fn wfi() void {
-    asm volatile ("wfi");
+    asm volatile ("wfi"
+        :
+        :
+        : .{ .memory = true }
+    );
+}
+
+pub inline fn fenceIo() void {
+    asm volatile ("fence iorw, iorw"
+        :
+        :
+        : .{ .memory = true }
+    );
 }
 
 pub inline fn disableInterrupts() usize {

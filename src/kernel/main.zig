@@ -1,10 +1,14 @@
-//! TurboDOS-Zig kernel entry point (Step 1.1: Boot).
+//! TurboDOS-Zig kernel entry point (Steps 1.1 & 1.2).
 //!
 //! Strictly CPU- and board-independent: communicates with hardware only through `hal`.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const hal = @import("hal");
 const sysgen_par = @import("sysgen_par.zig");
+const memmgr = @import("memmgr.zig");
+const dspchr = @import("dspchr.zig");
+const link_v3 = @import("link_v3.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -16,6 +20,56 @@ fn printFmt(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch "<fmt overflow>";
     hal.consoleWrite(s);
+}
+
+var console_rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var console_tx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var console_tx_armed: bool = false;
+
+fn onConsoleRx() void {
+    console_rx_sem.signal();
+}
+
+fn onConsoleTx() void {
+    if (console_tx_sem.count < 0 or console_tx_armed) {
+        console_tx_armed = false;
+        console_tx_sem.signal();
+    }
+}
+
+fn waitConsoleTx() void {
+    const irq = hal.disableInterrupts();
+    if (hal.consoleTxReady()) {
+        hal.restoreInterrupts(irq);
+        return;
+    }
+    console_tx_armed = true;
+    hal.restoreInterrupts(irq);
+    console_tx_sem.wait();
+}
+
+fn consoleEchoProc(_: usize) callconv(.c) void {
+    // Verify 50 Hz timer interrupt advances reliably (~200 ms for 10 ticks).
+    const start_ticks = hal.ticks50Hz();
+    dspchr.delay(10);
+    const now_ticks = hal.ticks50Hz();
+    printFmt("Timer 50Hz OK: {d} -> {d} ticks\r\n", .{ start_ticks, now_ticks });
+
+    hal.setInterruptHandler(.console_rx, onConsoleRx);
+    hal.consoleWrite("Console IRQ echo ready (Ctrl-D to shutdown):\r\n");
+
+    // Interrupt-driven UART echo loop backed by `dspchr` semaphore.
+    while (true) {
+        if (hal.consoleTryRead()) |ch| {
+            if (ch == 0x04) {
+                hal.consoleWrite("\r\nCtrl-D received, shutting down.\r\n");
+                hal.shutdown();
+            }
+            hal.consoleWrite(&.{ch});
+        } else {
+            console_rx_sem.wait();
+        }
+    }
 }
 
 export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
@@ -58,36 +112,30 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         cfg.autusr,
     });
 
-    // Verify 50 Hz timer interrupt advances reliably (~200 ms for 10 ticks).
-    const start_ticks = hal.ticks50Hz();
-    const target_ticks = start_ticks + 10;
-    while (true) {
-        const irq_state = hal.disableInterrupts();
-        const now_ticks = hal.ticks50Hz();
-        if (now_ticks >= target_ticks) {
-            hal.restoreInterrupts(irq_state);
-            printFmt("Timer 50Hz OK: {d} -> {d} ticks\r\n", .{ start_ticks, now_ticks });
-            break;
+    memmgr.init();
+    dspchr.init();
+    hal.setInterruptHandler(.console_tx, onConsoleTx);
+    hal.setTxWaitHandler(waitConsoleTx);
+
+    if (build_options.test_dspchr) {
+        const dspchr_test = @import("dspchr_test.zig");
+        _ = dspchr.createProcess("dspchr_test", dspchr_test.runnerProc, 0) catch
+            @panic("failed to create dspchr_test process");
+    } else if (build_options.test_link) {
+        const link_test = @import("link_test.zig");
+        _ = dspchr.createProcess("link_test", link_test.runnerProc, 0) catch
+            @panic("failed to create link_test process");
+    } else {
+        if (build_options.has_cktvio and hal.linkAvailable()) {
+            link_v3.init(.{
+                .par_node = cfg.cktast[0].addr,
+                .default_peer_node = cfg.defdid,
+            });
+            link_v3.start();
         }
-        hal.waitInterrupt();
-        hal.restoreInterrupts(irq_state);
+        _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
+            @panic("failed to create console process");
     }
 
-    hal.consoleWrite("Console IRQ echo ready (Ctrl-D to shutdown):\r\n");
-
-    // Interrupt-driven UART echo loop.
-    while (true) {
-        const irq_state = hal.disableInterrupts();
-        if (hal.consoleTryRead()) |ch| {
-            hal.restoreInterrupts(irq_state);
-            if (ch == 0x04) {
-                hal.consoleWrite("\r\nCtrl-D received, shutting down.\r\n");
-                hal.shutdown();
-            }
-            hal.consoleWrite(&.{ch});
-        } else {
-            hal.waitInterrupt();
-            hal.restoreInterrupts(irq_state);
-        }
-    }
+    dspchr.start();
 }
