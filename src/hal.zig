@@ -10,12 +10,35 @@ pub const InterruptSource = enum {
     console_tx,
     timer,
     link,
+    disk,
 };
 
 pub const InterruptHandler = *const fn () void;
 pub const TxWaitHandler = *const fn () void;
+pub const DiskWaitHandler = *const fn (dev_idx: usize) void;
 pub const Context = impl.Context;
 pub const ProcessEntry = impl.ProcessEntry;
+
+pub const DiskInfo = struct {
+    sector_count: u64 = 0,
+    sector_size: u32 = 512,
+    read_only: bool = false,
+    flush_supported: bool = false,
+    name: [16]u8 = @splat(0),
+    name_len: u8 = 0,
+
+    pub fn nameSlice(self: *const DiskInfo) []const u8 {
+        return self.name[0..self.name_len];
+    }
+};
+
+pub const DiskError = error{
+    InvalidDevice,
+    ReadOnly,
+    IoError,
+    NotReady,
+    Unsupported,
+};
 
 pub const PageAllocFn = *const fn (count: usize) ?[*]align(4096) u8;
 pub const PageFreeFn = *const fn (ptr: [*]align(4096) u8, count: usize) void;
@@ -193,6 +216,41 @@ pub fn linkSend(frame: []const u8) bool {
 
 pub fn linkTryReceive(buf: []u8) ?usize {
     return impl.linkTryReceive(buf);
+}
+
+pub fn setDiskWaitHandler(handler: ?DiskWaitHandler) void {
+    if (!build_options.has_disk_virtio) return;
+    impl.setDiskWaitHandler(handler);
+}
+
+pub fn diskCount() usize {
+    if (!build_options.has_disk_virtio) return 0;
+    return impl.diskCount();
+}
+
+pub fn diskInfo(idx: usize) ?DiskInfo {
+    if (!build_options.has_disk_virtio) return null;
+    return impl.diskInfo(idx);
+}
+
+pub fn diskIsComplete(idx: usize) bool {
+    if (!build_options.has_disk_virtio) return true;
+    return impl.diskIsComplete(idx);
+}
+
+pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    return impl.diskReadSectors(idx, lba, count, buf);
+}
+
+pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    return impl.diskWriteSectors(idx, lba, count, buf);
+}
+
+pub fn diskFlush(idx: usize) DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    return impl.diskFlush(idx);
 }
 
 pub fn bootEntropy() u32 {

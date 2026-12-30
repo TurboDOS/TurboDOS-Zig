@@ -145,6 +145,10 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     memmgr.init();
     hal.mmuSetPageAllocator(memmgr.allocPages, memmgr.freePages);
     dspchr.init();
+    if (build_options.has_disk_virtio) {
+        const blkdev = @import("blkdev.zig");
+        blkdev.init();
+    }
     hal.setInterruptHandler(.console_tx, onConsoleTx);
     hal.setTxWaitHandler(waitConsoleTx);
     hal.setSyscallHandler(onUserSyscall);
@@ -162,6 +166,10 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         const netreq_test = @import("netreq_test.zig");
         _ = dspchr.createProcess("netreq_test", netreq_test.runnerProc, 0) catch
             @panic("failed to create netreq_test process");
+    } else if (build_options.test_blk) {
+        const blk_test = @import("blk_test.zig");
+        _ = dspchr.createProcess("blk_test", blk_test.runnerProc, 0) catch
+            @panic("failed to create blk_test process");
     } else if (build_options.has_cktvio and hal.linkAvailable()) {
         link_v3.init(.{
             .par_node = cfg.cktast[0].addr,
