@@ -3,7 +3,7 @@
 **Repository:** `TurboDOS/TurboDOS-Zig`  
 **Related Plans:** `TurboDOS86/docs/plans/PLAN_TURBODOS_ZIG.md`, `TurboDOS86/docs/plans/PLAN_MULTITASKING_TCPIP.md`, `docs/TURBODOS_ZIG_COMMANDS.md`  
 **References Studied:** `TurboDOS86/docs/manuals/8086-implementors-guide/` (IIG1 "Process Level", IIG4 "Console Driver", IIG5 "User-Defined Functions" / `T-41`), `TurboDOS86/tools/tcpip386/telnet.c`, `TurboDOS86/pcsmp/CONVC.A`, `TurboDOS86/CONMGR.A`, `MJW-TDOS-Sources/src/{CONMDMPL.MAC,SETATTN.MAC,XM.MAC}`, `MJW-TDOS-Sources/16Bit/CONDRV.A`, QNX Neutrino, OpenVMS (`TTDRIVER`/`VTAn:`), LiberNT/NT  
-**Status:** Deferred until commands and local disks work (John, 2026-12-30). Design proposal only — do not start implementation yet.
+**Status:** Step S1 (8-bit passthrough for one session) implemented; Steps S2–S4 queued next (one PR per step).
 
 ---
 
@@ -142,10 +142,12 @@ pub const ConsoleMode = packed struct(u32) {
 4. **Crash / abort safety & escape path while attention is off (OpenVMS rundown rule):**
    - A file-transfer program (`XMODEM`, `ZMODEM`, `KERMIT`) calls `T-41` to enter `raw_8bit = true, atn_enable = false` with `scope = program` (default).
    - If the program exits normally, faults, or its transport disconnects, `endProgramCleanup()` automatically resets `program_mode = null`, immediately restoring `ATNCHR` detection!
+   - **Disk error prompt safety in raw mode:** When the running program has set `raw_8bit = true` via `program_mode`, incoming console bytes belong to the binary transfer stream rather than a human operator. In that state `conmgr.diskErrorPrompt()` prints the disk error message, auto-aborts (`'A'`), and drains incoming RX until the line has been quiet for 1 second (50 ticks) so binary payload bytes can neither answer `'I'`/`'R'` nor be executed as shell commands after abort. When `SETATTN OFF` or `SETATTN RAW` is set at `session_mode` with no `program_mode` override, a person is at the keyboard and the interactive `[Retry, Ignore, Abort]` prompt stays active.
    - **Escape path if a program hangs while `atn_enable == false`:** Because the session's own console cannot deliver `ATNCHR` while passthrough is active, recovery must always have an out-of-band path:
      1. **Transport disconnect / hangup** (TCP close, SSH EOF, or serial carrier drop) notifies the `VTerm` out-of-band, restores `atn_enable = true`, and aborts the hung program (or detaches if configured).
      2. **Cross-session control** (from another local VC, serial console, or privileged session via `RESET` / session kill) can abort or reset the hung session directly.
      3. **Optional inactivity/watchdog timeout** on `program_mode` (when requested by the caller or configured on a remote session) automatically restores `atn_enable = true` if no I/O progresses.
+     - *Open for Step S2/S3:* On a single serial console (Step S1) there is no out-of-band escape yet if a program hangs while `atn_enable == false`; only a restart recovers until Step S2/S3 adds cross-session control or an inactivity watchdog.
    - A manual `SETATTN OFF` / `SETATTN ON` command (matching MJW's utility) uses `scope = session` so a user can run legacy 8-bit/16-bit tools that don't know about `T-41`.
 
 ### 3.4 Programmatic Interface (`T-41` Local Module `"CONCTL  "`)
@@ -156,7 +158,7 @@ Rather than inventing ad-hoc syscalls outside `ROADMAP.md` §3.3, expose per-ses
 | `0` | **Get status / mode** | — | 128B record: `{ effective_mode, session_mode, has_program_override, atn_char, session_id, transport_kind, cols, rows }` |
 | `1` | **Set program mode** *(auto-restored on exit)* | `flags` in record (`atn_enable`, `raw_8bit`, `ff_translate`) | `AL = 0` ok |
 | `2` | **Set session mode** *(persists across commands, for `SETATTN`)* | `flags` in record | `AL = 0` ok |
-| `3` | **Set attention char** | `DL = new atn_char` (`0` = disabled) | `AL = 0` ok |
+| `3` | **Set attention char** *(persists at session scope after program exit)* | `DL = new atn_char` (`0` = disabled) | `AL = 0` ok |
 | `4` | **Bulk raw console read / write** *(optional speedup for ZMODEM/Kermit)* | `buf_ptr`, `len`, `timeout_ticks` | bytes transferred |
 
 *(Note: we can also alias `"CONMDM  "` subfunctions `+5`/`+6` onto the same `VTerm` flags if legacy MJW tools ever run under `EMU86`/`TZ80` in Phase 3!)*
@@ -171,11 +173,9 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
 
 ---
 
-## 5. Phased Implementation Plan (Deferred Until Commands & Local Disks Work)
+## 5. Phased Implementation Plan
 
-> **Sequencing decision (John, 2026-12-30):** All steps below — including Step S1 and 8-bit transfers — wait until the external Zig commands and local disks (FAT32) are working. Do not start before then.
-
-1. **Step S1 — `VTerm` & 8-bit passthrough for single session:**
+1. **Step S1 — `VTerm` & 8-bit passthrough for single session (Implemented):**
    - Add `ConsoleMode` (`atn_enable`, `raw_8bit`, `ff_translate`), `VTerm` struct, `T-41 CONCTL  ` module, auto-restore in `endProgramCleanup()`, and `SETATTN` Zig utility.
    - Test: transmit all 256 byte values (`0x00..0xFF`, specifically including `ATNCHR = 0x13`, `0x03`, `0x04`, `0x0C`, `0x0D`, `0x0A`, `0xFF`) loopback/echo through `C-4` / `C-6` in raw mode, verify `0x13` does NOT pause/abort, then verify `ATNCHR` automatically resumes after program exit or fault!
 2. **Step S2 — Refactor globals into `SessionCtx`:**
@@ -191,8 +191,8 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
 
 ## 6. Decisions & Review Status
 
-1. **Module name & ABI:** Proposed local `T-41` module `"CONCTL  "` (TurboDOS's own extension mechanism, needs no new syscall number in `ROADMAP.md` §3.3; optional `"CONMDM  "` compatibility later for `EMU86`/`TZ80`). *(Pending John's approval when work starts.)*
-2. **Auto-restore default:** Always auto-restore on normal exit, fault, and abort (`program_mode`); only explicit `SETATTN OFF` (`session_mode`) persists across commands. *(Pending John's approval when work starts.)*
-3. **Binary TX syscall:** Use `C-4` (`RCOFCN` Raw Console Output) for 8-bit clean output (`0x00..0xFF`), keeping `C-2` (`C_WRITE`) unchanged so one call never changes meaning with console mode. *(Pending John's approval when work starts.)*
+1. **Module name & ABI:** **Decided (John, 2026-12-30):** Local `T-41` module `"CONCTL  "` (`route_ch = 0x00`, base `16`, subfunctions `0..3`; optional `"CONMDM  "` compatibility later for `EMU86`/`TZ80`).
+2. **Auto-restore default:** **Decided (John, 2026-12-30):** Always auto-restore `program_mode` on normal exit, fault, and abort; only explicit `SETATTN` (`session_mode`) persists across commands (`CONCTL` subfunction `3` attention-char changes also persist at session scope).
+3. **Binary TX syscall:** **Decided (John, 2026-12-30):** Use `C-4` (`RCOFCN` Raw Console Output) for 8-bit clean output (`0x00..0xFF`), keeping `C-2` (`C_WRITE`) unchanged so one call never changes meaning with console mode.
 4. **Telnet `RFC 856 BINARY` in `pcsmp`:** **Decided (John, 2026-12-30):** 8-bit transfers wait until the local disks work; `pcsmp`'s Telnet stays as-is for now.
-5. **Sequencing:** **Decided (John, 2026-12-30):** All sessions & 8-bit passthrough work — Step S1 included — waits until the external commands and local disks are working.
+5. **Sequencing:** **Decided (John, 2026-12-30):** After PR #24 (FAT12/16/32 writing) merged, proceed one PR per step: Step S1 (8-bit transfers for one session) → Step S2 (`SessionCtx` refactor, zero user-visible change) → Step S3 (two or more concurrent sessions with open-file/lock isolation).

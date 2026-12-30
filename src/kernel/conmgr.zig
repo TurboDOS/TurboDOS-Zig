@@ -513,12 +513,54 @@ fn readConsoleChar() u8 {
     }
 }
 
+/// Drains waiting console RX bytes until no new byte arrives for `quiet_ticks`
+/// (50 Hz ticks), capped at `max_ticks`, so trailing binary transfer data after
+/// an aborted raw-mode disk error is discarded instead of executed as commands.
+fn drainRxUntilQuiet(quiet_ticks: u16, max_ticks: u16) void {
+    var quiet: u16 = 0;
+    var total: u16 = 0;
+    while (quiet < quiet_ticks and total < max_ticks) {
+        var drained_any = false;
+        {
+            const irq = hal.disableInterrupts();
+            _ = hal.takeAttentionFlag();
+            atn_pending = false;
+            while (popRxLocked() != null) {
+                drained_any = true;
+            }
+            rx_sem.count = 0;
+            while (hal.consoleTryRead() != null) {
+                drained_any = true;
+            }
+            hal.restoreInterrupts(irq);
+        }
+        if (drained_any) {
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+        total += 1;
+        dspchr.delay(1);
+    }
+    const irq = hal.disableInterrupts();
+    _ = hal.takeAttentionFlag();
+    atn_pending = false;
+    while (popRxLocked() != null) {}
+    rx_sem.count = 0;
+    while (hal.consoleTryRead() != null) {}
+    hal.restoreInterrupts(irq);
+}
+
 /// Operator prompt callback registered with `netreq.setDiskErrorHandler` and
 /// shared by both remote `SVERR` and local disk backends (`server_node == 0xFFFF`).
 /// Follows UG2 "Disk Errors":
 /// - `err_type == 0`: `Read Error, Drive X, Track T, Sector S` `[Retry, Ignore, Abort]`
 /// - `err_type == 1`: `Write Error, Drive X, Track T, Sector S` `[Retry, Ignore, Abort]`
 /// - `err_type == 2`: `Not Ready Error, Drive X [Retry, Abort]`
+/// When the running program has enabled `raw_8bit` via `program_mode`, incoming
+/// console bytes are binary transfer data rather than an operator at the keyboard:
+/// print the error message, auto-abort (`'A'`), and drain RX until quiet for 1 s
+/// so transfer data can neither answer `'I'` nor be executed as shell commands.
 pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
     var msg_buf: [160]u8 = undefined;
     const drv_ch: u8 = 'A' + @as(u8, @intCast(info.drive & 0x0F));
@@ -558,6 +600,17 @@ pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
         ) catch "\r\n\x07Disk Error [Retry, Ignore, Abort] ";
     };
     writeStr(msg);
+
+    const auto_abort_raw = blk: {
+        const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+        break :blk primary_vterm.hasProgramRaw8Bit();
+    };
+    if (auto_abort_raw) {
+        writeStr("A\r\n");
+        drainRxUntilQuiet(50, 500);
+        return 'A';
+    }
 
     while (true) {
         const ch = readConsoleChar();

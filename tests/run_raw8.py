@@ -28,6 +28,7 @@ import select
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,9 @@ if not os.path.exists(TDFSD_BIN):
     alt = os.path.join(ROOT, "..", "tdfsd", "tdfsd")
     if os.path.exists(alt):
         TDFSD_BIN = alt
+
+ENV_WITH_SBIN = os.environ.copy()
+ENV_WITH_SBIN["PATH"] = ENV_WITH_SBIN.get("PATH", "") + ":/sbin:/usr/sbin"
 
 
 def free_port(kind: int) -> int:
@@ -296,6 +300,160 @@ def run_arch(
     print(f"{label} Step S1 (all-256B raw 8-bit RX/TX, exit/fault auto-restore, SETATTN ON/OFF) PASS")
 
 
+def run_tool(cmd: list[str]) -> subprocess.CompletedProcess:
+    res = subprocess.run(cmd, env=ENV_WITH_SBIN, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command {cmd} failed (rc={res.returncode}):\n"
+            f"{res.stdout.decode('latin1', 'replace')}\n{res.stderr.decode('latin1', 'replace')}"
+        )
+    return res
+
+
+def fsck_fat_clean(img_path: str, step: str) -> None:
+    res = subprocess.run(
+        ["fsck.fat", "-n", "-v", img_path],
+        env=ENV_WITH_SBIN, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    out = res.stdout.decode("latin1", "replace") + res.stderr.decode("latin1", "replace")
+    if res.returncode != 0 or "Leaving filesystem unchanged" in out:
+        raise RuntimeError(f"fsck.fat FAILED [{step}] (rc={res.returncode}):\n{out}")
+
+
+def run_raw_disk_error_rv64(tmp: str) -> None:
+    """Verifies diskErrorPrompt auto-aborts and drains trailing RX in program raw_8bit mode,
+    while preserving interactive [Retry, Ignore, Abort] under session-only SETATTN RAW."""
+    gen_path = os.path.join(tmp, "RV64RAWFAT.GEN")
+    par_path = os.path.join(tmp, "RV64RAWFAT.PAR")
+    prefix = os.path.join(tmp, "out_RV64RAWFAT")
+    with open(gen_path, "w") as f:
+        f.write("ARCH_RV64\nPLAT_QEMU_VIRT\nSTDSLAVE\nCONUART\nCKTVIO\nDISK_VIRTIO\nVFS_FAT32\n")
+    with open(par_path, "w") as f:
+        f.write(
+            "AUTUSR = 0x80\nCOMPAT = 0x80\nSRHDRV = 0xFF\nATNCHR = 0x13\n"
+            "DEFDID = (0x0101)\nNMBCKT = 1\nCKTAST = (0x0100),(CKTDRA)\n"
+            "DSKAST = 0x80,(0x0101), 0x00,(0x0000)\n"
+            "PTRAST = 0x80,(0x0101)\nQUEAST = 0x80,(0x0101)\nTPAMB = 16\n"
+        )
+    subprocess.run([ZIG, "build", f"-Dgen={gen_path}", "-p", prefix], cwd=ROOT, check=True)
+    bin_dir = os.path.join(prefix, "bin")
+    elf = os.path.join(bin_dir, "tdos-rv64.elf")
+
+    drive_a = os.path.join(tmp, "rawfat_driveA")
+    os.makedirs(drive_a, exist_ok=True)
+    for name in ("SETATTN", "RAW8TST", "COPY", "TYPE", "DELETE", "VER", "SHUTDOWN"):
+        shutil.copy(os.path.join(bin_dir, f"{name}.R64"), os.path.join(drive_a, f"{name}.R64"))
+    with open(os.path.join(drive_a, "EXACT.BIN"), "wb") as f:
+        f.write(b"Manual copy payload for SETATTN RAW prompt test\r\n")
+
+    # FAT16 B: with KEEP.TXT on cluster 2; inject persistent write error on cluster 3 (first sector).
+    img_b = os.path.join(tmp, "rawfat_b.img")
+    with open(img_b, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    run_tool(["mkfs.fat", "-F", "16", "-s", "2", "-n", "RAWERR16", img_b])
+    keep_src = os.path.join(tmp, "KEEP.TXT")
+    with open(keep_src, "wb") as f:
+        f.write(b"KEEP_SAFE_123\r\n")
+    run_tool(["mcopy", "-o", "-i", img_b, keep_src, "::KEEP.TXT"])
+
+    with open(img_b, "rb") as f:
+        bpb = f.read(512)
+    spc = bpb[13]
+    rsvd = struct.unpack_from("<H", bpb, 14)[0]
+    nfats = bpb[16]
+    root_ents = struct.unpack_from("<H", bpb, 17)[0]
+    fat_sz = struct.unpack_from("<H", bpb, 22)[0]
+    root_secs = (root_ents * 32 + 511) // 512
+    data_start = rsvd + nfats * fat_sz + root_secs
+    bad_data_lba1 = data_start + spc      # Cluster 3 (RECV.BIN)
+    bad_data_lba2 = data_start + 2 * spc  # Cluster 4 (MANUAL.BIN after hint advances)
+
+    blkdbg_cfg = os.path.join(tmp, "rawfat_werr.conf")
+    with open(blkdbg_cfg, "w") as f:
+        f.write(
+            "[inject-error]\n"
+            'event = "none"\n'
+            'iotype = "write"\n'
+            'errno = "5"\n'
+            f'sector = "{bad_data_lba1}"\n\n'
+            "[inject-error]\n"
+            'event = "none"\n'
+            'iotype = "write"\n'
+            'errno = "5"\n'
+            f'sector = "{bad_data_lba2}"\n'
+        )
+
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "RAWFAT")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128",
+        "-display", "none", "-monitor", "none", "-serial", "stdio",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:08:09",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file=blkdebug:{blkdbg_cfg}:{img_b}",
+        "-device", "virtio-blk-device,drive=d0",
+    ]
+
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+
+        # Case A: RAW8TST RECV enables program raw_8bit, writes 512B to B:RECV.BIN while
+        # trailing binary bytes containing 'I', 'VER\r', 'DELETE B:KEEP.TXT\r' keep arriving.
+        # Must auto-abort (NEVER accept 'I'!) and drain trailing bytes (NEVER execute VER/DELETE!).
+        poison_chunk = b"IIII\rVER\rDELETE B:KEEP.TXT\rRRRR\x13"
+        payload_512 = (poison_chunk * 20)[:512]
+        trailing_burst = b"I\rVER\rDELETE B:KEEP.TXT\r\x13I\rVER\r"
+
+        sess.proc.stdin.write(b"RAW8TST RECV\r")
+        sess.proc.stdin.flush()
+        sess.wait_for(b"RECV_READY\r\n", timeout=15.0)
+        sess.proc.stdin.write(payload_512 + trailing_burst)
+        sess.proc.stdin.flush()
+
+        # Auto-abort waits 1s quiet period then returns cleanly to 0A}.
+        abort_out = sess.wait_for(b"0A}", timeout=20.0).decode("latin1", "replace")
+        assert "Write Error, Drive B," in abort_out, f"Missing Write Error message:\n{abort_out}"
+        assert "RECV_DONE" not in abort_out, f"RAW8TST RECV unexpectedly succeeded (prompt took 'I'!):\n{abort_out}"
+        assert "TurboDOS-Zig" not in abort_out, f"Trailing file data ran VER at shell prompt:\n{abort_out}"
+        assert "KEEP.TXT" not in abort_out, f"Trailing file data ran DELETE at shell prompt:\n{abort_out}"
+
+        out = sess.run_cmd("SETATTN")
+        assert "Attention: ON (0x13 ^S), Raw 8-bit: OFF" in out, f"program_mode not restored after disk abort:\n{out}"
+        out = sess.run_cmd("TYPE B:KEEP.TXT")
+        assert "KEEP_SAFE_123" in out, f"KEEP.TXT missing or modified:\n{out}"
+        fsck_fat_clean(img_b, "after RAW8TST RECV auto-abort")
+
+        # Case B: Session-only SETATTN RAW (no program_mode override) MUST still prompt interactively!
+        out = sess.run_cmd("SETATTN RAW")
+        assert "Attention: OFF (0x13 ^S), Raw 8-bit: ON" in out, f"SETATTN RAW failed:\n{out}"
+        sess.proc.stdin.write(b"COPY A:EXACT.BIN B:MANUAL.BIN ;N\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error, Drive B," in p_out, f"SETATTN RAW did not prompt interactively:\n{p_out}"
+        # Confirm it waits for operator input rather than auto-aborting.
+        time.sleep(0.3)
+        fd = sess.proc.stdout.fileno()
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            sess.buf.extend(os.read(fd, 4096))
+        assert b"0A}" not in sess.buf, f"SETATTN RAW unexpectedly auto-aborted without operator input: {bytes(sess.buf)!r}"
+        sess.proc.stdin.write(b"A")
+        sess.proc.stdin.flush()
+        after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "copied to" not in after, f"COPY unexpectedly succeeded after Abort:\n{after}"
+
+        sess.run_cmd("SETATTN ON")
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    fsck_fat_clean(img_b, "final after SHUTDOWN")
+    print("RV64 raw-mode disk error auto-abort + quiet RX drain + SETATTN RAW interactive prompt PASS")
+
+
 def main() -> int:
     if not os.path.exists(TDFSD_BIN):
         raise RuntimeError(f"tdfsd binary not found at {TDFSD_BIN} (set TDFSD_BIN)")
@@ -303,6 +461,7 @@ def main() -> int:
         run_arch(tmp, "RV64", "sys/RV64SLV.GEN", "tdos-rv64.elf", "R64", False, "qemu-system-riscv64", [], "52:54:00:00:08:01")
         run_arch(tmp, "RV32", "sys/RV32SLV.GEN", "tdos-rv32.elf", "R32", False, "qemu-system-riscv32", rv32_bios_args(), "52:54:00:00:08:02")
         run_arch(tmp, "X64", "sys/X64SLV.GEN", "tdos-x64.elf", "X64", True, "qemu-system-x86_64", [], "52:54:00:00:08:03")
+        run_raw_disk_error_rv64(tmp)
     print("ALL STEP S1 (8-BIT CONSOLE PASSTHROUGH & VTERM) TESTS PASSED")
     return 0
 

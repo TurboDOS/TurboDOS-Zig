@@ -202,6 +202,33 @@ fn runTx256() usize {
     return 0;
 }
 
+fn runRecv() usize {
+    const base = conctlLookup() orelse return fail("lookup", 0);
+    const rc_set = conctlSetProgramMode(base, 0x02);
+    if (rc_set != 0) return fail("set_prog_mode", rc_set);
+
+    var dma: [128]u8 = @splat(0);
+    if (sys.fDmaOff(&dma) != 0) return fail("recv_dma", 0);
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 2; // B:
+    fcb[1..12].* = "RECV    BIN".*;
+    _ = sys.fDelete(&fcb);
+    if (sys.fMake(&fcb) != 0) return fail("recv_make", 0);
+
+    sys.writeStr("RECV_READY\r\n");
+    for (0..4) |rec| {
+        for (&dma) |*b| {
+            b.* = sys.cRawRead();
+        }
+        const wrc = sys.fWriteSeq(&fcb);
+        if (wrc != 0) return fail("recv_write", (rec << 8) | wrc);
+    }
+    if (sys.fClose(&fcb) != 0) return fail("recv_close", 0);
+    sys.writeStr("RECV_DONE\r\n");
+    return 0;
+}
+
 export fn main() callconv(.c) usize {
     var tail_buf: [127]u8 = undefined;
     const cmd = readCommandToken(&tail_buf);
@@ -210,7 +237,8 @@ export fn main() callconv(.c) usize {
     if (eqlIgnoreCase(cmd, "FAULT")) return runFault();
     if (eqlIgnoreCase(cmd, "SESSION")) return runSession();
     if (eqlIgnoreCase(cmd, "TX256")) return runTx256();
+    if (eqlIgnoreCase(cmd, "RECV")) return runRecv();
 
-    sys.writeStr("Usage: RAW8TST <LOOP | FAULT | SESSION | TX256>\r\n");
+    sys.writeStr("Usage: RAW8TST <LOOP | FAULT | SESSION | TX256 | RECV>\r\n");
     return 1;
 }

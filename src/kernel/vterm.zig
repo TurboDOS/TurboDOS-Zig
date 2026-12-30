@@ -69,6 +69,13 @@ pub const VTerm = struct {
         return mode.raw_8bit or !mode.atn_enable;
     }
 
+    /// True only when the currently running program explicitly enabled `raw_8bit`
+    /// via `program_mode` (NOT when a human ran `SETATTN OFF`/`RAW` at session scope).
+    pub fn hasProgramRaw8Bit(self: *const VTerm) bool {
+        if (self.program_mode) |pm| return pm.raw_8bit;
+        return false;
+    }
+
     pub fn setProgramMode(self: *VTerm, mode: ConsoleMode) void {
         self.program_mode = mode;
     }
@@ -139,9 +146,11 @@ test "VTerm effective mode, program override, attention char, and fillStatus" {
     try std.testing.expectEqual(@as(u16, 24), st0.rows);
 
     // Program override supersedes session_mode without overwriting it.
+    try std.testing.expect(!vt.hasProgramRaw8Bit());
     vt.setProgramMode(ConsoleMode.fromFlags(0x02));
     try std.testing.expectEqual(@as(?u8, null), vt.effectiveAttentionChar());
     try std.testing.expect(vt.isRawPassthrough());
+    try std.testing.expect(vt.hasProgramRaw8Bit());
 
     const st1 = vt.fillStatus();
     try std.testing.expectEqual(@as(u32, 0x02), st1.effective_mode);
@@ -152,7 +161,12 @@ test "VTerm effective mode, program override, attention char, and fillStatus" {
     vt.clearProgramMode();
     try std.testing.expectEqual(@as(?u8, 0x13), vt.effectiveAttentionChar());
     try std.testing.expect(!vt.isRawPassthrough());
+    try std.testing.expect(!vt.hasProgramRaw8Bit());
     try std.testing.expectEqual(@as(u8, 0), vt.fillStatus().has_program_override);
+
+    // Session mode with raw_8bit = true (e.g. SETATTN RAW) does NOT count as program raw_8bit.
+    vt.setSessionMode(.{ .atn_enable = false, .raw_8bit = true, .echo_ctl = true });
+    try std.testing.expect(!vt.hasProgramRaw8Bit());
 
     // Session mode with atn_enable = false sets passthrough even when raw_8bit = false.
     vt.setSessionMode(.{ .atn_enable = false, .raw_8bit = false, .echo_ctl = true });
