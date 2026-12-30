@@ -12,6 +12,7 @@ const user_mem = @import("../../arch/x86_64/user_mem.zig");
 const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
+const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
 const virtio_pci = @import("../../drivers/virtio_pci.zig");
 const hal = @import("../../hal.zig");
 const pvh = @import("pvh.zig");
@@ -39,10 +40,14 @@ var console_rx_handler: ?hal.InterruptHandler = null;
 var console_tx_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
+var disk_handler: ?hal.InterruptHandler = null;
 var tx_wait_handler: ?hal.TxWaitHandler = null;
 var syscall_handler: ?hal.SyscallHandler = null;
 var user_tick_handler: ?hal.UserTickHandler = null;
 var user_exit_result: hal.UserExit = .aborted;
+
+var net_pci_dev: virtio_pci.PciDevice = .{};
+var blk_pci_devs: [dtb.MAX_VIRTIO_MMIO]virtio_pci.PciDevice = @splat(.{});
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     var buf: [160]u8 = undefined;
@@ -116,6 +121,7 @@ pub fn init(_: usize, start_info: usize) void {
     uart.enableRxInterrupt();
 
     if (build_options.has_cktvio) initLink();
+    if (build_options.has_disk_virtio) initDisks();
 
     pic.startTimer(TICK_HZ);
     pic.enableIrq(TIMER_IRQ);
@@ -124,15 +130,17 @@ pub fn init(_: usize, start_info: usize) void {
 }
 
 fn initLink() void {
-    const irq = virtio_pci.probe(.{
+    var found_devs: [1]virtio_pci.PciDevice = @splat(.{});
+    const found = virtio_pci.probeKind(.{
         .read = pciRead,
         .write = pciWrite,
         .mapMmio = mapMmio,
-    }) catch |err| fail("virtio-net PCI card: {s}", .{@errorName(err)});
-    if (irq == null) return;
+    }, .net, &found_devs) catch |err| fail("virtio-net PCI card: {s}", .{@errorName(err)});
+    if (found == 0) return;
+    net_pci_dev = found_devs[0];
 
     var info: dtb.DtbInfo = .{};
-    info.virtio_mmio[0] = .{ .base = 1, .irq = irq.? }; // virtio_pci knows the address
+    info.virtio_mmio[0] = .{ .base = @intFromPtr(&net_pci_dev), .irq = net_pci_dev.irq };
     info.virtio_mmio_count = 1;
     _ = virtio_net.init(&info, .{
         .fenceIo = fenceIo,
@@ -144,6 +152,33 @@ fn initLink() void {
         .readConfigByte = virtio_pci.readConfigByte,
         .virtToPhys = virtToPhys,
     }) catch |err| fail("virtio-net init failed: {s}", .{@errorName(err)});
+}
+
+fn initDisks() void {
+    if (!build_options.has_disk_virtio) return;
+    const found = virtio_pci.probeKind(.{
+        .read = pciRead,
+        .write = pciWrite,
+        .mapMmio = mapMmio,
+    }, .blk, &blk_pci_devs) catch |err| fail("virtio-blk PCI card: {s}", .{@errorName(err)});
+    if (found == 0) return;
+
+    var info: dtb.DtbInfo = .{};
+    for (0..found) |i| {
+        info.virtio_mmio[i] = .{ .base = @intFromPtr(&blk_pci_devs[i]), .irq = blk_pci_devs[i].irq };
+    }
+    info.virtio_mmio_count = found;
+    _ = virtio_blk.init(&info, .{
+        .fenceIo = fenceIo,
+        .disableInterrupts = irqDisable,
+        .restoreInterrupts = irqRestore,
+        .enableIrq = pic.enableIrq,
+        .log = uart.write,
+        .readReg = virtio_pci.readReg,
+        .writeReg = virtio_pci.writeReg,
+        .readConfigByte = virtio_pci.readConfigByte,
+        .virtToPhys = virtToPhys,
+    }) catch |err| fail("virtio-blk init failed: {s}", .{@errorName(err)});
 }
 
 fn handleIrq(irq: usize, from_user: bool) usize {
@@ -179,10 +214,15 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         if (ev.tx_drained) {
             if (console_tx_handler) |h| h();
         }
-    } else if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
+    }
+    // PCI IRQs can be shared on the 8259 PIC: check all matching VirtIO devices.
+    if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
         if (virtio_net.handleInterrupt()) {
             if (link_handler) |h| h();
         }
+    }
+    if (build_options.has_disk_virtio and virtio_blk.handleIrq(@intCast(irq))) {
+        if (disk_handler) |h| h();
     }
     pic.endOfInterrupt(irq);
     return 0;
@@ -295,6 +335,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
         .console_tx => console_tx_handler = handler,
         .timer => timer_handler = handler,
         .link => link_handler = handler,
+        .disk => disk_handler = handler,
     }
 }
 
@@ -379,6 +420,59 @@ pub fn linkSend(frame: []const u8) bool {
 pub fn linkTryReceive(buf: []u8) ?usize {
     if (!linkAvailable()) return null;
     return virtio_net.tryReceiveFrame(buf);
+}
+
+fn mapDiskError(err: anytype) hal.DiskError {
+    return switch (err) {
+        error.InvalidDevice => error.InvalidDevice,
+        error.ReadOnly => error.ReadOnly,
+        error.IoError => error.IoError,
+        error.NotReady => error.NotReady,
+        error.Unsupported => error.Unsupported,
+    };
+}
+
+pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
+    if (!build_options.has_disk_virtio) return;
+    virtio_blk.setWaitHandler(handler);
+}
+
+pub fn diskCount() usize {
+    if (!build_options.has_disk_virtio) return 0;
+    return virtio_blk.deviceCount();
+}
+
+pub fn diskInfo(idx: usize) ?hal.DiskInfo {
+    if (!build_options.has_disk_virtio) return null;
+    const d = virtio_blk.deviceInfo(idx) orelse return null;
+    return .{
+        .sector_count = d.sector_count,
+        .sector_size = d.sector_size,
+        .read_only = d.read_only,
+        .flush_supported = d.flush_supported,
+        .name = d.name,
+        .name_len = d.name_len,
+    };
+}
+
+pub fn diskIsComplete(idx: usize) bool {
+    if (!build_options.has_disk_virtio) return true;
+    return virtio_blk.isComplete(idx);
+}
+
+pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) hal.DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    virtio_blk.readSectors(idx, lba, count, buf) catch |err| return mapDiskError(err);
+}
+
+pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) hal.DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    virtio_blk.writeSectors(idx, lba, count, buf) catch |err| return mapDiskError(err);
+}
+
+pub fn diskFlush(idx: usize) hal.DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    virtio_blk.flush(idx) catch |err| return mapDiskError(err);
 }
 
 /// Start value for the link's boot id: the time stamp counter and the

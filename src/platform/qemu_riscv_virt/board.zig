@@ -10,6 +10,7 @@ const plic = @import("../../arch/riscv/plic.zig");
 const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
+const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
 const mmu = switch (build_options.arch) {
@@ -39,6 +40,7 @@ var console_rx_handler: ?hal.InterruptHandler = null;
 var console_tx_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
+var disk_handler: ?hal.InterruptHandler = null;
 var tx_wait_handler: ?hal.TxWaitHandler = null;
 var syscall_handler: ?hal.SyscallHandler = null;
 var user_tick_handler: ?hal.UserTickHandler = null;
@@ -120,6 +122,33 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
         };
     }
 
+    if (build_options.has_disk_virtio) {
+        _ = virtio_blk.init(&info, .{
+            .fenceIo = fenceIo,
+            .disableInterrupts = irqDisable,
+            .restoreInterrupts = irqRestore,
+            .enableIrq = enablePlicIrq,
+            .log = uart.write,
+        }) catch |err| {
+            if (err == error.LegacyDeviceVersion) {
+                const fail = virtio_blk.last_probe_failure;
+                var buf: [200]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &buf,
+                    "\r\nFATAL: virtio-blk at 0x{x} has VirtIO MMIO version {d} (legacy v1). Pass -global virtio-mmio.force-legacy=false to QEMU.\r\n",
+                    .{ fail.base, fail.version },
+                ) catch "\r\nFATAL: legacy virtio-blk detected; pass -global virtio-mmio.force-legacy=false\r\n";
+                uart.write(msg);
+            } else {
+                var buf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "\r\nFATAL: virtio-blk init failed: {s}\r\n", .{@errorName(err)}) catch
+                    "\r\nFATAL: virtio-blk init failed\r\n";
+                uart.write(msg);
+            }
+            csr.sbiShutdown(true);
+        };
+    }
+
     // Direct trap vector mode (lower 2 bits = 0), with sscratch == 0 in S-mode.
     csr.writeSscratch(0);
     csr.writeStvec(@intFromPtr(&trap_entry) & ~@as(usize, 0x3));
@@ -179,6 +208,8 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
                         if (virtio_net.handleInterrupt()) {
                             if (link_handler) |h| h();
                         }
+                    } else if (build_options.has_disk_virtio and virtio_blk.handleIrq(irq)) {
+                        if (disk_handler) |h| h();
                     }
                     plic.complete(irq);
                 }
@@ -307,6 +338,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
         .console_tx => console_tx_handler = handler,
         .timer => timer_handler = handler,
         .link => link_handler = handler,
+        .disk => disk_handler = handler,
     }
 }
 
@@ -396,6 +428,59 @@ pub fn linkSend(frame: []const u8) bool {
 pub fn linkTryReceive(buf: []u8) ?usize {
     if (!build_options.has_cktvio or !virtio_net.isAvailable()) return null;
     return virtio_net.tryReceiveFrame(buf);
+}
+
+fn mapDiskError(err: anytype) hal.DiskError {
+    return switch (err) {
+        error.InvalidDevice => error.InvalidDevice,
+        error.ReadOnly => error.ReadOnly,
+        error.IoError => error.IoError,
+        error.NotReady => error.NotReady,
+        error.Unsupported => error.Unsupported,
+    };
+}
+
+pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
+    if (!build_options.has_disk_virtio) return;
+    virtio_blk.setWaitHandler(handler);
+}
+
+pub fn diskCount() usize {
+    if (!build_options.has_disk_virtio) return 0;
+    return virtio_blk.deviceCount();
+}
+
+pub fn diskInfo(idx: usize) ?hal.DiskInfo {
+    if (!build_options.has_disk_virtio) return null;
+    const d = virtio_blk.deviceInfo(idx) orelse return null;
+    return .{
+        .sector_count = d.sector_count,
+        .sector_size = d.sector_size,
+        .read_only = d.read_only,
+        .flush_supported = d.flush_supported,
+        .name = d.name,
+        .name_len = d.name_len,
+    };
+}
+
+pub fn diskIsComplete(idx: usize) bool {
+    if (!build_options.has_disk_virtio) return true;
+    return virtio_blk.isComplete(idx);
+}
+
+pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) hal.DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    virtio_blk.readSectors(idx, lba, count, buf) catch |err| return mapDiskError(err);
+}
+
+pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) hal.DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    virtio_blk.writeSectors(idx, lba, count, buf) catch |err| return mapDiskError(err);
+}
+
+pub fn diskFlush(idx: usize) hal.DiskError!void {
+    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    virtio_blk.flush(idx) catch |err| return mapDiskError(err);
 }
 
 pub fn bootEntropy() u32 {

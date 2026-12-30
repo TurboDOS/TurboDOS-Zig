@@ -1,5 +1,6 @@
 //! VirtIO 1.x over PCI, presented as the virtio-mmio version 2 register set,
-//! so that `virtio_net.zig` serves both (VirtIO 1.2, sections 4.1 and 4.2).
+//! so that `virtio_net.zig` and `virtio_blk.zig` serve both MMIO and PCI
+//! (VirtIO 1.2, sections 4.1 and 4.2).
 
 const std = @import("std");
 
@@ -13,9 +14,16 @@ pub const ConfigOps = struct {
 
 pub const Error = error{ NoModernInterface, BarOutOfReach, NoInterruptLine };
 
+pub const DeviceKind = enum(u32) {
+    net = 1,
+    blk = 2,
+};
+
 const VENDOR_VIRTIO: u16 = 0x1AF4;
 const NET_TRANSITIONAL: u16 = 0x1000;
 const NET_MODERN: u16 = 0x1041;
+const BLK_TRANSITIONAL: u16 = 0x1001;
+const BLK_MODERN: u16 = 0x1042;
 
 const CAP_VENDOR: u8 = 0x09;
 const CFG_COMMON: u8 = 1;
@@ -37,45 +45,117 @@ const C_QUEUE_DESC: usize = 0x20;
 const C_QUEUE_DRIVER: usize = 0x28;
 const C_QUEUE_DEVICE: usize = 0x30;
 
-var common: usize = 0;
-var notify: usize = 0;
-var notify_mult: u32 = 0;
-var isr: usize = 0;
-var device: usize = 0;
-var notify_addr: [2]usize = @splat(0);
-var queue_sel: usize = 0;
-
 fn mmio(comptime T: type, addr: usize) *volatile T {
     return @ptrFromInt(addr);
 }
 
-/// Finds the first virtio-net function on bus 0, enables it and maps its
-/// registers. Returns its interrupt line, or null if there is none.
-pub fn probe(cfg: ConfigOps) Error!?u32 {
+/// Per-device VirtIO-PCI state translating virtio-mmio v2 accesses to PCI BARs.
+pub const PciDevice = struct {
+    common: usize = 0,
+    notify: usize = 0,
+    notify_mult: u32 = 0,
+    isr: usize = 0,
+    device: usize = 0,
+    irq: u32 = 0,
+    notify_addr: [2]usize = @splat(0),
+    queue_sel: usize = 0,
+    device_id: u32 = 0,
+
+    pub fn readReg(self: *const PciDevice, offset: usize) u32 {
+        return switch (offset) {
+            0x000 => 0x74726976, // MagicValue
+            0x004 => 2, // Version
+            0x008 => self.device_id, // DeviceID: 1=net, 2=blk
+            0x010 => mmio(u32, self.common + C_DEVICE_FEATURE).*,
+            0x034 => mmio(u16, self.common + C_QUEUE_SIZE).*, // QueueNumMax
+            0x044 => mmio(u16, self.common + C_QUEUE_ENABLE).*, // QueueReady
+            0x060 => mmio(u8, self.isr).*, // InterruptStatus; reading also acknowledges
+            0x070 => mmio(u8, self.common + C_DEVICE_STATUS).*,
+            else => 0,
+        };
+    }
+
+    pub fn writeReg(self: *PciDevice, offset: usize, val: u32) void {
+        switch (offset) {
+            0x014 => mmio(u32, self.common + C_DEVICE_FEATURE_SELECT).* = val,
+            0x020 => mmio(u32, self.common + C_DRIVER_FEATURE).* = val,
+            0x024 => mmio(u32, self.common + C_DRIVER_FEATURE_SELECT).* = val,
+            0x030 => {
+                self.queue_sel = val;
+                mmio(u16, self.common + C_QUEUE_SELECT).* = @truncate(val);
+            },
+            0x038 => mmio(u16, self.common + C_QUEUE_SIZE).* = @truncate(val),
+            0x044 => {
+                const off = mmio(u16, self.common + C_QUEUE_NOTIFY_OFF).*;
+                if (self.queue_sel < self.notify_addr.len) {
+                    self.notify_addr[self.queue_sel] = self.notify + @as(usize, off) * self.notify_mult;
+                }
+                mmio(u16, self.common + C_QUEUE_ENABLE).* = @truncate(val);
+            },
+            0x050 => {
+                if (val < self.notify_addr.len and self.notify_addr[val] != 0) {
+                    mmio(u16, self.notify_addr[val]).* = @truncate(val); // QueueNotify
+                }
+            },
+            0x064 => {}, // InterruptACK: done by the read
+            0x070 => {
+                mmio(u8, self.common + C_DEVICE_STATUS).* = @truncate(val);
+                // A reset is complete when the status reads 0 (4.1.4.3.2).
+                if (val == 0) while (mmio(u8, self.common + C_DEVICE_STATUS).* != 0) std.atomic.spinLoopHint();
+            },
+            0x080, 0x084 => mmio(u32, self.common + C_QUEUE_DESC + (offset - 0x080)).* = val,
+            0x090, 0x094 => mmio(u32, self.common + C_QUEUE_DRIVER + (offset - 0x090)).* = val,
+            0x0A0, 0x0A4 => mmio(u32, self.common + C_QUEUE_DEVICE + (offset - 0x0A0)).* = val,
+            else => {},
+        }
+    }
+
+    pub fn readConfigByte(self: *const PciDevice, offset: usize) u8 {
+        return mmio(u8, self.device + (offset - 0x100)).*;
+    }
+};
+
+fn matchesKind(dev_id: u16, kind: DeviceKind) bool {
+    return switch (kind) {
+        .net => dev_id == NET_TRANSITIONAL or dev_id == NET_MODERN,
+        .blk => dev_id == BLK_TRANSITIONAL or dev_id == BLK_MODERN,
+    };
+}
+
+/// Scans bus 0 for all VirtIO PCI functions matching `kind`, enables each,
+/// maps its capabilities, and stores them in `out`. Returns the count found.
+pub fn probeKind(cfg: ConfigOps, kind: DeviceKind, out: []PciDevice) Error!usize {
+    if (out.len == 0) return 0;
+
+    var count: usize = 0;
     var devfn: usize = 0;
     while (devfn < 256) : (devfn += 1) {
         const df: u8 = @intCast(devfn);
         const id = cfg.read(df, 0);
         if (@as(u16, @truncate(id)) != VENDOR_VIRTIO) continue;
         const dev_id: u16 = @truncate(id >> 16);
-        if (dev_id != NET_TRANSITIONAL and dev_id != NET_MODERN) continue;
+        if (!matchesKind(dev_id, kind)) continue;
 
         cfg.write(df, 0x04, (cfg.read(df, 0x04) & 0xFFFF) | 0x0006); // memory, bus master
-        try mapCapabilities(cfg, df);
+        var dev: PciDevice = .{ .device_id = @intFromEnum(kind) };
+        try mapCapabilities(cfg, df, &dev);
         // Interrupt line as the firmware routed it: 0xFF is none, and 0 to 2
         // belong to the timer, the keyboard and the cascade.
         const line = cfg.read(df, 0x3C) & 0xFF;
         if (line < 3 or line > 15) return error.NoInterruptLine;
-        return line;
+        dev.irq = line;
+        out[count] = dev;
+        count += 1;
+        if (count == out.len) break;
     }
-    return null;
+    return count;
 }
 
-fn mapCapabilities(cfg: ConfigOps, df: u8) Error!void {
-    common = 0;
-    notify = 0;
-    isr = 0;
-    device = 0;
+fn mapCapabilities(cfg: ConfigOps, df: u8, dev: *PciDevice) Error!void {
+    dev.common = 0;
+    dev.notify = 0;
+    dev.isr = 0;
+    dev.device = 0;
     var ptr: u8 = @truncate(cfg.read(df, 0x34) & 0xFC);
     var guard: usize = 0;
     while (ptr != 0 and guard < 48) : (guard += 1) {
@@ -83,10 +163,10 @@ fn mapCapabilities(cfg: ConfigOps, df: u8) Error!void {
         if (@as(u8, @truncate(head)) == CAP_VENDOR) {
             const kind: u8 = @truncate(head >> 24);
             const slot: ?*usize = switch (kind) {
-                CFG_COMMON => &common,
-                CFG_NOTIFY => &notify,
-                CFG_ISR => &isr,
-                CFG_DEVICE => &device,
+                CFG_COMMON => &dev.common,
+                CFG_NOTIFY => &dev.notify,
+                CFG_ISR => &dev.isr,
+                CFG_DEVICE => &dev.device,
                 else => null,
             };
             if (slot) |s| {
@@ -96,13 +176,15 @@ fn mapCapabilities(cfg: ConfigOps, df: u8) Error!void {
                     const length = cfg.read(df, ptr + 12);
                     s.* = cfg.mapMmio(barAddr(cfg, df, bar) + offset, length) orelse
                         return error.BarOutOfReach;
-                    if (kind == CFG_NOTIFY) notify_mult = cfg.read(df, ptr + 16);
+                    if (kind == CFG_NOTIFY) dev.notify_mult = cfg.read(df, ptr + 16);
                 }
             }
         }
         ptr = @truncate((head >> 8) & 0xFC);
     }
-    if (common == 0 or notify == 0 or isr == 0 or device == 0) return error.NoModernInterface;
+    if (dev.common == 0 or dev.notify == 0 or dev.isr == 0 or dev.device == 0) {
+        return error.NoModernInterface;
+    }
 }
 
 fn barAddr(cfg: ConfigOps, df: u8, bar: u8) u64 {
@@ -113,51 +195,19 @@ fn barAddr(cfg: ConfigOps, df: u8, bar: u8) u64 {
     return addr;
 }
 
-// --- virtio-mmio register offsets, translated ---
+// --- virtio-mmio register callbacks (`base` is `@intFromPtr(&PciDevice)`) ---
 
-pub fn readReg(_: usize, offset: usize) u32 {
-    return switch (offset) {
-        0x000 => 0x74726976, // MagicValue
-        0x004 => 2, // Version
-        0x008 => 1, // DeviceID: network
-        0x010 => mmio(u32, common + C_DEVICE_FEATURE).*,
-        0x034 => mmio(u16, common + C_QUEUE_SIZE).*, // QueueNumMax
-        0x044 => mmio(u16, common + C_QUEUE_ENABLE).*, // QueueReady
-        0x060 => mmio(u8, isr).*, // InterruptStatus; reading also acknowledges
-        0x070 => mmio(u8, common + C_DEVICE_STATUS).*,
-        else => 0,
-    };
+pub fn readReg(base: usize, offset: usize) u32 {
+    const dev: *const PciDevice = @ptrFromInt(base);
+    return dev.readReg(offset);
 }
 
-pub fn writeReg(_: usize, offset: usize, val: u32) void {
-    switch (offset) {
-        0x014 => mmio(u32, common + C_DEVICE_FEATURE_SELECT).* = val,
-        0x020 => mmio(u32, common + C_DRIVER_FEATURE).* = val,
-        0x024 => mmio(u32, common + C_DRIVER_FEATURE_SELECT).* = val,
-        0x030 => {
-            queue_sel = val;
-            mmio(u16, common + C_QUEUE_SELECT).* = @truncate(val);
-        },
-        0x038 => mmio(u16, common + C_QUEUE_SIZE).* = @truncate(val),
-        0x044 => {
-            const off = mmio(u16, common + C_QUEUE_NOTIFY_OFF).*;
-            if (queue_sel < notify_addr.len) notify_addr[queue_sel] = notify + @as(usize, off) * notify_mult;
-            mmio(u16, common + C_QUEUE_ENABLE).* = @truncate(val);
-        },
-        0x050 => mmio(u16, notify_addr[val]).* = @truncate(val), // QueueNotify
-        0x064 => {}, // InterruptACK: done by the read
-        0x070 => {
-            mmio(u8, common + C_DEVICE_STATUS).* = @truncate(val);
-            // A reset is complete when the status reads 0 (4.1.4.3.2).
-            if (val == 0) while (mmio(u8, common + C_DEVICE_STATUS).* != 0) std.atomic.spinLoopHint();
-        },
-        0x080, 0x084 => mmio(u32, common + C_QUEUE_DESC + (offset - 0x080)).* = val,
-        0x090, 0x094 => mmio(u32, common + C_QUEUE_DRIVER + (offset - 0x090)).* = val,
-        0x0A0, 0x0A4 => mmio(u32, common + C_QUEUE_DEVICE + (offset - 0x0A0)).* = val,
-        else => {},
-    }
+pub fn writeReg(base: usize, offset: usize, val: u32) void {
+    const dev: *PciDevice = @ptrFromInt(base);
+    dev.writeReg(offset, val);
 }
 
-pub fn readConfigByte(_: usize, offset: usize) u8 {
-    return mmio(u8, device + (offset - 0x100)).*;
+pub fn readConfigByte(base: usize, offset: usize) u8 {
+    const dev: *const PciDevice = @ptrFromInt(base);
+    return dev.readConfigByte(offset);
 }

@@ -19,6 +19,7 @@ const GenConfig = struct {
     has_stdslave: bool = false,
     has_conuart: bool = false,
     has_cktvio: bool = false,
+    has_disk_virtio: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -34,7 +35,6 @@ const planned_unbuilt_modules = [_][]const u8{
     "CONREM",
     "CKTSER",
     "RTCDRV",
-    "DISK_VIRTIO",
     "ARCH_AARCH64",
     "PLAT_VF2",
     "PLAT_DUOS",
@@ -119,6 +119,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
                 cfg.has_cktvio = true;
                 cfg.bindings.cktdra = .cktvio;
+            } else if (std.ascii.eqlIgnoreCase(tok, "DISK_VIRTIO")) {
+                cfg.has_disk_virtio = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -143,9 +145,13 @@ pub fn build(b: *std.Build) void {
     const test_dspchr = b.option(bool, "test_dspchr", "Build Step 1.2 dispatcher self-test kernel") orelse false;
     const test_link = b.option(bool, "test_link", "Build Step 1.3 link_v3/virtio-net self-test kernel") orelse false;
     const test_netreq = b.option(bool, "test_netreq", "Build Step 1.4 network request self-test kernel") orelse false;
+    const test_blk = b.option(bool, "test_blk", "Build Phase 2a VirtIO block self-test kernel") orelse false;
 
     const gen_src = readBuildInputFile(b, gen_path);
     const gen_cfg = parseGen(gen_src, gen_path);
+    if (test_blk and !gen_cfg.has_disk_virtio) {
+        std.process.fatal("{s}: -Dtest_blk=true requires DISK_VIRTIO in .GEN", .{gen_path});
+    }
 
     const par_path = deriveParPath(b.allocator, gen_path);
     const par_src = readBuildInputFile(b, par_path);
@@ -204,9 +210,11 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
+    opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
+    opts.addOption(bool, "test_blk", test_blk);
 
     const opts_mod = opts.createModule();
 
@@ -261,7 +269,7 @@ pub fn build(b: *std.Build) void {
     const cmds_step = b.step("cmds", "Build Wave 1 external pure-Zig commands (.R64/.R32/.X64)");
 
     // Step 1.6 user-mode test programs and Wave 1 external utilities (.R64 / .R32 / .X64).
-    if (!test_dspchr and !test_link and !test_netreq) {
+    if (!test_dspchr and !test_link and !test_netreq and !test_blk) {
         const user_target_query: std.Target.Query = switch (arch) {
             .rv64 => .{
                 .cpu_arch = .riscv64,
@@ -572,6 +580,22 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const blkdev_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/blkdev.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const blkdev_tests = b.addTest(.{
+        .root_module = blkdev_test_mod,
+    });
+    const virtio_blk_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/drivers/virtio_blk.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const virtio_blk_tests = b.addTest(.{
+        .root_module = virtio_blk_test_mod,
+    });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -586,7 +610,9 @@ pub fn build(b: *std.Build) void {
     const run_path_tests = b.addRunArtifact(path_tests);
     const run_args_tests = b.addRunArtifact(args_tests);
     const run_date_tests = b.addRunArtifact(date_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, par_tool, and libtdos");
+    const run_blkdev_tests = b.addRunArtifact(blkdev_tests);
+    const run_virtio_blk_tests = b.addRunArtifact(virtio_blk_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
@@ -604,4 +630,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_path_tests.step);
     test_step.dependOn(&run_args_tests.step);
     test_step.dependOn(&run_date_tests.step);
+    test_step.dependOn(&run_blkdev_tests.step);
+    test_step.dependOn(&run_virtio_blk_tests.step);
 }
