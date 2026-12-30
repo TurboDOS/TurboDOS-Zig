@@ -330,6 +330,7 @@ fn callFcb(fn_num: u8, fcb: *[36]u8, has_dma_in: bool, has_dma_out: bool, ch: u8
         fn_num,
         sess.current_drive,
         sess.user,
+        sess.compat,
         &regs,
         fcb,
         if (has_dma_in) &state.dma_buf else null,
@@ -573,7 +574,7 @@ pub fn tdosRmdir(path: []const u8) Error!u16 {
 pub fn tdosOpenLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
     const sess = try netreq.currentSession();
-    return try vfs.openLen(sess.current_drive, sess.user, fcb);
+    return try vfs.openLen(sess.current_drive, sess.user, sess.compat, fcb);
 }
 
 pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {

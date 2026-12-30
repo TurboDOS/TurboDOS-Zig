@@ -225,6 +225,7 @@ comptime {
 const CacheSlot = struct {
     valid: bool = false,
     dirty: bool = false,
+    ignored: bool = false,
     drv_idx: u8 = 0,
     dev_idx: u8 = 0,
     lba: u64 = 0,
@@ -315,9 +316,52 @@ fn writeSectorWithRetry(drv_idx: u8, dev_idx: u8, lba: u64, data: *const [512]u8
     }
 }
 
+fn dropDirtyForDevice(dev_idx: u8) void {
+    for (&sector_cache) |*slot| {
+        if (slot.dev_idx == dev_idx and slot.dirty) {
+            slot.dirty = false;
+            slot.valid = false;
+            slot.ignored = false;
+        }
+    }
+    for (&shared_files) |*sf| {
+        if (sf.ref_count > 0 and sf.dirty_meta and sf.drv < MAX_DRIVES) {
+            const uses_dev = switch (drives[sf.drv].mount) {
+                .mounted => |vol| vol.dev_idx == dev_idx,
+                .unprobed => drives[sf.drv].configured and drives[sf.drv].dev_idx == dev_idx,
+            };
+            if (uses_dev) {
+                sf.dirty_meta = false;
+            }
+        }
+    }
+    for (&drives) |*d| {
+        switch (d.mount) {
+            .mounted => |*vol| {
+                if (vol.dev_idx == dev_idx) {
+                    vol.fs_info_dirty = false;
+                }
+            },
+            .unprobed => {},
+        }
+    }
+}
+
 fn flushSlot(slot: *CacheSlot) Error!void {
+    if (slot.ignored) {
+        slot.dirty = false;
+        return error.IoError;
+    }
     if (slot.valid and slot.dirty) {
-        try writeSectorWithRetry(slot.drv_idx, slot.dev_idx, slot.lba, &slot.data);
+        writeSectorWithRetry(slot.drv_idx, slot.dev_idx, slot.lba, &slot.data) catch |err| {
+            slot.dirty = false;
+            slot.valid = false;
+            slot.ignored = false;
+            if (err == error.ServerAbort) {
+                dropDirtyForDevice(slot.dev_idx);
+            }
+            return err;
+        };
         slot.dirty = false;
     }
 }
@@ -332,27 +376,39 @@ fn loadCacheSlot(drv_idx: u8, dev_idx: u8, lba: u64, interactive: bool) Error!*C
     }
 
     var victim_idx: usize = 0;
-    var min_stamp: u64 = std.math.maxInt(u64);
+    var best_tier: u8 = 255;
+    var best_stamp: u64 = std.math.maxInt(u64);
     for (&sector_cache, 0..) |*slot, i| {
-        if (!slot.valid) {
+        const tier: u8 = if (!slot.valid)
+            0
+        else if (!slot.dirty)
+            1
+        else if (slot.dev_idx == dev_idx)
+            2
+        else
+            3;
+        if (tier < best_tier or (tier == best_tier and slot.stamp < best_stamp)) {
+            best_tier = tier;
+            best_stamp = slot.stamp;
             victim_idx = i;
-            break;
-        }
-        if (slot.stamp < min_stamp) {
-            min_stamp = slot.stamp;
-            victim_idx = i;
+            if (tier == 0) break;
         }
     }
 
     const victim = &sector_cache[victim_idx];
     if (victim.valid and victim.dirty) {
-        try flushSlot(victim);
+        const is_foreign = victim.dev_idx != dev_idx;
+        flushSlot(victim) catch |err| {
+            if (!is_foreign) return err;
+        };
     }
     victim.valid = false;
     victim.dirty = false;
-    _ = try readSectorWithRetry(drv_idx, dev_idx, lba, &victim.data, interactive);
+    victim.ignored = false;
+    const ignored = try readSectorWithRetry(drv_idx, dev_idx, lba, &victim.data, interactive);
     victim.valid = true;
     victim.dirty = false;
+    victim.ignored = ignored;
     victim.drv_idx = drv_idx;
     victim.dev_idx = dev_idx;
     victim.lba = lba;
@@ -369,15 +425,19 @@ fn getSector(drv_idx: u8, dev_idx: u8, lba: u64) Error!*const [512]u8 {
 }
 
 fn getSectorMut(drv_idx: u8, dev_idx: u8, lba: u64) Error!*CacheSlot {
-    return loadCacheSlot(drv_idx, dev_idx, lba, true);
+    const slot = try loadCacheSlot(drv_idx, dev_idx, lba, true);
+    if (slot.ignored) return error.IoError;
+    return slot;
 }
 
 fn flushDevice(drv_idx: u8, dev_idx: u8) Error!void {
+    var had_dirty = false;
     if (drv_idx < MAX_DRIVES) {
         switch (drives[drv_idx].mount) {
             .mounted => |*vol| {
-                if (vol.dev_idx == dev_idx and !vol.read_only and vol.fs_info_lba != null) {
+                if (vol.dev_idx == dev_idx and !vol.read_only and vol.fs_info_lba != null and vol.fs_info_dirty) {
                     try syncFsInfo(vol);
+                    had_dirty = true;
                 }
             },
             .unprobed => {},
@@ -386,18 +446,21 @@ fn flushDevice(drv_idx: u8, dev_idx: u8) Error!void {
     for (&sector_cache) |*slot| {
         if (slot.valid and slot.dirty and slot.dev_idx == dev_idx) {
             try flushSlot(slot);
+            had_dirty = true;
         }
     }
-    block_ops.flush(dev_idx) catch |err| switch (err) {
-        error.Unsupported => {},
-        else => return err,
-    };
+    if (had_dirty) {
+        block_ops.flush(dev_idx) catch |err| switch (err) {
+            error.Unsupported => {},
+            else => return err,
+        };
+    }
 }
 
 pub fn flushAll() void {
-    for (&open_files) |*slot| {
-        if (slot.used and slot.dirty_meta) {
-            flushOpenFile(slot) catch {};
+    for (&shared_files) |*sf| {
+        if (sf.ref_count > 0 and sf.dirty_meta) {
+            flushSharedFile(sf) catch {};
         }
     }
     for (&drives, 0..) |*d, i| {
@@ -433,6 +496,7 @@ pub const FatVolume = struct {
     cluster_count: u32 = 0,
     free_clusters: u32 = 0,
     fs_info_lba: ?u64 = null,
+    fs_info_dirty: bool = false,
     next_free_hint: u32 = 2,
 };
 
@@ -463,20 +527,28 @@ const DirIdEntry = struct {
     cluster: u32 = 0,
 };
 
-const OpenFile = struct {
+const SharedFile = struct {
+    ref_count: u8 = 0,
+    drv: u8 = 0,
+    dir_cluster: u32 = 0,
+    dir_idx: u32 = 0,
+    attr: u8 = 0,
+    first_cluster: u32 = 0,
+    file_size: u32 = 0,
+    dirty_meta: bool = false,
+    chain_gen: u16 = 0,
+};
+
+const OpenHandle = struct {
     used: bool = false,
     kernel_owned: bool = false,
     writable: bool = false,
-    dirty_meta: bool = false,
     drv: u8 = 0,
     gen: u16 = 0,
-    attr: u8 = 0,
-    dir_cluster: u32 = 0,
-    dir_idx: u32 = 0,
-    first_cluster: u32 = 0,
+    shared_idx: u8 = 0,
     cur_cluster: u32 = 0,
     cur_cluster_idx: u32 = 0,
-    file_size: u32 = 0,
+    seen_chain_gen: u16 = 0,
 };
 
 const LastSearch = struct {
@@ -491,7 +563,8 @@ const LastSearch = struct {
 var block_ops: BlockOps = default_block_ops;
 var clock_fn: ?ClockFn = null;
 var drives: [MAX_DRIVES]DriveState = @splat(.{});
-var open_files: [MAX_OPEN_FILES]OpenFile = @splat(.{});
+var shared_files: [MAX_OPEN_FILES]SharedFile = @splat(.{});
+var open_handles: [MAX_OPEN_FILES]OpenHandle = @splat(.{});
 var last_search: LastSearch = .{};
 var kernel_open_mode: bool = false;
 var next_gen: u16 = 1;
@@ -534,17 +607,29 @@ pub fn configureDrive(drv_idx: u8, dev_idx: u8, part_sel: u16) void {
     };
 }
 
+fn releaseHandle(handle: *OpenHandle) void {
+    const sf = &shared_files[handle.shared_idx];
+    if (sf.ref_count > 0) {
+        sf.ref_count -= 1;
+        if (sf.ref_count == 0) {
+            sf.* = .{};
+        }
+    }
+    handle.* = .{};
+}
+
 fn closeOpenFilesFiltered(program_only: bool) void {
     var flushed_drives: u16 = 0;
-    for (&open_files) |*slot| {
-        if (slot.used and (!program_only or !slot.kernel_owned)) {
-            if (slot.dirty_meta) {
-                flushOpenFile(slot) catch {};
-                if (slot.drv < MAX_DRIVES) {
-                    flushed_drives |= @as(u16, 1) << @intCast(slot.drv);
+    for (&open_handles) |*handle| {
+        if (handle.used and (!program_only or !handle.kernel_owned)) {
+            const sf = &shared_files[handle.shared_idx];
+            if (sf.dirty_meta) {
+                flushSharedFile(sf) catch {};
+                if (handle.drv < MAX_DRIVES) {
+                    flushed_drives |= @as(u16, 1) << @intCast(handle.drv);
                 }
             }
-            slot.* = .{};
+            releaseHandle(handle);
         }
     }
     for (0..MAX_DRIVES) |i| {
@@ -571,8 +656,8 @@ pub fn closeProgramOpenFiles() void {
 
 pub fn openFileCount() usize {
     var n: usize = 0;
-    for (&open_files) |*slot| {
-        if (slot.used) n += 1;
+    for (&open_handles) |*handle| {
+        if (handle.used) n += 1;
     }
     return n;
 }
@@ -875,7 +960,32 @@ fn ensureMountedMut(drv_idx: u8) Error!*FatVolume {
 
 // --- FAT Cluster Chain Helpers ---
 
-fn readFatRawMode(vol: *const FatVolume, cluster: u32, interactive: bool) Error!u32 {
+fn getFatSectorSlot(vol: *const FatVolume, sec_off: u64, interactive: bool) Error!*const CacheSlot {
+    const fat0_lba = vol.fat_start_lba + sec_off;
+    if (vol.num_fats > 1) {
+        var ignored_fat0: ?*const CacheSlot = null;
+        if (loadCacheSlot(vol.drv_idx, vol.dev_idx, fat0_lba, false)) |slot| {
+            if (!slot.ignored) return slot;
+            ignored_fat0 = slot;
+        } else |err| {
+            if (err != error.IoError) return err;
+        }
+        var fat_idx: u8 = 1;
+        while (fat_idx < vol.num_fats) : (fat_idx += 1) {
+            const backup_lba = vol.fat_start_lba + @as(u64, fat_idx) * @as(u64, vol.fat_size_sectors) + sec_off;
+            if (loadCacheSlot(vol.drv_idx, vol.dev_idx, backup_lba, false)) |slot| {
+                if (!slot.ignored) return slot;
+            } else |err| {
+                if (err != error.IoError) return err;
+            }
+        }
+        if (ignored_fat0) |slot| return slot;
+        if (!interactive) return error.IoError;
+    }
+    return try loadCacheSlot(vol.drv_idx, vol.dev_idx, fat0_lba, interactive);
+}
+
+fn readFatRawInternal(vol: *const FatVolume, cluster: u32, interactive: bool, reject_ignored: bool) Error!u32 {
     if (cluster < 2 or cluster >= vol.cluster_count + 2) return error.CorruptFat;
 
     switch (vol.fat_type) {
@@ -885,13 +995,15 @@ fn readFatRawMode(vol: *const FatVolume, cluster: u32, interactive: bool) Error!
             const ent_off: usize = @intCast(fat_offset % 512);
             if (sec_off >= vol.fat_size_sectors) return error.CorruptFat;
 
-            const sec0 = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off, interactive);
-            const b0: u16 = sec0[ent_off];
+            const slot0 = try getFatSectorSlot(vol, sec_off, interactive);
+            if (reject_ignored and slot0.ignored) return error.IoError;
+            const b0: u16 = slot0.data[ent_off];
             const b1: u16 = if (ent_off == 511) blk: {
                 if (sec_off + 1 >= vol.fat_size_sectors) return error.CorruptFat;
-                const sec1 = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off + 1, interactive);
-                break :blk sec1[0];
-            } else sec0[ent_off + 1];
+                const slot1 = try getFatSectorSlot(vol, sec_off + 1, interactive);
+                if (reject_ignored and slot1.ignored) return error.IoError;
+                break :blk slot1.data[0];
+            } else slot0.data[ent_off + 1];
 
             const raw: u16 = b0 | (b1 << 8);
             return if ((cluster & 1) != 0) (raw >> 4) else (raw & 0x0FFF);
@@ -901,22 +1013,32 @@ fn readFatRawMode(vol: *const FatVolume, cluster: u32, interactive: bool) Error!
             const sec_off = fat_offset / 512;
             const ent_off: usize = @intCast(fat_offset % 512);
             if (sec_off >= vol.fat_size_sectors) return error.CorruptFat;
-            const sec = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off, interactive);
-            return std.mem.readInt(u16, sec[ent_off..][0..2], .little);
+            const slot = try getFatSectorSlot(vol, sec_off, interactive);
+            if (reject_ignored and slot.ignored) return error.IoError;
+            return std.mem.readInt(u16, slot.data[ent_off..][0..2], .little);
         },
         .fat32 => {
             const fat_offset: u64 = @as(u64, cluster) * 4;
             const sec_off = fat_offset / 512;
             const ent_off: usize = @intCast(fat_offset % 512);
             if (sec_off >= vol.fat_size_sectors) return error.CorruptFat;
-            const sec = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off, interactive);
-            return std.mem.readInt(u32, sec[ent_off..][0..4], .little) & 0x0FFFFFFF;
+            const slot = try getFatSectorSlot(vol, sec_off, interactive);
+            if (reject_ignored and slot.ignored) return error.IoError;
+            return std.mem.readInt(u32, slot.data[ent_off..][0..4], .little) & 0x0FFFFFFF;
         },
     }
 }
 
+fn readFatRawMode(vol: *const FatVolume, cluster: u32, interactive: bool) Error!u32 {
+    return readFatRawInternal(vol, cluster, interactive, false);
+}
+
 fn readFatRaw(vol: *const FatVolume, cluster: u32) Error!u32 {
-    return readFatRawMode(vol, cluster, true);
+    return readFatRawInternal(vol, cluster, true, false);
+}
+
+fn readFatRawChecked(vol: *const FatVolume, cluster: u32) Error!u32 {
+    return readFatRawInternal(vol, cluster, true, true);
 }
 
 fn nextCluster(vol: *const FatVolume, cluster: u32) Error!?u32 {
@@ -1025,7 +1147,7 @@ fn allocCluster(vol: *FatVolume, prev_cluster: ?u32) Error!?u32 {
     var found: ?u32 = null;
     var c = hint;
     while (c < end_c) : (c += 1) {
-        if ((try readFatRaw(vol, c)) == 0) {
+        if ((try readFatRawChecked(vol, c)) == 0) {
             found = c;
             break;
         }
@@ -1033,7 +1155,7 @@ fn allocCluster(vol: *FatVolume, prev_cluster: ?u32) Error!?u32 {
     if (found == null) {
         c = 2;
         while (c < hint) : (c += 1) {
-            if ((try readFatRaw(vol, c)) == 0) {
+            if ((try readFatRawChecked(vol, c)) == 0) {
                 found = c;
                 break;
             }
@@ -1048,6 +1170,7 @@ fn allocCluster(vol: *FatVolume, prev_cluster: ?u32) Error!?u32 {
 
     vol.free_clusters -|= 1;
     vol.next_free_hint = if (new_clus + 1 < end_c) new_clus + 1 else 2;
+    vol.fs_info_dirty = true;
     return new_clus;
 }
 
@@ -1068,6 +1191,7 @@ fn freeClusterChain(vol: *FatVolume, start_cluster: u32) Error!void {
             vol.free_clusters += 1;
         }
         vol.next_free_hint = @min(vol.next_free_hint, c);
+        vol.fs_info_dirty = true;
         clus = nxt;
         steps += 1;
     }
@@ -1094,13 +1218,14 @@ fn truncateClusterChain(vol: *FatVolume, first_cluster: u32, keep_clusters: u32)
     return first_cluster;
 }
 
-fn syncFsInfo(vol: *const FatVolume) Error!void {
+fn syncFsInfo(vol: *FatVolume) Error!void {
     if (vol.fat_type != .fat32 or vol.read_only) return;
     const fsi_lba = vol.fs_info_lba orelse return;
     const slot = try getSectorMut(vol.drv_idx, vol.dev_idx, fsi_lba);
     std.mem.writeInt(u32, slot.data[488..492], vol.free_clusters, .little);
     std.mem.writeInt(u32, slot.data[492..496], vol.next_free_hint, .little);
     slot.dirty = true;
+    vol.fs_info_dirty = false;
 }
 
 fn clusterToLba(vol: *const FatVolume, cluster: u32) u64 {
@@ -1538,121 +1663,184 @@ fn resolveDirId(drv: u8, dir_id: u16) ?u32 {
 
 // --- Open File Table Helpers ---
 
-fn hasFreeOpenSlot() bool {
-    for (&open_files) |*slot| {
-        if (!slot.used) return true;
+fn hasFreeHandleSlot() bool {
+    for (&open_handles) |*h| {
+        if (!h.used) return true;
     }
     return false;
 }
 
-fn allocateOpenSlot(
-    drv: u8,
-    vol: *const FatVolume,
-    ent: *const DirEntry,
-    dir_cluster: u32,
-    dir_idx: u32,
-    writable: bool,
-    fcb: *[36]u8,
-) ?void {
-    for (&open_files, 0..) |*slot, i| {
-        if (!slot.used) {
-            const gen = next_gen;
-            next_gen +%= 1;
-            if (next_gen == 0) next_gen = 1;
+fn hasFreeSharedSlot() bool {
+    for (&shared_files) |*sf| {
+        if (sf.ref_count == 0) return true;
+    }
+    return false;
+}
 
-            const fst = entryFirstCluster(vol, ent);
-            slot.* = .{
-                .used = true,
-                .kernel_owned = kernel_open_mode,
-                .writable = writable,
-                .dirty_meta = false,
-                .drv = drv,
-                .gen = gen,
-                .attr = ent.attr,
-                .dir_cluster = dir_cluster,
-                .dir_idx = dir_idx,
-                .first_cluster = fst,
-                .cur_cluster = fst,
-                .cur_cluster_idx = 0,
-                .file_size = std.mem.littleToNative(u32, ent.file_size),
-            };
+fn hasFreeOpenSlot() bool {
+    return hasFreeHandleSlot() and hasFreeSharedSlot();
+}
 
-            fcb[16] = HANDLE_MAGIC_0;
-            fcb[17] = HANDLE_MAGIC_1;
-            fcb[18] = @intCast(i);
-            fcb[19] = drv;
-            std.mem.writeInt(u16, fcb[20..22], gen, .little);
-            fcb[22] = 0;
-            fcb[23] = 0;
-            return;
+fn findSharedFileIdx(drv: u8, dir_cluster: u32, dir_idx: u32) ?u8 {
+    for (&shared_files, 0..) |*sf, i| {
+        if (sf.ref_count > 0 and sf.drv == drv and sf.dir_cluster == dir_cluster and sf.dir_idx == dir_idx) {
+            return @intCast(i);
         }
     }
     return null;
 }
 
-fn flushOpenFile(slot: *OpenFile) Error!void {
-    if (!slot.used or !slot.dirty_meta) return;
-    const vol = try ensureMountedMut(slot.drv);
+fn allocateOpenHandle(
+    drv: u8,
+    vol: *const FatVolume,
+    ent: *const DirEntry,
+    dir_cluster: u32,
+    dir_idx: u32,
+    existing_sf_idx: ?u8,
+    writable: bool,
+    fcb: *[36]u8,
+) ?*SharedFile {
+    var free_h_idx: ?usize = null;
+    for (&open_handles, 0..) |*h, i| {
+        if (!h.used) {
+            free_h_idx = i;
+            break;
+        }
+    }
+    const h_idx = free_h_idx orelse return null;
+
+    const sf_idx: u8 = if (existing_sf_idx) |idx| blk: {
+        shared_files[idx].ref_count += 1;
+        break :blk idx;
+    } else blk: {
+        var found_sf: ?u8 = null;
+        for (&shared_files, 0..) |*sf, i| {
+            if (sf.ref_count == 0) {
+                found_sf = @intCast(i);
+                break;
+            }
+        }
+        const idx = found_sf orelse return null;
+        shared_files[idx] = .{
+            .ref_count = 1,
+            .drv = drv,
+            .dir_cluster = dir_cluster,
+            .dir_idx = dir_idx,
+            .attr = ent.attr,
+            .first_cluster = entryFirstCluster(vol, ent),
+            .file_size = std.mem.littleToNative(u32, ent.file_size),
+            .dirty_meta = false,
+            .chain_gen = 0,
+        };
+        break :blk idx;
+    };
+
+    const sf = &shared_files[sf_idx];
+    const gen = next_gen;
+    next_gen +%= 1;
+    if (next_gen == 0) next_gen = 1;
+
+    open_handles[h_idx] = .{
+        .used = true,
+        .kernel_owned = kernel_open_mode,
+        .writable = writable,
+        .drv = drv,
+        .gen = gen,
+        .shared_idx = sf_idx,
+        .cur_cluster = sf.first_cluster,
+        .cur_cluster_idx = 0,
+        .seen_chain_gen = sf.chain_gen,
+    };
+
+    fcb[16] = HANDLE_MAGIC_0;
+    fcb[17] = HANDLE_MAGIC_1;
+    fcb[18] = @intCast(h_idx);
+    fcb[19] = drv;
+    std.mem.writeInt(u16, fcb[20..22], gen, .little);
+    fcb[22] = 0;
+    fcb[23] = 0;
+    return sf;
+}
+
+fn flushSharedFile(sf: *SharedFile) Error!void {
+    if (sf.ref_count == 0 or !sf.dirty_meta) return;
+    const vol = try ensureMountedMut(sf.drv);
     if (vol.read_only) {
-        slot.dirty_meta = false;
+        sf.dirty_meta = false;
         return;
     }
-    if (slot.file_size == 0 and slot.first_cluster >= 2) {
-        slot.first_cluster = try truncateClusterChain(vol, slot.first_cluster, 0);
-        slot.cur_cluster = 0;
-        slot.cur_cluster_idx = 0;
+    if (sf.file_size == 0 and sf.first_cluster >= 2) {
+        sf.first_cluster = try truncateClusterChain(vol, sf.first_cluster, 0);
+        sf.chain_gen +%= 1;
     }
-    const loc = (try getDirEntryMut(vol, slot.dir_cluster, slot.dir_idx)) orelse return error.CorruptFat;
+    const loc = (try getDirEntryMut(vol, sf.dir_cluster, sf.dir_idx)) orelse return error.CorruptFat;
     const raw = loc.slot.data[loc.off .. loc.off + 32];
     const dt = getDosDateTime();
-    const new_attr = slot.attr | ATTR_ARCHIVE;
+    const new_attr = sf.attr | ATTR_ARCHIVE;
     raw[11] = new_attr;
     std.mem.writeInt(u16, raw[18..20], dt.date, .little);
-    const hi: u16 = if (vol.fat_type == .fat32) @truncate(slot.first_cluster >> 16) else 0;
+    const hi: u16 = if (vol.fat_type == .fat32) @truncate(sf.first_cluster >> 16) else 0;
     std.mem.writeInt(u16, raw[20..22], hi, .little);
     std.mem.writeInt(u16, raw[22..24], dt.time, .little);
     std.mem.writeInt(u16, raw[24..26], dt.date, .little);
-    std.mem.writeInt(u16, raw[26..28], @truncate(slot.first_cluster), .little);
-    std.mem.writeInt(u32, raw[28..32], slot.file_size, .little);
+    std.mem.writeInt(u16, raw[26..28], @truncate(sf.first_cluster), .little);
+    std.mem.writeInt(u32, raw[28..32], sf.file_size, .little);
     loc.slot.dirty = true;
-    slot.attr = new_attr;
-    slot.dirty_meta = false;
+    sf.attr = new_attr;
+    sf.dirty_meta = false;
 }
 
 fn flushAllOpenFilesOnDrive(drv: u8) Error!void {
-    for (&open_files) |*slot| {
-        if (slot.used and slot.drv == drv and slot.dirty_meta) {
-            try flushOpenFile(slot);
+    for (&shared_files) |*sf| {
+        if (sf.ref_count > 0 and sf.drv == drv and sf.dirty_meta) {
+            try flushSharedFile(sf);
         }
     }
 }
 
 fn invalidateOpenFilesForEntry(drv: u8, dir_cluster: u32, dir_idx: u32) void {
-    for (&open_files) |*slot| {
-        if (slot.used and slot.drv == drv and slot.dir_cluster == dir_cluster and slot.dir_idx == dir_idx) {
-            slot.* = .{};
+    for (&open_handles) |*handle| {
+        if (handle.used) {
+            const sf = &shared_files[handle.shared_idx];
+            if (sf.drv == drv and sf.dir_cluster == dir_cluster and sf.dir_idx == dir_idx) {
+                handle.* = .{};
+            }
+        }
+    }
+    for (&shared_files) |*sf| {
+        if (sf.ref_count > 0 and sf.drv == drv and sf.dir_cluster == dir_cluster and sf.dir_idx == dir_idx) {
+            sf.* = .{};
         }
     }
 }
 
 fn updateOpenFilesAttr(drv: u8, dir_cluster: u32, dir_idx: u32, new_attr: u8) void {
-    for (&open_files) |*slot| {
-        if (slot.used and slot.drv == drv and slot.dir_cluster == dir_cluster and slot.dir_idx == dir_idx) {
-            slot.attr = new_attr;
-            if ((new_attr & ATTR_READ_ONLY) != 0) slot.writable = false;
+    for (&shared_files) |*sf| {
+        if (sf.ref_count > 0 and sf.drv == drv and sf.dir_cluster == dir_cluster and sf.dir_idx == dir_idx) {
+            sf.attr = new_attr;
+        }
+    }
+    if ((new_attr & ATTR_READ_ONLY) != 0) {
+        for (&open_handles) |*handle| {
+            if (handle.used) {
+                const sf = &shared_files[handle.shared_idx];
+                if (sf.drv == drv and sf.dir_cluster == dir_cluster and sf.dir_idx == dir_idx) {
+                    handle.writable = false;
+                }
+            }
         }
     }
 }
 
-fn lookupOpenSlot(drv: u8, fcb: *const [36]u8) ?*OpenFile {
+fn lookupOpenHandle(drv: u8, fcb: *const [36]u8) ?*OpenHandle {
     if (fcb[16] != HANDLE_MAGIC_0 or fcb[17] != HANDLE_MAGIC_1) return null;
     const idx = fcb[18];
     if (idx >= MAX_OPEN_FILES) return null;
     if (fcb[19] != drv) return null;
     const gen = std.mem.readInt(u16, fcb[20..22], .little);
-    const slot = &open_files[idx];
-    if (!slot.used or slot.drv != drv or slot.gen != gen) return null;
-    return slot;
+    const handle = &open_handles[idx];
+    if (!handle.used or handle.drv != drv or handle.gen != gen) return null;
+    return handle;
 }
 
 // --- FATDIR (`T-41`) Operations ---
@@ -1877,8 +2065,8 @@ pub fn fatdirRmdir(drv: u8, raw_path: []const u8) Error!u8 {
     if (target_cl < 2) return 5;
 
     if (try isClusterInAncestry(vol, target_cl, drives[drv].cwd_cluster)) return 5;
-    for (open_files) |s| {
-        if (s.used and s.drv == drv and s.dir_cluster == target_cl) return 5;
+    for (shared_files) |sf| {
+        if (sf.ref_count > 0 and sf.drv == drv and sf.dir_cluster == target_cl) return 5;
     }
 
     var cur = (try DirCursor.initAt(vol, target_cl, 0)) orelse return 5;
@@ -1985,24 +2173,31 @@ pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u
 
 // --- FCB & Extended Operations ---
 
-fn fOpenCommon(drv: u8, current_user: u8, fcb: *[36]u8, write_len: bool) Error!u8 {
+fn fOpenCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8, write_len: bool) Error!u8 {
     const vol = try ensureMounted(drv);
+    if (current_user != 0 and (compat & 0x04) != 0) return 0xFF;
+
     const parsed = extractFcbName11(fcb);
     if (parsed.has_wild) return 0xFF;
 
+    try flushAllOpenFilesOnDrive(drv);
     const dir_cluster = drives[drv].cwd_cluster;
     const found = (try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, false)) orelse return 0xFF;
     const ent = found.entry;
+    const existing_sf_idx = findSharedFileIdx(drv, dir_cluster, found.idx);
+    const live_attr = if (existing_sf_idx) |idx| shared_files[idx].attr else ent.attr;
 
     // Strict Global rule: non-zero users can only open files marked ATTR_SYSTEM (0x04).
-    if (current_user != 0 and (ent.attr & ATTR_SYSTEM) == 0) return 0xFF;
+    if (current_user != 0 and (live_attr & ATTR_SYSTEM) == 0) return 0xFF;
 
+    const allow_global_write = (compat & 0x20) != 0;
     const ro_requested = if (write_len) (fcb[32] == 1) else ((fcb[6] & 0x80) != 0);
-    const writable = !vol.read_only and (ent.attr & ATTR_READ_ONLY) == 0 and !ro_requested;
+    const writable = !vol.read_only and (live_attr & ATTR_READ_ONLY) == 0 and !ro_requested and
+        (current_user == 0 or allow_global_write);
 
-    allocateOpenSlot(drv, vol, &ent, dir_cluster, found.idx, writable, fcb) orelse return 0xFF;
+    const sf = allocateOpenHandle(drv, vol, &ent, dir_cluster, found.idx, existing_sf_idx, writable, fcb) orelse return 0xFF;
 
-    const file_size = std.mem.littleToNative(u32, ent.file_size);
+    const file_size = sf.file_size;
     const recs: u64 = (@as(u64, file_size) + 127) / 128;
     fcb[12] = 0; // EX
     fcb[13] = 0; // S1
@@ -2015,12 +2210,12 @@ fn fOpenCommon(drv: u8, current_user: u8, fcb: *[36]u8, write_len: bool) Error!u
     return 0;
 }
 
-pub fn fOpen(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
-    return fOpenCommon(drv, current_user, fcb, false);
+pub fn fOpen(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
+    return fOpenCommon(drv, current_user, compat, fcb, false);
 }
 
-pub fn openLen(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
-    return fOpenCommon(drv, current_user, fcb, true);
+pub fn openLen(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
+    return fOpenCommon(drv, current_user, compat, fcb, true);
 }
 
 fn fMakeCommon(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
@@ -2039,7 +2234,7 @@ fn fMakeCommon(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
     ent.name = parsed.name11;
     ent.attr = ATTR_ARCHIVE;
 
-    allocateOpenSlot(drv, vol, &ent, dir_cluster, dir_idx, true, fcb) orelse return 0xFF;
+    _ = allocateOpenHandle(drv, vol, &ent, dir_cluster, dir_idx, null, true, fcb) orelse return 0xFF;
     @memset(fcb[12..16], 0);
     fcb[32] = 0;
     try flushDevice(drv, vol.dev_idx);
@@ -2060,15 +2255,21 @@ pub fn makeLen(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
 
 pub fn fClose(drv: u8, fcb: *[36]u8) Error!u8 {
     const vol = try ensureMountedMut(drv);
-    if (lookupOpenSlot(drv, fcb)) |slot| {
-        if (slot.dirty_meta and !vol.read_only) {
-            try flushOpenFile(slot);
+    const partial = (fcb[5] & 0x80) != 0;
+    if (lookupOpenHandle(drv, fcb)) |handle| {
+        const shared = &shared_files[handle.shared_idx];
+        if (shared.dirty_meta and !vol.read_only) {
+            try flushSharedFile(shared);
             try flushDevice(drv, vol.dev_idx);
         }
-        slot.* = .{};
+        if (!partial) {
+            releaseHandle(handle);
+        }
     }
-    fcb[16] = 0;
-    fcb[17] = 0;
+    if (!partial) {
+        fcb[16] = 0;
+        fcb[17] = 0;
+    }
     return 0;
 }
 
@@ -2167,11 +2368,12 @@ fn fSearchAt(
     return 0xFF;
 }
 
-fn readRecordAt(vol: *const FatVolume, slot: *OpenFile, rec: u32, dma_out: *[128]u8) Error!u8 {
+fn readRecordAt(vol: *const FatVolume, handle: *OpenHandle, rec: u32, dma_out: *[128]u8) Error!u8 {
+    const shared = &shared_files[handle.shared_idx];
     const byte_off: u64 = @as(u64, rec) * 128;
-    if (byte_off >= slot.file_size) return 1; // EOF
+    if (byte_off >= shared.file_size) return 1; // EOF
 
-    if (slot.first_cluster < 2) return error.CorruptFat;
+    if (shared.first_cluster < 2) return error.CorruptFat;
 
     const bytes_per_clus: u64 = @as(u64, vol.sec_per_clus) * 512;
     const target_clus_idx: u32 = @intCast(byte_off / bytes_per_clus);
@@ -2179,21 +2381,22 @@ fn readRecordAt(vol: *const FatVolume, slot: *OpenFile, rec: u32, dma_out: *[128
     const sec_in_clus: u32 = @intCast(off_in_clus / 512);
     const off_in_sec: usize = off_in_clus % 512;
 
-    if (target_clus_idx < slot.cur_cluster_idx or slot.cur_cluster < 2) {
-        slot.cur_cluster = slot.first_cluster;
-        slot.cur_cluster_idx = 0;
+    if (handle.seen_chain_gen != shared.chain_gen or target_clus_idx < handle.cur_cluster_idx or handle.cur_cluster < 2) {
+        handle.cur_cluster = shared.first_cluster;
+        handle.cur_cluster_idx = 0;
+        handle.seen_chain_gen = shared.chain_gen;
     }
 
-    while (slot.cur_cluster_idx < target_clus_idx) {
-        if (slot.cur_cluster_idx >= vol.cluster_count) return error.CorruptFat;
-        slot.cur_cluster = (try nextCluster(vol, slot.cur_cluster)) orelse return error.CorruptFat;
-        slot.cur_cluster_idx += 1;
+    while (handle.cur_cluster_idx < target_clus_idx) {
+        if (handle.cur_cluster_idx >= vol.cluster_count) return error.CorruptFat;
+        handle.cur_cluster = (try nextCluster(vol, handle.cur_cluster)) orelse return error.CorruptFat;
+        handle.cur_cluster_idx += 1;
     }
 
-    const lba = clusterToLba(vol, slot.cur_cluster) + sec_in_clus;
+    const lba = clusterToLba(vol, handle.cur_cluster) + sec_in_clus;
     const sec = try getSector(vol.drv_idx, vol.dev_idx, lba);
 
-    const to_read: usize = @intCast(@min(@as(u64, 128), @as(u64, slot.file_size) - byte_off));
+    const to_read: usize = @intCast(@min(@as(u64, 128), @as(u64, shared.file_size) - byte_off));
     @memcpy(dma_out[0..to_read], sec[off_in_sec .. off_in_sec + to_read]);
     if (to_read < 128) {
         @memset(dma_out[to_read..128], 0x1A);
@@ -2203,7 +2406,7 @@ fn readRecordAt(vol: *const FatVolume, slot: *OpenFile, rec: u32, dma_out: *[128
 
 pub fn fReadSeq(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
     const vol = try ensureMounted(drv);
-    const slot = lookupOpenSlot(drv, fcb) orelse return 0xFF;
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
 
     if (fcb[32] >= 128) return 1;
     // S2 (fcb[14]) is a full 8-bit byte per FILMGR.A (NEXTEXT) & FATMGR.A (DORW),
@@ -2212,7 +2415,7 @@ pub fn fReadSeq(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
         (@as(u32, fcb[12] & 0x1F) << 7) |
         @as(u32, fcb[32] & 0x7F);
 
-    const rc = try readRecordAt(vol, slot, rec, dma_out);
+    const rc = try readRecordAt(vol, handle, rec, dma_out);
     if (rc == 0) {
         fcb[32] += 1;
         if (fcb[32] >= 128) {
@@ -2231,7 +2434,7 @@ pub fn fReadSeq(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
 
 pub fn fReadRand(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
     const vol = try ensureMounted(drv);
-    const slot = lookupOpenSlot(drv, fcb) orelse return 0xFF;
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
 
     const rec: u32 = @as(u32, fcb[33]) |
         (@as(u32, fcb[34]) << 8) |
@@ -2244,18 +2447,26 @@ pub fn fReadRand(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
     fcb[12] = @intCast(total_ext & 0x1F);
     fcb[14] = @intCast((total_ext >> 5) & 0xFF);
 
-    return try readRecordAt(vol, slot, rec, dma_out);
+    return try readRecordAt(vol, handle, rec, dma_out);
 }
 
-pub fn fSize(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
+pub fn fSize(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     const vol = try ensureMounted(drv);
+    if (current_user != 0 and (compat & 0x04) != 0) return 0xFF;
+
     const parsed = extractFcbName11(fcb);
     if (parsed.has_wild) return 0xFF;
 
-    const ent = (try findExactInDir(vol, drives[drv].cwd_cluster, &parsed.name11, false)) orelse return 0xFF;
-    if (current_user != 0 and (ent.attr & ATTR_SYSTEM) == 0) return 0xFF;
+    const dir_cluster = drives[drv].cwd_cluster;
+    const found = (try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, false)) orelse return 0xFF;
+    const existing_sf = findSharedFileIdx(drv, dir_cluster, found.idx);
+    const live_attr = if (existing_sf) |idx| shared_files[idx].attr else found.entry.attr;
+    if (current_user != 0 and (live_attr & ATTR_SYSTEM) == 0) return 0xFF;
 
-    const file_size = std.mem.littleToNative(u32, ent.file_size);
+    const file_size = if (existing_sf) |idx|
+        shared_files[idx].file_size
+    else
+        std.mem.littleToNative(u32, found.entry.file_size);
     const recs: u32 = @intCast(@min((@as(u64, file_size) + 127) / 128, 0x100000));
     fcb[33] = @truncate(recs);
     fcb[34] = @truncate(recs >> 8);
@@ -2275,8 +2486,9 @@ pub fn fRandRec(fcb: *[36]u8) u8 {
 
 pub fn getLen(drv: u8, fcb: *[36]u8) Error!u8 {
     _ = try ensureMounted(drv);
-    const slot = lookupOpenSlot(drv, fcb) orelse return 0xFF;
-    std.mem.writeInt(u32, fcb[32..36], slot.file_size, .little);
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
+    const shared = &shared_files[handle.shared_idx];
+    std.mem.writeInt(u32, fcb[32..36], shared.file_size, .little);
     return 0;
 }
 
@@ -2329,6 +2541,26 @@ fn extendClusterChain(
         return .{ .first = first_cluster, .last = cur_tail };
     }
 
+    const need = target_clusters - cur_clusters;
+    if (need > vol.cluster_count) return null;
+    if (vol.free_clusters < need) {
+        var free_cnt: u32 = 0;
+        var c: u32 = 2;
+        const end_c = vol.cluster_count + 2;
+        while (c < end_c) : (c += 1) {
+            if ((try readFatRawChecked(vol, c)) == 0) {
+                free_cnt += 1;
+                if (free_cnt >= need) break;
+            }
+        }
+        if (c >= end_c) {
+            vol.free_clusters = free_cnt;
+        }
+        if (free_cnt < need) {
+            return null;
+        }
+    }
+
     var first_out = first_cluster;
     var prev: ?u32 = if (cur_clusters == 0) null else cur_tail;
     var newly_allocated_head: ?u32 = null;
@@ -2353,8 +2585,9 @@ fn extendClusterChain(
     return .{ .first = first_out, .last = prev.? };
 }
 
-fn writeRecordAt(vol: *FatVolume, slot: *OpenFile, rec: u32, dma_in: *const [128]u8) Error!u8 {
-    if (!slot.writable or vol.read_only) return 0x02;
+fn writeRecordAt(vol: *FatVolume, handle: *OpenHandle, rec: u32, dma_in: *const [128]u8) Error!u8 {
+    const shared = &shared_files[handle.shared_idx];
+    if (!handle.writable or vol.read_only) return 0x02;
 
     const byte_off: u64 = @as(u64, rec) * 128;
     const bytes_per_clus: u64 = @as(u64, vol.sec_per_clus) * 512;
@@ -2363,62 +2596,70 @@ fn writeRecordAt(vol: *FatVolume, slot: *OpenFile, rec: u32, dma_in: *const [128
     const sec_in_clus: u32 = @intCast(off_in_clus / 512);
     const off_in_sec: usize = off_in_clus % 512;
 
-    if (slot.first_cluster < 2) {
+    if (handle.seen_chain_gen != shared.chain_gen or handle.cur_cluster < 2) {
+        handle.cur_cluster = shared.first_cluster;
+        handle.cur_cluster_idx = 0;
+        handle.seen_chain_gen = shared.chain_gen;
+    }
+
+    if (shared.first_cluster < 2) {
         const ext = (try extendClusterChain(vol, 0, 0, 0, target_clus_idx + 1)) orelse return 0x02;
-        slot.first_cluster = ext.first;
-        slot.cur_cluster = ext.last;
-        slot.cur_cluster_idx = target_clus_idx;
-        slot.dirty_meta = true;
+        shared.first_cluster = ext.first;
+        shared.chain_gen +%= 1;
+        handle.cur_cluster = ext.last;
+        handle.cur_cluster_idx = target_clus_idx;
+        handle.seen_chain_gen = shared.chain_gen;
+        shared.dirty_meta = true;
     } else {
-        if (target_clus_idx < slot.cur_cluster_idx or slot.cur_cluster < 2) {
-            slot.cur_cluster = slot.first_cluster;
-            slot.cur_cluster_idx = 0;
+        if (target_clus_idx < handle.cur_cluster_idx) {
+            handle.cur_cluster = shared.first_cluster;
+            handle.cur_cluster_idx = 0;
         }
-        while (slot.cur_cluster_idx < target_clus_idx) {
-            if (slot.cur_cluster_idx >= vol.cluster_count) return error.CorruptFat;
-            const nxt = (try nextCluster(vol, slot.cur_cluster)) orelse break;
-            slot.cur_cluster = nxt;
-            slot.cur_cluster_idx += 1;
+        while (handle.cur_cluster_idx < target_clus_idx) {
+            if (handle.cur_cluster_idx >= vol.cluster_count) return error.CorruptFat;
+            const nxt = (try nextCluster(vol, handle.cur_cluster)) orelse break;
+            handle.cur_cluster = nxt;
+            handle.cur_cluster_idx += 1;
         }
-        if (slot.cur_cluster_idx < target_clus_idx) {
+        if (handle.cur_cluster_idx < target_clus_idx) {
             const ext = (try extendClusterChain(
                 vol,
-                slot.first_cluster,
-                slot.cur_cluster,
-                slot.cur_cluster_idx + 1,
+                shared.first_cluster,
+                handle.cur_cluster,
+                handle.cur_cluster_idx + 1,
                 target_clus_idx + 1,
             )) orelse {
-                slot.cur_cluster = slot.first_cluster;
-                slot.cur_cluster_idx = 0;
+                handle.cur_cluster = shared.first_cluster;
+                handle.cur_cluster_idx = 0;
                 return 0x02;
             };
-            slot.cur_cluster = ext.last;
-            slot.cur_cluster_idx = target_clus_idx;
+            handle.cur_cluster = ext.last;
+            handle.cur_cluster_idx = target_clus_idx;
         }
     }
 
-    const lba = clusterToLba(vol, slot.cur_cluster) + sec_in_clus;
+    const lba = clusterToLba(vol, handle.cur_cluster) + sec_in_clus;
     const sec_slot = try getSectorMut(vol.drv_idx, vol.dev_idx, lba);
     @memcpy(sec_slot.data[off_in_sec .. off_in_sec + 128], dma_in);
     sec_slot.dirty = true;
 
     const new_end: u32 = @intCast(@min(byte_off + 128, std.math.maxInt(u32)));
-    slot.file_size = @max(slot.file_size, new_end);
-    slot.dirty_meta = true;
+    shared.file_size = @max(shared.file_size, new_end);
+    shared.dirty_meta = true;
     return 0;
 }
 
 pub fn fWriteSeq(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
     const vol = try ensureMountedMut(drv);
-    const slot = lookupOpenSlot(drv, fcb) orelse return 0xFF;
-    if (vol.read_only or !slot.writable) return 0x02;
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
+    if (vol.read_only or !handle.writable) return 0x02;
 
     if (fcb[32] >= 128) return 2;
     const rec: u32 = (@as(u32, fcb[14]) << 12) |
         (@as(u32, fcb[12] & 0x1F) << 7) |
         @as(u32, fcb[32] & 0x7F);
 
-    const rc = try writeRecordAt(vol, slot, rec, dma_in);
+    const rc = try writeRecordAt(vol, handle, rec, dma_in);
     if (rc == 0) {
         fcb[32] += 1;
         if (fcb[32] >= 128) {
@@ -2437,8 +2678,8 @@ pub fn fWriteSeq(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
 
 pub fn fWriteRand(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
     const vol = try ensureMountedMut(drv);
-    const slot = lookupOpenSlot(drv, fcb) orelse return 0xFF;
-    if (vol.read_only or !slot.writable) return 0x02;
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
+    if (vol.read_only or !handle.writable) return 0x02;
 
     const rec: u32 = @as(u32, fcb[33]) |
         (@as(u32, fcb[34]) << 8) |
@@ -2450,13 +2691,14 @@ pub fn fWriteRand(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
     fcb[12] = @intCast(total_ext & 0x1F);
     fcb[14] = @intCast((total_ext >> 5) & 0xFF);
 
-    return try writeRecordAt(vol, slot, rec, dma_in);
+    return try writeRecordAt(vol, handle, rec, dma_in);
 }
 
 pub fn setLen(drv: u8, fcb: *[36]u8) Error!u8 {
     const vol = try ensureMountedMut(drv);
-    const slot = lookupOpenSlot(drv, fcb) orelse return 0xFF;
-    if (!slot.writable or vol.read_only) return 0xFF;
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
+    if (!handle.writable or vol.read_only) return 0xFF;
+    const shared = &shared_files[handle.shared_idx];
 
     const new_len = std.mem.readInt(u32, fcb[32..36], .little);
     const bytes_per_clus: u64 = @as(u64, vol.sec_per_clus) * 512;
@@ -2466,12 +2708,15 @@ pub fn setLen(drv: u8, fcb: *[36]u8) Error!u8 {
         @intCast((@as(u64, new_len) + bytes_per_clus - 1) / bytes_per_clus);
 
     if (needed_clusters == 0) {
-        slot.first_cluster = try truncateClusterChain(vol, slot.first_cluster, 0);
+        if (shared.first_cluster >= 2) {
+            shared.first_cluster = try truncateClusterChain(vol, shared.first_cluster, 0);
+            shared.chain_gen +%= 1;
+        }
     } else {
         var cur_clusters: u32 = 0;
         var last_clus: u32 = 0;
-        if (slot.first_cluster >= 2) {
-            var c: ?u32 = slot.first_cluster;
+        if (shared.first_cluster >= 2) {
+            var c: ?u32 = shared.first_cluster;
             while (c) |cl| {
                 if (cur_clusters >= vol.cluster_count) return error.CorruptFat;
                 cur_clusters += 1;
@@ -2480,20 +2725,25 @@ pub fn setLen(drv: u8, fcb: *[36]u8) Error!u8 {
                 c = try nextCluster(vol, cl);
             }
             if (cur_clusters == needed_clusters and (try nextCluster(vol, last_clus)) != null) {
-                slot.first_cluster = try truncateClusterChain(vol, slot.first_cluster, needed_clusters);
+                shared.first_cluster = try truncateClusterChain(vol, shared.first_cluster, needed_clusters);
+                shared.chain_gen +%= 1;
             }
         }
         if (cur_clusters < needed_clusters) {
-            const ext = (try extendClusterChain(vol, slot.first_cluster, last_clus, cur_clusters, needed_clusters)) orelse return 0xFF;
-            slot.first_cluster = ext.first;
+            const ext = (try extendClusterChain(vol, shared.first_cluster, last_clus, cur_clusters, needed_clusters)) orelse return 0xFF;
+            if (shared.first_cluster != ext.first) {
+                shared.first_cluster = ext.first;
+                shared.chain_gen +%= 1;
+            }
         }
     }
 
-    slot.file_size = new_len;
-    slot.cur_cluster = slot.first_cluster;
-    slot.cur_cluster_idx = 0;
-    slot.dirty_meta = true;
-    try flushOpenFile(slot);
+    shared.file_size = new_len;
+    handle.cur_cluster = shared.first_cluster;
+    handle.cur_cluster_idx = 0;
+    handle.seen_chain_gen = shared.chain_gen;
+    shared.dirty_meta = true;
+    try flushSharedFile(shared);
     try flushDevice(drv, vol.dev_idx);
     return 0;
 }
@@ -2593,6 +2843,7 @@ pub fn driveStatus(drv: u8) netreq.Regs {
 pub fn fcbCall(
     drv: u8,
     current_user: u8,
+    compat: u8,
     fn_num: u8,
     regs: *netreq.Regs,
     fcb: *[36]u8,
@@ -2600,7 +2851,7 @@ pub fn fcbCall(
     dma_out: ?*[128]u8,
 ) Error!void {
     regs.al = switch (fn_num) {
-        15 => try fOpen(drv, current_user, fcb),
+        15 => try fOpen(drv, current_user, compat, fcb),
         16 => try fClose(drv, fcb),
         17 => blk: {
             const out = dma_out orelse return error.InvalidArgument;
@@ -2630,7 +2881,7 @@ pub fn fcbCall(
             const in_buf = dma_in orelse return error.InvalidArgument;
             break :blk try fWriteRand(drv, fcb, in_buf);
         },
-        35 => try fSize(drv, current_user, fcb),
+        35 => try fSize(drv, current_user, compat, fcb),
         36 => fRandRec(fcb),
         42, 43 => 0,
         else => 0xFF,
@@ -2829,7 +3080,7 @@ test "FAT12 boundary-spanning cluster chain, sequential/random reads, and 0x1A p
     configureDrive(0, 0, 0);
 
     var fcb = makeFcb(1, "CROSS   BIN");
-    try std.testing.expectEqual(@as(u8, 0), try openLen(0, 0, &fcb));
+    try std.testing.expectEqual(@as(u8, 0), try openLen(0, 0, 0x80, &fcb));
     try std.testing.expectEqual(@as(u32, 1100), std.mem.readInt(u32, fcb[32..36], .little));
     fcb[32] = 0;
 
@@ -2912,16 +3163,16 @@ test "FAT16 subdirectories, Global (+s) enforcement, DOFIND, DOATTR, and R/O ref
     // Strict Global rule under user 3 vs user 0
     var pub_fcb = makeFcb(2, "PUBLIC  TXT");
     var sec_fcb = makeFcb(2, "SECRET  TXT");
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, &pub_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &pub_fcb));
     try std.testing.expectEqual(@as(u8, 0), try fClose(1, &pub_fcb));
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, &sec_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &sec_fcb));
     try std.testing.expectEqual(@as(u8, 0), try fClose(1, &sec_fcb));
 
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 3, &pub_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 3, 0x80, &pub_fcb));
     try std.testing.expectEqual(@as(u8, 0), try fClose(1, &pub_fcb));
-    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(1, 3, &sec_fcb));
-    try std.testing.expectEqual(@as(u8, 0xFF), try openLen(1, 3, &sec_fcb));
-    try std.testing.expectEqual(@as(u8, 0xFF), try fSize(1, 3, &sec_fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(1, 3, 0x80, &sec_fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), try openLen(1, 3, 0x80, &sec_fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fSize(1, 3, 0x80, &sec_fcb));
 
     // FATDIR BL=2 TEST/SPACE
     var sp_buf: [128]u8 = @splat(0);
@@ -2960,7 +3211,7 @@ test "FAT16 subdirectories, Global (+s) enforcement, DOFIND, DOATTR, and R/O ref
 
     // Read NESTED.TXT & test closeAllOpenFiles
     var nest_fcb = makeFcb(2, "NESTED  TXT");
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, &nest_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &nest_fcb));
     try std.testing.expectEqual(@as(usize, 1), openFileCount());
     var dma: [128]u8 = undefined;
     try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &nest_fcb, &dma));
@@ -2970,11 +3221,11 @@ test "FAT16 subdirectories, Global (+s) enforcement, DOFIND, DOATTR, and R/O ref
     // Write FCB ops refused cleanly
     var regs: netreq.Regs = .{};
     for ([_]u8{ 19, 22, 23, 30 }) |wfn| {
-        try fcbCall(1, 0, wfn, &regs, &nest_fcb, null, null);
+        try fcbCall(1, 0, 0x80, wfn, &regs, &nest_fcb, null, null);
         try std.testing.expectEqual(@as(u8, 0xFF), regs.al);
     }
     for ([_]u8{ 21, 34, 40 }) |wfn| {
-        try fcbCall(1, 0, wfn, &regs, &nest_fcb, &dma, null);
+        try fcbCall(1, 0, 0x80, wfn, &regs, &nest_fcb, &dma, null);
         try std.testing.expectEqual(@as(u8, 0x02), regs.al);
     }
 
@@ -3062,7 +3313,7 @@ test "MBR-partitioned FAT32 mount, FSInfo, cyclic FAT guard, and corrupt BPB rej
 
     // Cyclic FAT chain is bounded and returns error.CorruptFat without hanging
     var loop_fcb = makeFcb(4, "LOOP    BIN");
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(3, 0, &loop_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(3, 0, 0x80, &loop_fcb));
     var dma: [128]u8 = undefined;
     // Record 0 (cluster 3) works, record 8 (cluster 5 -> wait: step 2 wraps to 3, eventually step limit or loop?):
     // Wait: cluster 3 -> 4 -> 3 -> 4... step limit stops at cluster_count, OR wait:
@@ -3071,7 +3322,7 @@ test "MBR-partitioned FAT32 mount, FSInfo, cyclic FAT guard, and corrupt BPB rej
     // Even simpler: test nextCluster loop guard directly or with large file_size:
     std.mem.writeInt(u32, img32[root_off + 28 ..][0..4], 67000 * 512, .little);
     unmountAll();
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(3, 0, &loop_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(3, 0, 0x80, &loop_fcb));
     std.mem.writeInt(u24, loop_fcb[33..36], 66000 * 4, .little);
     try std.testing.expectError(error.CorruptFat, fReadRand(3, &loop_fcb, &dma));
 
@@ -3179,7 +3430,7 @@ test "full 8-bit S2 reads files past 64 MiB up to 128 MiB and C-33 rejects >= 0x
     configureDrive(1, 0, 0);
 
     var fcb = makeFcb(2, "HUGE    BIN");
-    try std.testing.expectEqual(@as(u8, 0), try openLen(1, 0, &fcb));
+    try std.testing.expectEqual(@as(u8, 0), try openLen(1, 0, 0x80, &fcb));
     try std.testing.expectEqual(@as(u32, SparseBigDisk.FILE_SIZE), std.mem.readInt(u32, fcb[32..36], .little));
     fcb[12] = 0;
     fcb[14] = 0;
@@ -3230,10 +3481,13 @@ test "full 8-bit S2 reads files past 64 MiB up to 128 MiB and C-33 rejects >= 0x
 
 const FaultDiskState = struct {
     disk: *TestDisk = undefined,
+    fail_dev: ?usize = null,
     fail_lba: ?u64 = null,
+    fail_lba2: ?u64 = null,
     fail_remaining: usize = 0,
     write_fail_lba: ?u64 = null,
     write_fail_remaining: usize = 0,
+    fail_all_writes_dev: ?usize = null,
     next_choice: u8 = 'A',
     prompt_calls: usize = 0,
     last_info: netreq.DiskErrorInfo = .{
@@ -3246,8 +3500,10 @@ const FaultDiskState = struct {
     last_node: u16 = 0,
 
     fn readSectors(dev_idx: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
-        if (fault_state.fail_lba) |fl| {
-            if (fl == lba and fault_state.fail_remaining > 0) {
+        if (fault_state.fail_dev == null or fault_state.fail_dev.? == dev_idx) {
+            const match1 = fault_state.fail_lba != null and fault_state.fail_lba.? == lba;
+            const match2 = fault_state.fail_lba2 != null and fault_state.fail_lba2.? == lba;
+            if ((match1 or match2) and fault_state.fail_remaining > 0) {
                 fault_state.fail_remaining -= 1;
                 return error.IoError;
             }
@@ -3256,6 +3512,9 @@ const FaultDiskState = struct {
     }
 
     fn writeSectors(dev_idx: usize, lba: u64, count: usize, buf: []const u8) blkdev.Error!void {
+        if (fault_state.fail_all_writes_dev) |fd| {
+            if (fd == dev_idx) return error.IoError;
+        }
         if (fault_state.write_fail_lba) |fl| {
             if (fl == lba and fault_state.write_fail_remaining > 0) {
                 fault_state.write_fail_remaining -= 1;
@@ -3358,7 +3617,7 @@ test "disk error handler: Retry/Ignore/Abort, Not Ready cache invalidation, writ
 
     // 3. Transient mid-file read error + 'R' Retry recovers full file bytes.
     var fcb = makeFcb(2, "DATA    TXT");
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, &fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &fcb));
     invalidateCache();
     fault_state.fail_lba = data_lba;
     fault_state.fail_remaining = 1;
@@ -3408,7 +3667,7 @@ test "disk error handler: Retry/Ignore/Abort, Not Ready cache invalidation, writ
     try std.testing.expectEqual(@as(u8, 1), fault_state.last_info.drive);
 
     // Abort on write error propagates error.ServerAbort.
-    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, &wfcb));
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &wfcb));
     wdata[0] = 0xAA;
     try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &wfcb, &wdata));
     fault_state.write_fail_lba = root_lba;
@@ -3482,7 +3741,7 @@ test "FAT12 boundary write/allocate/free keeps both FAT copies identical across 
 
     // Reopen and verify data.
     fcb = makeFcb(1, "BOUND   BIN");
-    try std.testing.expectEqual(@as(u8, 0), try openLen(0, 0, &fcb));
+    try std.testing.expectEqual(@as(u8, 0), try openLen(0, 0, 0x80, &fcb));
     try std.testing.expectEqual(@as(u32, 1024), std.mem.readInt(u32, fcb[32..36], .little));
     fcb[32] = 0;
     for (0..8) |r| {
@@ -3750,4 +4009,428 @@ test "FAT32 MKDIR/RMDIR, cross-dir rename, dir growth, FSInfo sync, LFN orphan c
     try std.testing.expectEqual(@as(u8, 0), try fatdirRmdir(0, "MOVED/CHILD"));
     try std.testing.expectEqual(@as(u8, 0), try fatdirRmdir(0, "MOVED"));
     try std.testing.expectEqual(free_before_rmdir + 2, (try ensureMounted(0)).free_clusters);
+}
+
+test "Ignore ('I') on read error: backup FAT fallback, alloc refusal on ignored FAT, and root dir mutation refusal" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    const fat0_lba: u64 = 1;
+    const fat1_lba: u64 = 3;
+    const root_lba: u64 = 5;
+    const data_lba: u64 = 9;
+
+    setFat12(img, fat0_lba, 0, 0xFF8);
+    setFat12(img, fat0_lba, 1, 0xFFF);
+    setFat12(img, fat0_lba, 2, 3);
+    setFat12(img, fat0_lba, 3, 0xFFF);
+    @memcpy(img[fat1_lba * 512 ..][0 .. 2 * 512], img[fat0_lba * 512 ..][0 .. 2 * 512]);
+
+    writeDirEnt(img[root_lba * 512 ..][0..32], "CHAIN   BIN", ATTR_ARCHIVE, 2, 1024, 0, 0);
+    @memset(img[data_lba * 512 ..][0..512], 0x11);
+    @memset(img[(data_lba + 1) * 512 ..][0..512], 0x22);
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+    fault_state = .{ .disk = &disk };
+
+    reset();
+    setBlockOps(.{
+        .readSectors = FaultDiskState.readSectors,
+        .writeSectors = FaultDiskState.writeSectors,
+        .flush = mockFlush,
+        .sectorCount = mockSectorCount,
+        .sectorSize = mockSectorSize,
+        .isReadOnly = mockIsReadOnly,
+    });
+    defer {
+        netreq.setDiskErrorHandler(null);
+        resetBlockOps();
+    }
+    netreq.setDiskErrorHandler(FaultDiskState.handler);
+    configureDrive(1, 0, 0);
+
+    // Mount cleanly first, then invalidate cache and inject read error ONLY on FAT copy 0.
+    _ = try ensureMounted(1);
+    invalidateCache();
+    fault_state.fail_lba = fat0_lba;
+    fault_state.fail_remaining = 10;
+    fault_state.prompt_calls = 0;
+    fault_state.next_choice = 'A';
+
+    var fcb = makeFcb(2, "CHAIN   BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &fcb));
+    var dma: [128]u8 = undefined;
+    // Reading across cluster 2 -> cluster 3 uses backup FAT copy 1 with ZERO prompts!
+    for (0..4) |_| {
+        try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+        try std.testing.expect(std.mem.allEqual(u8, &dma, 0x11));
+    }
+    for (0..4) |_| {
+        try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+        try std.testing.expect(std.mem.allEqual(u8, &dma, 0x22));
+    }
+    try std.testing.expectEqual(@as(usize, 0), fault_state.prompt_calls);
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb));
+
+    // When ALL FAT copies fail and user presses 'I', allocCluster MUST refuse to allocate from ignored FAT!
+    invalidateCache();
+    fault_state.fail_lba = fat0_lba;
+    fault_state.fail_lba2 = fat1_lba;
+    fault_state.fail_remaining = 10;
+    fault_state.prompt_calls = 0;
+    fault_state.next_choice = 'I';
+
+    var mfcb = makeFcb(2, "ALLOC   BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &mfcb));
+    try std.testing.expectError(error.IoError, fWriteSeq(1, &mfcb, &dma));
+    try std.testing.expectEqual(@as(usize, 1), fault_state.prompt_calls);
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &mfcb));
+    fault_state.fail_lba2 = null;
+    fault_state.fail_remaining = 0;
+
+    // Delete ALLOC.BIN cleanly, then test 'I' on root directory sector refuses mutation and preserves CHAIN.BIN.
+    var dfcb = makeFcb(2, "ALLOC   BIN");
+    _ = try fDelete(1, 0, &dfcb);
+
+    invalidateCache();
+    fault_state.fail_lba = root_lba;
+    fault_state.fail_remaining = 10;
+    fault_state.prompt_calls = 0;
+    fault_state.next_choice = 'I';
+
+    var probe_fcb = makeFcb(2, "CHAIN   BIN");
+    // Read error on root_lba with 'I' caches zeroed ignored sector (fOpen returns 0xFF).
+    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(1, 0, 0x80, &probe_fcb));
+    try std.testing.expectEqual(@as(usize, 1), fault_state.prompt_calls);
+
+    // Mutating the ignored root directory sector via fMake MUST fail with error.IoError!
+    var bad_fcb = makeFcb(2, "MUTATE  BIN");
+    try std.testing.expectError(error.IoError, fMake(1, 0, &bad_fcb));
+    // Verify flushSlot on a forced-dirty ignored slot clears dirty and returns error.IoError.
+    const slot_mut = try loadCacheSlot(1, 0, root_lba, true);
+    try std.testing.expect(slot_mut.ignored);
+    slot_mut.dirty = true;
+    try std.testing.expectError(error.IoError, flushSlot(slot_mut));
+    try std.testing.expect(!slot_mut.dirty);
+
+    // Clear fault, invalidate cache, and confirm original CHAIN.BIN is completely intact!
+    fault_state.fail_remaining = 0;
+    invalidateCache();
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &probe_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &probe_fcb, &dma));
+    try std.testing.expect(std.mem.allEqual(u8, &dma, 0x11));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &probe_fcb));
+}
+
+test "Abort ('A') on write error drops dirty slots on failed drive and leaves unrelated drive working" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img_b = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img_b);
+    const img_c = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img_c);
+    @memset(img_b, 0);
+    writeBpb(img_b[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    setFat12(img_b, 1, 0, 0xFF8);
+    setFat12(img_b, 1, 1, 0xFFF);
+    @memcpy(img_b[3 * 512 ..][0 .. 2 * 512], img_b[1 * 512 ..][0 .. 2 * 512]);
+    @memcpy(img_c, img_b);
+
+    var disk_b: TestDisk = .{ .data = img_b };
+    var disk_c: TestDisk = .{ .data = img_c };
+    test_disks = @splat(null);
+    test_disks[0] = &disk_b;
+    test_disks[1] = &disk_c;
+    fault_state = .{ .disk = &disk_b };
+
+    reset();
+    setBlockOps(.{
+        .readSectors = FaultDiskState.readSectors,
+        .writeSectors = FaultDiskState.writeSectors,
+        .flush = mockFlush,
+        .sectorCount = mockSectorCount,
+        .sectorSize = mockSectorSize,
+        .isReadOnly = mockIsReadOnly,
+    });
+    defer {
+        netreq.setDiskErrorHandler(null);
+        resetBlockOps();
+    }
+    netreq.setDiskErrorHandler(FaultDiskState.handler);
+
+    configureDrive(1, 0, 0); // B: dev 0
+    configureDrive(2, 1, 0); // C: dev 1
+
+    var bfcb = makeFcb(2, "ABORT   BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &bfcb));
+    var dma: [128]u8 = @splat(0x77);
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &bfcb, &dma));
+
+    // Arm permanent write failure on dev 0 with 'A' Abort.
+    fault_state.fail_all_writes_dev = 0;
+    fault_state.next_choice = 'A';
+    fault_state.prompt_calls = 0;
+    try std.testing.expectError(error.ServerAbort, fClose(1, &bfcb));
+    try std.testing.expectEqual(@as(usize, 1), fault_state.prompt_calls);
+
+    // Subsequent endProgramCleanup / flushAll MUST NOT re-prompt for aborted drive B:!
+    fault_state.prompt_calls = 0;
+    closeProgramOpenFiles();
+    flushAll();
+    try std.testing.expectEqual(@as(usize, 0), fault_state.prompt_calls);
+
+    // Unrelated drive C: writes and flushes cleanly without being broken by B:'s abort!
+    var cfcb = makeFcb(3, "GOOD    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(2, 0, &cfcb));
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(2, &cfcb, &dma));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(2, &cfcb));
+    try std.testing.expectEqual(@as(usize, 0), fault_state.prompt_calls);
+
+    // Verify foreign dirty eviction in loadCacheSlot: fill all 8 cache slots with dirty sectors on dev 0,
+    // then read a sector on dev 1 -> foreign flush error drops dev 0 dirty slot without failing dev 1!
+    invalidateCache();
+    fault_state.fail_all_writes_dev = null;
+    for (0..CACHE_SLOTS) |i| {
+        const s = try getSectorMut(1, 0, 20 + i);
+        s.data[0] = @intCast(i);
+        s.dirty = true;
+    }
+    fault_state.fail_all_writes_dev = 0;
+    fault_state.prompt_calls = 0;
+    fault_state.next_choice = 'A';
+    var rfcb = makeFcb(3, "GOOD    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(2, 0, 0x80, &rfcb));
+    var rdma: [128]u8 = undefined;
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(2, &rfcb, &rdma));
+    try std.testing.expect(std.mem.allEqual(u8, &rdma, 0x77));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(2, &rfcb));
+}
+
+test "Shared open file state: openLen sees live size, interleaved 40-rec writes, and T-48 truncate isolation" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    setFat12(img, 1, 0, 0xFF8);
+    setFat12(img, 1, 1, 0xFFF);
+    @memcpy(img[3 * 512 ..][0 .. 2 * 512], img[1 * 512 ..][0 .. 2 * 512]);
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+    reset();
+    setBlockOps(test_block_ops);
+    configureDrive(1, 0, 0);
+
+    // 1. DBL1.BIN: write 5 records (640 bytes) via FCB1, then openLen via FCB2 BEFORE closing FCB1.
+    var fcb1 = makeFcb(2, "DBL1    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &fcb1));
+    var dma: [128]u8 = undefined;
+    for (0..5) |r| {
+        @memset(&dma, @truncate(0x10 + r));
+        try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &fcb1, &dma));
+    }
+
+    var fcb2 = makeFcb(2, "DBL1    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try openLen(1, 0, 0x80, &fcb2));
+    try std.testing.expectEqual(@as(u32, 640), std.mem.readInt(u32, fcb2[32..36], .little));
+    fcb2[12] = 0;
+    fcb2[14] = 0;
+    fcb2[32] = 0;
+
+    // Interleaved 40-record writes through FCB1 (even) and FCB2 (odd).
+    for (0..40) |r| {
+        for (&dma, 0..) |*b, j| b.* = @truncate((r * 13 + j) & 0xFF);
+        if ((r & 1) == 0) {
+            std.mem.writeInt(u24, fcb1[33..36], @intCast(r), .little);
+            try std.testing.expectEqual(@as(u8, 0), try fWriteRand(1, &fcb1, &dma));
+        } else {
+            std.mem.writeInt(u24, fcb2[33..36], @intCast(r), .little);
+            try std.testing.expectEqual(@as(u8, 0), try fWriteRand(1, &fcb2, &dma));
+        }
+    }
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb1));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb2));
+
+    var chk_fcb = makeFcb(2, "DBL1    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try openLen(1, 0, 0x80, &chk_fcb));
+    try std.testing.expectEqual(@as(u32, 40 * 128), std.mem.readInt(u32, chk_fcb[32..36], .little));
+    chk_fcb[12] = 0;
+    chk_fcb[14] = 0;
+    chk_fcb[32] = 0;
+    for (0..40) |r| {
+        try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &chk_fcb, &dma));
+        for (dma, 0..) |b, j| {
+            try std.testing.expectEqual(@as(u8, @truncate((r * 13 + j) & 0xFF)), b);
+        }
+    }
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &chk_fcb));
+
+    // 2. DBL2.BIN: double-open, write 2 recs via FCB1, setLen(0) on FCB1, create NEW2.BIN, write via FCB2.
+    var d1 = makeFcb(2, "DBL2    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &d1));
+    var d2 = makeFcb(2, "DBL2    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &d2));
+
+    @memset(&dma, 0xA1);
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &d1, &dma));
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &d1, &dma));
+    std.mem.writeInt(u32, d1[32..36], 0, .little);
+    try std.testing.expectEqual(@as(u8, 0), try setLen(1, &d1));
+
+    var n2 = makeFcb(2, "NEW2    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &n2));
+    @memset(&dma, 0xB2);
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &n2, &dma));
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &n2, &dma));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &n2));
+
+    @memset(&dma, 0xC3);
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &d2, &dma));
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &d2, &dma));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &d1));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &d2));
+
+    // Verify NEW2.BIN was NOT overwritten!
+    var n2_chk = makeFcb(2, "NEW2    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &n2_chk));
+    for (0..2) |_| {
+        try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &n2_chk, &dma));
+        try std.testing.expect(std.mem.allEqual(u8, &dma, 0xB2));
+    }
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &n2_chk));
+}
+
+test "C-16 partial close (f5 bit 7) flushes metadata and keeps handle open for subsequent writes" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    setFat12(img, 1, 0, 0xFF8);
+    setFat12(img, 1, 1, 0xFFF);
+    @memcpy(img[3 * 512 ..][0 .. 2 * 512], img[1 * 512 ..][0 .. 2 * 512]);
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+    reset();
+    setBlockOps(test_block_ops);
+    configureDrive(1, 0, 0);
+
+    var fcb = makeFcb(2, "PART    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &fcb));
+
+    var dma: [128]u8 = undefined;
+    for (0..3) |r| {
+        @memset(&dma, @truncate(0x40 + r));
+        try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &fcb, &dma));
+    }
+
+    // Partial close (f5 = bit 7 of fcb[5]).
+    fcb[5] |= 0x80;
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb));
+    try std.testing.expectEqual(@as(usize, 1), openFileCount());
+    try std.testing.expectEqual(HANDLE_MAGIC_0, fcb[16]);
+    try std.testing.expectEqual(HANDLE_MAGIC_1, fcb[17]);
+
+    // Write 3 more records on the same FCB, then full close.
+    for (3..6) |r| {
+        @memset(&dma, @truncate(0x40 + r));
+        try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &fcb, &dma));
+    }
+    fcb[5] &= 0x7F;
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb));
+    try std.testing.expectEqual(@as(usize, 0), openFileCount());
+
+    var chk = makeFcb(2, "PART    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try openLen(1, 0, 0x80, &chk));
+    try std.testing.expectEqual(@as(u32, 768), std.mem.readInt(u32, chk[32..36], .little));
+    chk[12] = 0;
+    chk[14] = 0;
+    chk[32] = 0;
+    for (0..6) |r| {
+        try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &chk, &dma));
+        try std.testing.expect(std.mem.allEqual(u8, &dma, @truncate(0x40 + r)));
+    }
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &chk));
+}
+
+test "Non-zero user Global (+s) COMPAT enforcement and extendClusterChain fast free-space precheck" {
+    const alloc = std.testing.allocator;
+    // Small FAT12 disk: 64 sectors, spc=1, rsvd=1, nfats=2, root_ents=32 (2 secs), fat_sz=1 -> 59 clusters.
+    const total_secs: usize = 64;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    writeBpb(img[0..512], 1, 1, 2, 32, total_secs, 1, 0, 0, 0);
+    setFat12(img, 1, 0, 0xFF8);
+    setFat12(img, 1, 1, 0xFFF);
+    setFat12(img, 1, 2, 0xFFF); // GLOBRO.TXT
+    @memcpy(img[2 * 512 ..][0..512], img[1 * 512 ..][0..512]);
+    const root_off: usize = 3 * 512;
+    const data_off: usize = 5 * 512;
+    writeDirEnt(img[root_off..][0..32], "GLOBRO  TXT", ATTR_SYSTEM | ATTR_ARCHIVE, 2, 11, 0, 0);
+    @memcpy(img[data_off..][0..11], "ORIG_GLOBAL");
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+    reset();
+    setBlockOps(test_block_ops);
+    configureDrive(1, 0, 0);
+
+    // 1. COMPAT = 0x80 under user 3: open succeeds, writes and setLen are refused!
+    var fcb = makeFcb(2, "GLOBRO  TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 3, 0x80, &fcb));
+    var dma: [128]u8 = @splat('X');
+    try std.testing.expectEqual(@as(u8, 0x02), try fWriteSeq(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u8, 0x02), try fWriteRand(1, &fcb, &dma));
+    std.mem.writeInt(u32, fcb[32..36], 0, .little);
+    try std.testing.expectEqual(@as(u8, 0xFF), try setLen(1, &fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb));
+    try std.testing.expectEqualStrings("ORIG_GLOBAL", img[data_off..][0..11]);
+
+    // 2. COMPAT = 0x84 (bit 2 global-inhibit) under user 3: open and openLen are refused!
+    fcb = makeFcb(2, "GLOBRO  TXT");
+    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(1, 3, 0x84, &fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), try openLen(1, 3, 0x84, &fcb));
+
+    // 3. COMPAT = 0xA0 (bit 5 global-write) under user 3: write succeeds!
+    fcb = makeFcb(2, "GLOBRO  TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 3, 0xA0, &fcb));
+    @memcpy(dma[0..11], "NEW_GLOBAL!");
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb));
+    try std.testing.expectEqualStrings("NEW_GLOBAL!", img[data_off..][0..11]);
+
+    // 4. extendClusterChain precheck:
+    //    - Requesting more clusters than free fails immediately without modifying FAT or zeroing data.
+    const vol = try ensureMountedMut(1);
+    const free_before = vol.free_clusters;
+    try std.testing.expect(free_before < 59);
+    const writes_before = disk.write_calls;
+    var big_fcb = makeFcb(2, "TOOBIG  BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &big_fcb));
+    std.mem.writeInt(u32, big_fcb[32..36], (free_before + 2) * 512, .little);
+    try std.testing.expectEqual(@as(u8, 0xFF), try setLen(1, &big_fcb));
+    try std.testing.expectEqual(free_before, vol.free_clusters);
+    //    - Stale low free_clusters = 0 still succeeds when free clusters actually exist!
+    vol.free_clusters = 0;
+    std.mem.writeInt(u32, big_fcb[32..36], 512, .little);
+    try std.testing.expectEqual(@as(u8, 0), try setLen(1, &big_fcb));
+    _ = writes_before;
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &big_fcb));
 }

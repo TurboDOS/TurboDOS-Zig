@@ -214,6 +214,7 @@ pub fn fcbOp(
     fn_num: u8,
     current_drive: u8,
     current_user: u8,
+    compat: u8,
     regs: *netreq.Regs,
     fcb: *[36]u8,
     dma_in: ?*const [128]u8,
@@ -235,7 +236,7 @@ pub fn fcbOp(
     }
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
-            try fat_fs.fcbCall(drv, current_user, fn_num, regs, fcb, dma_in, dma_out);
+            try fat_fs.fcbCall(drv, current_user, compat, fn_num, regs, fcb, dma_in, dma_out);
             return;
         }
         return error.LocalDriveNotImplemented;
@@ -243,11 +244,11 @@ pub fn fcbOp(
     try tdfsd_fs.fcbCall(fn_num, regs, fcb, dma_in, dma_out);
 }
 
-pub fn openLen(current_drive: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
+pub fn openLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
-            return try fat_fs.openLen(drv, current_user, fcb);
+            return try fat_fs.openLen(drv, current_user, compat, fcb);
         }
         return error.LocalDriveNotImplemented;
     }

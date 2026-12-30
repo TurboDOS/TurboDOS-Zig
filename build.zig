@@ -331,6 +331,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "OPENFLT", .src = "src/user/test_progs/openflt.zig" },
             .{ .name = "CMPTEST", .src = "src/user/test_progs/cmptest.zig" },
             .{ .name = "FILDAT", .src = "src/user/test_progs/fildat.zig" },
+            .{ .name = "FATTEST", .src = "src/user/test_progs/fattest.zig" },
         };
 
         for (test_progs) |tp| {

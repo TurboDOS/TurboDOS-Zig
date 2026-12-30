@@ -20,6 +20,7 @@ import select
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -161,12 +162,15 @@ def create_rw_images(tmp: str, tag: str) -> dict[str, str]:
     p_lfn1 = os.path.join(stage, "LongFileNameRename.txt")
     p_lfn2 = os.path.join(stage, "AnotherLongNameDelete.txt")
     p_param_do = os.path.join(stage, "PARAM.DO")
+    p_globro = os.path.join(stage, "GLOBRO.TXT")
     with open(p_lfn1, "wb") as f:
         f.write(b"LFN file to be renamed via 8.3!\r\n")
     with open(p_lfn2, "wb") as f:
         f.write(b"LFN file to be deleted via 8.3!\r\n")
     with open(p_param_do, "wb") as f:
         f.write(b"TYPE B:EXACT2.BIN\r\nVER\r\n")
+    with open(p_globro, "wb") as f:
+        f.write(b"ORIG_GLOBAL")
 
     # B: MBR-partitioned FAT32 (36 MiB)
     fat32_img = os.path.join(tmp, f"{tag}_rw_fat32.img")
@@ -178,10 +182,12 @@ def create_rw_images(tmp: str, tag: str) -> dict[str, str]:
     with open(part_img, "wb") as f:
         f.truncate(total_mb * 1024 * 1024 - FAT32_PART_OFF)
     run_tool(["mkfs.fat", "-F", "32", "-n", "TDOSRW32", part_img])
-    # Add two Linux/mtools VFAT LFN files + PARAM.DO to test LFN cleanup on RENAME/DELETE and DO .DO$ on B:.
+    # Add two Linux/mtools VFAT LFN files + PARAM.DO + Global (+s) GLOBRO.TXT for FATTEST.
     run_tool(["mcopy", "-o", "-i", part_img, p_lfn1, "::LongFileNameRename.txt"])
     run_tool(["mcopy", "-o", "-i", part_img, p_lfn2, "::AnotherLongNameDelete.txt"])
     run_tool(["mcopy", "-o", "-i", part_img, p_param_do, "::PARAM.DO"])
+    run_tool(["mcopy", "-o", "-i", part_img, p_globro, "::GLOBRO.TXT"])
+    run_tool(["mattrib", "+s", "-i", part_img, "::GLOBRO.TXT"])
     with open(part_img, "rb") as src, open(fat32_img, "r+b") as dst:
         dst.seek(FAT32_PART_OFF)
         shutil.copyfileobj(src, dst)
@@ -295,6 +301,7 @@ def populate_remote_a(drive_a: str, bin_dir: str, ext: str) -> dict[str, bytes]:
     cmds = [
         "DIR", "TYPE", "CD", "DRIVE", "DUMP", "COPY", "DELETE",
         "RENAME", "MKDIR", "RMDIR", "SET", "SHOW", "VER", "USER", "DO", "SHUTDOWN",
+        "FATTEST",
     ]
     global_cmds = {"VER", "USER", "TYPE", "DIR", "CD", "DELETE", "SHUTDOWN"}
     for name in cmds:
@@ -497,6 +504,12 @@ def run_arch_rw_suite(
         assert "No file" in out, f"{label}: PARAM.DO$ was not deleted:\n{out}"
         fsck_fat(imgs["fat32"], label, "after DO B:PARAM", FAT32_PART_OFF)
 
+        # 8) FATTEST B: (double-open + T-48 truncate isolation, C-16 f5 partial close,
+        #    non-zero user Global (+s) write/setLen refusal) -> fsck.fat!
+        out = sess.run_cmd("FATTEST B:", timeout=25.0)
+        assert "FATTEST_PASS" in out and "FATTEST_FAIL" not in out, f"{label}: FATTEST B: failed:\n{out}"
+        fsck_fat(imgs["fat32"], label, "after FATTEST B:", FAT32_PART_OFF)
+
         # Clean shutdown + final fsck
         sess.proc.stdin.write(b"SHUTDOWN\r")
         sess.proc.stdin.flush()
@@ -596,6 +609,208 @@ def run_edge_cases_rv64(tmp: str) -> None:
     fsck_fat(img_b, "RV64EDGE", "final B: after SHUTDOWN")
     fsck_fat(img_c, "RV64EDGE", "final C: after SHUTDOWN")
     print("RV64 edge cases (blkdebug Write Error Retry + FAT12 disk-full) + fsck.fat PASS")
+
+    # 3) Live blkdebug Review #1a: backup FAT fallback (C:, 0 prompts) + all-FAT-copies 'I' Ignore (B:, write refused, O0.BIN intact)
+    o0_bytes = payloads["big"][:4096]
+    o0_src = os.path.join(tmp, "O0.BIN")
+    with open(o0_src, "wb") as f:
+        f.write(o0_bytes)
+
+    img_fat_all = os.path.join(tmp, "edge_ign_fat_all.img")
+    img_fat_bk = os.path.join(tmp, "edge_ign_fat_bk.img")
+    with open(img_fat_all, "wb") as f:
+        f.truncate(36 * 1024 * 1024)
+    run_tool(["mkfs.fat", "-F", "32", "-n", "IGNFAT32", img_fat_all])
+    run_tool(["mcopy", "-o", "-i", img_fat_all, o0_src, "::O0.BIN"])
+    shutil.copyfile(img_fat_all, img_fat_bk)
+
+    with open(img_fat_all, "rb") as f:
+        bpb32 = f.read(512)
+    rsvd32 = struct.unpack_from("<H", bpb32, 14)[0]
+    fat32_sz = struct.unpack_from("<I", bpb32, 36)[0]
+    fat0_lba = rsvd32
+    fat1_lba = rsvd32 + fat32_sz
+
+    cfg_fat_all = os.path.join(tmp, "edge_ign_fat_all.conf")
+    with open(cfg_fat_all, "w") as f:
+        f.write(
+            "[inject-error]\n"
+            'event = "read_aio"\n'
+            'errno = "5"\n'
+            f'sector = "{fat0_lba}"\n\n'
+            "[inject-error]\n"
+            'event = "read_aio"\n'
+            'errno = "5"\n'
+            f'sector = "{fat1_lba}"\n'
+        )
+    cfg_fat_bk = os.path.join(tmp, "edge_ign_fat_bk.conf")
+    with open(cfg_fat_bk, "w") as f:
+        f.write(
+            "[inject-error]\n"
+            'event = "read_aio"\n'
+            'errno = "5"\n'
+            f'sector = "{fat0_lba}"\n'
+        )
+
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "IGNFAT")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128", "-nographic",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:07:0A",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file=blkdebug:{cfg_fat_all}:{img_fat_all}",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"if=none,id=d1,format=raw,cache=writethrough,file=blkdebug:{cfg_fat_bk}:{img_fat_bk}",
+        "-device", "virtio-blk-device,drive=d1",
+    ]
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+        # C: has only FAT copy 0 failing -> backup FAT copy 1 serves O0.BIN with ZERO prompts!
+        out = sess.run_cmd("COPY C:O0.BIN A:O0_BKFAT.BIN ;N")
+        assert "copied to" in out and "Read Error" not in out, f"Backup FAT fallback failed:\n{out}"
+        with open(os.path.join(drive_a, "O0_BKFAT.BIN"), "rb") as f:
+            assert f.read() == o0_bytes, "O0_BKFAT.BIN mismatch via backup FAT!"
+
+        # B: has BOTH FAT copies failing -> 'I' Ignore -> write refuses to allocate from ignored FAT!
+        sess.proc.stdin.write(b"COPY A:EXACT.BIN B:NEW.BIN ;N\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Read Error, Drive B," in p_out, f"Expected Read Error on B: FAT:\n{p_out}"
+        sess.proc.stdin.write(b"I")
+        sess.proc.stdin.flush()
+        after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "copied to" not in after, f"COPY unexpectedly succeeded on ignored FAT:\n{after}"
+
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    fsck_fat(img_fat_all, "RV64IGNFAT", "B: after ignored FAT write refusal")
+    fsck_fat(img_fat_bk, "RV64IGNFAT", "C: after backup FAT read")
+    got_o0 = run_tool(["mtype", "-i", img_fat_all, "::O0.BIN"]).stdout
+    assert got_o0 == o0_bytes, f"B:O0.BIN corrupted after ignored FAT write ({len(got_o0)} vs {len(o0_bytes)})!"
+
+    # 4) Live blkdebug Review #1b: root directory read error + 'I' Ignore -> write refused, O0.BIN intact!
+    img_root_ign = os.path.join(tmp, "edge_ign_root.img")
+    with open(img_root_ign, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    run_tool(["mkfs.fat", "-F", "16", "-s", "2", "-n", "IGNROOT", img_root_ign])
+    run_tool(["mcopy", "-o", "-i", img_root_ign, o0_src, "::O0.BIN"])
+    with open(img_root_ign, "rb") as f:
+        bpb16 = f.read(512)
+    rsvd16 = struct.unpack_from("<H", bpb16, 14)[0]
+    nfats16 = bpb16[16]
+    fatsz16 = struct.unpack_from("<H", bpb16, 22)[0]
+    root16_lba = rsvd16 + nfats16 * fatsz16
+
+    cfg_root_ign = os.path.join(tmp, "edge_ign_root.conf")
+    with open(cfg_root_ign, "w") as f:
+        f.write(
+            "[inject-error]\n"
+            'event = "read_aio"\n'
+            'errno = "5"\n'
+            f'sector = "{root16_lba}"\n'
+        )
+
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "IGNROOT")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128", "-nographic",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:07:0B",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file=blkdebug:{cfg_root_ign}:{img_root_ign}",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"if=none,id=d1,format=raw,cache=writethrough,file={img_c}",
+        "-device", "virtio-blk-device,drive=d1",
+    ]
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+        sess.proc.stdin.write(b"COPY A:EXACT.BIN B:NEW.BIN ;N\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Read Error, Drive B," in p_out, f"Expected Read Error on B: root dir:\n{p_out}"
+        sess.proc.stdin.write(b"I")
+        sess.proc.stdin.flush()
+        after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "copied to" not in after, f"COPY unexpectedly succeeded on ignored root dir:\n{after}"
+
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    fsck_fat(img_root_ign, "RV64IGNROOT", "B: after ignored root dir write refusal")
+    got_o0 = run_tool(["mtype", "-i", img_root_ign, "::O0.BIN"]).stdout
+    assert got_o0 == o0_bytes, f"B:O0.BIN corrupted after ignored root dir write ({len(got_o0)} vs {len(o0_bytes)})!"
+
+    # 5) Live blkdebug Review #2: persistent write_aio error + 'A' Abort on B: ->
+    #    ZERO follow-up prompts on VER, DIR C:, COPY to healthy C:, and SHUTDOWN!
+    img_wabt_b = os.path.join(tmp, "edge_wabt_b.img")
+    img_wabt_c = os.path.join(tmp, "edge_wabt_c.img")
+    for p, vol_name in ((img_wabt_b, "WABTB"), (img_wabt_c, "WABTC")):
+        with open(p, "wb") as f:
+            f.truncate(8 * 1024 * 1024)
+        run_tool(["mkfs.fat", "-F", "16", "-s", "2", "-n", vol_name, p])
+    keep_src = os.path.join(tmp, "KEEP.TXT")
+    with open(keep_src, "wb") as f:
+        f.write(b"Healthy drive C marker\r\n")
+    run_tool(["mcopy", "-o", "-i", img_wabt_c, keep_src, "::KEEP.TXT"])
+
+    cfg_wabt = os.path.join(tmp, "edge_wabt.conf")
+    with open(cfg_wabt, "w") as f:
+        f.write(
+            "[inject-error]\n"
+            'event = "write_aio"\n'
+            'errno = "5"\n'
+        )
+
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "WABT")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128", "-nographic",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:07:0C",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file=blkdebug:{cfg_wabt}:{img_wabt_b}",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"if=none,id=d1,format=raw,cache=writethrough,file={img_wabt_c}",
+        "-device", "virtio-blk-device,drive=d1",
+    ]
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+        sess.proc.stdin.write(b"COPY A:EXACT.BIN B:WABORT.BIN ;N\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error, Drive B," in p_out, f"Expected Write Error on B::\n{p_out}"
+        sess.proc.stdin.write(b"A")
+        sess.proc.stdin.flush()
+        after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error" not in after, f"Unexpected re-prompt after Abort:\n{after}"
+
+        out = sess.run_cmd("VER")
+        assert "TurboDOS-Zig" in out and "Write Error" not in out, f"VER after Write Abort failed:\n{out}"
+        out = sess.run_cmd("DIR C:")
+        assert "KEEP" in out and "Write Error" not in out, f"DIR C: after Write Abort failed:\n{out}"
+        out = sess.run_cmd("COPY A:EXACT.BIN C:HEALTHY.BIN ;N")
+        assert "copied to" in out and "Write Error" not in out, f"COPY to C: after B: Write Abort failed:\n{out}"
+        out = sess.run_cmd("COPY C:HEALTHY.BIN A:HBACK.BIN ;N")
+        assert "copied to" in out and "Write Error" not in out
+        with open(os.path.join(drive_a, "HBACK.BIN"), "rb") as f:
+            assert f.read() == payloads["exact"], "C:HEALTHY.BIN mismatch after B: Write Abort!"
+
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    fsck_fat(img_wabt_c, "RV64WABT", "healthy C: after B: Write Abort")
+    print("RV64 blkdebug review cases (backup FAT, ignored FAT/root write refusal, write-abort isolation) + fsck.fat PASS")
 
 
 def main() -> int:
