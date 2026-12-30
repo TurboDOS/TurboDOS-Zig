@@ -333,6 +333,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "FILDAT", .src = "src/user/test_progs/fildat.zig" },
             .{ .name = "FATTEST", .src = "src/user/test_progs/fattest.zig" },
             .{ .name = "RAW8TST", .src = "src/user/test_progs/raw8tst.zig" },
+            .{ .name = "SESTST", .src = "src/user/test_progs/sestst.zig" },
         };
 
         for (test_progs) |tp| {
@@ -342,6 +343,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = .ReleaseSafe,
             });
             prog_mod.addImport("sys", sys_mod);
+            prog_mod.addImport("libtdos", libtdos_mod);
             if (arch == .x86_64) {
                 prog_mod.addAssemblyFile(b.path("src/user/x86_64/crt0.S"));
             } else {
@@ -430,6 +432,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "LABEL", .src = "src/user/cmd/label.zig" },
             .{ .name = "DO", .src = "src/user/cmd/do.zig" },
             .{ .name = "SETATTN", .src = "src/user/cmd/setattn.zig" },
+            .{ .name = "SESSION", .src = "src/user/cmd/session.zig" },
         };
 
         for (wave1_cmds) |cmd_prog| {

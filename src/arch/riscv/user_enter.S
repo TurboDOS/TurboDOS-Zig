@@ -52,6 +52,126 @@ clear_user_fp:
 .size clear_user_fp, . - clear_user_fp
 
 .balign 4
+.global save_user_fp
+.type save_user_fp, @function
+/*
+ * void save_user_fp(UserFpState *state)
+ *   a0 = pointer to UserFpState (f: [32]u64 at 0..248, fcsr: u32 at 256)
+ */
+save_user_fp:
+    csrr    t0, sstatus
+    li      t1, (3 << 13)
+    and     t0, t0, t1
+    bnez    t0, 1f
+    li      t1, (1 << 13)
+    csrs    sstatus, t1
+1:
+    .option push
+    .option arch, +d
+    fsd     f0,    0(a0)
+    fsd     f1,    8(a0)
+    fsd     f2,   16(a0)
+    fsd     f3,   24(a0)
+    fsd     f4,   32(a0)
+    fsd     f5,   40(a0)
+    fsd     f6,   48(a0)
+    fsd     f7,   56(a0)
+    fsd     f8,   64(a0)
+    fsd     f9,   72(a0)
+    fsd     f10,  80(a0)
+    fsd     f11,  88(a0)
+    fsd     f12,  96(a0)
+    fsd     f13, 104(a0)
+    fsd     f14, 112(a0)
+    fsd     f15, 120(a0)
+    fsd     f16, 128(a0)
+    fsd     f17, 136(a0)
+    fsd     f18, 144(a0)
+    fsd     f19, 152(a0)
+    fsd     f20, 160(a0)
+    fsd     f21, 168(a0)
+    fsd     f22, 176(a0)
+    fsd     f23, 184(a0)
+    fsd     f24, 192(a0)
+    fsd     f25, 200(a0)
+    fsd     f26, 208(a0)
+    fsd     f27, 216(a0)
+    fsd     f28, 224(a0)
+    fsd     f29, 232(a0)
+    fsd     f30, 240(a0)
+    fsd     f31, 248(a0)
+    frcsr   t2
+    .option pop
+    sw      t2, 256(a0)
+    ret
+.size save_user_fp, . - save_user_fp
+
+.balign 4
+.global restore_user_fp
+.type restore_user_fp, @function
+/*
+ * void restore_user_fp(const UserFpState *state)
+ *   a0 = pointer to UserFpState
+ */
+restore_user_fp:
+    li      t1, (1 << 13)
+    csrs    sstatus, t1
+    .option push
+    .option arch, +d
+    fld     f0,    0(a0)
+    fld     f1,    8(a0)
+    fld     f2,   16(a0)
+    fld     f3,   24(a0)
+    fld     f4,   32(a0)
+    fld     f5,   40(a0)
+    fld     f6,   48(a0)
+    fld     f7,   56(a0)
+    fld     f8,   64(a0)
+    fld     f9,   72(a0)
+    fld     f10,  80(a0)
+    fld     f11,  88(a0)
+    fld     f12,  96(a0)
+    fld     f13, 104(a0)
+    fld     f14, 112(a0)
+    fld     f15, 120(a0)
+    fld     f16, 128(a0)
+    fld     f17, 136(a0)
+    fld     f18, 144(a0)
+    fld     f19, 152(a0)
+    fld     f20, 160(a0)
+    fld     f21, 168(a0)
+    fld     f22, 176(a0)
+    fld     f23, 184(a0)
+    fld     f24, 192(a0)
+    fld     f25, 200(a0)
+    fld     f26, 208(a0)
+    fld     f27, 216(a0)
+    fld     f28, 224(a0)
+    fld     f29, 232(a0)
+    fld     f30, 240(a0)
+    fld     f31, 248(a0)
+    lw      t2, 256(a0)
+    fscsr   t2
+    .option pop
+    ret
+.size restore_user_fp, . - restore_user_fp
+
+.balign 4
+.global clear_user_fp_safe
+.type clear_user_fp_safe, @function
+/*
+ * Ensures sstatus.FS != 0 and clears f0..f31 and fcsr.
+ */
+clear_user_fp_safe:
+    .option push
+    .option arch, +d
+    li      t1, (1 << 13)
+    csrs    sstatus, t1
+    tail    clear_user_fp
+    .option pop
+.size clear_user_fp_safe, . - clear_user_fp_safe
+
+.balign 4
 .global enter_user_asm
 .type enter_user_asm, @function
 

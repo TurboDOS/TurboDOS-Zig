@@ -63,9 +63,39 @@ pub const ConCtlStatus = extern struct {
     rsvd: [110]u8 = @splat(0),
 };
 
+pub const SES_FLAG_CURRENT: u8 = 0x01;
+pub const SES_FLAG_UART_FOCUS: u8 = 0x02;
+pub const SES_FLAG_IN_USER_MODE: u8 = 0x04;
+pub const SES_FLAG_EXITING: u8 = 0x08;
+pub const SES_FLAG_RAW_8BIT: u8 = 0x10;
+pub const SES_MAX_SESSIONS: usize = 4;
+
+pub const SessionEntryInfo = extern struct {
+    id: u16 align(1) = 0,
+    pid: u8 = 0,
+    user: u8 = 0,
+    drive: u8 = 0,
+    flags: u8 = 0,
+    transport_kind: u8 = 0,
+    atn_char: u8 = 0x13,
+    rsvd: [8]u8 = @splat(0),
+};
+
+pub const SesCtlList = extern struct {
+    count: u8 = 0,
+    max_sessions: u8 = SES_MAX_SESSIONS,
+    current_id: u16 align(1) = 0,
+    uart_id: u16 align(1) = 0,
+    rsvd: u16 align(1) = 0,
+    entries: [SES_MAX_SESSIONS]SessionEntryInfo = @splat(.{}),
+    pad: [128 - 8 - SES_MAX_SESSIONS * @sizeOf(SessionEntryInfo)]u8 = @splat(0),
+};
+
 comptime {
     if (@sizeOf(FatDirEntry) != 128) @compileError("FatDirEntry must be 128 bytes");
     if (@sizeOf(ConCtlStatus) != 128) @compileError("ConCtlStatus must be 128 bytes");
+    if (@sizeOf(SessionEntryInfo) != 16) @compileError("SessionEntryInfo must be 16 bytes");
+    if (@sizeOf(SesCtlList) != 128) @compileError("SesCtlList must be 128 bytes");
 }
 
 var fatdir_base_cache: [16]u8 = @splat(0);
@@ -346,6 +376,114 @@ pub fn conctlSetAttentionChar(ch: u8) u8 {
     const rc = sys.tdosUserFunc(&req);
     if (rc >= 0xFFFF) return 0xFF;
     return @truncate(req.ax_out);
+}
+
+var sesctl_base_cache: u8 = 0;
+
+pub fn sesctlLookup() ?u8 {
+    if (sesctl_base_cache != 0) return sesctl_base_cache;
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..8], "SESCTL  ");
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = 0,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc == 0 or rc >= 0xFF) return null;
+    const base: u8 = @truncate(req.ax_out);
+    sesctl_base_cache = base;
+    return base;
+}
+
+pub fn sesctlList(out: *SesCtlList) u8 {
+    const base = sesctlLookup() orelse return 0xFF;
+    var buf: [128]u8 = @splat(0);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    const al: u8 = @truncate(req.ax_out);
+    if (al == 0) {
+        @memcpy(std.mem.asBytes(out), &buf);
+    }
+    return al;
+}
+
+pub fn sesctlSpawn(make_foreground: bool) ?u16 {
+    const base = sesctlLookup() orelse return null;
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 1,
+        .arg_bh = if (make_foreground) 1 else 0,
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc != 0 or req.ax_out != 0) return null;
+    return req.bx_out;
+}
+
+pub fn sesctlSwitch(id: u16) u8 {
+    const base = sesctlLookup() orelse return 0xFF;
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 2,
+        .dx = id,
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    return @truncate(req.ax_out);
+}
+
+pub fn sesctlEnd(id: u16) u8 {
+    const base = sesctlLookup() orelse return 0xFF;
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 3,
+        .dx = id,
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    return @truncate(req.ax_out);
+}
+
+pub fn sesctlPtyFeedRx(id: u16, bytes: []const u8) ?usize {
+    const base = sesctlLookup() orelse return null;
+    const n: usize = @min(bytes.len, 127);
+    var buf: [128]u8 = @splat(0);
+    buf[0] = @intCast(n);
+    if (n > 0) @memcpy(buf[1 .. 1 + n], bytes[0..n]);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 4,
+        .arg_bh = 0,
+        .dx = id,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc != 0 or req.ax_out != 0) return null;
+    return req.bx_out;
+}
+
+pub fn sesctlPtyReadTx(id: u16, out: []u8) ?usize {
+    const base = sesctlLookup() orelse return null;
+    const max_n: usize = @min(out.len, 127);
+    var buf: [128]u8 = @splat(0);
+    buf[0] = @intCast(max_n);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 4,
+        .arg_bh = 1,
+        .dx = id,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc != 0 or req.ax_out != 0) return null;
+    const got: usize = @min(@as(usize, buf[0]), max_n);
+    if (got > 0) @memcpy(out[0..got], buf[1 .. 1 + got]);
+    return got;
 }
 
 pub fn pCli(cmd: ?[*:0]const u8) usize {

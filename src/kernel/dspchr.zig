@@ -34,6 +34,10 @@ pub const Process = struct {
     stack_base: usize = 0,
     wake_tick: u64 = 0,
     session_ctx: ?*anyopaque = null,
+    user_mmu: ?hal.UserMmu = null,
+    fp_state: ?*hal.UserFpState = null,
+    in_user_mode: bool = false,
+    user_rsp0: usize = 0,
     q_next: ?*Process = null,
     q_prev: ?*Process = null,
     all_next: ?*Process = null,
@@ -117,6 +121,7 @@ pub const Dispatcher = struct {
     idle_proc: ?*Process = null,
     pending_exit: ?*Process = null,
     ready_queue: ProcessQueue = .{},
+    preempt_queue: ProcessQueue = .{},
     delay_queue: ProcessQueue = .{},
     all_head: ?*Process = null,
     all_tail: ?*Process = null,
@@ -182,6 +187,14 @@ pub const Dispatcher = struct {
         }
     }
 
+    fn hasRunnableLocked(self: *const Dispatcher) bool {
+        return !self.ready_queue.isEmpty() or !self.preempt_queue.isEmpty();
+    }
+
+    fn popNextRunnableLocked(self: *Dispatcher) ?*Process {
+        return self.ready_queue.popFront() orelse self.preempt_queue.popFront();
+    }
+
     /// Picks the next runnable process (or idle) and performs a context switch.
     /// Caller MUST hold interrupts disabled and have already placed `current`
     /// onto its target queue (or left `idle_proc` off `ready_queue`).
@@ -189,7 +202,7 @@ pub const Dispatcher = struct {
         self.runPollsLocked();
 
         const curr = self.current.?;
-        const next = self.ready_queue.popFront() orelse self.idle_proc.?;
+        const next = self.popNextRunnableLocked() orelse self.idle_proc.?;
 
         if (next == curr) {
             curr.state = .running;
@@ -203,12 +216,33 @@ pub const Dispatcher = struct {
         next.state = .running;
         self.current = next;
         self.switch_count += 1;
+        switchUserContextLocked(curr, next);
         hal.contextSwitch(&curr.ctx, &next.ctx);
 
         // Resumed back in `curr`.
         self.reapExitedLocked();
     }
 };
+
+fn switchUserContextLocked(curr: *Process, next: *Process) void {
+    if (curr.in_user_mode) {
+        curr.user_rsp0 = hal.getKernelRsp0();
+        if (curr.fp_state) |fp| {
+            hal.fpSave(fp);
+        }
+    }
+    hal.mmuSwitchUser(next.user_mmu);
+    if (next.in_user_mode) {
+        if (next.user_rsp0 != 0) {
+            hal.setKernelRsp0(next.user_rsp0);
+        }
+        if (next.fp_state) |fp| {
+            hal.fpRestore(fp);
+        } else {
+            hal.fpClear();
+        }
+    }
+}
 
 /// Phase 1 single-CPU dispatcher instance (becomes per-CPU in Phase 2 SMP).
 pub var disp: Dispatcher = .{};
@@ -371,13 +405,13 @@ fn idleLoop(_: usize) callconv(.c) void {
     while (true) {
         const irq = hal.disableInterrupts();
         disp.reapExitedLocked();
-        if (!disp.ready_queue.isEmpty()) {
+        if (disp.hasRunnableLocked()) {
             disp.dispatchLocked();
             hal.restoreInterrupts(irq);
             continue;
         }
         disp.runPollsLocked();
-        if (!disp.ready_queue.isEmpty()) {
+        if (disp.hasRunnableLocked()) {
             disp.dispatchLocked();
             hal.restoreInterrupts(irq);
             continue;
@@ -454,6 +488,22 @@ pub fn delay(ticks: u64) void {
     disp.dispatchLocked();
 }
 
+/// Yields a preempted user-mode process into the lower-priority `preempt_queue`
+/// so I/O-woken kernel and interactive processes (`ready_queue`) always run
+/// ahead of compute-bound user loops, while multiple compute-bound user loops
+/// share the CPU fairly in FIFO round-robin order.
+pub fn yieldUser() void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    const curr = disp.current orelse @panic("dspchr.yieldUser called before start");
+    if (curr.is_idle) @panic("idle process cannot call yieldUser");
+
+    curr.state = .ready;
+    disp.preempt_queue.pushBack(curr);
+    disp.dispatchLocked();
+}
+
 /// `LNKPOL#`: registers a poll routine invoked on every dispatch cycle.
 pub fn linkPoll(func: PollFn, ctx: usize) Error!void {
     const irq = hal.disableInterrupts();
@@ -525,7 +575,7 @@ pub fn idleWfiCount() u64 {
 pub fn readyCount() usize {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
-    return disp.ready_queue.len;
+    return disp.ready_queue.len + disp.preempt_queue.len;
 }
 
 pub fn currentPid() u8 {
@@ -555,6 +605,37 @@ pub fn setProcessSessionCtx(proc: *Process, ctx: ?*anyopaque) void {
     proc.session_ctx = ctx;
 }
 
+pub fn setCurrentUserMmu(ummu: ?hal.UserMmu) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (disp.current) |curr| {
+        curr.user_mmu = ummu;
+    }
+    hal.mmuSwitchUser(ummu);
+}
+
+pub fn setCurrentUserMode(in_user: bool, fp_state: ?*hal.UserFpState) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (disp.current) |curr| {
+        curr.in_user_mode = in_user;
+        curr.fp_state = fp_state;
+        if (!in_user) {
+            curr.user_rsp0 = 0;
+        }
+    }
+}
+
+pub fn wakeDelayed(proc: *Process) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (proc.state == .delayed) {
+        disp.delay_queue.remove(proc);
+        proc.state = .ready;
+        disp.ready_queue.pushBack(proc);
+    }
+}
+
 export fn dspchr_process_exit() callconv(.c) noreturn {
     _ = hal.disableInterrupts();
     const curr = disp.current orelse @panic("dspchr_process_exit with no current process");
@@ -572,11 +653,12 @@ export fn dspchr_process_exit() callconv(.c) noreturn {
     curr.state = .exited;
     disp.pending_exit = curr;
 
-    const next = disp.ready_queue.popFront() orelse disp.idle_proc.?;
+    const next = disp.popNextRunnableLocked() orelse disp.idle_proc.?;
     next.state = .running;
     disp.current = next;
     disp.switch_count += 1;
 
+    switchUserContextLocked(curr, next);
     hal.contextSwitch(&curr.ctx, &next.ctx);
     unreachable;
 }

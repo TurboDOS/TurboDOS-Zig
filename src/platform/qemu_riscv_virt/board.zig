@@ -21,11 +21,29 @@ const mmu = switch (build_options.arch) {
 
 extern fn trap_entry() callconv(.c) void;
 extern fn enter_user_asm(entry: usize, user_sp: usize) callconv(.c) void;
+extern fn save_user_fp(state: *UserFpState) callconv(.c) void;
+extern fn restore_user_fp(state: *const UserFpState) callconv(.c) void;
+extern fn clear_user_fp_safe() callconv(.c) void;
 extern const __kernel_start: u8;
 extern const __kernel_end: u8;
 
 pub const Context = ctx_mod.Context;
 pub const ProcessEntry = ctx_mod.ProcessEntry;
+pub const UserMmu = mmu.UserMmu;
+
+pub const UserFpState = extern struct {
+    f: [32]u64 align(16) = @splat(0),
+    fcsr: u32 = 0,
+    _pad0: u32 = 0,
+    initialized: bool = false,
+    _pad1: [7]u8 = @splat(0),
+};
+
+comptime {
+    if (@offsetOf(UserFpState, "f") != 0 or @offsetOf(UserFpState, "fcsr") != 256) {
+        @compileError("UserFpState layout mismatch with user_enter.S");
+    }
+}
 
 const FALLBACK_VIRT_UART_BASE: usize = 0x1000_0000;
 const TICK_HZ: u64 = 50;
@@ -196,22 +214,46 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
             csr.CAUSE_SUPERVISOR_EXTERNAL => {
                 const irq = plic.claim();
                 if (irq != 0) {
+                    var woke = false;
                     if (irq == info.uart_irq) {
                         const ev = uart.handleInterrupt();
                         if (ev.rx_ready) {
-                            if (console_rx_handler) |h| h();
+                            if (console_rx_handler) |h| {
+                                h();
+                                woke = true;
+                            }
                         }
                         if (ev.tx_drained) {
-                            if (console_tx_handler) |h| h();
+                            if (console_tx_handler) |h| {
+                                h();
+                                woke = true;
+                            }
                         }
                     } else if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
                         if (virtio_net.handleInterrupt()) {
-                            if (link_handler) |h| h();
+                            if (link_handler) |h| {
+                                h();
+                                woke = true;
+                            }
                         }
                     } else if (build_options.has_disk_virtio and virtio_blk.handleIrq(irq)) {
-                        if (disk_handler) |h| h();
+                        if (disk_handler) |h| {
+                            h();
+                            woke = true;
+                        }
                     }
                     plic.complete(irq);
+                    if (from_user and woke) {
+                        if (user_tick_handler) |uh| {
+                            enableInterrupts();
+                            const keep_going = uh();
+                            _ = disableInterrupts();
+                            if (!keep_going) {
+                                user_exit_result = .aborted;
+                                return 1;
+                            }
+                        }
+                    }
                 }
             },
             else => {},
@@ -525,13 +567,40 @@ pub fn mmuSetPageAllocator(alloc: hal.PageAllocFn, free: hal.PageFreeFn) void {
     mmu.setPageAllocator(alloc, free);
 }
 
-pub fn mmuCreateUser(tpa_size: usize) !void {
-    try mmu.createUser(tpa_size, ramStart(), ramSize(), info.uart_base, info.plic_base);
+pub fn mmuCreateUser(tpa_size: usize) !UserMmu {
+    return try mmu.createUser(tpa_size, ramStart(), ramSize(), info.uart_base, info.plic_base);
 }
 
-pub fn mmuDestroyUser() void {
-    mmu.destroyUser();
+pub fn mmuSwitchUser(mmu_ctx: ?UserMmu) void {
+    mmu.switchUser(mmu_ctx);
 }
+
+pub fn mmuDestroyUser(mmu_ctx: *UserMmu) void {
+    mmu.destroyUser(mmu_ctx);
+}
+
+pub fn fpSave(state: *UserFpState) void {
+    save_user_fp(state);
+    state.initialized = true;
+}
+
+pub fn fpRestore(state: *const UserFpState) void {
+    if (state.initialized) {
+        restore_user_fp(state);
+    } else {
+        clear_user_fp_safe();
+    }
+}
+
+pub fn fpClear() void {
+    clear_user_fp_safe();
+}
+
+pub fn getKernelRsp0() usize {
+    return 0;
+}
+
+pub fn setKernelRsp0(_: usize) void {}
 
 pub fn fenceI() void {
     csr.fenceI();

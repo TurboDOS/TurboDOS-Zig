@@ -71,6 +71,7 @@ const domgr = if (builtin.is_test) struct {
     }
 } else @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
+const session = @import("session.zig");
 
 pub const Error = error{
     Aborted,
@@ -786,7 +787,7 @@ pub fn tdosOpenLen(fcb: *[36]u8) Error!u16 {
 pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
     const sess = try netreq.currentSession();
-    return try vfs.makeLen(sess.current_drive, sess.user, fcb);
+    return try vfs.makeLen(sess.current_drive, sess.user, sess.compat, fcb);
 }
 
 pub fn tdosSetLen(fcb: *[36]u8) Error!u16 {
@@ -815,6 +816,10 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                     req.ax_out = 16;
                     return 16;
                 }
+                if (std.mem.eql(u8, b[0..8], "SESCTL  ")) {
+                    req.ax_out = 32;
+                    return 32;
+                }
             }
             req.ax_out = 0;
             return 0;
@@ -825,8 +830,7 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 return 0;
             },
             2 => {
-                vfs.flushAll();
-                netreq.resetSession() catch {};
+                session.shutdownAll();
                 hal.shutdown();
             },
             16 => {
@@ -865,6 +869,72 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 conmgr.setAttentionChar(@truncate(req.dx));
                 req.ax_out = 0;
                 return 0;
+            },
+            32 => {
+                const b = buf orelse {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                };
+                var list: session.SesCtlList = .{};
+                session.fillList(&list);
+                @memcpy(b, std.mem.asBytes(&list));
+                req.ax_out = 0;
+                return 0;
+            },
+            33 => {
+                const make_fg = (req.arg_bh == 1);
+                const s = session.spawn(make_fg) catch {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                };
+                req.bx_out = s.id;
+                req.ax_out = 0;
+                return 0;
+            },
+            34 => {
+                const ok = session.switchFocus(req.dx);
+                const rc: u16 = if (ok) 0 else 0xFF;
+                req.ax_out = rc;
+                return rc;
+            },
+            35 => {
+                const rc: u16 = switch (session.requestEnd(req.dx)) {
+                    .ok => 0,
+                    .last_session => 1,
+                    .timeout => 2,
+                    .not_found => 0xFF,
+                };
+                req.ax_out = rc;
+                return rc;
+            },
+            36 => {
+                const b = buf orelse {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                };
+                if (req.arg_bh == 0) {
+                    const n: usize = @min(@as(usize, b[0]), 127);
+                    const accepted = session.ptyFeedRx(req.dx, b[1 .. 1 + n]) orelse {
+                        req.ax_out = 0xFF;
+                        return 0xFF;
+                    };
+                    req.bx_out = @intCast(accepted);
+                    req.ax_out = 0;
+                    return 0;
+                } else if (req.arg_bh == 1) {
+                    const max_n: usize = @min(@as(usize, b[0]), 127);
+                    const got = session.ptyReadTx(req.dx, b[1 .. 1 + max_n]) orelse {
+                        req.ax_out = 0xFF;
+                        return 0xFF;
+                    };
+                    b[0] = @intCast(got);
+                    req.bx_out = @intCast(got);
+                    req.ax_out = 0;
+                    return 0;
+                } else {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                }
             },
             else => {
                 req.ax_out = 0xFF;
@@ -1275,4 +1345,86 @@ test "T-41 CONCTL module and endProgramCleanup auto-restore" {
     req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 3), .dx = 0x1B };
     try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, null));
     try std.testing.expectEqual(@as(u8, 0x1B), conmgr.getStatus().atn_char);
+}
+
+test "T-41 SESCTL module lookup, list, spawn, switch, and end" {
+    session.init();
+    defer {
+        setStateProvider(null);
+        cmdint.setLineStateProvider(null);
+        vfs.setSessionFsProvider(null);
+        vfs.setSessionFsIter(null);
+        netreq.setSessionProvider(null);
+        session.setTestCurrent(null);
+    }
+
+    const s1 = try session.create();
+    session.setTestCurrent(s1);
+
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..8], "SESCTL  ");
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = 0,
+    };
+    const base = try tdosUserFunc(&req, &buf);
+    try std.testing.expectEqual(@as(u16, 32), base);
+    try std.testing.expectEqual(@as(u16, 32), req.ax_out);
+
+    // List sessions (base + 0): only s1
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base) };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, &buf));
+    const list0 = std.mem.bytesAsValue(session.SesCtlList, &buf);
+    try std.testing.expectEqual(@as(u8, 1), list0.count);
+    try std.testing.expectEqual(s1.id, list0.current_id);
+    try std.testing.expectEqual(s1.id, list0.entries[0].id);
+
+    // Cannot end the last session (base + 3 -> 1)
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 3), .dx = s1.id };
+    try std.testing.expectEqual(@as(u16, 1), try tdosUserFunc(&req, null));
+    try std.testing.expectEqual(@as(u16, 1), req.ax_out);
+
+    // Spawn background session (base + 1, arg_bh = 0)
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 1), .arg_bh = 0 };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, null));
+    const s2_id = req.bx_out;
+    try std.testing.expect(s2_id != 0 and s2_id != s1.id);
+
+    // List now shows 2 sessions, s1 has UART focus
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base) };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, &buf));
+    const list1 = std.mem.bytesAsValue(session.SesCtlList, &buf);
+    try std.testing.expectEqual(@as(u8, 2), list1.count);
+    try std.testing.expectEqual(s1.id, list1.uart_id);
+
+    // Switch UART focus to s2 (base + 2)
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 2), .dx = s2_id };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, null));
+
+    // List confirms s2 now has UART focus
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base) };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, &buf));
+    const list2 = std.mem.bytesAsValue(session.SesCtlList, &buf);
+    try std.testing.expectEqual(s2_id, list2.uart_id);
+
+    // Switch to unknown session returns 0xFF
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 2), .dx = 999 };
+    try std.testing.expectEqual(@as(u16, 0xFF), try tdosUserFunc(&req, null));
+
+    // End s2 (base + 3 -> 0)
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 3), .dx = s2_id };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, null));
+
+    // Ending s2 again returns 0xFF (not found)
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 3), .dx = s2_id };
+    try std.testing.expectEqual(@as(u16, 0xFF), try tdosUserFunc(&req, null));
+
+    // Now s1 is the last session again -> ending s1 returns 1
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 3), .dx = s1.id };
+    try std.testing.expectEqual(@as(u16, 1), try tdosUserFunc(&req, null));
+
+    session.destroy(s1);
 }
