@@ -18,6 +18,7 @@ const netreq = @import("netreq.zig");
 const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
+const memmgr = if (builtin.is_test) struct {} else @import("memmgr.zig");
 
 pub const FcbParseError = error{
     InvalidDrive,
@@ -225,6 +226,182 @@ pub fn formatName83Trimmed(name11: *const [11]u8, out: *[12]u8) []const u8 {
         return out[0 .. name.len + 1 + ext.len];
     }
     return out[0..name.len];
+}
+
+pub const skip_page_size: usize = 4096;
+
+pub const PageAlloc = struct {
+    ctx: *anyopaque,
+    allocPage: *const fn (ctx: *anyopaque) ?[*]align(skip_page_size) u8,
+    freePage: *const fn (ctx: *anyopaque, ptr: [*]align(skip_page_size) u8) void,
+};
+
+const NameChunk = struct {
+    next: ?*NameChunk,
+    len: usize,
+    names: [names_per_chunk][11]u8,
+
+    const header_size = @sizeOf(?*anyopaque) + @sizeOf(usize);
+    const names_per_chunk = (skip_page_size - header_size) / 11;
+};
+
+comptime {
+    if (@sizeOf(NameChunk) > skip_page_size) {
+        @compileError("NameChunk must fit within one 4096-byte page");
+    }
+    if (@alignOf(NameChunk) > skip_page_size) {
+        @compileError("NameChunk alignment exceeds 4096-byte page");
+    }
+}
+
+/// Paged set of 11-byte CP/M filenames backed by 4 KB pages.
+/// Allocates pages lazily on first `add` so normal `;N` deletes allocate 0 pages.
+pub const SkipNameSet = struct {
+    alloc: PageAlloc,
+    head: ?*NameChunk = null,
+
+    pub fn init(alloc: PageAlloc) SkipNameSet {
+        return .{ .alloc = alloc };
+    }
+
+    pub fn deinit(self: *SkipNameSet) void {
+        var cur = self.head;
+        while (cur) |chunk| {
+            const next = chunk.next;
+            const raw: [*]align(skip_page_size) u8 = @ptrCast(@alignCast(chunk));
+            self.alloc.freePage(self.alloc.ctx, raw);
+            cur = next;
+        }
+        self.head = null;
+    }
+
+    pub fn contains(self: *const SkipNameSet, name11: *const [11]u8) bool {
+        var cur = self.head;
+        while (cur) |chunk| {
+            for (chunk.names[0..chunk.len]) |*entry| {
+                if (std.mem.eql(u8, entry, name11)) return true;
+            }
+            cur = chunk.next;
+        }
+        return false;
+    }
+
+    pub fn add(self: *SkipNameSet, name11: *const [11]u8) error{OutOfMemory}!void {
+        if (self.contains(name11)) return;
+        if (self.head) |head| {
+            if (head.len < NameChunk.names_per_chunk) {
+                head.names[head.len] = name11.*;
+                head.len += 1;
+                return;
+            }
+        }
+        const raw = self.alloc.allocPage(self.alloc.ctx) orelse return error.OutOfMemory;
+        const chunk: *NameChunk = @ptrCast(@alignCast(raw));
+        chunk.next = self.head;
+        chunk.len = 1;
+        chunk.names[0] = name11.*;
+        self.head = chunk;
+    }
+};
+
+fn batchContains(entries: []const [11]u8, name11: *const [11]u8) bool {
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry, name11)) return true;
+    }
+    return false;
+}
+
+/// Deletes all files matching `parsed_fcb` across batches of `batch.len`,
+/// tracking declined or undeletable filenames in `SkipNameSet` so each file
+/// is offered at most once without assuming search state survives `fDelete`.
+pub fn deleteWildcard(
+    parsed_fcb: *const [36]u8,
+    no_confirm: bool,
+    batch: [][11]u8,
+    page_alloc: PageAlloc,
+    ops: anytype,
+) !void {
+    std.debug.assert(batch.len > 0);
+    var skipped = SkipNameSet.init(page_alloc);
+    defer skipped.deinit();
+
+    var any_found = false;
+    var confirm_each = false;
+
+    while (true) {
+        var srch_fcb = parsed_fcb.*;
+        var count: usize = 0;
+        var hit_full = false;
+
+        var al = try ops.searchFirst(&srch_fcb);
+        const dma = ops.dmaBuf();
+        while (al <= 3) {
+            try ops.checkAbort();
+            const off = @as(usize, al) * 32;
+            const entry = dma[off .. off + 32];
+            if (entry[0] != 0xE5) {
+                var name11: [11]u8 = undefined;
+                for (0..11) |i| {
+                    name11[i] = entry[1 + i] & 0x7F;
+                }
+                if (!skipped.contains(&name11) and !batchContains(batch[0..count], &name11)) {
+                    if (count == batch.len) {
+                        hit_full = true;
+                        break;
+                    }
+                    batch[count] = name11;
+                    count += 1;
+                }
+            }
+            al = try ops.searchNext(&srch_fcb);
+        }
+
+        if (count == 0) {
+            if (!any_found) {
+                ops.writeStr("File not found\r\n");
+            }
+            break;
+        }
+
+        if (!any_found) {
+            any_found = true;
+            if (!no_confirm) {
+                confirm_each = try ops.promptYesNo("Ambiguous filename: confirm individual files (y/n)? ");
+            }
+        }
+
+        for (batch[0..count]) |*name11| {
+            try ops.checkAbort();
+            var name_buf: [12]u8 = undefined;
+            const name_str = formatName83Trimmed(name11, &name_buf);
+            if (confirm_each) {
+                var prompt_buf: [48]u8 = undefined;
+                const p = std.fmt.bufPrint(&prompt_buf, "Delete {s} (y/n)? ", .{name_str}) catch "Delete file (y/n)? ";
+                if (!try ops.promptYesNo(p)) {
+                    skipped.add(name11) catch {
+                        ops.writeStr("Out of memory\r\n");
+                        return;
+                    };
+                    continue;
+                }
+            }
+            var del_fcb: [36]u8 = @splat(0);
+            del_fcb[0] = parsed_fcb[0];
+            @memcpy(del_fcb[1..12], name11);
+            const rc = try ops.fDelete(&del_fcb);
+            if (rc == 0) {
+                ops.writeStr(name_str);
+                ops.writeStr("\r\n");
+            } else {
+                skipped.add(name11) catch {
+                    ops.writeStr("Out of memory\r\n");
+                    return;
+                };
+            }
+        }
+
+        if (!hit_full) break;
+    }
 }
 
 // --- Interactive Shell Runtime ---
@@ -470,6 +647,55 @@ fn promptYesNo(prompt: []const u8) !bool {
     }
 }
 
+var kernel_page_alloc_dummy: u8 = 0;
+
+fn kernelAllocPage(_: *anyopaque) ?[*]align(skip_page_size) u8 {
+    comptime {
+        if (memmgr.PAGE_SIZE != skip_page_size) @compileError("memmgr.PAGE_SIZE mismatch");
+    }
+    return memmgr.allocPages(1);
+}
+
+fn kernelFreePage(_: *anyopaque, ptr: [*]align(skip_page_size) u8) void {
+    memmgr.freePages(ptr, 1);
+}
+
+fn kernelPageAlloc() PageAlloc {
+    return .{
+        .ctx = &kernel_page_alloc_dummy,
+        .allocPage = kernelAllocPage,
+        .freePage = kernelFreePage,
+    };
+}
+
+fn kernelPromptYesNo(prompt: []const u8) !bool {
+    return promptYesNo(prompt);
+}
+
+const KernelDeleteOps = struct {
+    fn checkAbort(_: @This()) !void {
+        return osntry.checkAbort();
+    }
+    fn searchFirst(_: @This(), fcb: *[36]u8) !u8 {
+        return osntry.fSearchFirst(fcb);
+    }
+    fn searchNext(_: @This(), fcb: *[36]u8) !u8 {
+        return osntry.fSearchNext(fcb);
+    }
+    fn dmaBuf(_: @This()) *const [128]u8 {
+        return osntry.dmaBuf();
+    }
+    fn fDelete(_: @This(), fcb: *[36]u8) !u8 {
+        return osntry.fDelete(fcb);
+    }
+    fn promptYesNo(_: @This(), prompt: []const u8) !bool {
+        return kernelPromptYesNo(prompt);
+    }
+    fn writeStr(_: @This(), s: []const u8) void {
+        conmgr.writeStr(s);
+    }
+};
+
 fn cmdDelete(args_in: []const u8) !void {
     const del_args = parseDeleteArgs(args_in) catch |err| {
         switch (err) {
@@ -501,50 +727,13 @@ fn cmdDelete(args_in: []const u8) !void {
         return;
     }
 
-    var srch_fcb = parsed.fcb;
-    var count: usize = 0;
-    var al = try osntry.fSearchFirst(&srch_fcb);
-    const dma = osntry.dmaBuf();
-    while (al <= 3 and count < delete_match_buf.len) {
-        try osntry.checkAbort();
-        const off = @as(usize, al) * 32;
-        const entry = dma[off .. off + 32];
-        if (entry[0] != 0xE5) {
-            for (0..11) |i| {
-                delete_match_buf[count][i] = entry[1 + i] & 0x7F;
-            }
-            count += 1;
-        }
-        al = try osntry.fSearchNext(&srch_fcb);
-    }
-    if (count == 0) {
-        conmgr.writeStr("File not found\r\n");
-        return;
-    }
-
-    const confirm_each = if (del_args.no_confirm)
-        false
-    else
-        try promptYesNo("Ambiguous filename: confirm individual files (y/n)? ");
-
-    for (delete_match_buf[0..count]) |*name11| {
-        try osntry.checkAbort();
-        var name_buf: [12]u8 = undefined;
-        const name_str = formatName83Trimmed(name11, &name_buf);
-        if (confirm_each) {
-            var prompt_buf: [48]u8 = undefined;
-            const p = std.fmt.bufPrint(&prompt_buf, "Delete {s} (y/n)? ", .{name_str}) catch "Delete file (y/n)? ";
-            if (!try promptYesNo(p)) continue;
-        }
-        var del_fcb: [36]u8 = @splat(0);
-        del_fcb[0] = parsed.fcb[0];
-        @memcpy(del_fcb[1..12], name11);
-        const rc = try osntry.fDelete(&del_fcb);
-        if (rc == 0) {
-            conmgr.writeStr(name_str);
-            conmgr.writeStr("\r\n");
-        }
-    }
+    try deleteWildcard(
+        &parsed.fcb,
+        del_args.no_confirm,
+        &delete_match_buf,
+        kernelPageAlloc(),
+        KernelDeleteOps{},
+    );
 }
 
 fn cmdRename(args_in: []const u8) !void {
@@ -985,4 +1174,365 @@ test "AUTUSR = 0x83 sets both prompt user (3A}) and netreq session user to 3" {
     var prompt_buf: [16]u8 = undefined;
     const prompt = formatPrompt(sess.user, sess.current_drive, &prompt_buf);
     try std.testing.expectEqualStrings("3A}", prompt);
+}
+
+const TestPageAllocCtx = struct {
+    allocator: std.mem.Allocator,
+    fail_after: ?usize = null,
+    allocs: usize = 0,
+    live_pages: usize = 0,
+
+    fn pageAlloc(self: *@This()) PageAlloc {
+        return .{
+            .ctx = self,
+            .allocPage = allocFn,
+            .freePage = freeFn,
+        };
+    }
+
+    fn allocFn(ctx_raw: *anyopaque) ?[*]align(skip_page_size) u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        if (self.fail_after) |limit| {
+            if (self.allocs >= limit) return null;
+        }
+        const slice = self.allocator.alignedAlloc(u8, .fromByteUnits(skip_page_size), skip_page_size) catch return null;
+        self.allocs += 1;
+        self.live_pages += 1;
+        return slice.ptr;
+    }
+
+    fn freeFn(ctx_raw: *anyopaque, ptr: [*]align(skip_page_size) u8) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
+        self.live_pages -= 1;
+        self.allocator.free(ptr[0..skip_page_size]);
+    }
+};
+
+const MockFile = struct {
+    name11: [11]u8,
+    deleted: bool = false,
+    fail_delete: bool = false,
+    decline_prompt: bool = false,
+    prompt_count: usize = 0,
+    attr_mask: u8 = 0,
+};
+
+const MockDeleteOps = struct {
+    files: []MockFile,
+    expected_srch_fcb: [36]u8,
+    dma: [128]u8 = @splat(0),
+    search_idx: usize = 0,
+    search_active: bool = false,
+    search_first_calls: usize = 0,
+    ambiguous_prompts: usize = 0,
+    confirm_individual: bool = true,
+    reset_search_on_delete: bool = true,
+    abort_after_prompts: ?usize = null,
+    prompts_seen: usize = 0,
+    out_buf: [16384]u8 = undefined,
+    out_len: usize = 0,
+
+    fn matchesPattern(name11: *const [11]u8, pat11: *const [11]u8) bool {
+        for (0..11) |i| {
+            if (pat11[i] != '?' and name11[i] != pat11[i]) return false;
+        }
+        return true;
+    }
+
+    fn nextMatch(self: *@This(), fcb: *const [36]u8) u8 {
+        while (self.search_idx < self.files.len) {
+            const idx = self.search_idx;
+            self.search_idx += 1;
+            const f = &self.files[idx];
+            if (f.deleted) continue;
+            if (!matchesPattern(&f.name11, fcb[1..12])) continue;
+            @memset(&self.dma, 0);
+            self.dma[0] = 0;
+            for (0..11) |i| {
+                self.dma[1 + i] = f.name11[i] | (if (i >= 8) f.attr_mask else 0);
+            }
+            return 0;
+        }
+        self.search_active = false;
+        return 0xFF;
+    }
+
+    fn checkAbort(self: *@This()) error{Aborted}!void {
+        if (self.abort_after_prompts) |limit| {
+            if (self.prompts_seen >= limit) return error.Aborted;
+        }
+    }
+
+    fn searchFirst(self: *@This(), fcb: *[36]u8) error{Aborted}!u8 {
+        try self.checkAbort();
+        // Verify each batch starts with a fresh copy of parsed.fcb.
+        std.debug.assert(std.mem.eql(u8, fcb[0..12], self.expected_srch_fcb[0..12]));
+        self.search_first_calls += 1;
+        self.search_active = true;
+        self.search_idx = 0;
+        return self.nextMatch(fcb);
+    }
+
+    fn searchNext(self: *@This(), fcb: *[36]u8) error{ Aborted, SearchCursorLost }!u8 {
+        try self.checkAbort();
+        if (!self.search_active) return error.SearchCursorLost;
+        return self.nextMatch(fcb);
+    }
+
+    fn dmaBuf(self: *@This()) *const [128]u8 {
+        return &self.dma;
+    }
+
+    fn fDelete(self: *@This(), fcb: *[36]u8) error{Aborted}!u8 {
+        try self.checkAbort();
+        if (self.reset_search_on_delete) {
+            // Simulate a server that clobbers directory search state on C-19.
+            self.search_active = false;
+        }
+        for (self.files) |*f| {
+            if (!f.deleted and std.mem.eql(u8, &f.name11, fcb[1..12])) {
+                if (f.fail_delete) return 0xFF;
+                f.deleted = true;
+                return 0;
+            }
+        }
+        return 0xFF;
+    }
+
+    fn promptYesNo(self: *@This(), prompt: []const u8) error{Aborted}!bool {
+        try self.checkAbort();
+        if (std.mem.eql(u8, prompt, "Ambiguous filename: confirm individual files (y/n)? ")) {
+            self.ambiguous_prompts += 1;
+            return self.confirm_individual;
+        }
+        self.prompts_seen += 1;
+        for (self.files) |*f| {
+            var name_buf: [12]u8 = undefined;
+            const s = formatName83Trimmed(&f.name11, &name_buf);
+            var expected: [48]u8 = undefined;
+            const exp_p = std.fmt.bufPrint(&expected, "Delete {s} (y/n)? ", .{s}) catch unreachable;
+            if (std.mem.eql(u8, prompt, exp_p)) {
+                f.prompt_count += 1;
+                return !f.decline_prompt;
+            }
+        }
+        @panic("unexpected prompt in MockDeleteOps");
+    }
+
+    fn writeStr(self: *@This(), s: []const u8) void {
+        if (self.out_len + s.len <= self.out_buf.len) {
+            @memcpy(self.out_buf[self.out_len .. self.out_len + s.len], s);
+            self.out_len += s.len;
+        }
+    }
+
+    fn output(self: *const @This()) []const u8 {
+        return self.out_buf[0..self.out_len];
+    }
+};
+
+fn makeTmpName11(prefix: u8, idx: usize) [11]u8 {
+    var raw: [16]u8 = undefined;
+    const spec = std.fmt.bufPrint(&raw, "{c}{d}.TMP", .{ prefix, idx }) catch unreachable;
+    const p = parseFcb(spec) catch unreachable;
+    return p.fcb[1..12].*;
+}
+
+test "deleteWildcard deletes 300 and 600 files with ;N across multiple batches and 0 pages allocated" {
+    for ([_]usize{ 300, 600 }) |total| {
+        const files = try std.testing.allocator.alloc(MockFile, total);
+        defer std.testing.allocator.free(files);
+        for (files, 0..) |*f, i| {
+            f.* = .{
+                .name11 = makeTmpName11('E', i),
+                // Also verify bit 7 attributes are stripped cleanly.
+                .attr_mask = if (i % 7 == 0) 0x80 else 0,
+            };
+        }
+
+        const parsed = try parseFcb("E*.TMP");
+        var batch: [256][11]u8 = undefined;
+        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
+        var ops: MockDeleteOps = .{
+            .files = files,
+            .expected_srch_fcb = parsed.fcb,
+            .reset_search_on_delete = true,
+        };
+
+        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
+        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
+        try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
+        try std.testing.expectEqual(@as(usize, 0), ops.ambiguous_prompts);
+        try std.testing.expectEqual(@as(usize, (total + 255) / 256), ops.search_first_calls);
+        for (files) |f| {
+            try std.testing.expect(f.deleted);
+        }
+    }
+}
+
+test "deleteWildcard interactive confirmation across 300 files prompts once per file and preserves declined" {
+    const files = try std.testing.allocator.alloc(MockFile, 300);
+    defer std.testing.allocator.free(files);
+    for (files, 0..) |*f, i| {
+        // Decline files in both batch 1 (<256) and batch 2 (>=256).
+        const decline = (i == 5 or i == 100 or i == 255 or i == 260 or i == 299);
+        f.* = .{
+            .name11 = makeTmpName11('C', i),
+            .decline_prompt = decline,
+        };
+    }
+
+    const parsed = try parseFcb("C*.TMP");
+    var batch: [256][11]u8 = undefined;
+    var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
+    var ops: MockDeleteOps = .{
+        .files = files,
+        .expected_srch_fcb = parsed.fcb,
+        .confirm_individual = true,
+        .reset_search_on_delete = true,
+    };
+
+    try deleteWildcard(&parsed.fcb, false, &batch, page_ctx.pageAlloc(), &ops);
+    try std.testing.expectEqual(@as(usize, 1), ops.ambiguous_prompts);
+    try std.testing.expectEqual(@as(usize, 1), page_ctx.allocs);
+    try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
+    for (files) |f| {
+        try std.testing.expectEqual(@as(usize, 1), f.prompt_count);
+        try std.testing.expectEqual(!f.decline_prompt, f.deleted);
+    }
+}
+
+test "deleteWildcard terminates without infinite loop when all 400 files fail fDelete" {
+    const files = try std.testing.allocator.alloc(MockFile, 400);
+    defer std.testing.allocator.free(files);
+    for (files, 0..) |*f, i| {
+        f.* = .{
+            .name11 = makeTmpName11('F', i),
+            .fail_delete = true,
+        };
+    }
+
+    const parsed = try parseFcb("F*.TMP");
+    var batch: [256][11]u8 = undefined;
+    var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
+    var ops: MockDeleteOps = .{
+        .files = files,
+        .expected_srch_fcb = parsed.fcb,
+    };
+
+    try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
+    try std.testing.expectEqual(@as(usize, 2), ops.search_first_calls);
+    // 400 entries > 370 entries per 4 KB page -> 2 pages allocated and freed.
+    try std.testing.expectEqual(@as(usize, 2), page_ctx.allocs);
+    try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
+    for (files) |f| {
+        try std.testing.expect(!f.deleted);
+    }
+}
+
+test "deleteWildcard boundary cases: 0 files, 256 files (1 pass), and 257 files (2 passes)" {
+    // 0 files
+    {
+        var files = [_]MockFile{};
+        const parsed = try parseFcb("Z*.TMP");
+        var batch: [256][11]u8 = undefined;
+        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
+        var ops: MockDeleteOps = .{
+            .files = &files,
+            .expected_srch_fcb = parsed.fcb,
+        };
+        try deleteWildcard(&parsed.fcb, false, &batch, page_ctx.pageAlloc(), &ops);
+        try std.testing.expectEqualStrings("File not found\r\n", ops.output());
+        try std.testing.expectEqual(@as(usize, 0), ops.ambiguous_prompts);
+        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
+    }
+
+    // Exactly 256 files -> only 1 search pass needed!
+    {
+        const files = try std.testing.allocator.alloc(MockFile, 256);
+        defer std.testing.allocator.free(files);
+        for (files, 0..) |*f, i| f.* = .{ .name11 = makeTmpName11('B', i) };
+
+        const parsed = try parseFcb("B*.TMP");
+        var batch: [256][11]u8 = undefined;
+        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
+        var ops: MockDeleteOps = .{
+            .files = files,
+            .expected_srch_fcb = parsed.fcb,
+        };
+        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
+        try std.testing.expectEqual(@as(usize, 1), ops.search_first_calls);
+        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
+        for (files) |f| try std.testing.expect(f.deleted);
+    }
+
+    // 257 files -> 2 batches
+    {
+        const files = try std.testing.allocator.alloc(MockFile, 257);
+        defer std.testing.allocator.free(files);
+        for (files, 0..) |*f, i| f.* = .{ .name11 = makeTmpName11('B', i) };
+
+        const parsed = try parseFcb("B*.TMP");
+        var batch: [256][11]u8 = undefined;
+        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
+        var ops: MockDeleteOps = .{
+            .files = files,
+            .expected_srch_fcb = parsed.fcb,
+        };
+        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
+        try std.testing.expectEqual(@as(usize, 2), ops.search_first_calls);
+        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
+        for (files) |f| try std.testing.expect(f.deleted);
+    }
+}
+
+test "deleteWildcard mid-batch Aborted frees SkipNameSet pages and OOM stops cleanly" {
+    // Mid-batch Aborted after declining some files
+    {
+        const files = try std.testing.allocator.alloc(MockFile, 300);
+        defer std.testing.allocator.free(files);
+        for (files, 0..) |*f, i| {
+            f.* = .{
+                .name11 = makeTmpName11('A', i),
+                .decline_prompt = (i < 5),
+            };
+        }
+
+        const parsed = try parseFcb("A*.TMP");
+        var batch: [256][11]u8 = undefined;
+        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
+        var ops: MockDeleteOps = .{
+            .files = files,
+            .expected_srch_fcb = parsed.fcb,
+            .abort_after_prompts = 10,
+        };
+
+        try std.testing.expectError(error.Aborted, deleteWildcard(&parsed.fcb, false, &batch, page_ctx.pageAlloc(), &ops));
+        try std.testing.expectEqual(@as(usize, 1), page_ctx.allocs);
+        try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
+    }
+
+    // OOM on SkipNameSet stops gracefully without infinite loop
+    {
+        const files = try std.testing.allocator.alloc(MockFile, 10);
+        defer std.testing.allocator.free(files);
+        for (files, 0..) |*f, i| {
+            f.* = .{
+                .name11 = makeTmpName11('O', i),
+                .fail_delete = true,
+            };
+        }
+
+        const parsed = try parseFcb("O*.TMP");
+        var batch: [256][11]u8 = undefined;
+        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator, .fail_after = 0 };
+        var ops: MockDeleteOps = .{
+            .files = files,
+            .expected_srch_fcb = parsed.fcb,
+        };
+
+        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
+        try std.testing.expect(std.mem.endsWith(u8, ops.output(), "Out of memory\r\n"));
+        try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
+    }
 }

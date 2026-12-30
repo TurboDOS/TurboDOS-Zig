@@ -899,6 +899,75 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
         remaining_tmp = [f for f in ("W1.TMP", "W2.TMP", "W3.TMP") if os.path.exists(os.path.join(drv_a, f))]
         assert len(remaining_tmp) == 0, f"{name} DELETE W?.TMP;N left files behind: {remaining_tmp}\n{out}"
 
+        # 8b. Issue #9: wildcard DELETE across >256 files (;N and interactive Y/N)
+        for i in range(300):
+            with open(os.path.join(drv_a, f"E{i}.TMP"), "wb") as f:
+                f.write(b"x\r\n")
+        out = run_cmd(qemu_proc, buf, "DELETE E*.TMP ;N", "0A}", 20.0, name)
+        remaining_e = [f for f in os.listdir(drv_a) if f.startswith("E") and f.endswith(".TMP")]
+        assert len(remaining_e) == 0, f"{name} DELETE E*.TMP ;N left {len(remaining_e)} files behind: {remaining_e[:10]}\n{out}"
+
+        for i in range(300):
+            with open(os.path.join(drv_a, f"C{i}.TMP"), "wb") as f:
+                f.write(b"x\r\n")
+        c_start = len(buf)
+        qemu_proc.stdin.write(b"DELETE C*.TMP\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, c_start, "Ambiguous filename: confirm individual files (y/n)? ", 10.0, name)
+        p_idx = len(buf)
+        qemu_proc.stdin.write(b"y")
+        qemu_proc.stdin.flush()
+
+        prompt_re = re.compile(rb"Delete (C\d+\.TMP) \(y/n\)\? ")
+        decline_indices = {10, 50, 100, 150, 200}
+        prompted_files = []
+        declined_files = set()
+        t_c = time.monotonic()
+        while time.monotonic() - t_c < 30.0:
+            try:
+                chunk = qemu_proc.stdout.read(4096)
+                if chunk:
+                    buf.extend(chunk)
+            except BlockingIOError:
+                pass
+            tail_bytes = bytes(buf[p_idx:])
+            if b"*** KERNEL PANIC ***" in tail_bytes or b"[TRAP]" in tail_bytes:
+                raise RuntimeError(f"{name}: kernel panic/trap during DELETE C*.TMP:\n{tail_bytes.decode('utf-8', errors='replace')}")
+            if b"Ambiguous filename:" in tail_bytes:
+                raise RuntimeError(f"{name}: 'Ambiguous filename' prompted more than once during DELETE C*.TMP")
+            m = prompt_re.search(tail_bytes)
+            if m:
+                fname = m.group(1).decode("ascii")
+                p_idx += m.end()
+                idx = len(prompted_files)
+                prompted_files.append(fname)
+                if idx in decline_indices:
+                    declined_files.add(fname)
+                    qemu_proc.stdin.write(b"n")
+                else:
+                    qemu_proc.stdin.write(b"y")
+                qemu_proc.stdin.flush()
+                continue
+            if b"0A}" in tail_bytes:
+                break
+            if qemu_proc.poll() is not None:
+                raise RuntimeError(f"{name}: QEMU exited prematurely during DELETE C*.TMP ({qemu_proc.returncode})")
+            time.sleep(0.005)
+        else:
+            raise RuntimeError(f"{name}: timed out in DELETE C*.TMP after {len(prompted_files)} prompts")
+
+        expected_c = {f"C{i}.TMP" for i in range(300)}
+        assert len(prompted_files) == 300, f"{name} expected 300 prompts, got {len(prompted_files)}"
+        assert len(set(prompted_files)) == 300, f"{name} duplicate prompts in DELETE C*.TMP!"
+        assert set(prompted_files) == expected_c, f"{name} prompted files mismatch"
+        assert len(declined_files) == 5, f"{name} expected 5 declined files, got {declined_files}"
+        remaining_c = {f for f in os.listdir(drv_a) if f.startswith("C") and f.endswith(".TMP")}
+        assert remaining_c == declined_files, f"{name} expected {declined_files} remaining, got {remaining_c}"
+
+        out = run_cmd(qemu_proc, buf, "DELETE C*.TMP;N", "0A}", 10.0, name)
+        remaining_c = [f for f in os.listdir(drv_a) if f.startswith("C") and f.endswith(".TMP")]
+        assert len(remaining_c) == 0, f"{name} cleanup DELETE C*.TMP;N left files behind: {remaining_c}\n{out}"
+
         # 9. TYPE BIG.TXT: Ctrl-S (0x13) pauses + bell, Ctrl-Q (0x11) resumes, second Ctrl-S + Ctrl-C aborts!
         big_start = len(buf)
         qemu_proc.stdin.write(b"TYPE BIG.TXT\r")
