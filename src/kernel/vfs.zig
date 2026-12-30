@@ -22,6 +22,11 @@ else
     @import("build_options").has_vfs_fat32;
 
 pub const fat_fs = if (has_vfs_fat32) @import("fs/fat_fs.zig") else struct {};
+comptime {
+    if (builtin.is_test) {
+        _ = tdfsd_fs;
+    }
+}
 
 pub const ENOTSUP: i32 = -95;
 

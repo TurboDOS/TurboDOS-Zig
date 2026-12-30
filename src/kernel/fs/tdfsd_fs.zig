@@ -6,11 +6,34 @@
 //! (`CHDIR`, `GETCWD`, `MKDIR`, `RMDIR`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const netreq = @import("../netreq.zig");
 
 pub const Error = error{
     PathTooLong,
+    NetworkError,
 } || netreq.Error;
+
+const CallTFn = *const fn (
+    regs: *netreq.Regs,
+    fcb: ?*[36]u8,
+    dma_in: ?*const [128]u8,
+    dma_out: ?*[128]u8,
+) netreq.Error!void;
+
+var test_call_t_fn: ?CallTFn = null;
+
+fn invokeTFunction(
+    regs: *netreq.Regs,
+    fcb: ?*[36]u8,
+    dma_in: ?*const [128]u8,
+    dma_out: ?*[128]u8,
+) netreq.Error!void {
+    if (builtin.is_test) {
+        if (test_call_t_fn) |f| return f(regs, fcb, dma_in, dma_out);
+    }
+    return netreq.callTFunction(regs, fcb, dma_in, dma_out);
+}
 
 pub const AllocInfo = struct {
     blksiz: u8,
@@ -41,57 +64,126 @@ pub fn fcbCall(
     try netreq.callCFunction(regs, fcb, dma_in, dma_out);
 }
 
+const OPEN_LEN_SENTINEL = [4]u8{ 0xFE, 0xFF, 0xFF, 0xFF };
+const S1_SENTINEL: u8 = 0xFE;
+const AL_SENTINEL: u8 = 0xFE;
+
 /// `T-44` (`TDOS_OPEN_LEN`): `fcb[32] == 1` opens read-only, else shared RW.
 /// On success (`AL == 0`), `fcb[32..36]` receives the 32-bit byte length.
+///
+/// Classic Z80/8086 TurboDOS 1.4x masters without `T-44` either skip `T-44` in
+/// `NETSVC` `SVDISP` (leaving `AL` and the FCB untouched) or zero `AL = 0` in
+/// `OSNTRY` `DECODE` without modifying the FCB. Both `tdfsd` (`c_open`) and
+/// real TurboDOS `TPCSUP` (`TOFFCN`) clear `fcb[13]` (`S1`) to `0` and write
+/// the 4-byte length into `fcb[32..36]`. Detect both no-op paths via sentinels
+/// and return `error.NotImplemented` so callers fall back cleanly to `C-15`.
 pub fn openLen(fcb: *[36]u8) netreq.Error!u8 {
     const ro = (fcb[32] == 1);
+    @memset(fcb[12..32], 0);
+    fcb[13] = S1_SENTINEL;
+    @memcpy(fcb[32..36], &OPEN_LEN_SENTINEL);
     var regs: netreq.Regs = .{
+        .al = AL_SENTINEL,
         .cl = 44,
         .ch = if (ro) 0x01 else 0x05,
         .bl = 0xFF,
     };
-    try netreq.callTFunction(&regs, fcb, null, null);
-    return regs.al;
+    try invokeTFunction(&regs, fcb, null, null);
+    if (regs.al == AL_SENTINEL) {
+        fcb[13] = 0;
+        @memset(fcb[32..36], 0);
+        return error.NotImplemented;
+    }
+    if (regs.al != 0) {
+        fcb[13] = 0;
+        @memset(fcb[32..36], 0);
+        return regs.al;
+    }
+    if (fcb[13] == S1_SENTINEL and
+        std.mem.eql(u8, fcb[32..36], &OPEN_LEN_SENTINEL) and
+        std.mem.allEqual(u8, fcb[16..32], 0))
+    {
+        fcb[13] = 0;
+        @memset(fcb[32..36], 0);
+        return error.NotImplemented;
+    }
+    return 0;
 }
 
 /// `T-45` (`TDOS_MAKE_LEN`): creates a file in shared RW mode with 0 byte length.
+///
+/// Classic Z80/8086 TurboDOS 1.4x masters without `T-45` either echo `AL` in
+/// `NETSVC` `SVDISP` or return `AL = 0` in `OSNTRY` `DECODE` without creating
+/// the file or modifying the FCB. Both `tdfsd` (`c_make`) and real TurboDOS
+/// `TPCSUP` (`TMFFCN`) clear `fcb[13]` (`S1`) to `0`. Detect both no-op paths
+/// and return `error.NotImplemented` so callers fall back cleanly to `C-22`.
 pub fn makeLen(fcb: *[36]u8) netreq.Error!u8 {
+    @memset(fcb[12..36], 0);
+    fcb[13] = S1_SENTINEL;
     var regs: netreq.Regs = .{
+        .al = AL_SENTINEL,
         .cl = 45,
         .ch = 0x05,
         .bl = 0x00,
     };
-    try netreq.callTFunction(&regs, fcb, null, null);
-    return regs.al;
+    try invokeTFunction(&regs, fcb, null, null);
+    if (regs.al == AL_SENTINEL) {
+        fcb[13] = 0;
+        return error.NotImplemented;
+    }
+    if (regs.al != 0) {
+        fcb[13] = 0;
+        return regs.al;
+    }
+    if (fcb[13] == S1_SENTINEL and std.mem.allEqual(u8, fcb[16..32], 0)) {
+        fcb[13] = 0;
+        return error.NotImplemented;
+    }
+    return 0;
 }
 
 /// `T-48` (`TDOS_SET_LEN`): sets exact 32-bit byte length from `fcb[32..36]`.
 pub fn setLen(fcb: *[36]u8) netreq.Error!u8 {
     var dma: [128]u8 = @splat(0);
     @memcpy(dma[0..4], fcb[32..36]);
-    var regs: netreq.Regs = .{ .cl = 48 };
-    try netreq.callTFunction(&regs, fcb, &dma, null);
+    var regs: netreq.Regs = .{
+        .al = AL_SENTINEL,
+        .cl = 48,
+    };
+    try invokeTFunction(&regs, fcb, &dma, null);
+    if (regs.al == AL_SENTINEL) return error.NotImplemented;
     return regs.al;
 }
 
 /// `T-49` (`TDOS_GET_LEN`): reads exact 32-bit byte length into `fcb[32..36]`.
 pub fn getLen(fcb: *[36]u8) netreq.Error!u8 {
-    var dma: [128]u8 = @splat(0);
-    var regs: netreq.Regs = .{ .cl = 49 };
-    try netreq.callTFunction(&regs, fcb, null, &dma);
+    var dma: [128]u8 = @splat(0xEE);
+    var regs: netreq.Regs = .{
+        .al = AL_SENTINEL,
+        .cl = 49,
+    };
+    try invokeTFunction(&regs, fcb, null, &dma);
+    if (regs.al == AL_SENTINEL) return error.NotImplemented;
     if (regs.al == 0) {
+        if (std.mem.allEqual(u8, &dma, 0xEE)) {
+            return error.NotImplemented;
+        }
         @memcpy(fcb[32..36], dma[0..4]);
     }
     return regs.al;
 }
 
 /// `T-19` (`TDOS_ALLOC_INFO`): queries block size, total blocks, and free blocks.
-pub fn allocInfo(drv: u8) netreq.Error!AllocInfo {
+/// A valid TurboDOS `T-19` reply has `AL` = block size `3..7` (optionally with
+/// bits 6/7 set), never `0xFF`. `AL == 0xFF` is returned by `tdfsd` `no_service`
+/// / `NETMGR NOSVC` when the target machine is offline or unreachable.
+pub fn allocInfo(drv: u8) Error!AllocInfo {
     var regs: netreq.Regs = .{
         .cl = 19,
         .dl = drv & 0x0F,
     };
-    try netreq.callTFunction(&regs, null, null, null);
+    try invokeTFunction(&regs, null, null, null);
+    if (regs.al == 0xFF) return error.NetworkError;
     return .{
         .blksiz = regs.al,
         .dirblks = regs.cl,
@@ -230,4 +322,181 @@ pub fn userFunc(
     };
     try netreq.callTFunction(&regs, null, dma_in orelse &empty_dma, dma_out);
     return regs;
+}
+
+// --- Host unit tests ---
+
+fn mockLegacyMasterNoop(
+    regs: *netreq.Regs,
+    _: ?*[36]u8,
+    _: ?*const [128]u8,
+    _: ?*[128]u8,
+) netreq.Error!void {
+    // Classic TurboDOS 1.4x OSNTRY DECODE without TPCSUP zeroes AL = 0
+    // leaving the FCB and DMA buffer completely untouched.
+    regs.al = 0;
+}
+
+fn mockLegacyMasterSvdispSkip(
+    _: *netreq.Regs,
+    _: ?*[36]u8,
+    _: ?*const [128]u8,
+    _: ?*[128]u8,
+) netreq.Error!void {
+    // Classic Z80 TurboDOS 1.4x NETSVC SVDISP skips out-of-range T-44..49,
+    // leaving AL (= AL_SENTINEL) and the FCB untouched.
+}
+
+fn mockTpcsupZeroByteMaster(
+    regs: *netreq.Regs,
+    fcb: ?*[36]u8,
+    _: ?*const [128]u8,
+    dma_out: ?*[128]u8,
+) netreq.Error!void {
+    // Real TurboDOS 8086 TPCSUP: clears FCB.S1, leaves DM zero for 0-byte CP/M
+    // file, writes 4-byte length in CR..R2 (T-44) or dma[0..4] only (T-49).
+    switch (regs.cl) {
+        44 => {
+            const f = fcb.?;
+            f[13] = 0;
+            std.mem.writeInt(u32, f[32..36], 0, .little);
+            regs.al = 0;
+        },
+        45 => {
+            const f = fcb.?;
+            f[13] = 0;
+            regs.al = 0;
+        },
+        48 => regs.al = 0,
+        49 => {
+            const d = dma_out.?;
+            std.mem.writeInt(u32, d[0..4], 123, .little);
+            regs.al = 0;
+        },
+        else => regs.al = 0xFF,
+    }
+}
+
+fn mockTdfsdLenSupport(
+    regs: *netreq.Regs,
+    fcb: ?*[36]u8,
+    _: ?*const [128]u8,
+    dma_out: ?*[128]u8,
+) netreq.Error!void {
+    switch (regs.cl) {
+        44 => {
+            const f = fcb.?;
+            f[13] = 0;
+            f[16] = 'T';
+            f[17] = 'D';
+            // Even a 1-byte or 0-byte file must succeed on a real T-44 server.
+            const len: u32 = if (f[1] == 'Z') 0 else 1;
+            std.mem.writeInt(u32, f[32..36], len, .little);
+            regs.al = 0;
+        },
+        45 => {
+            const f = fcb.?;
+            f[13] = 0;
+            f[16] = 'T';
+            f[17] = 'D';
+            regs.al = 0;
+        },
+        48 => regs.al = 0,
+        49 => {
+            const d = dma_out.?;
+            @memset(d, 0);
+            std.mem.writeInt(u32, d[0..4], 67, .little);
+            regs.al = 0;
+        },
+        19 => {
+            if (regs.dl == 10) { // offline routed node -> no_service AL = 0xFF
+                regs.al = 0xFF;
+            } else {
+                regs.al = 0x84; // 2K blocks, fixed disk
+                regs.cl = 8;
+                regs.bl = 0x00;
+                regs.bh = 0x10;
+                regs.dl = 0x00;
+                regs.dh = 0x08;
+            }
+        },
+        else => regs.al = 0xFF,
+    }
+}
+
+test "T-44/45/48/49 detect DECODE AL=0 no-op and SVDISP skip from TurboDOS 1.4x masters" {
+    test_call_t_fn = mockLegacyMasterNoop;
+    defer test_call_t_fn = null;
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 11; // K:
+    @memcpy(fcb[1..12], "TEST    TXT");
+    fcb[32] = 1; // RO flag
+
+    try std.testing.expectError(error.NotImplemented, openLen(&fcb));
+    try std.testing.expectEqual(@as(u8, 0), fcb[13]);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, fcb[32..36], .little));
+
+    try std.testing.expectError(error.NotImplemented, makeLen(&fcb));
+    try std.testing.expectEqual(@as(u8, 0), fcb[13]);
+
+    try std.testing.expectError(error.NotImplemented, getLen(&fcb));
+
+    // Also test SVDISP skip where AL comes back untouched (= AL_SENTINEL).
+    test_call_t_fn = mockLegacyMasterSvdispSkip;
+    fcb[32] = 1;
+    try std.testing.expectError(error.NotImplemented, openLen(&fcb));
+    try std.testing.expectEqual(@as(u8, 0), fcb[13]);
+    try std.testing.expectError(error.NotImplemented, makeLen(&fcb));
+    try std.testing.expectError(error.NotImplemented, setLen(&fcb));
+    try std.testing.expectError(error.NotImplemented, getLen(&fcb));
+}
+
+test "T-44/45/48/49 succeed on tdfsd and TPCSUP (including 0-byte/1-byte) and T-19 detects offline peer" {
+    test_call_t_fn = mockTdfsdLenSupport;
+    defer test_call_t_fn = null;
+
+    var fcb1: [36]u8 = @splat(0);
+    fcb1[0] = 1;
+    @memcpy(fcb1[1..12], "ONE     TXT");
+    fcb1[32] = 1;
+    try std.testing.expectEqual(@as(u8, 0), try openLen(&fcb1));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, fcb1[32..36], .little));
+
+    var fcb0: [36]u8 = @splat(0);
+    fcb0[0] = 1;
+    @memcpy(fcb0[1..12], "ZERO    TXT");
+    fcb0[32] = 1;
+    try std.testing.expectEqual(@as(u8, 0), try openLen(&fcb0));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, fcb0[32..36], .little));
+
+    var mfcb: [36]u8 = @splat(0);
+    mfcb[0] = 1;
+    @memcpy(mfcb[1..12], "NEW     TXT");
+    try std.testing.expectEqual(@as(u8, 0), try makeLen(&mfcb));
+    try std.testing.expectEqual(@as(u8, 0), try setLen(&mfcb));
+
+    try std.testing.expectEqual(@as(u8, 0), try getLen(&fcb1));
+    try std.testing.expectEqual(@as(u32, 67), std.mem.readInt(u32, fcb1[32..36], .little));
+
+    // Online T-19 succeeds; offline routed node (AL=0xFF) returns error.NetworkError.
+    const ai = try allocInfo(0);
+    try std.testing.expectEqual(@as(u8, 0x84), ai.blksiz);
+    try std.testing.expectEqual(@as(u16, 0x1000), ai.total_blks);
+    try std.testing.expectEqual(@as(u16, 0x0800), ai.free_blks);
+    try std.testing.expectError(error.NetworkError, allocInfo(10));
+
+    // Real TurboDOS 8086 TPCSUP (clears S1, may leave DM zero on empty CP/M file,
+    // and RFLFCN only writes 4 bytes to DMA[0..4]).
+    test_call_t_fn = mockTpcsupZeroByteMaster;
+    var tfcb: [36]u8 = @splat(0);
+    tfcb[0] = 1;
+    @memcpy(tfcb[1..12], "EMPTY   TXT");
+    tfcb[32] = 1;
+    try std.testing.expectEqual(@as(u8, 0), try openLen(&tfcb));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, tfcb[32..36], .little));
+    try std.testing.expectEqual(@as(u8, 0), try makeLen(&tfcb));
+    try std.testing.expectEqual(@as(u8, 0), try setLen(&tfcb));
+    try std.testing.expectEqual(@as(u8, 0), try getLen(&tfcb));
+    try std.testing.expectEqual(@as(u32, 123), std.mem.readInt(u32, tfcb[32..36], .little));
 }

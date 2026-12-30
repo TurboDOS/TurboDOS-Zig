@@ -286,6 +286,16 @@ fn runMain() usize {
         leaf = sp.leaf;
     }
 
+    var ai: tdos.tdos.TdosAllocInfo = .{ .drv = drv };
+    const ai_rc = tdos.sys.tdosAllocInfo(&ai);
+    if (ai_rc == 0xFFFE) {
+        tdos.io.writeLine("Network error");
+        return 1;
+    } else if (ai_rc != 0) {
+        tdos.io.writeLine("Invalid drive");
+        return 1;
+    }
+
     const caps = tdos.fs_cap.probeDrive(drv);
     const user = tdos.sys.fUserNum(0xFF);
     const use_fatdir = caps.has_fatdir and (user == 0 or caps.kind == .fat);

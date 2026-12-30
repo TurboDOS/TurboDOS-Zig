@@ -527,7 +527,10 @@ pub fn tdosAllocInfo(info: *TdosAllocInfo) Error!u16 {
     if (drv >= 16) return 0xFFFF;
     const res = vfs.allocInfo(drv) catch |err| {
         if (isAbortError(err)) return err;
-        return 0xFFFF;
+        return switch (err) {
+            error.NetworkError, error.LinkDown, error.PeerCrashed, error.PeerRestarted, error.TxFailed => 0xFFFE,
+            else => 0xFFFF,
+        };
     };
     info.* = .{
         .drv = drv,
@@ -847,7 +850,12 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
                 237 => tdosMakeLen(&fcb),
                 238 => tdosSetLen(&fcb),
                 else => tdosGetLen(&fcb),
-            } catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            } catch |err| return if (isAbortError(err))
+                abortWithCleanup()
+            else if (err == error.NotImplemented or err == error.NotSupported)
+                .{ .ok = 0xFFFF }
+            else
+                .{ .ok = 0xFF };
             if (!mem.copyToUser(a0, &fcb)) break :blk .{ .ok = 0xFFFF };
             break :blk .{ .ok = @intCast(res) };
         },
