@@ -88,6 +88,23 @@ pub fn makeTempExt(ext: *const [3]u8) [3]u8 {
     return out;
 }
 
+/// Returns the 0-based drive index for the temporary `.DO$` file: the same
+/// drive as the source `.DO` file when specified, else `cur_drv`.
+pub fn tempDrive(parsed_fcb_drv: u8, cur_drv: u8) u8 {
+    return if (parsed_fcb_drv != 0) parsed_fcb_drv - 1 else cur_drv;
+}
+
+/// Formats `<user><DRV>:<tmpname>` for the final `DELETE` cleanup line.
+pub fn formatDeleteSpec(user: u8, drv: u8, fcb_name11: *const [11]u8, out: *[20]u8) []const u8 {
+    var name_buf: [12]u8 = undefined;
+    const tmp_short = tdos.path.formatName83Trimmed(fcb_name11, &name_buf);
+    return std.fmt.bufPrint(out, "{d}{c}:{s}", .{
+        user,
+        'A' + @as(u8, @intCast(drv & 0x0F)),
+        tmp_short,
+    }) catch tmp_short;
+}
+
 fn LookaheadReader(comptime Inner: type) type {
     return struct {
         inner: Inner,
@@ -347,8 +364,10 @@ export fn main() callconv(.c) usize {
     };
 
     const cur_drv = tdos.sys.drvGet();
+    const src_drv = tempDrive(parsed.fcb[0], cur_drv);
+    const cur_user: u8 = @truncate(tdos.sys.fUserNum(0xFF));
     var tmp_fcb: [36]u8 = @splat(0);
-    tmp_fcb[0] = cur_drv + 1;
+    tmp_fcb[0] = src_drv + 1;
     @memcpy(tmp_fcb[1..9], parsed.fcb[1..9]);
     const tmp_ext = makeTempExt(parsed.fcb[9..12]);
     @memcpy(tmp_fcb[9..12], &tmp_ext);
@@ -375,13 +394,8 @@ export fn main() callconv(.c) usize {
         _ = tdos.sys.fDelete(&dfcb);
     };
 
-    var name_buf: [12]u8 = undefined;
-    const tmp_short = tdos.path.formatName83Trimmed(tmp_fcb[1..12], &name_buf);
-    var del_spec_buf: [16]u8 = undefined;
-    const del_spec = std.fmt.bufPrint(&del_spec_buf, "{c}:{s}", .{
-        'A' + @as(u8, @intCast(cur_drv & 0x0F)),
-        tmp_short,
-    }) catch tmp_short;
+    var del_spec_buf: [20]u8 = undefined;
+    const del_spec = formatDeleteSpec(cur_user, src_drv, tmp_fcb[1..12], &del_spec_buf);
 
     var reader = FcbReader{
         .fcb = &src_fcb,
@@ -493,7 +507,33 @@ test "substituteStream handles {n}, {n,default}, empty args, literals, and large
     var r2 = SliceReader{ .data = big_src[0..fill_pos] };
     var w2 = BufWriter{};
     const one_arg = [_][]const u8{"OK"};
-    try substituteStream(&r2, &w2, &one_arg, "A:BIG.DO$");
-    try std.testing.expect(std.mem.endsWith(u8, w2.slice(), "\r\nDELETE A:BIG.DO$\r\n"));
+    try substituteStream(&r2, &w2, &one_arg, "0A:BIG.DO$");
+    try std.testing.expect(std.mem.endsWith(u8, w2.slice(), "\r\nDELETE 0A:BIG.DO$\r\n"));
     try std.testing.expect(w2.len > 1000);
+}
+
+test "tempDrive and formatDeleteSpec place .DO$ on source drive with <user><DRV>:<name>" {
+    const p_b = try parseDoTail("B:BX ONE.TXT");
+    const src_drv = tempDrive(p_b.fcb[0], 0); // current drive is A: (0), source is B: (1)
+    try std.testing.expectEqual(@as(u8, 1), src_drv);
+
+    var tmp_name11: [11]u8 = undefined;
+    @memcpy(tmp_name11[0..8], p_b.fcb[1..9]);
+    const tmp_ext = makeTempExt(p_b.fcb[9..12]);
+    @memcpy(tmp_name11[8..11], &tmp_ext);
+
+    var spec_buf: [20]u8 = undefined;
+    const del_spec = formatDeleteSpec(0, src_drv, &tmp_name11, &spec_buf);
+    try std.testing.expectEqualStrings("0B:BX.DO$", del_spec);
+
+    var r = SliceReader{ .data = "TYPE {1}" };
+    var w = BufWriter{};
+    try substituteStream(&r, &w, p_b.args[0..p_b.arg_count], del_spec);
+    try std.testing.expectEqualStrings("TYPE ONE.TXT\r\nDELETE 0B:BX.DO$\r\n", w.slice());
+
+    // Default drive falls back to current drive and formats non-zero user prefix.
+    const p_cur = try parseDoTail("PARAM ONE.TXT");
+    try std.testing.expectEqual(@as(u8, 2), tempDrive(p_cur.fcb[0], 2));
+    var spec_buf2: [20]u8 = undefined;
+    try std.testing.expectEqualStrings("3C:PARAM.DO$", formatDeleteSpec(3, 2, "PARAM   DO$", &spec_buf2));
 }

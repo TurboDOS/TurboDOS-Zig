@@ -2,7 +2,8 @@
 //!
 //! Pure arch-free kernel module implementing `DOCONI`, `ADFFCN` (`T-16`),
 //! `DOCNCL`, and `CKDOST` matching `TurboDOS86/DOMGR.A`:
-//! - Maintains the active do-file and a nesting stack of outer do-files.
+//! - Maintains the active do-file and a nesting stack of outer do-files
+//!   (up to `MAX_DEPTH = 16` nested levels; invoked via syscall `249` / `T-16`).
 //! - Feeds characters from the active do-file to `conmgr` when no real key is
 //!   waiting, skipping `LF` (`0x0A`) and `NUL` (`0x00`).
 //! - On `Ctrl-Z` (`0x1A`) or `C-20` EOF/read error, closes the active FCB, pops

@@ -82,7 +82,7 @@ pub const LineState = struct {
     /// saved lines exist so nested EOFs do not prematurely pop outer lines).
     pub fn saveCommandLine(self: *LineState) bool {
         const rem = std.mem.trim(u8, self.cur_buf[self.cur_pos..self.cur_len], " \t\r\n");
-        if (rem.len > 0 or self.saved_len > 0 or self.restore_flag) {
+        if (rem.len > 0 or self.saved_len > 0) {
             if (!self.pushCurrent()) return false;
         }
         self.cur_pos = 0;
@@ -918,4 +918,66 @@ test "LineState handles DO X\\VER, nested DO, P_CLI, and stack overflow" {
     ls.setLine("A\\B");
     _ = ls.nextPendingCommand().?;
     try std.testing.expect(!ls.saveCommandLine());
+
+    // 4. Tail-recursive DO LOOP without trailing CR/LF never grows saved stack (60+ rounds)
+    ls.clear();
+    ls.setLine("DO LOOP");
+    const init_do = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("DO", init_do.cmd);
+    try std.testing.expect(ls.saveCommandLine());
+    try std.testing.expectEqual(@as(usize, 0), ls.saved_len);
+    try std.testing.expect(!ls.restore_flag);
+
+    for (0..60) |_| {
+        ls.setLine("VER");
+        const ver_cmd = ls.nextPendingCommand().?;
+        try std.testing.expectEqualStrings("VER", ver_cmd.cmd);
+        try std.testing.expect(ls.nextPendingCommand() == null);
+
+        // Last line of LOOP.DO has no trailing CR/LF -> EOF sets restore_flag before DO LOOP runs.
+        ls.setLine("DO LOOP");
+        ls.setRestoreFlag();
+        const tail_do = ls.nextPendingCommand().?;
+        try std.testing.expectEqualStrings("DO", tail_do.cmd);
+        try std.testing.expectEqualStrings("LOOP", tail_do.args);
+        try std.testing.expect(ls.saveCommandLine());
+        try std.testing.expectEqual(@as(usize, 0), ls.saved_len);
+        try std.testing.expect(!ls.restore_flag);
+    }
+
+    // 5. DO OUT\DATE where OUT.DO ends with DO INNER (no trailing CR/LF) still runs DATE
+    ls.clear();
+    ls.setLine("DO OUT\\DATE");
+    const out_do = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("DO", out_do.cmd);
+    try std.testing.expectEqualStrings("OUT", out_do.args);
+    try std.testing.expect(ls.saveCommandLine());
+    try std.testing.expectEqual(@as(usize, 1), ls.saved_len);
+
+    // OUT.DO's last line calls DO INNER without CR/LF -> EOF sets restore_flag before DO INNER activates.
+    ls.setLine("DO INNER");
+    ls.setRestoreFlag();
+    const inner_do = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("DO", inner_do.cmd);
+    try std.testing.expectEqualStrings("INNER", inner_do.args);
+    try std.testing.expect(ls.saveCommandLine());
+    try std.testing.expectEqual(@as(usize, 2), ls.saved_len);
+    try std.testing.expect(!ls.restore_flag);
+
+    // INNER.DO runs USER and hits EOF -> sets restore_flag
+    ls.setLine("USER");
+    _ = ls.nextPendingCommand().?;
+    ls.setRestoreFlag();
+
+    // First pop restores OUT.DO's empty marker with clbflg=true (since OUT.DO already hit EOF)
+    try std.testing.expect(ls.popRestoredLine());
+    try std.testing.expect(ls.nextPendingCommand() == null);
+    try std.testing.expect(ls.restore_flag);
+
+    // Second pop restores "DATE" from the original DO OUT\DATE line
+    try std.testing.expect(ls.popRestoredLine());
+    const date_cmd = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("DATE", date_cmd.cmd);
+    try std.testing.expect(!ls.restore_flag);
+    try std.testing.expect(!ls.popRestoredLine());
 }

@@ -633,6 +633,13 @@ pub fn build(b: *std.Build) void {
     });
     dir_test_mod.addImport("libtdos", libtdos_host_mod);
     const dir_tests = b.addTest(.{ .root_module = dir_test_mod });
+    const delete_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/delete.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    delete_test_mod.addImport("libtdos", libtdos_host_mod);
+    const delete_tests = b.addTest(.{ .root_module = delete_test_mod });
     const rename_test_mod = b.createModule(.{
         .root_source_file = b.path("src/user/cmd/rename.zig"),
         .target = b.graph.host,
@@ -694,6 +701,7 @@ pub fn build(b: *std.Build) void {
     const run_virtio_blk_tests = b.addRunArtifact(virtio_blk_tests);
     const run_prompt_tests = b.addRunArtifact(prompt_tests);
     const run_dir_tests = b.addRunArtifact(dir_tests);
+    const run_delete_tests = b.addRunArtifact(delete_tests);
     const run_rename_tests = b.addRunArtifact(rename_tests);
     const run_copy_tests = b.addRunArtifact(copy_tests);
     const run_set_tests = b.addRunArtifact(set_tests);
@@ -723,6 +731,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_virtio_blk_tests.step);
     test_step.dependOn(&run_prompt_tests.step);
     test_step.dependOn(&run_dir_tests.step);
+    test_step.dependOn(&run_delete_tests.step);
     test_step.dependOn(&run_rename_tests.step);
     test_step.dependOn(&run_copy_tests.step);
     test_step.dependOn(&run_set_tests.step);
