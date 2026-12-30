@@ -20,12 +20,12 @@ const GenConfig = struct {
     has_conuart: bool = false,
     has_cktvio: bool = false,
     has_disk_virtio: bool = false,
+    has_vfs_fat32: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
 const planned_unbuilt_modules = [_][]const u8{
     "NETSVC",
-    "VFS_FAT32",
     "VFS_EXFAT",
     "STDSINGL",
     "STDMASTR",
@@ -121,6 +121,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.bindings.cktdra = .cktvio;
             } else if (std.ascii.eqlIgnoreCase(tok, "DISK_VIRTIO")) {
                 cfg.has_disk_virtio = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "VFS_FAT32")) {
+                cfg.has_vfs_fat32 = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -151,6 +153,9 @@ pub fn build(b: *std.Build) void {
     const gen_cfg = parseGen(gen_src, gen_path);
     if (test_blk and !gen_cfg.has_disk_virtio) {
         std.process.fatal("{s}: -Dtest_blk=true requires DISK_VIRTIO in .GEN", .{gen_path});
+    }
+    if (gen_cfg.has_vfs_fat32 and !gen_cfg.has_disk_virtio) {
+        std.process.fatal("{s}: VFS_FAT32 requires DISK_VIRTIO in .GEN", .{gen_path});
     }
 
     const par_path = deriveParPath(b.allocator, gen_path);
@@ -211,6 +216,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
+    opts.addOption(bool, "has_vfs_fat32", gen_cfg.has_vfs_fat32);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);

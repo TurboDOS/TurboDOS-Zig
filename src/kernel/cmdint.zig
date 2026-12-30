@@ -557,8 +557,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const tpa_size: usize = @as(usize, cfg.tpamb) * 1024 * 1024;
 
     hal.mmuCreateUser(tpa_size) catch |err| {
-        var close_regs: netreq.Regs = .{ .cl = 16 };
-        netreq.callCFunction(&close_regs, &parsed.fcb, null, null) catch {};
+        _ = osntry.fClose(&parsed.fcb) catch {};
         osntry.endProgramCleanup();
         writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
         cancelDoAndLines();
