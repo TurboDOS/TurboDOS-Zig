@@ -411,6 +411,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "MKDIR", .src = "src/user/cmd/mkdir.zig" },
             .{ .name = "RMDIR", .src = "src/user/cmd/rmdir.zig" },
             .{ .name = "DATE", .src = "src/user/cmd/date.zig" },
+            .{ .name = "DIR", .src = "src/user/cmd/dir.zig" },
+            .{ .name = "TYPE", .src = "src/user/cmd/type.zig" },
+            .{ .name = "DELETE", .src = "src/user/cmd/delete.zig" },
+            .{ .name = "RENAME", .src = "src/user/cmd/rename.zig" },
         };
 
         for (wave1_cmds) |cmd_prog| {
@@ -596,6 +600,13 @@ pub fn build(b: *std.Build) void {
     const virtio_blk_tests = b.addTest(.{
         .root_module = virtio_blk_test_mod,
     });
+    const prompt_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/prompt.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -612,6 +623,7 @@ pub fn build(b: *std.Build) void {
     const run_date_tests = b.addRunArtifact(date_tests);
     const run_blkdev_tests = b.addRunArtifact(blkdev_tests);
     const run_virtio_blk_tests = b.addRunArtifact(virtio_blk_tests);
+    const run_prompt_tests = b.addRunArtifact(prompt_tests);
     const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
@@ -632,4 +644,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_date_tests.step);
     test_step.dependOn(&run_blkdev_tests.step);
     test_step.dependOn(&run_virtio_blk_tests.step);
+    test_step.dependOn(&run_prompt_tests.step);
 }
