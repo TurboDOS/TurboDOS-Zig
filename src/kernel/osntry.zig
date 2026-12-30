@@ -207,9 +207,10 @@ pub fn sBdosVer() Error!u16 {
 
 pub fn drvAllReset() Error!u16 {
     try checkAbort();
-    try netreq.setCurrentDrive(0);
-    vfs.resetRoVector();
-    vfs.init();
+    // Per TurboDOS IPG4 C-13 (FILCOM.A RDSFCN): resets DMA address to default
+    // (Base Page + 0x80 = 0x1080) without altering current drive or R/O vector.
+    // Only C-37 (drvReset) clears write-protected drives set via C-28.
+    state.user_dma_addr = 0x1080;
     return 0;
 }
 
