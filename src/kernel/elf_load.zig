@@ -74,8 +74,7 @@ pub fn validateHeader(hdr_buf: []const u8, tpa_size: usize) LoadError!Ehdr {
 }
 
 fn closeFcbQuiet(fcb: *[36]u8) void {
-    var regs: netreq.Regs = .{ .cl = 16 };
-    netreq.callCFunction(&regs, fcb, null, null) catch {};
+    _ = osntry.fClose(fcb) catch {};
 }
 
 fn zeroUserRange(user_addr: usize, len: usize) LoadError!void {

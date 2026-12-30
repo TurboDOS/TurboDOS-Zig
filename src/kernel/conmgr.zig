@@ -397,30 +397,86 @@ pub fn readLine(buf: []u8) Error!usize {
     return readLineOpts(buf, false);
 }
 
-/// Operator prompt callback registered with `netreq.setDiskErrorHandler`.
+/// Reads one raw key directly from the console keyboard (never from an active
+/// `.DO` file), for interactive operator prompts such as disk errors.
+fn readConsoleChar() u8 {
+    while (true) {
+        {
+            const irq = hal.disableInterrupts();
+            drainHardwareRxLocked();
+            if (popRxLocked()) |ch| {
+                if (rx_sem.count > 0) {
+                    rx_sem.count -= 1;
+                }
+                drainHardwareRxLocked();
+                hal.restoreInterrupts(irq);
+                return ch;
+            }
+            rx_sem.count = 0;
+            hal.restoreInterrupts(irq);
+        }
+        rx_sem.wait();
+    }
+}
+
+/// Operator prompt callback registered with `netreq.setDiskErrorHandler` and
+/// shared by both remote `SVERR` and local disk backends (`server_node == 0xFFFF`).
+/// Follows UG2 "Disk Errors":
+/// - `err_type == 0`: `Read Error, Drive X, Track T, Sector S` `[Retry, Ignore, Abort]`
+/// - `err_type == 1`: `Write Error, Drive X, Track T, Sector S` `[Retry, Ignore, Abort]`
+/// - `err_type == 2`: `Not Ready Error, Drive X [Retry, Abort]`
 pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
-    var msg_buf: [144]u8 = undefined;
+    var msg_buf: [160]u8 = undefined;
     const drv_ch: u8 = 'A' + @as(u8, @intCast(info.drive & 0x0F));
-    const msg = std.fmt.bufPrint(
-        &msg_buf,
-        "\r\nDisk error {d} on {c}: (node 0x{x:0>4}, trk {d}, sec {d})\r\nRetry, Ignore, Abort? ",
-        .{ info.err_type, drv_ch, server_node, info.track, info.sector },
-    ) catch "\r\nDisk error. Retry, Ignore, Abort? ";
+    const is_not_ready = (info.err_type == 2);
+    const msg = if (is_not_ready) blk: {
+        break :blk if (server_node == 0xFFFF)
+            std.fmt.bufPrint(
+                &msg_buf,
+                "\r\n\x07Not Ready Error, Drive {c} [Retry, Abort] ",
+                .{drv_ch},
+            ) catch "\r\n\x07Not Ready Error [Retry, Abort] "
+        else
+            std.fmt.bufPrint(
+                &msg_buf,
+                "\r\n\x07Not Ready Error, Drive {c} (node 0x{x:0>4}) [Retry, Abort] ",
+                .{ drv_ch, server_node },
+            ) catch "\r\n\x07Not Ready Error [Retry, Abort] ";
+    } else if (info.err_type == 0 or info.err_type == 1) blk: {
+        const op_label: []const u8 = if (info.err_type == 0) "Read" else "Write";
+        break :blk if (server_node == 0xFFFF)
+            std.fmt.bufPrint(
+                &msg_buf,
+                "\r\n\x07{s} Error, Drive {c}, Track {d}, Sector {d}\r\n[Retry, Ignore, Abort] ",
+                .{ op_label, drv_ch, info.track, info.sector },
+            ) catch "\r\n\x07Disk Error [Retry, Ignore, Abort] "
+        else
+            std.fmt.bufPrint(
+                &msg_buf,
+                "\r\n\x07{s} Error, Drive {c} (node 0x{x:0>4}), Track {d}, Sector {d}\r\n[Retry, Ignore, Abort] ",
+                .{ op_label, drv_ch, server_node, info.track, info.sector },
+            ) catch "\r\n\x07Disk Error [Retry, Ignore, Abort] ";
+    } else blk: {
+        break :blk std.fmt.bufPrint(
+            &msg_buf,
+            "\r\n\x07Disk Error {d}, Drive {c} (node 0x{x:0>4}), Track {d}, Sector {d}\r\n[Retry, Ignore, Abort] ",
+            .{ info.err_type, drv_ch, server_node, info.track, info.sector },
+        ) catch "\r\n\x07Disk Error [Retry, Ignore, Abort] ";
+    };
     writeStr(msg);
 
     while (true) {
-        const ch = readChar() catch {
-            writeStr("A\r\n");
-            return 'A';
-        };
+        const ch = readConsoleChar();
         switch (ch) {
             'R', 'r' => {
                 writeStr("R\r\n");
                 return 'R';
             },
             'I', 'i' => {
-                writeStr("I\r\n");
-                return 'I';
+                if (!is_not_ready) {
+                    writeStr("I\r\n");
+                    return 'I';
+                }
             },
             'A', 'a', 0x03 => {
                 writeStr("A\r\n");
