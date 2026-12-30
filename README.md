@@ -15,5 +15,7 @@ See `docs/plans/PLAN_TURBODOS_ZIG.md` in [TurboDOS/TurboDOS86](https://github.co
 ./fetch-zig.sh
 .tools/zig build -Dgen=sys/RV64SLV.GEN
 .tools/zig build -Dgen=sys/RV32SLV.GEN
-./tests/run_qemu.sh
+TDFSD_BIN=/path/to/tdfsd ./tests/run_qemu.sh
 ```
+
+`tests/run_qemu.sh` defaults `TDFSD_BIN` to `../tdfsd/tdfsd` (a `tdfsd` checkout beside `TurboDOS-Zig`) and accepts `SOAK_SECONDS` (default `15`) to control the keepalive soak duration.

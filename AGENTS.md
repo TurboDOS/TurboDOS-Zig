@@ -25,6 +25,48 @@ Read the relevant manuals before planning or implementing a module, and name the
 - `TurboDOS86/NETREQ.A`, `NETMGR.A`, `MSGFMT.A`, `DSPCHR.A`, `LCLUSR.A`, `OSNTRY.A`, `CONMGR.A`
 - `tdfsd/docs/link-protocol.md`
 
+## Look for existing Zig code before writing a driver or protocol (required)
+
+John (2026-12-30): look there first, then decide. The TurboDOS manuals and
+sources come first, because they define how a driver behaves in TurboDOS.
+Existing Zig code helps with the hardware and with standard protocols.
+
+1. **Look before you write** a new driver (device, bus, file system) or
+   protocol: first in Zig's standard library, then in existing Zig projects.
+   Say in the pull request what you found, and why you used it or not.
+   "Nothing suitable" is a fine answer. Code that is already here and works
+   doesn't need replacing.
+2. **Use code only if all of these hold:**
+   - Its licence is MIT, BSD, ISC, zlib, Apache-2.0 or CC0. Ask John about
+     any other licence. Don't copy code that has no licence.
+   - It builds with our pinned Zig, for RV64 and RV32.
+   - It runs without an operating system, and allocates no memory unless we
+     pass it the allocator.
+   - It brings in no C code, unless John agrees.
+3. **It must fit TurboDOS.** It waits through the dispatcher (`WAIT`,
+   `SIGNAL`, `DELAY` or a poll routine), never in a loop of its own, and it
+   keeps the HAL boundary below. If it can't be made to, use it only as a
+   reference for the hardware.
+4. **Copy a fixed version into the repository**, under `third_party/NAME/`,
+   with its licence file and a `SOURCE.md` that gives the URL, the commit, the
+   date and our changes. No `.url` dependencies in `build.zig.zon`: a build
+   must not need a download, apart from the Zig compiler itself.
+5. **These stay our own code:** the dispatcher, file sharing and locks, and
+   the TurboDOS network messages and link protocol.
+
+Places to start. The licences and Zig versions are from each project's own
+files on 2026-12-30. None of them has been built or tested here, so check
+again before use.
+
+| For | Look at | Licence | Zig | Note |
+|---|---|---|---|---|
+| Cryptography (SSH, later) | `std.crypto` in Zig | MIT | ours | |
+| Device tree | [zig-devicetree](https://github.com/CascadeOS/zig-devicetree) | BSD-3-Clause | 0.16.0 or later | Its README says that reading needs no allocation. We have a small parser of our own |
+| FAT32 (Phase 2) | [zfat](https://github.com/ZigEmbeddedGroup/zfat) | MIT; FatFs has its own | a 0.17.0 development version or later | A wrapper around the C library FatFs: rule 2 applies |
+| Real boards, such as the RP2350 | [MicroZig](https://github.com/ZigEmbeddedGroup/microzig) | zlib | 0.17.1 | Chip support in `port/`, device drivers in `drivers/` |
+
+No clear choice was found for TCP/IP or virtio.
+
 ## Rules for Zig 0.17.1 & Architecture
 
 - **Pinned toolchain:** `./fetch-zig.sh` installs Zig `0.17.1` to `.tools/zig`.

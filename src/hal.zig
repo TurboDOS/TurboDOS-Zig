@@ -57,6 +57,14 @@ pub fn consoleTryRead() ?u8 {
     return impl.consoleTryRead();
 }
 
+pub fn setAttentionChar(ch: u8) void {
+    impl.setAttentionChar(ch);
+}
+
+pub fn takeAttentionFlag() bool {
+    return impl.takeAttentionFlag();
+}
+
 pub fn consoleTryWrite(ch: u8) bool {
     return impl.consoleTryWrite(ch);
 }

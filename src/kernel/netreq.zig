@@ -31,6 +31,8 @@ pub const Error = error{
     InvalidDevice,
     LocalDevice,
     NotRemoteFunction,
+    NotImplemented,
+    SessionTableFull,
     MissingFcb,
     MissingRecord,
     InvalidReply,
@@ -116,8 +118,9 @@ pub const Session = struct {
         if (self.server_count < MAX_SERVERS) {
             self.servers[self.server_count] = entry;
             self.server_count += 1;
+            return true; // first message to this server
         }
-        return true; // first message to this server
+        return false; // table full: cannot track, do not set FCD_FIRST
     }
 
     pub fn forgetServer(self: *Session, did: u16) void {
@@ -150,6 +153,30 @@ pub fn init() void {
     defer hal.restoreInterrupts(irq);
     sessions = @splat(.{});
     disk_error_handler = null;
+    dspchr.setProcessExitHook(releaseSession);
+}
+
+pub fn releaseSession(pid: u8) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    for (&sessions) |*s| {
+        if (s.in_use and s.pid == pid) {
+            s.* = .{};
+            return;
+        }
+    }
+}
+
+pub fn activeSessionCount() usize {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    var count: usize = 0;
+    for (&sessions) |*s| {
+        if (s.in_use) count += 1;
+    }
+    return count;
 }
 
 pub fn setDiskErrorHandler(handler: ?DiskErrorHandler) void {
@@ -158,12 +185,12 @@ pub fn setDiskErrorHandler(handler: ?DiskErrorHandler) void {
     disk_error_handler = handler;
 }
 
-pub fn currentSession() *Session {
+pub fn currentSession() Error!*Session {
     const pid = dspchr.currentPid();
     return sessionForPid(pid);
 }
 
-pub fn sessionForPid(pid: u8) *Session {
+pub fn sessionForPid(pid: u8) Error!*Session {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
 
@@ -177,21 +204,19 @@ pub fn sessionForPid(pid: u8) *Session {
             return s;
         }
     }
-    // Fallback: reuse slot 0 if all slots occupied
-    sessions[0] = Session.initFromConfig(pid, cfg);
-    return &sessions[0];
+    return error.SessionTableFull;
 }
 
-pub fn setCurrentDrive(drv: u8) void {
-    currentSession().current_drive = drv & 0x0F;
+pub fn setCurrentDrive(drv: u8) Error!void {
+    (try currentSession()).current_drive = drv & 0x0F;
 }
 
-pub fn setUser(user: u8) void {
-    currentSession().user = user & msgfmt.USR_NUM_MASK;
+pub fn setUser(user: u8) Error!void {
+    (try currentSession()).user = user & msgfmt.USR_NUM_MASK;
 }
 
-pub fn setCompat(compat: u8) void {
-    currentSession().compat = compat;
+pub fn setCompat(compat: u8) Error!void {
+    (try currentSession()).compat = compat;
 }
 
 inline fn readLe16(bytes: []const u8) u16 {
@@ -339,16 +364,24 @@ pub fn unpackReply(
 ) Error!void {
     if (reply.len < msgfmt.MSG_BASE_LEN) return error.InvalidReply;
 
+    const fcd = reply[10];
+    const orig_dl = regs.dl;
+    const orig_dh = regs.dh;
+
     const rptr: *const msgfmt.MsgRegs = @ptrCast(reply[msgfmt.MSG_HDR_LEN..msgfmt.MSG_BASE_LEN]);
     regs.al = rptr.al;
     regs.cl = rptr.cl;
     regs.ch = rptr.ch;
-    regs.dl = rptr.dl;
-    regs.dh = rptr.dh;
+    if ((fcd & msgfmt.FCD_REP_FCB) != 0) {
+        regs.dl = orig_dl;
+        regs.dh = orig_dh;
+    } else {
+        regs.dl = rptr.dl;
+        regs.dh = rptr.dh;
+    }
     regs.bl = rptr.bl;
     regs.bh = rptr.bh;
 
-    const fcd = reply[10];
     var off: usize = msgfmt.MSG_BASE_LEN;
 
     if ((fcd & msgfmt.FCD_REP_FCB) != 0) {
@@ -485,7 +518,7 @@ pub fn callCFunction(
     if (fcd == 0) return error.NotRemoteFunction;
 
     const cfg = sysgen_par.readConfig();
-    const session = currentSession();
+    const session = try currentSession();
     const local_node = link_v3.myNode();
 
     var dest_did: u16 = cfg.defdid;
@@ -526,9 +559,13 @@ pub fn callTFunction(
         regs.al = 0;
         return;
     }
+    switch (regs.cl) {
+        15, 29, 30 => return error.NotImplemented,
+        else => {},
+    }
 
     const cfg = sysgen_par.readConfig();
-    const session = currentSession();
+    const session = try currentSession();
     const local_node = link_v3.myNode();
 
     var tx_regs = regs.*;
@@ -544,6 +581,10 @@ pub fn callTFunction(
     } else switch (tx_regs.cl) {
         // Drive in DL: T-11, 19, 20, 21, 25, 26, 42
         11, 19, 20, 21, 25, 26, 42 => {
+            if (tx_regs.cl == 21) {
+                tx_regs.bl = 0;
+                tx_regs.bh = 0;
+            }
             switch (resolveTableEntry(cfg.dskast, tx_regs.dl)) {
                 .invalid => return error.InvalidDrive,
                 .local => return error.LocalDevice,
@@ -636,13 +677,16 @@ pub fn callTFunction(
 /// `RSTFCN` (`T-0`): sends a `FCD_LAST` logoff message to every contacted server
 /// in the current process's session and clears the contacted server list.
 pub fn resetSession() Error!void {
-    const session = currentSession();
+    const session = try currentSession();
     const local_node = link_v3.myNode();
 
     var first_err: ?Error = null;
-    var i: usize = 0;
-    while (i < session.server_count) : (i += 1) {
-        const srv = session.servers[i];
+    while (session.server_count > 0) {
+        const srv = session.servers[0];
+        session.server_count -= 1;
+        session.servers[0] = session.servers[session.server_count];
+        session.servers[session.server_count] = .{};
+
         var req_buf: [msgfmt.MSG_MAX_LEN]u8 = undefined;
         const req_len = try buildRequest(
             session,
@@ -661,7 +705,6 @@ pub fn resetSession() Error!void {
         };
     }
 
-    session.server_count = 0;
     if (first_err) |e| return e;
 }
 
@@ -677,9 +720,14 @@ const TestHal = struct {
 
 const TestDspchr = struct {
     var pid: u8 = 7;
+    var exit_hook: ?*const fn (pid: u8) void = null;
 
     pub fn currentPid() u8 {
         return pid;
+    }
+
+    pub fn setProcessExitHook(hook: ?*const fn (pid: u8) void) void {
+        exit_hook = hook;
     }
 };
 
@@ -716,6 +764,7 @@ const TestNetMgr = struct {
 
     var queued_replies: [8][msgfmt.MSG_MAX_LEN]u8 = undefined;
     var queued_lens: [8]usize = @splat(0);
+    var queued_errs: [8]?TestNetMgr.Error = @splat(null);
     var queued_head: usize = 0;
     var queued_count: usize = 0;
 
@@ -729,6 +778,14 @@ const TestNetMgr = struct {
         const idx = (queued_head + queued_count) % queued_replies.len;
         @memcpy(queued_replies[idx][0..msg.len], msg);
         queued_lens[idx] = msg.len;
+        queued_errs[idx] = null;
+        queued_count += 1;
+    }
+
+    fn pushError(err: TestNetMgr.Error) void {
+        const idx = (queued_head + queued_count) % queued_replies.len;
+        queued_errs[idx] = err;
+        queued_lens[idx] = 0;
         queued_count += 1;
     }
 
@@ -748,10 +805,13 @@ const TestNetMgr = struct {
 
     pub fn receiveMailbox(_: *Mailbox, reply_out: []u8) TestNetMgr.Error!usize {
         if (queued_count == 0) return error.PeerCrashed;
+        const err_opt = queued_errs[queued_head];
         const n = queued_lens[queued_head];
-        @memcpy(reply_out[0..n], queued_replies[queued_head][0..n]);
+        const idx = queued_head;
         queued_head = (queued_head + 1) % queued_replies.len;
         queued_count -= 1;
+        if (err_opt) |err| return err;
+        @memcpy(reply_out[0..n], queued_replies[idx][0..n]);
         return n;
     }
 };
@@ -846,14 +906,14 @@ test "netreq wire bytes for C-15, C-17, C-20, C-21, T-0 and PRCREP drive preserv
     rep[20 + 34] = 0x99; // R2 (byte 35 of FCB)
     for (0..128) |idx| rep[56 + idx] = @truncate(0xFF - idx);
 
-    var out_regs: Regs = .{};
+    var out_regs: Regs = .{ .dl = 0xAA, .dh = 0xBB };
     var out_dma: [128]u8 = undefined;
     try unpackReply(&rep, &out_regs, &caller_fcb, &out_dma);
     try std.testing.expectEqual(@as(u8, 0x00), out_regs.al);
     try std.testing.expectEqual(@as(u8, 0x11), out_regs.cl);
     try std.testing.expectEqual(@as(u8, 0x22), out_regs.ch);
-    try std.testing.expectEqual(@as(u8, 0x33), out_regs.dl);
-    try std.testing.expectEqual(@as(u8, 0x44), out_regs.dh);
+    try std.testing.expectEqual(@as(u8, 0xAA), out_regs.dl); // DX preserved when FCD_REP_FCB set!
+    try std.testing.expectEqual(@as(u8, 0xBB), out_regs.dh);
     try std.testing.expectEqual(@as(u8, 0x55), out_regs.bl);
     try std.testing.expectEqual(@as(u8, 0x66), out_regs.bh);
     try std.testing.expectEqual(@as(u8, 0), caller_fcb[0]); // preserved!
@@ -863,7 +923,7 @@ test "netreq wire bytes for C-15, C-17, C-20, C-21, T-0 and PRCREP drive preserv
     try std.testing.expectEqualSlices(u8, rep[56..184], &out_dma);
 
     // 6. T-0 (resetSession) sends FCD_LAST to every contacted server and clears list.
-    const cur_sess = currentSession();
+    const cur_sess = try currentSession();
     _ = cur_sess.noteServer(.{ .did = 0x0101, .oid = 0x0120, .opr = 7, .lvl = 0 });
     var t0_rep: [19]u8 = @splat(0);
     t0_rep[0] = 19;
@@ -951,4 +1011,181 @@ test "netreq GETREP handles 11-byte SVABRT abort and 20-byte SVERR + 12-byte ans
     try std.testing.expectEqual(@as(u16, 0x0120), readLe16(ans[4..6])); // sid = client
     try std.testing.expectEqual(msgfmt.FCD_REPLY, ans[10]);
     try std.testing.expectEqual(@as(u8, 0x00), ans[11]); // 'R' -> 0x00
+}
+
+test "netreq Session table full, exit-hook release, and 20 short-lived processes" {
+    TestNetMgr.reset();
+    TestLink.node = 0x0120;
+    init();
+    try std.testing.expect(TestDspchr.exit_hook != null);
+
+    // 1. Fill all 16 slots; 17th must return error.SessionTableFull without clobbering slot 0.
+    const s1 = try sessionForPid(1);
+    s1.user = 5;
+    s1.current_drive = 3;
+    _ = s1.noteServer(.{ .did = 0x0101, .oid = 0x0120, .opr = 1, .lvl = 0 });
+
+    var p: u8 = 2;
+    while (p <= MAX_SESSIONS) : (p += 1) {
+        const sp = try sessionForPid(p);
+        sp.user = p;
+    }
+    try std.testing.expectEqual(@as(usize, MAX_SESSIONS), activeSessionCount());
+    try std.testing.expectError(error.SessionTableFull, sessionForPid(99));
+
+    // Slot 0 (PID 1) must remain intact.
+    try std.testing.expectEqual(@as(u8, 5), s1.user);
+    try std.testing.expectEqual(@as(u8, 3), s1.current_drive);
+    try std.testing.expectEqual(@as(usize, 1), s1.server_count);
+
+    // 2. Release PIDs 2..16 via exit hook; verify PID reuse never inherits stale state.
+    p = 2;
+    while (p <= MAX_SESSIONS) : (p += 1) {
+        TestDspchr.exit_hook.?(p);
+    }
+    try std.testing.expectEqual(@as(usize, 1), activeSessionCount());
+
+    // 3. Process 1 has 1 server; 20 short-lived processes each run T-10 and exit cleanly.
+    var i: u8 = 0;
+    while (i < 20) : (i += 1) {
+        const child_pid: u8 = 10 + i;
+        TestDspchr.pid = child_pid;
+        try setUser(12);
+        try setCurrentDrive(4);
+
+        var t10_rep: [19]u8 = @splat(0);
+        t10_rep[0] = 19;
+        t10_rep[10] = msgfmt.FCD_REPLY;
+        TestNetMgr.pushReply(&t10_rep);
+
+        var regs: Regs = .{ .cl = 10 };
+        try callTFunction(&regs, null, null, null);
+        TestDspchr.exit_hook.?(child_pid);
+        TestNetMgr.reset();
+    }
+
+    // Reusing PID 10 must yield a completely fresh session (not user=12 / drive=4 / old servers).
+    const reused = try sessionForPid(10);
+    try std.testing.expectEqual(@as(u8, 0), reused.user);
+    try std.testing.expectEqual(@as(u8, 0), reused.current_drive);
+    try std.testing.expectEqual(@as(usize, 0), reused.server_count);
+    TestDspchr.exit_hook.?(10);
+
+    // Process 1 still has its 1 server and sends T-0 cleanly.
+    TestDspchr.pid = 1;
+    try std.testing.expectEqual(@as(usize, 1), (try currentSession()).server_count);
+    var t0_rep: [19]u8 = @splat(0);
+    t0_rep[0] = 19;
+    t0_rep[10] = msgfmt.FCD_REPLY;
+    TestNetMgr.pushReply(&t0_rep);
+    try resetSession();
+    try std.testing.expectEqual(@as(usize, 0), (try currentSession()).server_count);
+    try std.testing.expectEqual(@as(usize, 1), TestNetMgr.sent_count);
+    try std.testing.expectEqual(msgfmt.FCD_LAST, TestNetMgr.sent_msgs[0][10]);
+}
+
+test "netreq resetSession visits all servers even when first returns PeerCrashed" {
+    TestNetMgr.reset();
+    TestDspchr.pid = 7;
+    TestLink.node = 0x0120;
+    init();
+
+    const sess = try currentSession();
+    try std.testing.expect(sess.noteServer(.{ .did = 0x0101, .oid = 0x0120, .opr = 7, .lvl = 0 }));
+    try std.testing.expect(sess.noteServer(.{ .did = 0x0102, .oid = 0x0120, .opr = 7, .lvl = 0 }));
+    try std.testing.expectEqual(@as(usize, 2), sess.server_count);
+
+    // First server fails with PeerCrashed; second server replies cleanly.
+    TestNetMgr.pushError(error.PeerCrashed);
+    var ok_rep: [19]u8 = @splat(0);
+    ok_rep[0] = 19;
+    ok_rep[10] = msgfmt.FCD_REPLY;
+    TestNetMgr.pushReply(&ok_rep);
+
+    try std.testing.expectError(error.PeerCrashed, resetSession());
+    try std.testing.expectEqual(@as(usize, 0), sess.server_count);
+    try std.testing.expectEqual(@as(usize, 2), TestNetMgr.sent_count);
+    try std.testing.expectEqual(@as(u16, 0x0101), readLe16(TestNetMgr.sent_msgs[0][1..3]));
+    try std.testing.expectEqual(msgfmt.FCD_LAST, TestNetMgr.sent_msgs[0][10]);
+    try std.testing.expectEqual(@as(u8, 0), TestNetMgr.sent_msgs[0][12]);
+    try std.testing.expectEqual(@as(u16, 0x0102), readLe16(TestNetMgr.sent_msgs[1][1..3]));
+    try std.testing.expectEqual(msgfmt.FCD_LAST, TestNetMgr.sent_msgs[1][10]);
+    try std.testing.expectEqual(@as(u8, 0), TestNetMgr.sent_msgs[1][12]);
+}
+
+test "netreq T-15, T-29, T-30 return error.NotImplemented" {
+    TestNetMgr.reset();
+    TestDspchr.pid = 7;
+    init();
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 1;
+    for ([_]u8{ 15, 29, 30 }) |fn_num| {
+        var regs: Regs = .{ .cl = fn_num };
+        try std.testing.expectError(error.NotImplemented, callTFunction(&regs, &fcb, null, null));
+    }
+    try std.testing.expectEqual(@as(usize, 0), TestNetMgr.sent_count);
+}
+
+test "netreq C-42/43 CH count, T-21 BX zeroing, PRCREP DX preservation, and 9th server noteServer" {
+    TestNetMgr.reset();
+    TestDspchr.pid = 7;
+    TestLink.node = 0x0120;
+    const saved_cfg = sysgen_par.sys_config;
+    defer sysgen_par.sys_config = saved_cfg;
+    sysgen_par.sys_config.defdid = 0x0101;
+    sysgen_par.sys_config.dskast[0] = .{ .flag = 0x80, .target = 0x0101 };
+    init();
+
+    // 1. C-42 / C-43 preserve multi-sector count in CH.
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 1;
+    @memcpy(fcb[1..12], "LOCK    DAT");
+
+    for ([_]u8{ 42, 43 }) |fn_num| {
+        var rep: [56]u8 = @splat(0);
+        rep[0] = 56;
+        rep[10] = msgfmt.FCD_REPLY | msgfmt.FCD_REP_FCB;
+        TestNetMgr.pushReply(&rep);
+
+        var regs: Regs = .{ .cl = fn_num, .ch = 5, .dl = 0x11, .dh = 0x22 };
+        try callCFunction(&regs, &fcb, null, null);
+        // DX must be preserved because reply has FCD_REP_FCB.
+        try std.testing.expectEqual(@as(u8, 0x11), regs.dl);
+        try std.testing.expectEqual(@as(u8, 0x22), regs.dh);
+    }
+    try std.testing.expectEqual(@as(usize, 2), TestNetMgr.sent_count);
+    try std.testing.expectEqual(@as(u8, 42), TestNetMgr.sent_msgs[0][12]);
+    try std.testing.expectEqual(@as(u8, 5), TestNetMgr.sent_msgs[0][13]); // CH = 5
+    try std.testing.expectEqual(@as(u8, 43), TestNetMgr.sent_msgs[1][12]);
+    try std.testing.expectEqual(@as(u8, 5), TestNetMgr.sent_msgs[1][13]); // CH = 5
+
+    // 2. T-21 clears tx_regs.bl and tx_regs.bh before sending.
+    TestNetMgr.reset();
+    var t21_rep: [19]u8 = @splat(0);
+    t21_rep[0] = 19;
+    t21_rep[10] = msgfmt.FCD_REPLY;
+    t21_rep[14] = 0x77; // DL in reply (no FCD_REP_FCB -> should overwrite regs.dl)
+    t21_rep[15] = 0x88; // DH in reply
+    TestNetMgr.pushReply(&t21_rep);
+
+    var t21_regs: Regs = .{ .cl = 21, .dl = 0, .bl = 0xAA, .bh = 0xBB };
+    try callTFunction(&t21_regs, null, null, null);
+    try std.testing.expectEqual(@as(u8, 0), TestNetMgr.sent_msgs[0][16]); // BL = 0 on wire
+    try std.testing.expectEqual(@as(u8, 0), TestNetMgr.sent_msgs[0][17]); // BH = 0 on wire
+    try std.testing.expectEqual(@as(u8, 0x77), t21_regs.dl); // updated without FCD_REP_FCB
+    try std.testing.expectEqual(@as(u8, 0x88), t21_regs.dh);
+
+    // 3. noteServer returns false on 9th server and buildRequest does not set FCD_FIRST.
+    var sess = Session.initFromConfig(8, sysgen_par.SysConfig.defaultConfig());
+    for (0..MAX_SERVERS) |idx| {
+        const did: u16 = 0x0200 + @as(u16, @intCast(idx));
+        try std.testing.expect(sess.noteServer(.{ .did = did, .oid = 0x0120, .opr = 8, .lvl = 0 }));
+    }
+    try std.testing.expectEqual(MAX_SERVERS, sess.server_count);
+    try std.testing.expect(!sess.noteServer(.{ .did = 0x0299, .oid = 0x0120, .opr = 8, .lvl = 0 }));
+
+    var wire9: [msgfmt.MSG_MAX_LEN]u8 = undefined;
+    _ = try buildRequest(&sess, 0x0120, 0x02AA, false, .{ .cl = 10 }, null, 0, null, &wire9);
+    try std.testing.expect((wire9[10] & msgfmt.FCD_FIRST) == 0);
 }

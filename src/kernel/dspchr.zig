@@ -96,6 +96,7 @@ const ProcessQueue = struct {
 };
 
 pub const PollFn = *const fn (ctx: usize) void;
+pub const ProcessExitHook = *const fn (pid: u8) void;
 const MAX_POLLS: usize = 32;
 
 const PollSlot = struct {
@@ -120,6 +121,7 @@ pub const Dispatcher = struct {
     all_tail: ?*Process = null,
     polls: [MAX_POLLS]PollSlot = @splat(.{}),
     active_polls: usize = 0,
+    process_exit_hook: ?ProcessExitHook = null,
     switch_count: u64 = 0,
     idle_wfi_count: u64 = 0,
     proc_pool: memmgr.Pool(Process) = .{},
@@ -484,6 +486,12 @@ pub fn unlinkPoll(func: PollFn, ctx: usize) void {
     }
 }
 
+pub fn setProcessExitHook(hook: ?ProcessExitHook) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    disp.process_exit_hook = hook;
+}
+
 /// Verifies that no live process's kernel stack canary was overwritten.
 pub fn checkAllStacks() bool {
     const irq = hal.disableInterrupts();
@@ -537,6 +545,9 @@ export fn dspchr_process_exit() callconv(.c) noreturn {
 
     disp.reapExitedLocked();
     disp.unlinkAllProcsLocked(curr);
+    if (disp.process_exit_hook) |hook| {
+        hook(curr.id);
+    }
     curr.state = .exited;
     disp.pending_exit = curr;
 

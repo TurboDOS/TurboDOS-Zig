@@ -146,7 +146,6 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         netreq.init();
         vfs.init();
         conmgr.init(cfg.atnchr);
-        osntry.init();
         _ = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
             @panic("failed to create cmdint process");
     } else {

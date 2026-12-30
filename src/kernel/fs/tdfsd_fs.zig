@@ -8,6 +8,10 @@
 const std = @import("std");
 const netreq = @import("../netreq.zig");
 
+pub const Error = error{
+    PathTooLong,
+} || netreq.Error;
+
 pub const AllocInfo = struct {
     blksiz: u8,
     dirblks: u8,
@@ -115,14 +119,14 @@ pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
 }
 
 /// `T-41 FATDIR` subfunction with NUL-terminated path (`0=CHDIR`, `3=MKDIR`, `4=RMDIR`).
-pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) netreq.Error!u8 {
+pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) Error!u8 {
+    if (path.len > 127) return error.PathTooLong;
     const idx = drv & 0x0F;
-    const base = lookupFatdir(idx) catch return 0xFF;
+    const base = try lookupFatdir(idx);
 
     var dma_in: [128]u8 = @splat(0);
-    const copy_len: usize = @min(path.len, 127);
-    @memcpy(dma_in[0..copy_len], path[0..copy_len]);
-    dma_in[copy_len] = 0;
+    @memcpy(dma_in[0..path.len], path);
+    dma_in[path.len] = 0;
 
     var dma_out: [128]u8 = @splat(0);
     var regs: netreq.Regs = .{
@@ -139,9 +143,9 @@ pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) netreq.Error!u8 {
 }
 
 /// `T-41 FATDIR` subfunction `1` (`GETCWD`): retrieves NUL-terminated path into `out_path`.
-pub fn fatdirGetcwd(drv: u8, out_path: *[124]u8) netreq.Error!u8 {
+pub fn fatdirGetcwd(drv: u8, out_path: *[124]u8) Error!u8 {
     const idx = drv & 0x0F;
-    const base = lookupFatdir(idx) catch return 0xFF;
+    const base = try lookupFatdir(idx);
 
     var dma_in: [128]u8 = @splat(0);
     var dma_out: [128]u8 = @splat(0);

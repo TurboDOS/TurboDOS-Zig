@@ -9,6 +9,11 @@
 //! 4. Injects simulated incoming request packet (without `FCD_REPLY`) to verify
 //!    `netmgr` produces exact `NOSVC` reply (`FCD_REPLY` set, `FCD_CONT` clear, `AL = 0xFF`)
 //!    and sends it over the live link.
+//! 5. Process 1 opens a file (1 server on list), 20 short-lived processes each run `T-10`
+//!    and exit cleanly (verifying `dspchr` exit hook frees `Session` slots without
+//!    leaking or clobbering Process 1's session), then Process 1 sends `T-0` cleanly.
+//! 6. 6 dropped TX copies of `T-10` (`error.PeerCrashed`), then immediate `T-10` retry
+//!    succeeds on the first try with `unmatched_replies == 0`.
 
 const std = @import("std");
 const hal = @import("hal");
@@ -48,6 +53,20 @@ fn initFcb(drv_byte: u8, name11: *const [11]u8) [36]u8 {
     fcb[0] = drv_byte;
     @memcpy(fcb[1..12], name11);
     return fcb;
+}
+
+var short_t10_done: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var short_t10_ok: bool = false;
+
+fn shortT10Proc(_: usize) callconv(.c) void {
+    var regs: netreq.Regs = .{ .cl = 10 };
+    netreq.callTFunction(&regs, null, null, null) catch {
+        short_t10_ok = false;
+        short_t10_done.signal();
+        return;
+    };
+    short_t10_ok = (regs.al == 0);
+    short_t10_done.signal();
 }
 
 pub fn runnerProc(_: usize) callconv(.c) void {
@@ -107,11 +126,11 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     }
     require(regs.al == 0xFF, "expected C-18 end-of-search 0xFF");
     require(found_count >= 3 and saw_alpha and saw_beta and saw_hello, "missing expected files in C-17/C-18 listing");
-    printFmt("NETREQ_TEST: [1/4] C-17/C-18 directory listing PASS (count={d})\r\n", .{found_count});
+    printFmt("NETREQ_TEST: [1/6] C-17/C-18 directory listing PASS (count={d})\r\n", .{found_count});
 
-    // [2/4] C-22 Make -> C-21 Write -> C-16 Close -> C-15 Open -> C-20 Read -> C-19 Delete.
+    // [2/6] C-22 Make -> C-21 Write -> C-16 Close -> C-15 Open -> C-20 Read -> C-19 Delete.
     // Use fcb[0] = 0 (current drive A:) to verify fcb[0] drive byte preservation across replies!
-    netreq.setCurrentDrive(0);
+    netreq.setCurrentDrive(0) catch require(false, "setCurrentDrive failed");
     var wr_fcb = initFcb(0, "WRTEST  DAT");
     regs = .{ .cl = 22 };
     netreq.callCFunction(&regs, &wr_fcb, null, null) catch |err| {
@@ -177,9 +196,9 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     regs = .{ .cl = 15 };
     netreq.callCFunction(&regs, &check_fcb, null, null) catch require(false, "C-15 verify delete failed");
     require(regs.al == 0xFF, "deleted file still opened");
-    hal.consoleWrite("NETREQ_TEST: [2/4] C-22/C-21/C-16/C-15/C-20/C-19 file lifecycle PASS\r\n");
+    hal.consoleWrite("NETREQ_TEST: [2/6] C-22/C-21/C-16/C-15/C-20/C-19 file lifecycle PASS\r\n");
 
-    // [3/4] T-10 Get Date/Time + T-0 resetSession (FCD_LAST).
+    // [3/6] T-10 Get Date/Time + T-0 resetSession (FCD_LAST).
     regs = .{ .cl = 10 };
     netreq.callTFunction(&regs, null, null, null) catch |err| {
         printFmt("T-10 failed: {s}\r\n", .{@errorName(err)});
@@ -187,15 +206,16 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     };
     require(regs.al == 0, "T-10 returned non-zero AL");
 
-    require(netreq.currentSession().server_count == 1, "expected 1 contacted server before T-0");
+    const sess_p1 = netreq.currentSession() catch @panic("currentSession failed");
+    require(sess_p1.server_count == 1, "expected 1 contacted server before T-0");
     netreq.resetSession() catch |err| {
         printFmt("T-0 resetSession failed: {s}\r\n", .{@errorName(err)});
         require(false, "T-0 resetSession failed");
     };
-    require(netreq.currentSession().server_count == 0, "server list not cleared after T-0");
-    hal.consoleWrite("NETREQ_TEST: [3/4] T-10 & T-0 resetSession (FCD_LAST) PASS\r\n");
+    require(sess_p1.server_count == 0, "server list not cleared after T-0");
+    hal.consoleWrite("NETREQ_TEST: [3/6] T-10 & T-0 resetSession (FCD_LAST) PASS\r\n");
 
-    // [4/4] Simulated incoming request (without FCD_REPLY) -> NOSVC reply.
+    // [4/6] Simulated incoming request (without FCD_REPLY) -> NOSVC reply.
     var sim_req: link_v3.DataMsg = .{ .len = 19 };
     sim_req.data[0] = 19;
     sim_req.data[1] = @truncate(my_node);
@@ -227,8 +247,65 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     dspchr.delay(10);
 
     require(netmgr.stats().rx_requests_nosvc >= 1, "expected rx_requests_nosvc >= 1");
+    hal.consoleWrite("NETREQ_TEST: [4/6] NOSVC incoming request bounce PASS\r\n");
+
+    // [5/6] Session exit-hook release: Process 1 opens a file (1 server on list),
+    // 20 short-lived processes each run T-10 and exit cleanly, and Process 1 STILL
+    // has its server on its list and sends T-0 cleanly.
+    var hello_fcb = initFcb(1, "HELLO   TXT");
+    regs = .{ .cl = 15 };
+    netreq.callCFunction(&regs, &hello_fcb, null, null) catch |err| {
+        printFmt("HELLO.TXT C-15 failed: {s}\r\n", .{@errorName(err)});
+        require(false, "HELLO.TXT C-15 failed");
+    };
+    require(regs.al == 0, "HELLO.TXT C-15 returned non-zero AL");
+    require(sess_p1.server_count == 1, "Process 1 expected 1 server after C-15");
+
+    var child_i: usize = 0;
+    while (child_i < 20) : (child_i += 1) {
+        short_t10_ok = false;
+        _ = dspchr.createProcess("short_t10", shortT10Proc, 0) catch
+            @panic("failed to create short_t10 process");
+        short_t10_done.wait();
+        require(short_t10_ok, "short-lived process T-10 failed");
+    }
+
+    require(netreq.activeSessionCount() == 1, "short-lived process sessions leaked");
+    require(sess_p1.server_count == 1, "Process 1 lost its server after 20 short-lived processes");
+    require(sess_p1.servers[0].did == peer_node, "Process 1 server DID mismatch");
+
+    netreq.resetSession() catch |err| {
+        printFmt("Process 1 post-20-exit T-0 failed: {s}\r\n", .{@errorName(err)});
+        require(false, "Process 1 post-20-exit T-0 failed");
+    };
+    require(sess_p1.server_count == 0, "Process 1 server list not cleared after T-0");
+    hal.consoleWrite("NETREQ_TEST: [5/6] Session exit-hook release (20 short procs) PASS\r\n");
+
+    // [6/6] Stale peer_crashed epoch guard: 6 dropped TX copies of T-10 -> PeerCrashed,
+    // then immediately retry T-10 and verify it succeeds on the first try with unmatched_replies == 0.
+    const unmatched_before = netmgr.stats().unmatched_replies;
+    require(unmatched_before == 0, "expected unmatched_replies == 0 before retry test");
+
+    link_v3.debug_drop_next_tx_count = 6;
+    regs = .{ .cl = 10 };
+    if (netreq.callTFunction(&regs, null, null, null)) |_| {
+        require(false, "expected error.PeerCrashed after 6 dropped TX copies");
+    } else |err| {
+        require(err == error.PeerCrashed, "expected error.PeerCrashed on 6 dropped TX copies");
+    }
+
+    // Immediate retry with zero delay: stale peer_crashed event must NOT abort this mailbox!
+    regs = .{ .cl = 10 };
+    netreq.callTFunction(&regs, null, null, null) catch |err| {
+        printFmt("Immediate T-10 retry failed: {s}\r\n", .{@errorName(err)});
+        require(false, "immediate T-10 retry failed");
+    };
+    require(regs.al == 0, "immediate T-10 retry returned non-zero AL");
+    require(netmgr.stats().unmatched_replies == 0, "expected unmatched_replies == 0 after retry");
+
+    netreq.resetSession() catch require(false, "final T-0 resetSession failed");
     require(dspchr.checkAllStacks(), "stack canary corrupted");
-    hal.consoleWrite("NETREQ_TEST: [4/4] NOSVC incoming request bounce PASS\r\n");
+    hal.consoleWrite("NETREQ_TEST: [6/6] Stale peer_crashed retry guard PASS\r\n");
     hal.consoleWrite("NETREQ_TEST_PASS\r\n");
     hal.shutdown();
 }

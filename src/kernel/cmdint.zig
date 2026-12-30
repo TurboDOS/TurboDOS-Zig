@@ -3,9 +3,9 @@
 //! Runs in the local-user process (`dspchr`):
 //! - Prompt: `<user><DRIVE>}` (e.g., `0A}`, `1B}`), matching `CMDINT.A`.
 //! - Built-in TurboDOS commands (User's Guide Chapter 5): `DIR`, `TYPE`, `DATE`,
-//!   `DRIVE`, `USER`, `DELETE` (`DEL`/`ERA`), `RENAME` (`REN`), `CD`, `MKDIR` (`MD`),
+//!   `DRIVE`, `USER`, `DELETE`, `RENAME` (`REN`), `CD`, `MKDIR` (`MD`),
 //!   `RMDIR` (`RD`), `VER`, `SHUTDOWN`.
-//! - Drive switch (`A:`..`P:`) and clean `Ctrl-D` shutdown.
+//! - Drive switch (`A:`..`P:`) and clean `SHUTDOWN`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,7 +13,8 @@ const builtin = @import("builtin");
 const hal = if (builtin.is_test) struct {} else @import("hal");
 const dspchr = if (builtin.is_test) struct {} else @import("dspchr.zig");
 const link_v3 = if (builtin.is_test) struct {} else @import("link_v3.zig");
-const netreq = if (builtin.is_test) struct {} else @import("netreq.zig");
+const sysgen_par = @import("sysgen_par.zig");
+const netreq = @import("netreq.zig");
 const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 
@@ -170,7 +171,64 @@ pub fn cpmDaysToYmd(cpm_days: u16) Ymd {
     };
 }
 
+pub const DeleteArgs = struct {
+    spec: []const u8,
+    no_confirm: bool,
+};
+
+pub fn parseDeleteArgs(args_in: []const u8) error{ MissingArg, InvalidOption }!DeleteArgs {
+    var rest = args_in;
+    var spec: ?[]const u8 = null;
+    var no_confirm = false;
+
+    while (nextToken(&rest)) |tok| {
+        if (tok[0] == ';') {
+            if (tok.len == 2 and std.ascii.toUpper(tok[1]) == 'N') {
+                no_confirm = true;
+            } else {
+                return error.InvalidOption;
+            }
+            continue;
+        }
+        if (spec != null) return error.InvalidOption;
+        if (std.mem.indexOfScalar(u8, tok, ';')) |semi| {
+            const opt = tok[semi + 1 ..];
+            if (opt.len == 1 and std.ascii.toUpper(opt[0]) == 'N') {
+                no_confirm = true;
+                spec = tok[0..semi];
+            } else {
+                return error.InvalidOption;
+            }
+        } else {
+            spec = tok;
+        }
+    }
+
+    const s = spec orelse return error.MissingArg;
+    if (s.len == 0) return error.MissingArg;
+    return .{ .spec = s, .no_confirm = no_confirm };
+}
+
+pub fn formatPrompt(user: u8, drive: u8, out: *[16]u8) []const u8 {
+    const drv_ch: u8 = 'A' + @as(u8, @intCast(drive & 0x0F));
+    return std.fmt.bufPrint(out, "{d}{c}}}", .{ user, drv_ch }) catch "0A}";
+}
+
+pub fn formatName83Trimmed(name11: *const [11]u8, out: *[12]u8) []const u8 {
+    const name = std.mem.trimEnd(u8, name11[0..8], " ");
+    const ext = std.mem.trimEnd(u8, name11[8..11], " ");
+    @memcpy(out[0..name.len], name);
+    if (ext.len > 0) {
+        out[name.len] = '.';
+        @memcpy(out[name.len + 1 .. name.len + 1 + ext.len], ext);
+        return out[0 .. name.len + 1 + ext.len];
+    }
+    return out[0..name.len];
+}
+
 // --- Interactive Shell Runtime ---
+
+var delete_match_buf: [256][11]u8 = undefined;
 
 fn writeFmt(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
@@ -179,9 +237,10 @@ fn writeFmt(comptime fmt: []const u8, args: anytype) void {
 }
 
 fn printPrompt() void {
-    const user = osntry.state.current_user;
-    const drv_ch: u8 = 'A' + @as(u8, @intCast(osntry.state.current_drive & 0x0F));
-    writeFmt("{d}{c}}}", .{ user, drv_ch });
+    const user = osntry.currentUser() catch 0;
+    const drv = osntry.currentDrive() catch 0;
+    var buf: [16]u8 = undefined;
+    conmgr.writeStr(formatPrompt(user, drv, &buf));
 }
 
 fn formatEntry83(entry: []const u8, out: *[12]u8) void {
@@ -294,7 +353,7 @@ fn cmdType(args_in: []const u8) !void {
         }
         if (print_end > 0) {
             for (dma[0..print_end]) |b| {
-                if (conmgr.isAbortRequested()) return error.Aborted;
+                try osntry.checkAbort();
                 conmgr.writeByte(b);
                 last_ch = b;
             }
@@ -306,7 +365,12 @@ fn cmdType(args_in: []const u8) !void {
     }
 }
 
-fn cmdDate() !void {
+fn cmdDate(args_in: []const u8) !void {
+    var rest = args_in;
+    if (nextToken(&rest) != null) {
+        conmgr.writeStr("DATE: setting date/time not supported yet\r\n");
+        return;
+    }
     var t: osntry.TdosTime = .{};
     const rc = try osntry.tGet(&t);
     if (rc != 0) {
@@ -370,11 +434,11 @@ fn cmdUser(args_in: []const u8) !void {
     var rest = args_in;
     if (nextToken(&rest)) |tok| {
         const n = std.fmt.parseInt(u8, tok, 10) catch {
-            conmgr.writeStr("Invalid user number (0..15)\r\n");
+            conmgr.writeStr("Invalid user number (0..31)\r\n");
             return;
         };
-        if (n > 15) {
-            conmgr.writeStr("Invalid user number (0..15)\r\n");
+        if (n > 31) {
+            conmgr.writeStr("Invalid user number (0..31)\r\n");
             return;
         }
         _ = try osntry.fUserNum(n);
@@ -384,13 +448,37 @@ fn cmdUser(args_in: []const u8) !void {
     }
 }
 
+fn promptYesNo(prompt: []const u8) !bool {
+    conmgr.writeStr(prompt);
+    while (true) {
+        try osntry.checkAbort();
+        const ch = try conmgr.readChar();
+        switch (ch) {
+            'Y', 'y' => {
+                conmgr.writeStr("Y\r\n");
+                return true;
+            },
+            'N', 'n' => {
+                conmgr.writeStr("N\r\n");
+                return false;
+            },
+            0x03 => return error.Aborted,
+            '\r', '\n' => {},
+            else => conmgr.writeByte(0x07),
+        }
+    }
+}
+
 fn cmdDelete(args_in: []const u8) !void {
-    var rest = args_in;
-    const spec = nextToken(&rest) orelse {
-        conmgr.writeStr("Usage: DELETE filename\r\n");
+    const del_args = parseDeleteArgs(args_in) catch |err| {
+        switch (err) {
+            error.MissingArg => conmgr.writeStr("Usage: DELETE filename[;N]\r\n"),
+            error.InvalidOption => conmgr.writeStr("Invalid option\r\n"),
+        }
         return;
     };
-    var parsed = parseFcb(spec) catch {
+
+    var parsed = parseFcb(del_args.spec) catch {
         conmgr.writeStr("Invalid filename\r\n");
         return;
     };
@@ -398,9 +486,63 @@ fn cmdDelete(args_in: []const u8) !void {
         conmgr.writeStr("Invalid filename\r\n");
         return;
     }
-    const rc = try osntry.fDelete(&parsed.fcb);
-    if (rc != 0) {
+
+    if (!parsed.has_wild) {
+        const rc = try osntry.fDelete(&parsed.fcb);
+        if (rc != 0) {
+            conmgr.writeStr("File not found\r\n");
+            return;
+        }
+        var name_buf: [12]u8 = undefined;
+        const name_str = formatName83Trimmed(parsed.fcb[1..12], &name_buf);
+        conmgr.writeStr(name_str);
+        conmgr.writeStr("\r\n");
+        return;
+    }
+
+    var srch_fcb = parsed.fcb;
+    var count: usize = 0;
+    var al = try osntry.fSearchFirst(&srch_fcb);
+    const dma = osntry.dmaBuf();
+    while (al <= 3 and count < delete_match_buf.len) {
+        try osntry.checkAbort();
+        const off = @as(usize, al) * 32;
+        const entry = dma[off .. off + 32];
+        if (entry[0] != 0xE5) {
+            for (0..11) |i| {
+                delete_match_buf[count][i] = entry[1 + i] & 0x7F;
+            }
+            count += 1;
+        }
+        al = try osntry.fSearchNext(&srch_fcb);
+    }
+    if (count == 0) {
         conmgr.writeStr("File not found\r\n");
+        return;
+    }
+
+    const confirm_each = if (del_args.no_confirm)
+        false
+    else
+        try promptYesNo("Ambiguous filename: confirm individual files (y/n)? ");
+
+    for (delete_match_buf[0..count]) |*name11| {
+        try osntry.checkAbort();
+        var name_buf: [12]u8 = undefined;
+        const name_str = formatName83Trimmed(name11, &name_buf);
+        if (confirm_each) {
+            var prompt_buf: [48]u8 = undefined;
+            const p = std.fmt.bufPrint(&prompt_buf, "Delete {s} (y/n)? ", .{name_str}) catch "Delete file (y/n)? ";
+            if (!try promptYesNo(p)) continue;
+        }
+        var del_fcb: [36]u8 = @splat(0);
+        del_fcb[0] = parsed.fcb[0];
+        @memcpy(del_fcb[1..12], name11);
+        const rc = try osntry.fDelete(&del_fcb);
+        if (rc == 0) {
+            conmgr.writeStr(name_str);
+            conmgr.writeStr("\r\n");
+        }
     }
 }
 
@@ -536,15 +678,12 @@ fn executeCommand(line: []const u8) !void {
     } else if (std.ascii.eqlIgnoreCase(cmd, "TYPE")) {
         try cmdType(split.args);
     } else if (std.ascii.eqlIgnoreCase(cmd, "DATE")) {
-        try cmdDate();
+        try cmdDate(split.args);
     } else if (std.ascii.eqlIgnoreCase(cmd, "DRIVE")) {
         try cmdDrive(split.args);
     } else if (std.ascii.eqlIgnoreCase(cmd, "USER")) {
         try cmdUser(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "DELETE") or
-        std.ascii.eqlIgnoreCase(cmd, "DEL") or
-        std.ascii.eqlIgnoreCase(cmd, "ERA"))
-    {
+    } else if (std.ascii.eqlIgnoreCase(cmd, "DELETE")) {
         try cmdDelete(split.args);
     } else if (std.ascii.eqlIgnoreCase(cmd, "RENAME") or
         std.ascii.eqlIgnoreCase(cmd, "REN"))
@@ -575,6 +714,9 @@ pub fn shellProc(_: usize) callconv(.c) void {
         dspchr.delay(1);
     }
 
+    osntry.init();
+    _ = netreq.currentSession() catch {};
+
     writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
         link_v3.myNode(),
         link_v3.peerNode(),
@@ -585,19 +727,19 @@ pub fn shellProc(_: usize) callconv(.c) void {
         conmgr.clearAbort();
         printPrompt();
 
-        const len = conmgr.readLineOpts(&line_buf, true) catch |err| {
+        const len = conmgr.readLine(&line_buf) catch |err| {
             switch (err) {
                 error.Aborted => {
                     conmgr.clearAbort();
                     continue;
                 },
-                error.EndOfInput => doShutdown(),
+                error.EndOfInput => continue,
             }
         };
 
         executeCommand(line_buf[0..len]) catch |err| {
             switch (err) {
-                error.Aborted => {
+                error.Aborted, error.ServerAbort => {
                     conmgr.writeStr("\r\n^C\r\n");
                     osntry.endProgramCleanup();
                     conmgr.clearAbort();
@@ -685,4 +827,40 @@ test "cpmDaysToYmd converts CP/M 1978 epoch days accurately" {
     try std.testing.expectEqual(@as(u16, 2000), d3.year);
     try std.testing.expectEqual(@as(u8, 2), d3.month);
     try std.testing.expectEqual(@as(u8, 29), d3.day);
+}
+
+test "parseDeleteArgs handles ;N option and invalid syntax" {
+    const d1 = try parseDeleteArgs("FOO.TXT");
+    try std.testing.expectEqualStrings("FOO.TXT", d1.spec);
+    try std.testing.expect(!d1.no_confirm);
+
+    const d2 = try parseDeleteArgs("*.TXT;N");
+    try std.testing.expectEqualStrings("*.TXT", d2.spec);
+    try std.testing.expect(d2.no_confirm);
+
+    const d3 = try parseDeleteArgs("*.TXT ;n");
+    try std.testing.expectEqualStrings("*.TXT", d3.spec);
+    try std.testing.expect(d3.no_confirm);
+
+    try std.testing.expectError(error.MissingArg, parseDeleteArgs("   "));
+    try std.testing.expectError(error.InvalidOption, parseDeleteArgs("*.TXT;X"));
+}
+
+test "AUTUSR = 0x83 sets both prompt user (3A}) and netreq session user to 3" {
+    const saved_cfg = sysgen_par.sys_config;
+    defer sysgen_par.sys_config = saved_cfg;
+
+    sysgen_par.sys_config = sysgen_par.SysConfig.defaultConfig();
+    sysgen_par.sys_config.autusr = 0x83;
+    netreq.init();
+
+    const sess = try netreq.currentSession();
+    try std.testing.expectEqual(@as(u8, 3), sess.user);
+    try std.testing.expectEqual(@as(u8, 0), sess.current_drive);
+    try std.testing.expect(sess.logged_on);
+    try std.testing.expect(sess.privileged);
+
+    var prompt_buf: [16]u8 = undefined;
+    const prompt = formatPrompt(sess.user, sess.current_drive, &prompt_buf);
+    try std.testing.expectEqualStrings("3A}", prompt);
 }
