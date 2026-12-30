@@ -16,6 +16,7 @@ Runs Linux `fsck.fat -n -v` on the affected FAT disk image(s) after EVERY test s
 """
 
 import os
+import re
 import select
 import shlex
 import shutil
@@ -405,6 +406,18 @@ def run_arch_rw_suite(
             out = sess.run_cmd(cmd)
             assert "copied to" in out, f"{label}: `{cmd}` failed:\n{out}"
         check_all("after COPY to B:/C:/D:")
+
+        # Verify local FAT32 write stamped real master date/time (not 1980-01-01 00:00).
+        out = sess.run_cmd("DIR B:EXACT.BIN ;D")
+        valid_dates = {
+            time.strftime("%Y-%m-%d", time.localtime()),
+            time.strftime("%Y-%m-%d", time.gmtime()),
+        }
+        m_dt = re.search(r"EXACT\s*\.BIN\s+\d+\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})", out)
+        assert m_dt is not None, f"{label}: DIR B:EXACT.BIN ;D missing timestamp:\n{out}"
+        assert m_dt.group(1) != "1980-01-01" and m_dt.group(1) in valid_dates, (
+            f"{label}: DIR B:EXACT.BIN ;D wrong date {m_dt.group(1)} (expected one of {valid_dates}):\n{out}"
+        )
 
         for cmd, host_f, expected in (
             ("COPY B:ZERO.BIN A:ZERO_B.BIN ;N", "ZERO_B.BIN", payloads["zero"]),
@@ -811,6 +824,134 @@ def run_edge_cases_rv64(tmp: str) -> None:
 
     fsck_fat(img_wabt_c, "RV64WABT", "healthy C: after B: Write Abort")
     print("RV64 blkdebug review cases (backup FAT, ignored FAT/root write refusal, write-abort isolation) + fsck.fat PASS")
+
+    # 6) Live blkdebug write-order tests (FAT16 with 512B clusters, 600-byte file):
+    #    6a: Permanent write_aio error on FAT0 during COPY -> 'A' Abort -> dir entry NOT updated
+    #        to point at unallocated clusters; reboot without fault -> COPY Z.BIN -> fsck.fat clean (no shared clusters!).
+    #    6b: Permanent write_aio error on FAT0 during DELETE Z.BIN -> 'A' Abort -> dir entry already
+    #        removed BEFORE FAT write failed (worst case harmless lost clusters, never live file -> free cluster).
+    f600_bytes = bytes(((i * 37 + 11) & 0xFF) for i in range(600))
+    with open(os.path.join(drive_a, "F600.BIN"), "wb") as f:
+        f.write(f600_bytes)
+
+    img_ord = os.path.join(tmp, "edge_order_fat16.img")
+    with open(img_ord, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    run_tool(["mkfs.fat", "-F", "16", "-s", "1", "-n", "ORD16", img_ord])
+    with open(img_ord, "rb") as f:
+        bpb_ord = f.read(512)
+    ord_fat0_lba = struct.unpack_from("<H", bpb_ord, 14)[0]
+
+    cfg_ord_fat = os.path.join(tmp, "edge_order_fat0.conf")
+    with open(cfg_ord_fat, "w") as f:
+        f.write(
+            "[inject-error]\n"
+            'event = "none"\n'
+            'iotype = "write"\n'
+            'errno = "5"\n'
+            f'sector = "{ord_fat0_lba}"\n'
+        )
+
+    # 6a-1: COPY N.BIN hits FAT0 write error -> 'A' Abort
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "ORD6A1")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128", "-nographic",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:07:0D",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file=blkdebug:{cfg_ord_fat}:{img_ord}",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"if=none,id=d1,format=raw,cache=writethrough,file={img_c}",
+        "-device", "virtio-blk-device,drive=d1",
+    ]
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+        sess.proc.stdin.write(b"COPY A:F600.BIN B:N.BIN ;N\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error, Drive B," in p_out, f"Expected Write Error on FAT0:\n{p_out}"
+        sess.proc.stdin.write(b"A")
+        sess.proc.stdin.flush()
+        after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error" not in after, f"Unexpected re-prompt after FAT0 abort:\n{after}"
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    fsck_fat(img_ord, "RV64ORDER", "6a-1 after FAT0 write abort during COPY N.BIN")
+
+    # 6a-2: Reboot clean without blkdebug -> COPY Z.BIN -> zero shared clusters, byte-exact!
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "ORD6A2")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128", "-nographic",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:07:0E",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file={img_ord}",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"if=none,id=d1,format=raw,cache=writethrough,file={img_c}",
+        "-device", "virtio-blk-device,drive=d1",
+    ]
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+        out = sess.run_cmd("COPY A:F600.BIN B:Z.BIN ;N")
+        assert "copied to" in out, f"COPY Z.BIN after FAT0 abort failed:\n{out}"
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    fsck_fat(img_ord, "RV64ORDER", "6a-2 after clean COPY Z.BIN (zero shared clusters)")
+    got_z = run_tool(["mtype", "-i", img_ord, "::Z.BIN"]).stdout
+    assert got_z == f600_bytes, f"Z.BIN mismatch ({len(got_z)} vs {len(f600_bytes)})!"
+
+    # 6b: Reboot with FAT0 write error -> DELETE B:Z.BIN -> dir reaches disk BEFORE FAT fails!
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "ORD6B")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128", "-nographic",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:07:0F",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file=blkdebug:{cfg_ord_fat}:{img_ord}",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"if=none,id=d1,format=raw,cache=writethrough,file={img_c}",
+        "-device", "virtio-blk-device,drive=d1",
+    ]
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+        sess.proc.stdin.write(b"DELETE B:Z.BIN\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error, Drive B," in p_out, f"Expected Write Error on FAT0 during DELETE:\n{p_out}"
+        sess.proc.stdin.write(b"A")
+        sess.proc.stdin.flush()
+        after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error" not in after, f"Unexpected re-prompt after DELETE FAT0 abort:\n{after}"
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    mdir_out = run_tool(["mdir", "-i", img_ord, "::"]).stdout.decode("latin1", "replace")
+    assert "Z        BIN" not in mdir_out and "Z.BIN" not in mdir_out, (
+        f"Z.BIN still present in directory after FAT0 write abort (dir did not flush before FAT!):\n{mdir_out}"
+    )
+    res_fsck = subprocess.run(
+        ["fsck.fat", "-n", "-v", img_ord],
+        env=ENV_WITH_SBIN, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    fsck_out = res_fsck.stdout.decode("latin1", "replace") + res_fsck.stderr.decode("latin1", "replace")
+    assert "share clusters" not in fsck_out and "Truncating file" not in fsck_out, (
+        f"Unexpected corruption after DELETE FAT0 abort:\n{fsck_out}"
+    )
+    print("RV64 blkdebug write-order tests (FAT-before-dir COPY + dir-before-FAT DELETE) PASS")
 
 
 def main() -> int:

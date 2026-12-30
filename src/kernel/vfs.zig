@@ -53,6 +53,14 @@ pub const Error = error{
 
 pub const AllocInfo = tdfsd_fs.AllocInfo;
 pub const GetcwdInfo = tdfsd_fs.GetcwdInfo;
+pub const DosDateTime = if (has_vfs_fat32) fat_fs.DosDateTime else struct { date: u16, time: u16 };
+pub const ClockFn = *const fn () DosDateTime;
+
+pub fn setClockFn(f: ?ClockFn) void {
+    if (comptime has_vfs_fat32) {
+        fat_fs.setClockFn(f);
+    }
+}
 
 var drive_table: [16]DriveKind = @splat(.unassigned);
 var ro_vector: u16 = 0;

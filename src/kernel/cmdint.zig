@@ -649,6 +649,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
 
     osntry.init();
     _ = netreq.currentSession() catch {};
+    osntry.syncLocalClockFromMaster();
 
     writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
         link_v3.myNode(),
