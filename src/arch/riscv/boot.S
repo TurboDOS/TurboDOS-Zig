@@ -13,9 +13,10 @@
  * Preserves a0 and a1 across BSS zeroing and stack setup, then calls kmain(a0, a1).
  */
 _start:
-    /* Ensure supervisor interrupts are masked during early boot */
+    /* Ensure supervisor interrupts are masked and sscratch == 0 during early boot */
     csrw    sie, zero
     csrci   sstatus, 0x2
+    csrw    sscratch, zero
 
     .option push
     .option norelax

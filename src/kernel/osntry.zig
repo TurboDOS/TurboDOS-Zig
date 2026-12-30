@@ -79,6 +79,7 @@ comptime {
 }
 
 pub const UserMem = struct {
+    isValidUserRange: *const fn (user_addr: usize, len: usize) bool,
     copyFromUser: *const fn (dst: []u8, user_addr: usize) bool,
     copyToUser: *const fn (user_addr: usize, src: []const u8) bool,
 };
@@ -470,8 +471,9 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
 fn readUserCString(user_addr: usize, out: []u8, mem: UserMem) bool {
     var i: usize = 0;
     while (i < out.len) : (i += 1) {
+        const addr = std.math.add(usize, user_addr, i) catch return false;
         var b: [1]u8 = undefined;
-        if (!mem.copyFromUser(&b, user_addr + i)) return false;
+        if (!mem.copyFromUser(&b, addr)) return false;
         out[i] = b[0];
         if (b[0] == 0) return true;
     }
@@ -489,7 +491,6 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
     _ = a2;
 
     if (func == 0) {
-        endProgramCleanup();
         return .terminated;
     }
 
@@ -510,9 +511,10 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         },
         9 => {
             var off: usize = 0;
-            while (off < 4096) : (off += 1) {
+            while (true) : (off += 1) {
+                const addr = std.math.add(usize, a0, off) catch return .{ .ok = 0xFFFF };
                 var b: [1]u8 = undefined;
-                if (!mem.copyFromUser(&b, a0 + off)) return .{ .ok = 0xFFFF };
+                if (!mem.copyFromUser(&b, addr)) return .{ .ok = 0xFFFF };
                 if (b[0] == state.string_delim) break;
                 conmgr.checkAttention() catch return .aborted;
                 conmgr.writeByte(b[0]);
@@ -522,14 +524,16 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         10 => {
             var hdr: [2]u8 = undefined;
             if (!mem.copyFromUser(&hdr, a0)) return .{ .ok = 0xFFFF };
+            const addr_len = std.math.add(usize, a0, 1) catch return .{ .ok = 0xFFFF };
+            const addr_buf = std.math.add(usize, a0, 2) catch return .{ .ok = 0xFFFF };
             const maxlen: usize = @min(@as(usize, hdr[0]), 254);
             var line: [254]u8 = undefined;
             const n = cReadStr(line[0..maxlen]) catch |err| {
                 return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
             };
             const len_byte: [1]u8 = .{@intCast(n)};
-            if (!mem.copyToUser(a0 + 1, &len_byte)) return .{ .ok = 0xFFFF };
-            if (n > 0 and !mem.copyToUser(a0 + 2, line[0..n])) return .{ .ok = 0xFFFF };
+            if (!mem.copyToUser(addr_len, &len_byte)) return .{ .ok = 0xFFFF };
+            if (n > 0 and !mem.copyToUser(addr_buf, line[0..n])) return .{ .ok = 0xFFFF };
             return .{ .ok = 0 };
         },
         11 => {
@@ -557,7 +561,12 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             };
 
             if (!mem.copyToUser(a0, &fcb)) return .{ .ok = 0xFFFF };
-            if (sends_dma_out and al != 0xFF) {
+            const should_copy_dma_out = switch (fn_num) {
+                17, 18 => al != 0xFF,
+                20, 33 => al == 0,
+                else => false,
+            };
+            if (should_copy_dma_out) {
                 if (!mem.copyToUser(state.user_dma_addr, &state.dma_buf)) return .{ .ok = 0xFFFF };
             }
             return .{ .ok = al };
@@ -565,6 +574,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         24 => return .{ .ok = @intCast(drvLoginVec() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
         25 => return .{ .ok = @intCast(drvGet() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
         26 => {
+            if (!mem.isValidUserRange(a0, 128)) return .{ .ok = 0xFFFF };
             state.user_dma_addr = a0;
             return .{ .ok = 0 };
         },

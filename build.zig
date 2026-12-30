@@ -203,6 +203,7 @@ pub fn build(b: *std.Build) void {
     kernel_mod.addAssemblyFile(b.path("src/arch/riscv/boot.S"));
     kernel_mod.addAssemblyFile(b.path("src/arch/riscv/trap.S"));
     kernel_mod.addAssemblyFile(b.path("src/arch/riscv/switch.S"));
+    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/user_enter.S"));
 
     const exe_name = switch (arch) {
         .rv64 => "tdos-rv64.elf",
@@ -219,6 +220,71 @@ pub fn build(b: *std.Build) void {
     });
     exe.setLinkerScript(linker_script);
     b.installArtifact(exe);
+
+    // Step 1.6 user-mode test programs (.R64 / .R32, hardware FP enabled: lp64d / ilp32d).
+    if (!test_dspchr and !test_link and !test_netreq) {
+        const user_target_query: std.Target.Query = switch (arch) {
+            .rv64 => .{
+                .cpu_arch = .riscv64,
+                .os_tag = .freestanding,
+                .abi = .none,
+                .cpu_model = .{ .explicit = &std.Target.riscv.cpu.baseline_rv64 },
+            },
+            .rv32 => .{
+                .cpu_arch = .riscv32,
+                .os_tag = .freestanding,
+                .abi = .none,
+                .cpu_model = .{ .explicit = &std.Target.riscv.cpu.baseline_rv32 },
+            },
+        };
+        const user_target = b.resolveTargetQuery(user_target_query);
+        const user_ext = switch (arch) {
+            .rv64 => "R64",
+            .rv32 => "R32",
+        };
+        const sys_mod = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/sys.zig"),
+            .target = user_target,
+            .optimize = .ReleaseSafe,
+        });
+
+        const TestProg = struct {
+            name: []const u8,
+            src: []const u8,
+        };
+        const test_progs = [_]TestProg{
+            .{ .name = "HELLO", .src = "src/user/test_progs/hello.zig" },
+            .{ .name = "FPCHECK", .src = "src/user/test_progs/fpcheck.zig" },
+            .{ .name = "NULLFLT", .src = "src/user/test_progs/nullflt.zig" },
+            .{ .name = "SPIN", .src = "src/user/test_progs/spin.zig" },
+            .{ .name = "WAITKEY", .src = "src/user/test_progs/waitkey.zig" },
+            .{ .name = "OPENFILE", .src = "src/user/test_progs/openfile.zig" },
+            .{ .name = "BADPTR", .src = "src/user/test_progs/badptr.zig" },
+            .{ .name = "EOFCHECK", .src = "src/user/test_progs/eofcheck.zig" },
+            .{ .name = "USRCHK", .src = "src/user/test_progs/usrchk.zig" },
+            .{ .name = "OPENEXIT", .src = "src/user/test_progs/openexit.zig" },
+            .{ .name = "OPENFLT", .src = "src/user/test_progs/openflt.zig" },
+        };
+
+        for (test_progs) |tp| {
+            const prog_mod = b.createModule(.{
+                .root_source_file = b.path(tp.src),
+                .target = user_target,
+                .optimize = .ReleaseSafe,
+            });
+            prog_mod.addImport("sys", sys_mod);
+            prog_mod.addIncludePath(b.path("src/arch/riscv"));
+            prog_mod.addAssemblyFile(b.path("src/user/crt0.S"));
+
+            const prog_name = std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ tp.name, user_ext }) catch @panic("OOM");
+            const prog_exe = b.addExecutable(.{
+                .name = prog_name,
+                .root_module = prog_mod,
+            });
+            prog_exe.setLinkerScript(b.path("src/user/user.ld"));
+            b.installArtifact(prog_exe);
+        }
+    }
 
     // Host unit tests for `.PAR` parser, `SysConfig` layout, `memmgr`, `link_v3`,
     // `msgfmt`, `netmgr`, `netreq`, `vfs`, and `cmdint`.
@@ -286,6 +352,22 @@ pub fn build(b: *std.Build) void {
     const cmdint_tests = b.addTest(.{
         .root_module = cmdint_test_mod,
     });
+    const user_mem_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/arch/riscv/user_mem.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const user_mem_tests = b.addTest(.{
+        .root_module = user_mem_test_mod,
+    });
+    const elf_load_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/elf_load.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const elf_load_tests = b.addTest(.{
+        .root_module = elf_load_test_mod,
+    });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -294,7 +376,9 @@ pub fn build(b: *std.Build) void {
     const run_netreq_tests = b.addRunArtifact(netreq_tests);
     const run_vfs_tests = b.addRunArtifact(vfs_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, and cmdint");
+    const run_user_mem_tests = b.addRunArtifact(user_mem_tests);
+    const run_elf_load_tests = b.addRunArtifact(elf_load_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, and elf_load");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
@@ -303,4 +387,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_netreq_tests.step);
     test_step.dependOn(&run_vfs_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
+    test_step.dependOn(&run_user_mem_tests.step);
+    test_step.dependOn(&run_elf_load_tests.step);
 }

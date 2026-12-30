@@ -78,6 +78,30 @@ fn consoleEchoProc(_: usize) callconv(.c) void {
     }
 }
 
+const user_hal_mem: osntry.UserMem = .{
+    .isValidUserRange = hal.isValidUserRange,
+    .copyFromUser = hal.copyFromUser,
+    .copyToUser = hal.copyToUser,
+};
+
+fn onUserSyscall(func: usize, a0: usize, a1: usize, a2: usize) hal.SyscallResult {
+    switch (osntry.dispatchSyscall(func, a0, a1, a2, user_hal_mem)) {
+        .ok => |val| {
+            conmgr.checkAttention() catch return .aborted;
+            return .{ .continue_with_result = @bitCast(val) };
+        },
+        .terminated => return .{ .exit = osntry.state.return_code },
+        .aborted => return .aborted,
+    }
+}
+
+fn onUserTick() bool {
+    conmgr.checkAttention() catch return false;
+    dspchr.delay(0);
+    conmgr.checkAttention() catch return false;
+    return true;
+}
+
 export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     hal.init(boot_cpu_id, boot_hw_info);
 
@@ -119,9 +143,12 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     });
 
     memmgr.init();
+    hal.mmuSetPageAllocator(memmgr.allocPages, memmgr.freePages);
     dspchr.init();
     hal.setInterruptHandler(.console_tx, onConsoleTx);
     hal.setTxWaitHandler(waitConsoleTx);
+    hal.setSyscallHandler(onUserSyscall);
+    hal.setUserTickHandler(onUserTick);
 
     if (build_options.test_dspchr) {
         const dspchr_test = @import("dspchr_test.zig");

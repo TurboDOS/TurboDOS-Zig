@@ -15,10 +15,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/10] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs & cmdint) ==="
+echo "=== [1/11] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem & elf_load) ==="
 (cd "${ROOT}" && "${ZIG}" build test)
 
-echo "=== [2/10] Running negative .GEN / .PAR build checks ==="
+echo "=== [2/11] Running negative .GEN / .PAR build checks ==="
 cat > "${TMP_DIR}/BAD_KEY.GEN" <<'EOF'
 ARCH_RV64
 PLAT_QEMU_VIRT
@@ -85,7 +85,7 @@ grep -qi "planned but not built" "${TMP_DIR}/unbuilt.log" || {
 }
 echo "Negative test PASS: planned-but-unbuilt .GEN module rejected."
 
-echo "=== [3/10] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
+echo "=== [3/11] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
@@ -97,7 +97,7 @@ readelf -S "${RV32_ELF}" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par miss
 ls -l "${RV64_ELF}" "${RV32_ELF}"
 size "${RV64_ELF}" "${RV32_ELF}"
 
-echo "=== [4/10] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
+echo "=== [4/11] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
 python3 - "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import subprocess
@@ -239,7 +239,7 @@ for name, cmd, expected_strings, echo_payload in cases:
         raise
 PYEOF
 
-echo "=== [5/10] Building -Dtest_dspchr=true, -Dtest_link=true & -Dtest_netreq=true RV64 & RV32 kernels ==="
+echo "=== [5/11] Building -Dtest_dspchr=true, -Dtest_link=true & -Dtest_netreq=true RV64 & RV32 kernels ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_dspchr=true)
 cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-dspchr.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_dspchr=true)
@@ -259,7 +259,7 @@ cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-netreq.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
-echo "=== [6/10] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
+echo "=== [6/11] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
 python3 - "${TMP_DIR}/tdos-rv64-dspchr.elf" "${TMP_DIR}/tdos-rv32-dspchr.elf" <<'PYEOF'
 import os
 import subprocess
@@ -309,7 +309,7 @@ for name, cmd in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== [7/10] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
+echo "=== [7/11] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
 python3 - "${RV64_ELF}" <<'PYEOF'
 import subprocess
 import sys
@@ -330,7 +330,7 @@ if "-global virtio-mmio.force-legacy=false" not in res.stdout:
 print("Legacy VirtIO-MMIO v1 rejection PASS")
 PYEOF
 
-echo "=== [8/10] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
+echo "=== [8/11] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
 TDFSD_BIN="${TDFSD_BIN:-${ROOT}/../tdfsd/tdfsd}"
 if [[ ! -x "${TDFSD_BIN}" ]]; then
     echo "ERROR: executable tdfsd binary not found at ${TDFSD_BIN}." >&2
@@ -510,7 +510,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             tdfsd_log.close()
 PYEOF
 
-echo "=== [9/10] Running Step 1.4 live private-tdfsd -t netreq/netmgr test & trace verification (RV64 & RV32) ==="
+echo "=== [9/11] Running Step 1.4 live private-tdfsd -t netreq/netmgr test & trace verification (RV64 & RV32) ==="
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${TMP_DIR}/tdos-rv64-netreq.elf" "${TMP_DIR}/tdos-rv32-netreq.elf" <<'PYEOF'
 import os
 import re
@@ -705,7 +705,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== [10/10] Running Step 1.5 live cmdint shell test (RV64 & RV32) ==="
+echo "=== [10/11] Running Step 1.5 live cmdint shell test (RV64 & RV32) ==="
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import re
@@ -1014,4 +1014,270 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             tdfsd_log.close()
 PYEOF
 
-echo "=== All Step 1.1, Step 1.2, Step 1.3, Step 1.4 & Step 1.5 checks passed ==="
+echo "=== [11/11] Running Step 1.6 U-mode programs test (RV64 & RV32, SPIN_SECONDS=${SPIN_SECONDS:-10}) ==="
+mkdir -p "${TMP_DIR}/progs_rv64" "${TMP_DIR}/progs_rv32"
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
+cp "${ROOT}/zig-out/bin/"*.R64 "${TMP_DIR}/progs_rv64/"
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
+cp "${ROOT}/zig-out/bin/"*.R32 "${TMP_DIR}/progs_rv32/"
+
+python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${RV64_ELF}" "${RV32_ELF}" "${SPIN_SECONDS:-10}" <<'PYEOF'
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+tmp_dir, tdfsd_bin, rv64_elf, rv32_elf, spin_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+
+def alloc_free_port(kind):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+rv32_bios_args = []
+if not os.path.exists("/usr/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin"):
+    deb_fw = "/usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin"
+    if os.path.exists(deb_fw):
+        rv32_bios_args = ["-bios", deb_fw]
+
+def wait_for_since(proc, buf, start_idx, needle, timeout_s, label):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        try:
+            chunk = proc.stdout.read(4096)
+            if chunk:
+                buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        text = buf[start_idx:].decode("utf-8", errors="replace")
+        if "*** KERNEL PANIC ***" in text or "[TRAP]" in text:
+            raise RuntimeError(f"{label}: kernel panic/trap:\n{text}")
+        if needle in text:
+            return text
+        if proc.poll() is not None:
+            raise RuntimeError(f"{label}: QEMU exited prematurely ({proc.returncode}) waiting for {needle!r}:\n{text}")
+        time.sleep(0.01)
+    text = buf[start_idx:].decode("utf-8", errors="replace")
+    raise RuntimeError(f"{label}: timed out waiting for {needle!r}:\n{text}")
+
+def run_cmd(proc, buf, cmd_str, prompt="0A}", timeout_s=12.0, label="shell"):
+    start = len(buf)
+    proc.stdin.write(cmd_str.encode("ascii") + b"\r")
+    proc.stdin.flush()
+    return wait_for_since(proc, buf, start, prompt, timeout_s, f"{label} ({cmd_str})")
+
+cases = [
+    ("RV64", "qemu-system-riscv64", [], rv64_elf, os.path.join(tmp_dir, "progs_rv64"), "R64", "52:54:00:00:04:07"),
+    ("RV32", "qemu-system-riscv32", rv32_bios_args, rv32_elf, os.path.join(tmp_dir, "progs_rv32"), "R32", "52:54:00:00:04:08"),
+]
+
+for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
+    print(f"--- Running Step 1.6 U-mode programs test on {name} ---")
+    work_dir = os.path.join(tmp_dir, f"prog_{name.lower()}")
+    sys_dir = os.path.join(work_dir, "sys")
+    drv_a = os.path.join(work_dir, "A")
+    os.makedirs(sys_dir, exist_ok=True)
+    os.makedirs(drv_a, exist_ok=True)
+
+    for fname in os.listdir(prog_dir):
+        shutil.copy2(os.path.join(prog_dir, fname), os.path.join(drv_a, fname))
+    with open(os.path.join(drv_a, "LOCKME.TXT"), "wb") as f:
+        f.write(b"Record 0 data for OPENFILE lock cleanup test.\r\n")
+    with open(os.path.join(drv_a, "ONE.TXT"), "wb") as f:
+        f.write(b"Single record for EOFCHECK test.\r\n")
+    with open(os.path.join(drv_a, "LOCKEX.TXT"), "wb") as f:
+        f.write(b"Record 0 data for OPENEXIT lock cleanup test.\r\n")
+    with open(os.path.join(drv_a, "LOCKFL.TXT"), "wb") as f:
+        f.write(b"Record 0 data for OPENFLT lock cleanup test.\r\n")
+
+    tcp_port = alloc_free_port(socket.SOCK_STREAM)
+    tdfsd_udp = alloc_free_port(socket.SOCK_DGRAM)
+    qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+    while qemu_udp == tdfsd_udp:
+        qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+
+    conf_path = os.path.join(work_dir, "tdfsd.conf")
+    log_path = os.path.join(work_dir, "tdfsd.log")
+    with open(conf_path, "w") as f:
+        f.write(
+            f"listen = 127.0.0.1:{tcp_port}\n"
+            f"node = 0x0101\n"
+            f"sysdir = {sys_dir}\n"
+            f"drive A = {drv_a}\n"
+            f"ether = udp:127.0.0.1:{tdfsd_udp}\n"
+            f"mac = 02:00:54:44:46:53\n"
+            f"assign = 0x0120-0x01FE\n"
+            f"nodefile = {os.path.join(work_dir, 'nodes')}\n"
+        )
+
+    tdfsd_log = open(log_path, "wb")
+    tdfsd_proc = subprocess.Popen(
+        [tdfsd_bin, "-v", "-c", conf_path],
+        stdout=tdfsd_log,
+        stderr=subprocess.STDOUT,
+    )
+    qemu_proc = None
+    try:
+        time.sleep(0.15)
+        if tdfsd_proc.poll() is not None:
+            tdfsd_log.close()
+            raise RuntimeError(f"private tdfsd exited early ({tdfsd_proc.returncode})")
+
+        cmd = [
+            qemu_bin,
+            "-machine", "virt",
+            "-m", "128",
+            "-nographic",
+            "-global", "virtio-mmio.force-legacy=false",
+            *extra_args,
+            "-kernel", elf_path,
+            "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={qemu_udp},remote.type=inet,remote.host=127.0.0.1,remote.port={tdfsd_udp}",
+            "-device", f"virtio-net-device,netdev=n0,mac={mac}",
+        ]
+        qemu_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        os.set_blocking(qemu_proc.stdout.fileno(), False)
+        buf = bytearray()
+
+        wait_for_since(qemu_proc, buf, 0, "0A}", 15.0, name)
+
+        # 1. HELLO with command tail
+        out = run_cmd(qemu_proc, buf, "HELLO WORLD 123", "0A}", 12.0, name)
+        assert f"HELLO from U-mode {name}!" in out, f"{name} HELLO greeting missing:\n{out}"
+        assert "TAIL[10]: WORLD 123" in out, f"{name} HELLO tail missing:\n{out}"
+        print(f"  [{name}] HELLO.{ext} PASS")
+
+        # 2. FPCHECK run 1 & run 2 (proving f0/fcsr cleared cleanly between runs)
+        for run_idx in (1, 2):
+            out = run_cmd(qemu_proc, buf, "FPCHECK", "0A}", 12.0, name)
+            assert "FP_INIT_OK" in out, f"{name} FPCHECK run {run_idx} initial FP state dirty:\n{out}"
+            assert "FP_CALC=7283185" in out, f"{name} FPCHECK run {run_idx} math wrong:\n{out}"
+        print(f"  [{name}] FPCHECK.{ext} x2 PASS")
+
+        # 3. NULLFLT (NULL pointer dereference caught in U-mode, returns to 0A})
+        out = run_cmd(qemu_proc, buf, "NULLFLT", "0A}", 12.0, name)
+        assert "NULLFLT_START" in out, f"{name} NULLFLT did not start:\n{out}"
+        assert "NULLFLT_UNEXPECTED" not in out, f"{name} NULLFLT did not fault!\n{out}"
+        assert "scause=0x" in out and "sepc=0x" in out and "stval=0x0" in out, f"{name} NULLFLT fault info missing:\n{out}"
+        print(f"  [{name}] NULLFLT.{ext} PASS")
+
+        # 4. SPIN (endless loop keeps link alive for SPIN_SECONDS, aborted via 0x13 0x03)
+        spin_start = len(buf)
+        qemu_proc.stdin.write(b"SPIN\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, spin_start, "SPINNING", 12.0, name)
+        print(f"  [{name}] SPIN.{ext} running for {spin_s}s while checking tdfsd link...")
+        time.sleep(spin_s)
+        assert tdfsd_proc.poll() is None, f"{name} private tdfsd died during spin"
+        qemu_proc.stdin.write(b"\x13\x03")
+        qemu_proc.stdin.flush()
+        spin_out = wait_for_since(qemu_proc, buf, spin_start, "0A}", 8.0, name)
+        assert "^C" in spin_out, f"{name} SPIN missing ^C:\n{spin_out}"
+        # Verify tdfsd link is immediately responsive after spin
+        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 8.0, name)
+        assert f"HELLO   .{ext}" in out, f"{name} DIR after SPIN failed:\n{out}"
+        print(f"  [{name}] SPIN.{ext} ({spin_s}s + abort + link alive) PASS")
+
+        # 5. WAITKEY (blocked in C-1 C_READ, aborted via 0x13 0x03)
+        wk_start = len(buf)
+        qemu_proc.stdin.write(b"WAITKEY\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, wk_start, "WAITING_KEY", 12.0, name)
+        qemu_proc.stdin.write(b"\x13\x03")
+        qemu_proc.stdin.flush()
+        wk_out = wait_for_since(qemu_proc, buf, wk_start, "0A}", 8.0, name)
+        assert "^C" in wk_out and "GOT_KEY=" not in wk_out, f"{name} WAITKEY abort failed:\n{wk_out}"
+        print(f"  [{name}] WAITKEY.{ext} PASS")
+
+        # 6. OPENFILE (opens & locks LOCKME.TXT, aborted via 0x13 0x03, then DELETE LOCKME.TXT succeeds)
+        of_start = len(buf)
+        qemu_proc.stdin.write(b"OPENFILE\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, of_start, "OPEN_AND_LOCKED", 12.0, name)
+        qemu_proc.stdin.write(b"\x13\x03")
+        qemu_proc.stdin.flush()
+        of_out = wait_for_since(qemu_proc, buf, of_start, "0A}", 8.0, name)
+        assert "^C" in of_out, f"{name} OPENFILE abort failed:\n{of_out}"
+        del_out = run_cmd(qemu_proc, buf, "DELETE LOCKME.TXT", "0A}", 8.0, name)
+        assert "File not found" not in del_out, f"{name} DELETE LOCKME.TXT failed:\n{del_out}"
+        assert not os.path.exists(os.path.join(drv_a, "LOCKME.TXT")), f"{name} LOCKME.TXT still exists on host (T-0 lock leak?)"
+        print(f"  [{name}] OPENFILE.{ext} + T-0 lock cleanup PASS")
+
+        # 7. BADPTR (C-9, C-15, C-26 with NULL, kernel, and wraparound pointers refused)
+        out = run_cmd(qemu_proc, buf, "BADPTR", "0A}", 12.0, name)
+        assert "BADPTR_FAIL" not in out, f"{name} BADPTR failed:\n{out}"
+        assert "BADPTR_VALID_C9" in out and "BADPTR_PASS" in out, f"{name} BADPTR missing pass marker:\n{out}"
+        print(f"  [{name}] BADPTR.{ext} PASS")
+
+        # 8. EOFCHECK (C-20 EOF must NOT overwrite user DMA buffer)
+        out = run_cmd(qemu_proc, buf, "EOFCHECK", "0A}", 12.0, name)
+        assert "EOFCHECK_FAIL" not in out, f"{name} EOFCHECK failed:\n{out}"
+        assert "EOFCHECK_PASS" in out, f"{name} EOFCHECK missing pass marker:\n{out}"
+        print(f"  [{name}] EOFCHECK.{ext} PASS")
+
+        # 9. USRCHK (C-32 user=5 + 5000B C-9 string + USRSAV restores prompt to 0A})
+        out = run_cmd(qemu_proc, buf, "USRCHK", "0A}", 15.0, name)
+        assert "USRCHK_FAIL" not in out, f"{name} USRCHK failed:\n{out}"
+        expected_5000 = "USR5000:" + "".join(chr(ord("A") + (i % 26)) for i in range(8, 4992)) + ":END5000"
+        assert len(expected_5000) == 5000
+        assert expected_5000 in out, f"{name} USRCHK 5000-byte C-9 string truncated or corrupted!\nlen={len(out)}"
+        assert "USRCHK_PASS" in out, f"{name} USRCHK missing pass marker:\n{out}"
+        assert "5A}" not in out, f"{name} USRCHK leaked user=5 to shell prompt!\n{out}"
+        user_out = run_cmd(qemu_proc, buf, "USER", "0A}", 8.0, name)
+        assert "Current user: 0" in user_out, f"{name} USRCHK did not restore session user to 0:\n{user_out}"
+        print(f"  [{name}] USRCHK.{ext} (5000B C-9 + USRSAV -> 0A}}) PASS")
+
+        # 10. OPENEXIT (open & lock LOCKEX.TXT, normal ECALL 0 exit -> DELETE succeeds)
+        out = run_cmd(qemu_proc, buf, "OPENEXIT", "0A}", 12.0, name)
+        assert "OPENEXIT_" not in out and "OPEN_EXIT_OK" in out, f"{name} OPENEXIT failed:\n{out}"
+        del_out = run_cmd(qemu_proc, buf, "DELETE LOCKEX.TXT", "0A}", 8.0, name)
+        assert "File not found" not in del_out, f"{name} DELETE LOCKEX.TXT failed:\n{del_out}"
+        assert not os.path.exists(os.path.join(drv_a, "LOCKEX.TXT")), f"{name} LOCKEX.TXT still exists on host!"
+        print(f"  [{name}] OPENEXIT.{ext} + T-0 lock cleanup PASS")
+
+        # 11. OPENFLT (open & lock LOCKFL.TXT, fault on VA 0 -> DELETE succeeds)
+        out = run_cmd(qemu_proc, buf, "OPENFLT", "0A}", 12.0, name)
+        assert "OPENFLT_OPEN_FAIL" not in out and "OPENFLT_LOCK_FAIL" not in out and "OPENFLT_UNEXPECTED" not in out, f"{name} OPENFLT failed:\n{out}"
+        assert "OPEN_FLT_OK" in out and "scause=0x" in out and "stval=0x0" in out, f"{name} OPENFLT missing marker or fault info:\n{out}"
+        del_out = run_cmd(qemu_proc, buf, "DELETE LOCKFL.TXT", "0A}", 8.0, name)
+        assert "File not found" not in del_out, f"{name} DELETE LOCKFL.TXT failed:\n{del_out}"
+        assert not os.path.exists(os.path.join(drv_a, "LOCKFL.TXT")), f"{name} LOCKFL.TXT still exists on host!"
+        print(f"  [{name}] OPENFLT.{ext} + T-0 lock cleanup PASS")
+
+        # 12. Clean shutdown via SHUTDOWN command
+        qemu_proc.stdin.write(b"SHUTDOWN\r")
+        qemu_proc.stdin.flush()
+        os.set_blocking(qemu_proc.stdout.fileno(), True)
+        rest, _ = qemu_proc.communicate(timeout=5.0)
+        if rest:
+            buf.extend(rest)
+        if qemu_proc.returncode != 0:
+            raise RuntimeError(f"{name}: QEMU exited with code {qemu_proc.returncode}\n{buf.decode('utf-8', errors='replace')}")
+
+        tdfsd_proc.terminate()
+        tdfsd_proc.wait(timeout=3.0)
+        tdfsd_log.close()
+        with open(log_path, "r", errors="replace") as lf:
+            log_text = lf.read()
+        if "timed out" in log_text.lower() or "crashed" in log_text.lower():
+            raise RuntimeError(f"{name} tdfsd logged link drop during Step 1.6 test:\n{log_text}")
+
+        print(f"{name} Step 1.6 PASS (all 11 programs + link alive + cleanup, exit=0)")
+    finally:
+        if qemu_proc is not None and qemu_proc.poll() is None:
+            qemu_proc.kill()
+            qemu_proc.wait(timeout=2)
+        if tdfsd_proc.poll() is None:
+            tdfsd_proc.terminate()
+            tdfsd_proc.wait(timeout=3.0)
+        if not tdfsd_log.closed:
+            tdfsd_log.close()
+PYEOF
+
+echo "=== All Step 1.1..1.6 checks passed ==="
