@@ -20,7 +20,7 @@ TDFSD_BIN=/path/to/tdfsd ./tests/run_qemu.sh
 
 `tests/run_qemu.sh` defaults `TDFSD_BIN` to `../tdfsd/tdfsd` (a `tdfsd` checkout beside `TurboDOS-Zig`) and accepts `SOAK_SECONDS` (default `15`) to control the keepalive soak duration.
 
-## x86-64 PC (experiment)
+## x86-64 PC (for comparison)
 
 The same `src/kernel/` also runs on a 64-bit PC in QEMU (`-machine pc` or `q35`), with COM1 as the console and a virtio-net PCI card. Programs are static ELF files named `.X64`; system calls are `INT 0x30` with the function in `RAX` and the arguments in `RDI`, `RSI`, `RDX`.
 
