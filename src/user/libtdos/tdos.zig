@@ -36,18 +36,25 @@ comptime {
     if (@sizeOf(FatDirEntry) != 128) @compileError("FatDirEntry must be 128 bytes");
 }
 
+var fatdir_base_cache: [16]u8 = @splat(0);
+
 pub fn fatdirLookup(drv: u8) ?u8 {
+    const idx = drv & 0x0F;
+    if (fatdir_base_cache[idx] != 0) return fatdir_base_cache[idx];
+
     var buf: [128]u8 = @splat(0);
     @memcpy(buf[0..8], "FATDIR  ");
     var req: TdosUserFunc = .{
-        .route_ch = 0x10 | (drv & 0x0F),
+        .route_ch = 0x10 | idx,
         .func_bl = 0,
-        .dx = drv & 0x0F,
+        .dx = idx,
         .buf_ptr = @intFromPtr(&buf),
     };
     const rc = sys.tdosUserFunc(&req);
     if (rc == 0 or rc >= 0xFF) return null;
-    return @truncate(req.ax_out);
+    const base: u8 = @truncate(req.ax_out);
+    fatdir_base_cache[idx] = base;
+    return base;
 }
 
 fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) u8 {

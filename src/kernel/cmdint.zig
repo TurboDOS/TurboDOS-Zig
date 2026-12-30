@@ -395,19 +395,6 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
             const srh_drv = srh_1based - 1;
             open_rc = try tryOpenOnDriveWithRootFallback(&parsed.fcb, srh_drv, cur_drv, srh_drv != cur_drv);
         }
-        // Classic CMDINT.A user-0 search fallback when running under user > 0.
-        if (open_rc != 0 and saved_user != 0) {
-            try netreq.setUser(0);
-            defer netreq.setUser(saved_user) catch {};
-
-            open_rc = try tryOpenOnDriveWithRootFallback(&parsed.fcb, cur_drv, cur_drv, true);
-            if (open_rc != 0 and srh_1based != 0) {
-                const srh_drv = srh_1based - 1;
-                if (srh_drv != cur_drv) {
-                    open_rc = try tryOpenOnDriveWithRootFallback(&parsed.fcb, srh_drv, cur_drv, true);
-                }
-            }
-        }
     }
 
     if (open_rc != 0) {

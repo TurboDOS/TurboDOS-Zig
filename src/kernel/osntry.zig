@@ -224,6 +224,11 @@ pub fn drvLoginVec() Error!u16 {
     return vfs.loggedDriveMask();
 }
 
+pub fn drvRoVec() Error!u16 {
+    try checkAbort();
+    return try vfs.roDriveMask();
+}
+
 pub fn drvGet() Error!u8 {
     try checkAbort();
     return (try netreq.currentSession()).current_drive;
@@ -722,6 +727,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             state.user_dma_addr = a0;
             break :blk .{ .ok = 0 };
         },
+        29 => .{ .ok = @intCast(drvRoVec() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         32 => .{ .ok = @intCast(fUserNum(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         46 => blk: {
             _ = drvSpace(@truncate(a0)) catch |err| {

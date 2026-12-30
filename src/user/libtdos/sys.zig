@@ -265,6 +265,10 @@ pub fn fDmaOff(dma: *[128]u8) usize {
     return fDmaOffAddr(@intFromPtr(dma));
 }
 
+pub fn drvRoVec() u16 {
+    return @truncate(ecall(29, 0, 0, 0));
+}
+
 pub fn fSetAttribAddr(fcb_addr: usize) usize {
     return ecall(30, fcb_addr, 0, 0);
 }

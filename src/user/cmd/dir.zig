@@ -1,14 +1,39 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const tdos = @import("libtdos");
 
-fn printColEntry(to_list: bool, col: *usize, text14: []const u8) void {
+fn printColEntry(to_list: bool, col: *usize, text: []const u8) void {
     if (col.* > 0) tdos.io.outStr(to_list, "  ");
-    tdos.io.outStr(to_list, text14);
+    tdos.io.outStr(to_list, text);
     col.* += 1;
     if (col.* == 4) {
         tdos.io.outStr(to_list, "\r\n");
         col.* = 0;
     }
+}
+
+pub fn formatDirEntryWide(name11: *const [11]u8, out: *[18]u8) []const u8 {
+    var name_buf: [12]u8 = undefined;
+    const name_str = tdos.path.formatName83Trimmed(name11, &name_buf);
+    if (name_str.len <= 8) {
+        @memset(out[0..8], ' ');
+        @memcpy(out[0..name_str.len], name_str);
+        @memcpy(out[8..14], " <DIR>");
+        return out[0..14];
+    }
+    @memcpy(out[0..name_str.len], name_str);
+    @memcpy(out[name_str.len .. name_str.len + 6], " <DIR>");
+    return out[0 .. name_str.len + 6];
+}
+
+pub fn formatDetailedDirLine(
+    name11: *const [11]u8,
+    ts: []const u8,
+    out: *[64]u8,
+) []const u8 {
+    var name_buf: [12]u8 = undefined;
+    const name_str = tdos.path.formatName83Trimmed(name11, &name_buf);
+    return std.fmt.bufPrint(out, "{s: <12}  <DIR>          {s}\r\n", .{ name_str, ts }) catch "";
 }
 
 fn formatDetailedTimestamp(fdate: u16, ftime: u16, out: *[16]u8) []const u8 {
@@ -117,17 +142,14 @@ fn dirFatdir(
         if (entry.name11[0] == '.') continue;
         dir_count += 1;
 
-        var name_clean: [11]u8 = undefined;
-        for (0..11) |i| name_clean[i] = entry.name11[i] & 0x7F;
         if (opt_d) {
             var ts_buf: [16]u8 = undefined;
+            var line_buf: [64]u8 = undefined;
             const ts = formatDetailedTimestamp(entry.fdate, entry.ftime, &ts_buf);
-            tdos.io.outFmt(opt_l, "{s}     <DIR>           {s}\r\n", .{ name_clean[0..8], ts });
+            tdos.io.outStr(opt_l, formatDetailedDirLine(&entry.name11, ts, &line_buf));
         } else {
-            var field: [14]u8 = undefined;
-            @memcpy(field[0..8], name_clean[0..8]);
-            @memcpy(field[8..14], " <DIR>");
-            printColEntry(opt_l, &col, &field);
+            var wide_buf: [18]u8 = undefined;
+            printColEntry(opt_l, &col, formatDirEntryWide(&entry.name11, &wide_buf));
         }
     }
 
@@ -235,7 +257,7 @@ fn dirCpm(drv: u8, caps: tdos.fs_cap.DriveCaps, leaf: []const u8, opt_l: bool) u
     return 0;
 }
 
-export fn main() callconv(.c) usize {
+fn runMain() usize {
     var tail_buf: [127]u8 = undefined;
     const tail = tdos.args.readTail(&tail_buf);
 
@@ -277,4 +299,35 @@ export fn main() callconv(.c) usize {
     }
 
     return dirFatdir(drv, caps, dir_path, leaf, parsed.flags.opt_d, parsed.flags.opt_l);
+}
+
+const Entry = struct {
+    export fn main() callconv(.c) usize {
+        return runMain();
+    }
+};
+
+comptime {
+    if (!builtin.is_test) _ = Entry;
+}
+
+test "formatDirEntryWide and formatDetailedDirLine preserve directory extensions" {
+    var wbuf: [18]u8 = undefined;
+    try std.testing.expectEqualStrings("SUB      <DIR>", formatDirEntryWide("SUB        ", &wbuf));
+    try std.testing.expectEqualStrings("SUB.OLD  <DIR>", formatDirEntryWide("SUB     OLD", &wbuf));
+    try std.testing.expectEqualStrings("LONGNAME.OLD <DIR>", formatDirEntryWide("LONGNAMEOLD", &wbuf));
+
+    var dbuf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "SUB           <DIR>          2026-12-30 14:30\r\n",
+        formatDetailedDirLine("SUB        ", "2026-12-30 14:30", &dbuf),
+    );
+    try std.testing.expectEqualStrings(
+        "SUB.OLD       <DIR>          2026-12-30 14:30\r\n",
+        formatDetailedDirLine("SUB     OLD", "2026-12-30 14:30", &dbuf),
+    );
+    try std.testing.expectEqualStrings(
+        "LONGNAME.OLD  <DIR>          2026-12-30 14:30\r\n",
+        formatDetailedDirLine("LONGNAMEOLD", "2026-12-30 14:30", &dbuf),
+    );
 }
