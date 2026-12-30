@@ -767,7 +767,8 @@ fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
             osntry.state.return_code = code;
         },
         .fault => |f| {
-            writeFmt("\r\nProgram fault: scause=0x{x} sepc=0x{x} stval=0x{x}\r\n", .{
+            const n = hal.fault_names;
+            writeFmt("\r\nProgram fault: " ++ n[0] ++ "=0x{x} " ++ n[1] ++ "=0x{x} " ++ n[2] ++ "=0x{x}\r\n", .{
                 f.scause,
                 f.sepc,
                 f.stval,

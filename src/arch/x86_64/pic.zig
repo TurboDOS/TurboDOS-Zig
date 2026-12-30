@@ -1,0 +1,60 @@
+//! The two 8259 interrupt controllers and the 8254 timer of a PC.
+
+const port = @import("port.zig");
+
+const PIC1: u16 = 0x20;
+const PIC2: u16 = 0xA0;
+const PIT_CH0: u16 = 0x40;
+const PIT_CMD: u16 = 0x43;
+
+pub const PIT_HZ: u32 = 1_193_182;
+
+var mask: u16 = 0xFFFF;
+
+fn writeMask() void {
+    port.out8(PIC1 + 1, @truncate(mask));
+    port.out8(PIC2 + 1, @truncate(mask >> 8));
+}
+
+/// Moves IRQ 0..15 to vectors `base`..`base + 15`, all masked but the cascade.
+pub fn init(base: u8) void {
+    port.out8(PIC1, 0x11);
+    port.out8(PIC2, 0x11);
+    port.out8(PIC1 + 1, base);
+    port.out8(PIC2 + 1, base + 8);
+    port.out8(PIC1 + 1, 4);
+    port.out8(PIC2 + 1, 2);
+    port.out8(PIC1 + 1, 1);
+    port.out8(PIC2 + 1, 1);
+    mask = 0xFFFF & ~@as(u16, 1 << 2);
+    writeMask();
+}
+
+pub fn enableIrq(irq: u32) void {
+    if (irq > 15) return;
+    mask &= ~(@as(u16, 1) << @as(u4, @intCast(irq)));
+    writeMask();
+}
+
+/// IRQ 7 and 15 also appear when a request vanishes. Those are not in service
+/// and must not be acknowledged (the first PIC still wants its EOI for 15).
+pub fn isSpurious(irq: usize) bool {
+    if (irq != 7 and irq != 15) return false;
+    const base: u16 = if (irq == 7) PIC1 else PIC2;
+    port.out8(base, 0x0B); // read the in-service register
+    if ((port.in8(base) & 0x80) != 0) return false;
+    if (irq == 15) port.out8(PIC1, 0x20);
+    return true;
+}
+
+pub fn endOfInterrupt(irq: usize) void {
+    if (irq >= 8) port.out8(PIC2, 0x20);
+    port.out8(PIC1, 0x20);
+}
+
+pub fn startTimer(hz: u32) void {
+    const divisor: u16 = @intCast(PIT_HZ / hz);
+    port.out8(PIT_CMD, 0x34); // channel 0, low then high byte, rate generator
+    port.out8(PIT_CH0, @truncate(divisor));
+    port.out8(PIT_CH0, @truncate(divisor >> 8));
+}

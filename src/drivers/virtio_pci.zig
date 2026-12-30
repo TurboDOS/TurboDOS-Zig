@@ -1,0 +1,159 @@
+//! VirtIO 1.x over PCI, presented as the virtio-mmio version 2 register set,
+//! so that `virtio_net.zig` serves both (VirtIO 1.2, sections 4.1 and 4.2).
+
+const std = @import("std");
+
+pub const ConfigOps = struct {
+    /// PCI configuration space of bus 0: 32-bit access, `offset` aligned.
+    read: *const fn (devfn: u8, offset: u8) u32,
+    write: *const fn (devfn: u8, offset: u8, val: u32) void,
+    /// Kernel address of a device register block, or null if out of reach.
+    mapMmio: *const fn (phys: u64, len: u32) ?usize,
+};
+
+pub const Error = error{ NoModernInterface, BarOutOfReach };
+
+const VENDOR_VIRTIO: u16 = 0x1AF4;
+const NET_TRANSITIONAL: u16 = 0x1000;
+const NET_MODERN: u16 = 0x1041;
+
+const CAP_VENDOR: u8 = 0x09;
+const CFG_COMMON: u8 = 1;
+const CFG_NOTIFY: u8 = 2;
+const CFG_ISR: u8 = 3;
+const CFG_DEVICE: u8 = 4;
+
+// Common configuration structure.
+const C_DEVICE_FEATURE_SELECT: usize = 0x00;
+const C_DEVICE_FEATURE: usize = 0x04;
+const C_DRIVER_FEATURE_SELECT: usize = 0x08;
+const C_DRIVER_FEATURE: usize = 0x0C;
+const C_DEVICE_STATUS: usize = 0x14;
+const C_QUEUE_SELECT: usize = 0x16;
+const C_QUEUE_SIZE: usize = 0x18;
+const C_QUEUE_ENABLE: usize = 0x1C;
+const C_QUEUE_NOTIFY_OFF: usize = 0x1E;
+const C_QUEUE_DESC: usize = 0x20;
+const C_QUEUE_DRIVER: usize = 0x28;
+const C_QUEUE_DEVICE: usize = 0x30;
+
+var common: usize = 0;
+var notify: usize = 0;
+var notify_mult: u32 = 0;
+var isr: usize = 0;
+var device: usize = 0;
+var notify_addr: [2]usize = @splat(0);
+var queue_sel: usize = 0;
+
+fn mmio(comptime T: type, addr: usize) *volatile T {
+    return @ptrFromInt(addr);
+}
+
+/// Finds the first virtio-net function on bus 0, enables it and maps its
+/// registers. Returns its interrupt line, or null if there is none.
+pub fn probe(cfg: ConfigOps) Error!?u32 {
+    var devfn: usize = 0;
+    while (devfn < 256) : (devfn += 1) {
+        const df: u8 = @intCast(devfn);
+        const id = cfg.read(df, 0);
+        if (@as(u16, @truncate(id)) != VENDOR_VIRTIO) continue;
+        const dev_id: u16 = @truncate(id >> 16);
+        if (dev_id != NET_TRANSITIONAL and dev_id != NET_MODERN) continue;
+
+        cfg.write(df, 0x04, (cfg.read(df, 0x04) & 0xFFFF) | 0x0006); // memory, bus master
+        try mapCapabilities(cfg, df);
+        return cfg.read(df, 0x3C) & 0xFF;
+    }
+    return null;
+}
+
+fn mapCapabilities(cfg: ConfigOps, df: u8) Error!void {
+    common = 0;
+    notify = 0;
+    isr = 0;
+    device = 0;
+    var ptr: u8 = @truncate(cfg.read(df, 0x34) & 0xFC);
+    var guard: usize = 0;
+    while (ptr != 0 and guard < 48) : (guard += 1) {
+        const head = cfg.read(df, ptr);
+        if (@as(u8, @truncate(head)) == CAP_VENDOR) {
+            const kind: u8 = @truncate(head >> 24);
+            const slot: ?*usize = switch (kind) {
+                CFG_COMMON => &common,
+                CFG_NOTIFY => &notify,
+                CFG_ISR => &isr,
+                CFG_DEVICE => &device,
+                else => null,
+            };
+            if (slot) |s| {
+                const bar: u8 = @truncate(cfg.read(df, ptr + 4));
+                if (s.* == 0 and bar <= 5) {
+                    const offset = cfg.read(df, ptr + 8);
+                    const length = cfg.read(df, ptr + 12);
+                    s.* = cfg.mapMmio(barAddr(cfg, df, bar) + offset, length) orelse
+                        return error.BarOutOfReach;
+                    if (kind == CFG_NOTIFY) notify_mult = cfg.read(df, ptr + 16);
+                }
+            }
+        }
+        ptr = @truncate((head >> 8) & 0xFC);
+    }
+    if (common == 0 or notify == 0 or isr == 0 or device == 0) return error.NoModernInterface;
+}
+
+fn barAddr(cfg: ConfigOps, df: u8, bar: u8) u64 {
+    const reg: u8 = 0x10 + bar * 4;
+    const lo = cfg.read(df, reg);
+    var addr: u64 = lo & 0xFFFF_FFF0;
+    if ((lo & 0x6) == 0x4 and bar < 5) addr |= @as(u64, cfg.read(df, reg + 4)) << 32;
+    return addr;
+}
+
+// --- virtio-mmio register offsets, translated ---
+
+pub fn readReg(_: usize, offset: usize) u32 {
+    return switch (offset) {
+        0x000 => 0x74726976, // MagicValue
+        0x004 => 2, // Version
+        0x008 => 1, // DeviceID: network
+        0x010 => mmio(u32, common + C_DEVICE_FEATURE).*,
+        0x034 => mmio(u16, common + C_QUEUE_SIZE).*, // QueueNumMax
+        0x044 => mmio(u16, common + C_QUEUE_ENABLE).*, // QueueReady
+        0x060 => mmio(u8, isr).*, // InterruptStatus; reading also acknowledges
+        0x070 => mmio(u8, common + C_DEVICE_STATUS).*,
+        else => 0,
+    };
+}
+
+pub fn writeReg(_: usize, offset: usize, val: u32) void {
+    switch (offset) {
+        0x014 => mmio(u32, common + C_DEVICE_FEATURE_SELECT).* = val,
+        0x020 => mmio(u32, common + C_DRIVER_FEATURE).* = val,
+        0x024 => mmio(u32, common + C_DRIVER_FEATURE_SELECT).* = val,
+        0x030 => {
+            queue_sel = val;
+            mmio(u16, common + C_QUEUE_SELECT).* = @truncate(val);
+        },
+        0x038 => mmio(u16, common + C_QUEUE_SIZE).* = @truncate(val),
+        0x044 => {
+            const off = mmio(u16, common + C_QUEUE_NOTIFY_OFF).*;
+            if (queue_sel < notify_addr.len) notify_addr[queue_sel] = notify + @as(usize, off) * notify_mult;
+            mmio(u16, common + C_QUEUE_ENABLE).* = @truncate(val);
+        },
+        0x050 => mmio(u16, notify_addr[val]).* = @truncate(val), // QueueNotify
+        0x064 => {}, // InterruptACK: done by the read
+        0x070 => {
+            mmio(u8, common + C_DEVICE_STATUS).* = @truncate(val);
+            // A reset is complete when the status reads 0 (4.1.4.3.2).
+            if (val == 0) while (mmio(u8, common + C_DEVICE_STATUS).* != 0) std.atomic.spinLoopHint();
+        },
+        0x080, 0x084 => mmio(u32, common + C_QUEUE_DESC + (offset - 0x080)).* = val,
+        0x090, 0x094 => mmio(u32, common + C_QUEUE_DRIVER + (offset - 0x090)).* = val,
+        0x0A0, 0x0A4 => mmio(u32, common + C_QUEUE_DEVICE + (offset - 0x0A0)).* = val,
+        else => {},
+    }
+}
+
+pub fn readConfigByte(_: usize, offset: usize) u8 {
+    return mmio(u8, device + (offset - 0x100)).*;
+}

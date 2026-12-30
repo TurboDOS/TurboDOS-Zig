@@ -12,6 +12,12 @@ pub const PlatformOps = struct {
     disableInterrupts: *const fn () usize,
     restoreInterrupts: *const fn (usize) void,
     enableIrq: *const fn (u32) void,
+    /// Set where the registers are not plain virtio-mmio (see virtio_pci.zig).
+    readReg: ?*const fn (base: usize, offset: usize) u32 = null,
+    writeReg: ?*const fn (base: usize, offset: usize, val: u32) void = null,
+    readConfigByte: ?*const fn (base: usize, offset: usize) u8 = null,
+    /// Set where kernel addresses differ from physical ones.
+    virtToPhys: ?*const fn (virt: usize) u64 = null,
 };
 
 const VIRTIO_MAGIC: u32 = 0x74726976;
@@ -143,21 +149,25 @@ var tx_free_stack: [QUEUE_SIZE]u16 = @splat(0);
 var tx_free_count: usize = 0;
 
 inline fn regRead(base: usize, offset: usize) u32 {
+    if (ops.readReg) |f| return f(base, offset);
     const ptr: *const volatile u32 = @ptrFromInt(base + offset);
     return ptr.*;
 }
 
 inline fn regWrite(base: usize, offset: usize, val: u32) void {
+    if (ops.writeReg) |f| return f(base, offset, val);
     const ptr: *volatile u32 = @ptrFromInt(base + offset);
     ptr.* = val;
 }
 
 inline fn configByteRead(base: usize, offset: usize) u8 {
+    if (ops.readConfigByte) |f| return f(base, offset);
     const ptr: *const volatile u8 = @ptrFromInt(base + offset);
     return ptr.*;
 }
 
 inline fn physAddr(ptr: anytype) u64 {
+    if (ops.virtToPhys) |f| return f(@intFromPtr(ptr));
     return @as(u64, @intFromPtr(ptr));
 }
 

@@ -54,20 +54,33 @@ pub const PhysRange = struct {
 pub const arch_ext: []const u8 = switch (build_options.arch) {
     .rv64 => ".R64",
     .rv32 => ".R32",
+    .x86_64 => ".X64",
 };
 
 pub const arch_name: []const u8 = switch (build_options.arch) {
     .rv64 => "RV64",
     .rv32 => "RV32",
+    .x86_64 => "X64",
 };
 
 pub const platform_name: []const u8 = switch (build_options.platform) {
     .qemu_riscv_virt => "qemu-riscv-virt",
+    .pc => "pc",
 };
 
 const impl = switch (build_options.platform) {
     .qemu_riscv_virt => @import("platform/qemu_riscv_virt/board.zig"),
+    .pc => @import("platform/pc/board.zig"),
 };
+
+/// What the boot loader describes the hardware with, for the sign-on.
+pub const hw_info_name: []const u8 = if (@hasDecl(impl, "hw_info_name")) impl.hw_info_name else "DTB";
+
+/// This CPU's names for the three fields of `FaultInfo`.
+pub const fault_names: [3][]const u8 = if (@hasDecl(impl, "fault_names"))
+    impl.fault_names
+else
+    .{ "scause", "sepc", "stval" };
 
 pub fn init(boot_cpu_id: usize, boot_hw_info: usize) void {
     impl.init(boot_cpu_id, boot_hw_info);
@@ -131,6 +144,11 @@ pub fn ramStart() usize {
 
 pub fn ramSize() usize {
     return impl.ramSize();
+}
+
+/// Physical address of `ramStart()`: differs where the kernel is mapped high.
+pub fn ramPhysStart() u64 {
+    return if (@hasDecl(impl, "ramPhysStart")) impl.ramPhysStart() else impl.ramStart();
 }
 
 pub fn dtbRange() MemRange {

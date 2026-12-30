@@ -1,7 +1,12 @@
 const sys = @import("sys");
 
 export fn main() callconv(.c) usize {
-    const arch_str = if (@bitSizeOf(usize) == 64) "RV64" else "RV32";
+    const arch_str = switch (@import("builtin").cpu.arch) {
+        .riscv64 => "RV64",
+        .riscv32 => "RV32",
+        .x86_64 => "X64",
+        else => @compileError("HELLO: unknown CPU"),
+    };
     sys.writeStr("HELLO from U-mode ");
     sys.writeStr(arch_str);
     sys.writeStr("!\r\n");

@@ -15,6 +15,7 @@ const user_mem = @import("../../arch/riscv/user_mem.zig");
 const mmu = switch (build_options.arch) {
     .rv64 => @import("../../arch/riscv/mmu_sv39.zig"),
     .rv32 => @import("../../arch/riscv/mmu_sv32.zig"),
+    else => @compileError("PLAT_QEMU_VIRT needs ARCH_RV64 or ARCH_RV32"),
 };
 
 extern fn trap_entry() callconv(.c) void;
