@@ -43,3 +43,11 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
 
 - Partitioning: recognises MBR partition tables (`1..4` or auto-selected first FAT partition) and unpartitioned superfloppy volumes; GPT partition tables are not yet recognised.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
+
+## 8-Bit Console Passthrough (`SETATTN` / `CONCTL`)
+
+Programs can switch a session into 8-bit clean passthrough (`atn_enable = false, raw_8bit = true`) through local `T-41 "CONCTL  "` (using `C-3`/`C-4` for raw `0x00..0xFF` RX/TX while leaving `C-2` unchanged, with automatic restore on program exit, fault, or abort), or operators can toggle session mode manually with `SETATTN [ON | OFF | RAW]`:
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_raw8.py
+```

@@ -22,7 +22,48 @@ const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
 const vfs = @import("vfs.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
-const conmgr = @import("conmgr.zig");
+const vterm = @import("vterm.zig");
+const conmgr = if (builtin.is_test) struct {
+    const Self = @This();
+    pub const Error = error{
+        Aborted,
+        EndOfInput,
+    };
+    pub var test_vterm: vterm.VTerm = .{};
+    pub fn checkAttention() Self.Error!void {}
+    pub fn readChar() Self.Error!u8 {
+        return 0;
+    }
+    pub fn readRawByte() Self.Error!u8 {
+        return 0;
+    }
+    pub fn tryReadChar() ?u8 {
+        return null;
+    }
+    pub fn hasInput() bool {
+        return false;
+    }
+    pub fn writeByte(_: u8) void {}
+    pub fn writeRawByte(_: u8) void {}
+    pub fn readLine(_: []u8) Self.Error!usize {
+        return 0;
+    }
+    pub fn getStatus() vterm.ConCtlStatus {
+        return test_vterm.fillStatus();
+    }
+    pub fn setProgramMode(mode: vterm.ConsoleMode) void {
+        test_vterm.setProgramMode(mode);
+    }
+    pub fn clearProgramMode() void {
+        test_vterm.clearProgramMode();
+    }
+    pub fn setSessionMode(mode: vterm.ConsoleMode) void {
+        test_vterm.setSessionMode(mode);
+    }
+    pub fn setAttentionChar(ch: u8) void {
+        test_vterm.setAttentionChar(ch);
+    }
+} else @import("conmgr.zig");
 const domgr = if (builtin.is_test) struct {
     pub fn cancelAll() void {}
     pub fn activate(_: *const [12]u8) u8 {
@@ -245,9 +286,10 @@ pub fn checkAbort() Error!void {
     try conmgr.checkAttention();
 }
 
-/// Section 4.7 program end / abort cleanup: runs `T-28` (end print job,
-/// ignoring errors if no printer) and `T-0` (`netreq.resetSession()`).
+/// Section 4.7 program end / abort cleanup: restores per-program `VTerm`
+/// mode, closes program handles, flushes disks, and runs `T-28` + `T-0`.
 pub fn endProgramCleanup() void {
+    conmgr.clearProgramMode();
     vfs.closeProgramHandles();
     vfs.flushAll();
     var regs: netreq.Regs = .{ .cl = 28 };
@@ -255,7 +297,7 @@ pub fn endProgramCleanup() void {
     netreq.resetSession() catch {};
 }
 
-// --- Console syscalls (1, 2, 6, 9, 10, 11, 110) ---
+// --- Console syscalls (1, 2, 3, 4, 6, 9, 10, 11, 110) ---
 
 pub fn cRead() Error!u8 {
     try checkAbort();
@@ -271,14 +313,24 @@ pub fn cWrite(ch: u8) Error!void {
     conmgr.writeByte(ch);
 }
 
+pub fn cRawRead() Error!u8 {
+    try checkAbort();
+    return try conmgr.readRawByte();
+}
+
+pub fn cRawWrite(ch: u8) Error!void {
+    try checkAbort();
+    conmgr.writeRawByte(ch);
+}
+
 pub fn cRawIo(dl: u8) Error!u8 {
     try checkAbort();
     return switch (dl) {
         0xFF => conmgr.tryReadChar() orelse 0,
         0xFE => if (conmgr.hasInput()) 0xFF else 0,
-        0xFD => try conmgr.readChar(),
+        0xFD => try conmgr.readRawByte(),
         else => {
-            conmgr.writeByte(dl);
+            conmgr.writeRawByte(dl);
             return 0;
         },
     };
@@ -720,6 +772,10 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                     req.ax_out = 1;
                     return 1;
                 }
+                if (std.mem.eql(u8, b[0..8], "CONCTL  ")) {
+                    req.ax_out = 16;
+                    return 16;
+                }
             }
             req.ax_out = 0;
             return 0;
@@ -733,6 +789,43 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 vfs.flushAll();
                 netreq.resetSession() catch {};
                 hal.shutdown();
+            },
+            16 => {
+                const b = buf orelse {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                };
+                const st = conmgr.getStatus();
+                @memcpy(b, std.mem.asBytes(&st));
+                req.ax_out = 0;
+                return 0;
+            },
+            17 => {
+                if (req.arg_bh == 1) {
+                    conmgr.clearProgramMode();
+                } else {
+                    const flags: u32 = if (buf) |b|
+                        std.mem.readInt(u32, b[0..4], .little)
+                    else
+                        @as(u32, req.dx);
+                    conmgr.setProgramMode(vterm.ConsoleMode.fromFlags(flags));
+                }
+                req.ax_out = 0;
+                return 0;
+            },
+            18 => {
+                const flags: u32 = if (buf) |b|
+                    std.mem.readInt(u32, b[0..4], .little)
+                else
+                    @as(u32, req.dx);
+                conmgr.setSessionMode(vterm.ConsoleMode.fromFlags(flags));
+                req.ax_out = 0;
+                return 0;
+            },
+            19 => {
+                conmgr.setAttentionChar(@truncate(req.dx));
+                req.ax_out = 0;
+                return 0;
             },
             else => {
                 req.ax_out = 0xFF;
@@ -802,6 +895,11 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         1 => .{ .ok = cRead() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF } },
         2 => blk: {
             cWrite(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+            break :blk .{ .ok = 0 };
+        },
+        3 => .{ .ok = cRawRead() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF } },
+        4 => blk: {
+            cRawWrite(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             break :blk .{ .ok = 0 };
         },
         5 => .{ .ok = 0 },
@@ -1088,4 +1186,50 @@ test "local clock anchor, 50Hz tick advance, leap-day rollover, and dosDateToCpm
     const ten_years_ticks: u64 = 10 * 365 * 86400 * 50;
     const dt_clamped = currentDosDateTimeAt(ten_years_ticks);
     try std.testing.expectEqual(@as(u16, 2107 - 1980), (dt_clamped.date >> 9) & 0x7F);
+}
+
+test "T-41 CONCTL module and endProgramCleanup auto-restore" {
+    conmgr.test_vterm = .{};
+
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..8], "CONCTL  ");
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = 0,
+    };
+    const base = try tdosUserFunc(&req, &buf);
+    try std.testing.expectEqual(@as(u16, 16), base);
+    try std.testing.expectEqual(@as(u16, 16), req.ax_out);
+
+    // Get initial status (base + 0)
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base) };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, &buf));
+    const st0 = std.mem.bytesAsValue(vterm.ConCtlStatus, &buf);
+    try std.testing.expectEqual(@as(u32, 0x09), st0.effective_mode);
+    try std.testing.expectEqual(@as(u8, 0), st0.has_program_override);
+    try std.testing.expectEqual(@as(u8, 0x13), st0.atn_char);
+
+    // Set program mode (base + 1)
+    @memset(&buf, 0);
+    std.mem.writeInt(u32, buf[0..4], 0x02, .little);
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 1) };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, &buf));
+    try std.testing.expectEqual(@as(u32, 0x02), conmgr.getStatus().effective_mode);
+    try std.testing.expectEqual(@as(u8, 1), conmgr.getStatus().has_program_override);
+
+    // endProgramCleanup restores program override
+    endProgramCleanup();
+    try std.testing.expectEqual(@as(u32, 0x09), conmgr.getStatus().effective_mode);
+    try std.testing.expectEqual(@as(u8, 0), conmgr.getStatus().has_program_override);
+
+    // Set session mode (base + 2) and attention char (base + 3)
+    std.mem.writeInt(u32, buf[0..4], 0x08, .little);
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 2) };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, &buf));
+    try std.testing.expectEqual(@as(u32, 0x08), conmgr.getStatus().session_mode);
+
+    req = .{ .route_ch = 0x00, .func_bl = @truncate(base + 3), .dx = 0x1B };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFunc(&req, null));
+    try std.testing.expectEqual(@as(u8, 0x1B), conmgr.getStatus().atn_char);
 }

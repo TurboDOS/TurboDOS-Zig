@@ -300,7 +300,7 @@ pub fn consoleTryRead() ?u8 {
     return uart.tryReadLocked();
 }
 
-pub fn setAttentionChar(ch: u8) void {
+pub fn setAttentionChar(ch: ?u8) void {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
     uart.setAttentionCharLocked(ch);

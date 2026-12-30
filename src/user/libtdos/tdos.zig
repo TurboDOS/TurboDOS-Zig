@@ -34,8 +34,38 @@ pub const GetcwdResult = struct {
     is_fat: bool,
 };
 
+pub const ConsoleMode = packed struct(u32) {
+    atn_enable: bool = true,
+    raw_8bit: bool = false,
+    ff_translate: bool = false,
+    echo_ctl: bool = true,
+    _reserved: u28 = 0,
+
+    pub fn fromFlags(flags: u32) ConsoleMode {
+        return @bitCast(flags & 0x0F);
+    }
+
+    pub fn toFlags(self: ConsoleMode) u32 {
+        return @as(u32, @bitCast(self)) & 0x0F;
+    }
+};
+
+pub const ConCtlStatus = extern struct {
+    effective_mode: u32 align(1) = 0,
+    session_mode: u32 align(1) = 0,
+    has_program_override: u8 = 0,
+    atn_char: u8 = 0x13,
+    transport_kind: u8 = 0,
+    rsvd0: u8 = 0,
+    session_id: u16 align(1) = 1,
+    cols: u16 align(1) = 80,
+    rows: u16 align(1) = 24,
+    rsvd: [110]u8 = @splat(0),
+};
+
 comptime {
     if (@sizeOf(FatDirEntry) != 128) @compileError("FatDirEntry must be 128 bytes");
+    if (@sizeOf(ConCtlStatus) != 128) @compileError("ConCtlStatus must be 128 bytes");
 }
 
 var fatdir_base_cache: [16]u8 = @splat(0);
@@ -224,6 +254,94 @@ pub fn pcpowerShutdown() u8 {
     var req: TdosUserFunc = .{
         .route_ch = 0x00,
         .func_bl = base +% 1,
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    return @truncate(req.ax_out);
+}
+
+var conctl_base_cache: u8 = 0;
+
+pub fn conctlLookup() ?u8 {
+    if (conctl_base_cache != 0) return conctl_base_cache;
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..8], "CONCTL  ");
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = 0,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc == 0 or rc >= 0xFF) return null;
+    const base: u8 = @truncate(req.ax_out);
+    conctl_base_cache = base;
+    return base;
+}
+
+pub fn conctlGetStatus(out: *ConCtlStatus) u8 {
+    const base = conctlLookup() orelse return 0xFF;
+    var buf: [128]u8 = @splat(0);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    const al: u8 = @truncate(req.ax_out);
+    if (al == 0) {
+        @memcpy(std.mem.asBytes(out), &buf);
+    }
+    return al;
+}
+
+pub fn conctlSetProgramMode(mode: ConsoleMode) u8 {
+    const base = conctlLookup() orelse return 0xFF;
+    var buf: [128]u8 = @splat(0);
+    std.mem.writeInt(u32, buf[0..4], mode.toFlags(), .little);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 1,
+        .arg_bh = 0,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    return @truncate(req.ax_out);
+}
+
+pub fn conctlClearProgramMode() u8 {
+    const base = conctlLookup() orelse return 0xFF;
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 1,
+        .arg_bh = 1,
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    return @truncate(req.ax_out);
+}
+
+pub fn conctlSetSessionMode(mode: ConsoleMode) u8 {
+    const base = conctlLookup() orelse return 0xFF;
+    var buf: [128]u8 = @splat(0);
+    std.mem.writeInt(u32, buf[0..4], mode.toFlags(), .little);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 2,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return 0xFF;
+    return @truncate(req.ax_out);
+}
+
+pub fn conctlSetAttentionChar(ch: u8) u8 {
+    const base = conctlLookup() orelse return 0xFF;
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 3,
+        .dx = ch,
     };
     const rc = sys.tdosUserFunc(&req);
     if (rc >= 0xFFFF) return 0xFF;
