@@ -33,6 +33,7 @@ pub const Process = struct {
     ctx: hal.Context = .{},
     stack_base: usize = 0,
     wake_tick: u64 = 0,
+    session_ctx: ?*anyopaque = null,
     q_next: ?*Process = null,
     q_prev: ?*Process = null,
     all_next: ?*Process = null,
@@ -532,6 +533,26 @@ pub fn currentPid() u8 {
     defer hal.restoreInterrupts(irq);
     if (disp.current) |proc| return proc.id;
     return 0;
+}
+
+pub fn currentSessionCtx() ?*anyopaque {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return if (disp.current) |p| p.session_ctx else null;
+}
+
+pub fn setCurrentSessionCtx(ctx: ?*anyopaque) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (disp.current) |p| {
+        p.session_ctx = ctx;
+    }
+}
+
+pub fn setProcessSessionCtx(proc: *Process, ctx: ?*anyopaque) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    proc.session_ctx = ctx;
 }
 
 export fn dspchr_process_exit() callconv(.c) noreturn {

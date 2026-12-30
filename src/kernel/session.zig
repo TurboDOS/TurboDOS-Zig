@@ -1,0 +1,450 @@
+//! Per-session execution context (`SessionCtx`) and session table.
+//!
+//! Pure arch- and platform-free kernel module that binds each session's
+//! `osntry`, `cmdint`, `domgr`, `conmgr`, `vfs`/`fat_fs`, and `netreq` state
+//! into a single `SessionCtx` attached to `dspchr.Process.session_ctx`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const dspchr = if (builtin.is_test) struct {
+    pub fn currentSessionCtx() ?*anyopaque {
+        return null;
+    }
+    pub fn setCurrentSessionCtx(_: ?*anyopaque) void {}
+} else @import("dspchr.zig");
+const osntry = @import("osntry.zig");
+const cmdint = @import("cmdint.zig");
+const domgr = @import("domgr.zig");
+const vterm = @import("vterm.zig");
+const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
+const vfs = @import("vfs.zig");
+const netreq = @import("netreq.zig");
+
+pub const SessionId = u16;
+pub const MAX_SESSIONS: usize = 4;
+
+pub const Error = error{
+    SessionTableFull,
+};
+
+pub const ConsoleState = if (builtin.is_test) struct {
+    vterm: vterm.VTerm = .{},
+} else conmgr.ConsoleState;
+
+pub const SessionCtx = struct {
+    in_use: bool = false,
+    id: SessionId = 0,
+    owner_user_id: [16]u8 = @splat(0),
+    owner_user_len: u8 = 0,
+    os_state: osntry.ProcessState = .{},
+    line_state: cmdint.LineState = .{},
+    do_mgr: domgr.DoManager = domgr.initKernelManager(),
+    console: ConsoleState = .{},
+    fs_state: vfs.SessionFsState = .{},
+    net_session: netreq.Session = .{},
+};
+
+var sessions: [MAX_SESSIONS]SessionCtx = undefined;
+var sessions_initialized: bool = false;
+var next_session_id: SessionId = 1;
+var test_current: ?*SessionCtx = null;
+
+fn zeroSessionSlot(s: *SessionCtx) void {
+    @memset(std.mem.asBytes(s), 0);
+}
+
+fn initSessionSlot(s: *SessionCtx, id: SessionId) void {
+    zeroSessionSlot(s);
+    s.in_use = true;
+    s.id = id;
+    s.os_state = .{};
+    s.do_mgr.ops = domgr.kernelOps();
+    s.console.vterm = .{ .session_id = id };
+    s.fs_state.session_id = id;
+    s.fs_state.reset();
+}
+
+fn isSessionIdInUse(id: SessionId) bool {
+    for (&sessions) |*s| {
+        if (s.in_use and s.id == id) return true;
+    }
+    return false;
+}
+
+fn allocSessionId() SessionId {
+    var candidate = next_session_id;
+    if (candidate == 0) candidate = 1;
+    while (isSessionIdInUse(candidate)) {
+        candidate +%= 1;
+        if (candidate == 0) candidate = 1;
+    }
+    var next = candidate +% 1;
+    if (next == 0) next = 1;
+    next_session_id = next;
+    return candidate;
+}
+
+fn provideOsState() ?*osntry.ProcessState {
+    const s = current() orelse return null;
+    return &s.os_state;
+}
+
+fn provideConsole() ?*conmgr.ConsoleState {
+    const s = current() orelse return null;
+    return &s.console;
+}
+
+fn provideLineState() ?*cmdint.LineState {
+    const s = current() orelse return null;
+    return &s.line_state;
+}
+
+fn provideDoMgr() ?*domgr.DoManager {
+    const s = current() orelse return null;
+    return &s.do_mgr;
+}
+
+fn provideFsState() ?*vfs.SessionFsState {
+    const s = current() orelse return null;
+    return &s.fs_state;
+}
+
+fn provideNetSession() ?*netreq.Session {
+    const s = current() orelse return null;
+    return &s.net_session;
+}
+
+pub fn init() void {
+    @memset(std.mem.asBytes(&sessions), 0);
+    sessions_initialized = true;
+    next_session_id = 1;
+    if (comptime builtin.is_test) {
+        test_current = null;
+    }
+    osntry.setStateProvider(provideOsState);
+    if (comptime !builtin.is_test) {
+        conmgr.setConsoleProvider(provideConsole);
+    }
+    cmdint.setLineStateProvider(provideLineState);
+    domgr.setManagerProvider(provideDoMgr);
+    vfs.setSessionFsProvider(provideFsState);
+    vfs.setSessionFsIter(forEachFsState);
+    netreq.setSessionProvider(provideNetSession);
+}
+
+pub fn create() Error!*SessionCtx {
+    if (!sessions_initialized) {
+        @memset(std.mem.asBytes(&sessions), 0);
+        sessions_initialized = true;
+    }
+    for (&sessions) |*s| {
+        if (!s.in_use) {
+            const id = allocSessionId();
+            initSessionSlot(s, id);
+            return s;
+        }
+    }
+    return error.SessionTableFull;
+}
+
+pub fn destroy(sess: *SessionCtx) void {
+    if (!sess.in_use) return;
+
+    // Scope all teardown actions (.DO file closes, user switches, local handle
+    // cleanup, and remote T-0 FCD_LAST logoff) to `sess` rather than the caller.
+    if (comptime builtin.is_test) {
+        const prev = test_current;
+        const self_destroy = (prev == sess);
+        test_current = sess;
+        defer test_current = if (self_destroy) null else prev;
+
+        sess.do_mgr.cancelAll();
+        vfs.closeSessionHandles(sess.id);
+        if (sess.net_session.in_use and sess.net_session.server_count > 0) {
+            netreq.resetSessionFor(&sess.net_session) catch {};
+        }
+        sess.line_state.clear();
+        zeroSessionSlot(sess);
+        return;
+    }
+
+    const prev_ctx = dspchr.currentSessionCtx();
+    const self_destroy = (prev_ctx == @as(?*anyopaque, sess));
+    if (!self_destroy) {
+        dspchr.setCurrentSessionCtx(sess);
+    }
+    defer dspchr.setCurrentSessionCtx(if (self_destroy) null else prev_ctx);
+
+    conmgr.detachUart(&sess.console);
+    sess.do_mgr.cancelAll();
+    vfs.closeSessionHandles(sess.id);
+    if (sess.net_session.in_use and sess.net_session.server_count > 0) {
+        netreq.resetSessionFor(&sess.net_session) catch {};
+    }
+    sess.line_state.clear();
+    zeroSessionSlot(sess);
+}
+
+pub fn current() ?*SessionCtx {
+    if (comptime builtin.is_test) {
+        return test_current;
+    }
+    const ptr = dspchr.currentSessionCtx() orelse return null;
+    return @ptrCast(@alignCast(ptr));
+}
+
+pub fn activeCount() usize {
+    var count: usize = 0;
+    for (&sessions) |*s| {
+        if (s.in_use) count += 1;
+    }
+    return count;
+}
+
+pub fn forEachFsState(ctx: *anyopaque, visit: vfs.SessionFsVisitor) void {
+    for (&sessions) |*s| {
+        if (s.in_use) {
+            if (visit(ctx, &s.fs_state)) break;
+        }
+    }
+}
+
+test "SessionCtx isolation across os_state, line_state, vterm, fs_state, net_session, and destroy" {
+    init();
+    defer {
+        osntry.setStateProvider(null);
+        cmdint.setLineStateProvider(null);
+        domgr.setManagerProvider(null);
+        vfs.setSessionFsProvider(null);
+        vfs.setSessionFsIter(null);
+        netreq.setSessionProvider(null);
+        test_current = null;
+    }
+
+    const s1 = try create();
+    const s2 = try create();
+    try std.testing.expectEqual(@as(SessionId, 1), s1.id);
+    try std.testing.expectEqual(@as(SessionId, 2), s2.id);
+    try std.testing.expectEqual(@as(usize, 2), activeCount());
+
+    // Mutate Session 1 state through provider-backed modules.
+    test_current = s1;
+    osntry.dmaBuf()[0] = 0xAA;
+    osntry.setReturnCode(0x1234);
+    try std.testing.expectEqual(@as(u16, 0), try osntry.pCode(0x5678));
+    s1.os_state.string_delim = '#';
+    try std.testing.expect(cmdint.sendCommandLine("DIR B:"));
+    s1.console.vterm.setSessionMode(.{ .atn_enable = false, .raw_8bit = true });
+    s1.console.vterm.setProgramMode(.{ .atn_enable = true, .raw_8bit = false });
+    try std.testing.expectEqual(@as(u16, 1), s1.fs_state.session_id);
+    const s1_sub = "SUB1";
+    @memcpy(s1.fs_state.cwds[1].path[1 .. 1 + s1_sub.len], s1_sub);
+    s1.fs_state.cwds[1].len = 1 + s1_sub.len;
+    s1.fs_state.cwds[1].cluster = 42;
+    try netreq.setUser(3);
+    try netreq.setCurrentDrive(2);
+
+    // Switch to Session 2 and verify clean defaults and independent mutations.
+    test_current = s2;
+    try std.testing.expectEqual(@as(u8, 0), osntry.dmaBuf()[0]);
+    try std.testing.expectEqual(@as(u16, 0), osntry.lastReturnCode());
+    try std.testing.expectEqual(@as(u8, '$'), s2.os_state.string_delim);
+    try std.testing.expect(!cmdint.hasPendingOrSaved());
+    try std.testing.expectEqual(@as(u16, 2), s2.console.vterm.session_id);
+    try std.testing.expectEqual(@as(u32, 0x09), s2.console.vterm.effectiveMode().toFlags());
+    try std.testing.expectEqual(@as(u16, 2), s2.fs_state.session_id);
+    try std.testing.expectEqual(@as(u32, 0), s2.fs_state.cwds[1].cluster);
+    try std.testing.expectEqual(@as(u8, 0), (try netreq.currentSession()).user);
+    try std.testing.expectEqual(@as(u8, 0), (try netreq.currentSession()).current_drive);
+
+    osntry.dmaBuf()[0] = 0xBB;
+    osntry.setReturnCode(0xDEAD);
+    s2.os_state.string_delim = '@';
+    try std.testing.expect(cmdint.sendCommandLine("VER"));
+    s2.console.vterm.setSessionMode(.{ .atn_enable = true, .raw_8bit = false, .ff_translate = true });
+    s2.fs_state.cwds[1].cluster = 99;
+    try netreq.setUser(7);
+    try netreq.setCurrentDrive(4);
+
+    // Destroy Session 2 and verify Session 1 remains completely untouched.
+    destroy(s2);
+    try std.testing.expectEqual(@as(usize, 1), activeCount());
+    try std.testing.expect(!s2.in_use);
+    try std.testing.expectEqual(@as(SessionId, 0), s2.id);
+
+    test_current = s1;
+    try std.testing.expectEqual(@as(u8, 0xAA), osntry.dmaBuf()[0]);
+    try std.testing.expectEqual(@as(u16, 0x5678), osntry.lastReturnCode());
+    try std.testing.expectEqual(@as(u8, '#'), s1.os_state.string_delim);
+    try std.testing.expect(cmdint.hasPendingOrSaved());
+    try std.testing.expectEqual(@as(u16, 1), s1.console.vterm.session_id);
+    try std.testing.expectEqual(@as(u32, 0x0A), s1.console.vterm.session_mode.toFlags());
+    try std.testing.expectEqual(@as(u32, 0x09), s1.console.vterm.program_mode.?.toFlags());
+    try std.testing.expectEqual(@as(u32, 42), s1.fs_state.cwds[1].cluster);
+    try std.testing.expectEqualStrings("\\SUB1", s1.fs_state.cwds[1].path[0..s1.fs_state.cwds[1].len]);
+    try std.testing.expectEqual(@as(u8, 3), (try netreq.currentSession()).user);
+    try std.testing.expectEqual(@as(u8, 2), (try netreq.currentSession()).current_drive);
+
+    // Fill remaining slots up to MAX_SESSIONS and verify SessionTableFull.
+    const sa = try create();
+    const sb = try create();
+    const sc = try create();
+    try std.testing.expectEqual(@as(usize, MAX_SESSIONS), activeCount());
+    try std.testing.expectError(error.SessionTableFull, create());
+    destroy(sa);
+    destroy(sb);
+    destroy(sc);
+    destroy(s1);
+    try std.testing.expectEqual(@as(usize, 0), activeCount());
+}
+
+test "session.destroy(s2) called from s1 closes s2's do-files and sends T-0 with s2's PID without touching s1" {
+    const sysgen_par = @import("sysgen_par.zig");
+    const msgfmt = @import("msgfmt.zig");
+
+    init();
+    defer {
+        osntry.setStateProvider(null);
+        cmdint.setLineStateProvider(null);
+        domgr.setManagerProvider(null);
+        vfs.setSessionFsProvider(null);
+        vfs.setSessionFsIter(null);
+        netreq.setSessionProvider(null);
+        test_current = null;
+    }
+
+    const Hook = struct {
+        var close_calls: usize = 0;
+        var last_close_sid: SessionId = 0;
+        var last_close_pid: u8 = 0;
+        var last_close_user: u8 = 0;
+        var user_switches: usize = 0;
+
+        fn curDrive() u8 {
+            return (netreq.currentSession() catch return 0).current_drive;
+        }
+        fn curUser() u8 {
+            return (netreq.currentSession() catch return 0).user;
+        }
+        fn setUser(u: u8) void {
+            user_switches += 1;
+            netreq.setUser(u) catch {};
+        }
+        fn fcbOpen(_: u8, _: *[36]u8) u8 {
+            return 0;
+        }
+        fn fcbRead(_: u8, _: *[36]u8, _: *[128]u8) u8 {
+            return 1;
+        }
+        fn fcbClose(_: u8, _: *[36]u8) u8 {
+            close_calls += 1;
+            last_close_sid = if (current()) |c| c.id else 0;
+            if (netreq.currentSession()) |ns| {
+                last_close_pid = ns.pid;
+                last_close_user = ns.user;
+            } else |_| {}
+            return 0;
+        }
+        fn saveLine() bool {
+            return cmdint.saveCommandLine();
+        }
+        fn clearLines() void {
+            cmdint.clearSavedLines();
+        }
+        fn setRestore() void {
+            cmdint.setRestoreFlag();
+        }
+    };
+    Hook.close_calls = 0;
+    Hook.last_close_sid = 0;
+    Hook.last_close_pid = 0;
+    Hook.last_close_user = 0;
+    Hook.user_switches = 0;
+
+    const ops: domgr.Ops = .{
+        .currentDrive = Hook.curDrive,
+        .currentUser = Hook.curUser,
+        .setUser = Hook.setUser,
+        .fcbOpen = Hook.fcbOpen,
+        .fcbReadSeq = Hook.fcbRead,
+        .fcbClose = Hook.fcbClose,
+        .saveCommandLine = Hook.saveLine,
+        .clearSavedLines = Hook.clearLines,
+        .setRestoreFlag = Hook.setRestore,
+    };
+
+    const cfg = sysgen_par.SysConfig.defaultConfig();
+    const s1 = try create();
+    const s2 = try create();
+
+    s1.do_mgr = domgr.DoManager.init(ops);
+    s2.do_mgr = domgr.DoManager.init(ops);
+    s1.net_session = netreq.Session.initFromConfig(10, cfg);
+    s1.net_session.user = 1;
+    _ = s1.net_session.noteServer(.{ .did = 0x0101, .oid = 0x0120, .opr = 10, .lvl = 0 });
+
+    s2.net_session = netreq.Session.initFromConfig(20, cfg);
+    s2.net_session.user = 7;
+    _ = s2.net_session.noteServer(.{ .did = 0x0101, .oid = 0x0120, .opr = 20, .lvl = 0 });
+
+    // Activate a .DO file in Session 1 (at user 1) and Session 2 (at user 7, then switch s2 to user 5).
+    const fcb12 = [12]u8{ 1, 'T', 'E', 'S', 'T', ' ', ' ', ' ', ' ', 'D', 'O', ' ' };
+    test_current = s1;
+    try std.testing.expectEqual(@as(u8, 0), domgr.activate(&fcb12));
+
+    test_current = s2;
+    try std.testing.expectEqual(@as(u8, 0), domgr.activate(&fcb12));
+    s2.net_session.user = 5;
+
+    // Prepare mock T-0 reply for netreq.resetSessionFor(&s2.net_session).
+    netreq.testResetNetMock();
+    var t0_rep: [msgfmt.MSG_HDR_LEN + 8]u8 = @splat(0);
+    const rep_hdr: *msgfmt.MsgHeader = @ptrCast(&t0_rep[0]);
+    rep_hdr.* = .{
+        .len = msgfmt.MSG_HDR_LEN + 8,
+        .did = 0x0120,
+        .pid = 0,
+        .sid = 0x0101,
+        .oid = 0x0120,
+        .opr = 20, // s2 PID
+        .lvl = 0,
+        .fcd = 0,
+    };
+    netreq.testPushReply(&t0_rep);
+
+    // Now Session 1 destroys Session 2!
+    test_current = s1;
+    destroy(s2);
+
+    // 1. Caller's current session restored to s1, and s1's state is completely untouched.
+    try std.testing.expectEqual(@as(?*SessionCtx, s1), current());
+    try std.testing.expectEqual(@as(u8, 1), s1.net_session.user);
+    try std.testing.expectEqual(@as(u8, 10), s1.net_session.pid);
+    try std.testing.expectEqual(@as(usize, 1), s1.net_session.server_count);
+    try std.testing.expect(s1.do_mgr.isActive());
+
+    // 2. s2's .DO file close executed under s2's context with s2's PID (20) and frame user (7).
+    try std.testing.expectEqual(@as(usize, 1), Hook.close_calls);
+    try std.testing.expectEqual(@as(SessionId, 2), Hook.last_close_sid);
+    try std.testing.expectEqual(@as(u8, 20), Hook.last_close_pid);
+    try std.testing.expectEqual(@as(u8, 7), Hook.last_close_user);
+
+    // 3. Remote T-0 (FCD_LAST) was sent to 0x0101 using s2's PID (20), NOT s1's PID (10).
+    try std.testing.expectEqual(@as(usize, 1), netreq.testSentCount());
+    const sent = netreq.testSentFrame(0);
+    const sent_hdr: *const msgfmt.MsgHeader = @ptrCast(sent[0..msgfmt.MSG_HDR_LEN].ptr);
+    const sent_regs: *const msgfmt.MsgRegs = @ptrCast(sent[msgfmt.MSG_HDR_LEN .. msgfmt.MSG_HDR_LEN + 8].ptr);
+    try std.testing.expectEqual(@as(u16, 0x0101), sent_hdr.did);
+    try std.testing.expect((sent_hdr.fcd & msgfmt.FCD_LAST) != 0);
+    try std.testing.expectEqual(@as(u8, 20), sent_hdr.opr); // s2.pid!
+    try std.testing.expectEqual(@as(u8, 0), sent_regs.cl); // T-0
+
+    // Clean up s1 cleanly as well.
+    netreq.testResetNetMock();
+    rep_hdr.opr = 10;
+    netreq.testPushReply(&t0_rep);
+    destroy(s1);
+    try std.testing.expectEqual(@as(?*SessionCtx, null), current());
+    try std.testing.expectEqual(@as(usize, 0), activeCount());
+}

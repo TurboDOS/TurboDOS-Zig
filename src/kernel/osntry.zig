@@ -161,15 +161,50 @@ const LocalClock = struct {
 
 var local_clock: LocalClock = .{};
 
-pub var state: ProcessState = .{};
+var default_state: ProcessState = .{};
 
-pub fn init() void {
-    state = .{};
+pub const StateProvider = *const fn () ?*ProcessState;
+var state_provider: ?StateProvider = null;
+
+pub fn setStateProvider(p: ?StateProvider) void {
+    state_provider = p;
+}
+
+fn activeState() *ProcessState {
+    return if (state_provider) |f| (f() orelse &default_state) else &default_state;
+}
+
+pub fn resetProgramState() void {
+    const s = activeState();
+    s.user_dma_addr = 0x1080;
+    s.return_code = 0;
+    s.string_delim = '$';
+    s.last_lock_count_m1 = 0;
+}
+
+pub fn setReturnCode(code: u16) void {
+    activeState().return_code = code;
+}
+
+pub fn lastReturnCode() u16 {
+    return activeState().return_code;
+}
+
+pub fn initSystem() void {
     local_clock = .{};
     vfs.setClockFn(localDosDateTime);
     vfs.resetRoVector();
+}
+
+pub fn initSession() void {
+    activeState().* = .{};
     domgr.cancelAll();
     cmdint.clearSavedLines();
+}
+
+pub fn init() void {
+    initSystem();
+    initSession();
 }
 
 pub fn setLocalClockAnchor(t: TdosTime, ticks: u64) void {
@@ -279,7 +314,7 @@ pub fn isAbortError(err: anyerror) bool {
 }
 
 pub fn dmaBuf() *[128]u8 {
-    return &state.dma_buf;
+    return &activeState().dma_buf;
 }
 
 pub fn checkAbort() Error!void {
@@ -338,8 +373,9 @@ pub fn cRawIo(dl: u8) Error!u8 {
 
 pub fn cWriteStr(s: []const u8) Error!void {
     try checkAbort();
+    const delim = activeState().string_delim;
     for (s) |ch| {
-        if (ch == state.string_delim) break;
+        if (ch == delim) break;
         try checkAbort();
         conmgr.writeByte(ch);
     }
@@ -367,7 +403,7 @@ pub fn drvAllReset() Error!u16 {
     // Per TurboDOS IPG4 C-13 (FILCOM.A RDSFCN): resets DMA address to default
     // (Base Page + 0x80 = 0x1080) without altering current drive or R/O vector.
     // Only C-37 (drvReset) clears write-protected drives set via C-28.
-    state.user_dma_addr = 0x1080;
+    activeState().user_dma_addr = 0x1080;
     return 0;
 }
 
@@ -420,9 +456,10 @@ pub fn drvSpace(drv: u8) Error!u16 {
     const info = try vfs.allocInfo(drv);
     const shift: u5 = @intCast(info.blksiz & 0x07);
     const free_recs: u32 = @as(u32, info.free_blks) << shift;
-    state.dma_buf[0] = @truncate(free_recs);
-    state.dma_buf[1] = @truncate(free_recs >> 8);
-    state.dma_buf[2] = @truncate(free_recs >> 16);
+    const s = activeState();
+    s.dma_buf[0] = @truncate(free_recs);
+    s.dma_buf[1] = @truncate(free_recs >> 8);
+    s.dma_buf[2] = @truncate(free_recs >> 16);
     return 0;
 }
 
@@ -463,8 +500,9 @@ pub fn tGet(out: *TdosTime) Error!u16 {
 
 pub fn pCode(val: u16) Error!u16 {
     try checkAbort();
-    if (val == 0xFFFF) return state.return_code;
-    state.return_code = val;
+    const s = activeState();
+    if (val == 0xFFFF) return s.return_code;
+    s.return_code = val;
     return 0;
 }
 
@@ -492,6 +530,7 @@ pub fn sOsVer() Error!u16 {
 fn callFcb(fn_num: u8, fcb: *[36]u8, has_dma_in: bool, has_dma_out: bool, ch: u8) Error!u8 {
     try checkAbort();
     const sess = try netreq.currentSession();
+    const s = activeState();
     var regs: netreq.Regs = .{ .cl = fn_num, .ch = ch };
     try vfs.fcbOp(
         fn_num,
@@ -500,8 +539,8 @@ fn callFcb(fn_num: u8, fcb: *[36]u8, has_dma_in: bool, has_dma_out: bool, ch: u8
         sess.compat,
         &regs,
         fcb,
-        if (has_dma_in) &state.dma_buf else null,
-        if (has_dma_out) &state.dma_buf else null,
+        if (has_dma_in) &s.dma_buf else null,
+        if (has_dma_out) &s.dma_buf else null,
     );
     return regs.al;
 }
@@ -905,12 +944,13 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         5 => .{ .ok = 0 },
         6 => .{ .ok = cRawIo(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF } },
         9 => blk: {
+            const delim = activeState().string_delim;
             var off: usize = 0;
             while (true) : (off += 1) {
                 const addr = std.math.add(usize, a0, off) catch break :blk .{ .ok = 0xFFFF };
                 var b: [1]u8 = undefined;
                 if (!mem.copyFromUser(&b, addr)) break :blk .{ .ok = 0xFFFF };
-                if (b[0] == state.string_delim) break;
+                if (b[0] == delim) break;
                 conmgr.checkAttention() catch return abortWithCleanup();
                 conmgr.writeByte(b[0]);
             }
@@ -937,6 +977,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         14 => .{ .ok = @intCast(drvSet(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         15, 16, 17, 18, 19, 20, 21, 22, 23, 30, 33, 34, 35, 36, 40, 42, 43 => blk: {
             const fn_num: u8 = @intCast(func);
+            const s = activeState();
             var fcb: [36]u8 = undefined;
             if (!mem.copyFromUser(&fcb, a0)) break :blk .{ .ok = 0xFFFF };
 
@@ -944,10 +985,10 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             const sends_dma_out = (fn_num == 17 or fn_num == 18 or fn_num == 20 or fn_num == 33);
 
             if (needs_dma_in) {
-                if (!mem.copyFromUser(&state.dma_buf, state.user_dma_addr)) break :blk .{ .ok = 0xFFFF };
+                if (!mem.copyFromUser(&s.dma_buf, s.user_dma_addr)) break :blk .{ .ok = 0xFFFF };
             }
 
-            const ch: u8 = if (fn_num == 42 or fn_num == 43) state.last_lock_count_m1 else 0;
+            const ch: u8 = if (fn_num == 42 or fn_num == 43) s.last_lock_count_m1 else 0;
             const al = callFcb(fn_num, &fcb, needs_dma_in, sends_dma_out, ch) catch |err| {
                 return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
             };
@@ -959,7 +1000,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
                 else => false,
             };
             if (should_copy_dma_out) {
-                if (!mem.copyToUser(state.user_dma_addr, &state.dma_buf)) break :blk .{ .ok = 0xFFFF };
+                if (!mem.copyToUser(s.user_dma_addr, &s.dma_buf)) break :blk .{ .ok = 0xFFFF };
             }
             break :blk .{ .ok = al };
         },
@@ -967,7 +1008,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         25 => .{ .ok = @intCast(drvGet() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         26 => blk: {
             if (!mem.isValidUserRange(a0, 128)) break :blk .{ .ok = 0xFFFF };
-            state.user_dma_addr = a0;
+            activeState().user_dma_addr = a0;
             break :blk .{ .ok = 0 };
         },
         28 => .{ .ok = @intCast(drvWriteProtect() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF }) },
@@ -978,7 +1019,8 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             _ = drvSpace(@truncate(a0)) catch |err| {
                 return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             };
-            if (!mem.copyToUser(state.user_dma_addr, state.dma_buf[0..3])) break :blk .{ .ok = 0xFFFF };
+            const s = activeState();
+            if (!mem.copyToUser(s.user_dma_addr, s.dma_buf[0..3])) break :blk .{ .ok = 0xFFFF };
             break :blk .{ .ok = 0 };
         },
         102 => blk: {
@@ -1004,8 +1046,9 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         },
         108 => .{ .ok = @intCast(pCode(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         110 => blk: {
-            if (a0 == 0xFFFF) break :blk .{ .ok = state.string_delim };
-            state.string_delim = @truncate(a0);
+            const s = activeState();
+            if (a0 == 0xFFFF) break :blk .{ .ok = s.string_delim };
+            s.string_delim = @truncate(a0);
             break :blk .{ .ok = 0 };
         },
         141 => .{ .ok = @intCast(pDelay(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },

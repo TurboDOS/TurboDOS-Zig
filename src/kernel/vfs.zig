@@ -56,6 +56,32 @@ pub const GetcwdInfo = tdfsd_fs.GetcwdInfo;
 pub const DosDateTime = if (has_vfs_fat32) fat_fs.DosDateTime else struct { date: u16, time: u16 };
 pub const ClockFn = *const fn () DosDateTime;
 
+pub const SessionFsState = if (has_vfs_fat32) fat_fs.SessionFsState else struct {
+    session_id: u16 = 0,
+    pub fn reset(_: *@This()) void {}
+};
+pub const SessionFsProvider = *const fn () ?*SessionFsState;
+pub const SessionFsVisitor = *const fn (ctx: *anyopaque, state: *SessionFsState) bool;
+pub const SessionFsIter = *const fn (ctx: *anyopaque, visit: SessionFsVisitor) void;
+
+pub fn setSessionFsProvider(p: ?SessionFsProvider) void {
+    if (comptime has_vfs_fat32) {
+        fat_fs.setSessionFsProvider(p);
+    }
+}
+
+pub fn setSessionFsIter(it: ?SessionFsIter) void {
+    if (comptime has_vfs_fat32) {
+        fat_fs.setSessionFsIter(it);
+    }
+}
+
+pub fn closeSessionHandles(session_id: u16) void {
+    if (comptime has_vfs_fat32) {
+        fat_fs.closeSessionOpenFiles(session_id);
+    }
+}
+
 pub fn setClockFn(f: ?ClockFn) void {
     if (comptime has_vfs_fat32) {
         fat_fs.setClockFn(f);

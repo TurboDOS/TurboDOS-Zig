@@ -3,7 +3,7 @@
 **Repository:** `TurboDOS/TurboDOS-Zig`  
 **Related Plans:** `TurboDOS86/docs/plans/PLAN_TURBODOS_ZIG.md`, `TurboDOS86/docs/plans/PLAN_MULTITASKING_TCPIP.md`, `docs/TURBODOS_ZIG_COMMANDS.md`  
 **References Studied:** `TurboDOS86/docs/manuals/8086-implementors-guide/` (IIG1 "Process Level", IIG4 "Console Driver", IIG5 "User-Defined Functions" / `T-41`), `TurboDOS86/tools/tcpip386/telnet.c`, `TurboDOS86/pcsmp/CONVC.A`, `TurboDOS86/CONMGR.A`, `MJW-TDOS-Sources/src/{CONMDMPL.MAC,SETATTN.MAC,XM.MAC}`, `MJW-TDOS-Sources/16Bit/CONDRV.A`, QNX Neutrino, OpenVMS (`TTDRIVER`/`VTAn:`), LiberNT/NT  
-**Status:** Step S1 (8-bit passthrough for one session) implemented; Steps S2–S4 queued next (one PR per step).
+**Status:** Steps S1 and S2 (8-bit passthrough and per-process `SessionCtx` refactor) implemented; Steps S3–S4 queued next (one PR per step).
 
 ---
 
@@ -178,8 +178,8 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
 1. **Step S1 — `VTerm` & 8-bit passthrough for single session (Implemented):**
    - Add `ConsoleMode` (`atn_enable`, `raw_8bit`, `ff_translate`), `VTerm` struct, `T-41 CONCTL  ` module, auto-restore in `endProgramCleanup()`, and `SETATTN` Zig utility.
    - Test: transmit all 256 byte values (`0x00..0xFF`, specifically including `ATNCHR = 0x13`, `0x03`, `0x04`, `0x0C`, `0x0D`, `0x0A`, `0xFF`) loopback/echo through `C-4` / `C-6` in raw mode, verify `0x13` does NOT pause/abort, then verify `ATNCHR` automatically resumes after program exit or fault!
-2. **Step S2 — Refactor globals into `SessionCtx`:**
-   - Move `osntry.state`, `conmgr` state, and `netreq` session into `SessionCtx` attached to `dspchr.Process`.
+2. **Step S2 — Refactor globals into `SessionCtx` (Implemented):**
+   - Move `osntry.state`, `conmgr` state, `cmdint.LineState`, `domgr.DoManager`, `fat_fs.SessionFsState` (+ `OpenHandle.owner_session`), and `netreq` session into `SessionCtx` attached to `dspchr.Process`.
    - Keep single-session UART behavior 100% identical on RV64, RV32, and x86-64.
 3. **Step S3 — Multi-session MMU/FP switching + PTY transport:**
    - Per-session `hal.UserMmu` + lazy FP/SSE save/restore on `dspchr` switch.

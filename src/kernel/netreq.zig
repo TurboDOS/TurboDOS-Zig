@@ -145,13 +145,21 @@ pub const DeviceTarget = union(enum) {
     },
 };
 
+pub const SessionProvider = *const fn () ?*Session;
+
 var sessions: [MAX_SESSIONS]Session = @splat(.{});
+var session_provider: ?SessionProvider = null;
 var disk_error_handler: ?DiskErrorHandler = null;
+
+pub fn setSessionProvider(p: ?SessionProvider) void {
+    session_provider = p;
+}
 
 pub fn init() void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     sessions = @splat(.{});
+    session_provider = null;
     disk_error_handler = null;
     dspchr.setProcessExitHook(releaseSession);
 }
@@ -197,6 +205,16 @@ pub fn promptDiskError(info: *const DiskErrorInfo, server_node: u16) ?u8 {
 }
 
 pub fn currentSession() Error!*Session {
+    if (session_provider) |f| {
+        if (f()) |s| {
+            const irq = hal.disableInterrupts();
+            defer hal.restoreInterrupts(irq);
+            if (!s.in_use) {
+                s.* = Session.initFromConfig(dspchr.currentPid(), sysgen_par.readConfig());
+            }
+            return s;
+        }
+    }
     const pid = dspchr.currentPid();
     return sessionForPid(pid);
 }
@@ -686,9 +704,8 @@ pub fn callTFunction(
 }
 
 /// `RSTFCN` (`T-0`): sends a `FCD_LAST` logoff message to every contacted server
-/// in the current process's session and clears the contacted server list.
-pub fn resetSession() Error!void {
-    const session = try currentSession();
+/// in `session` (using `session.pid` on the wire) and clears its server list.
+pub fn resetSessionFor(session: *Session) Error!void {
     const local_node = link_v3.myNode();
 
     var first_err: ?Error = null;
@@ -719,7 +736,33 @@ pub fn resetSession() Error!void {
     if (first_err) |e| return e;
 }
 
+/// `RSTFCN` (`T-0`): sends a `FCD_LAST` logoff message to every contacted server
+/// in the current process's session and clears the contacted server list.
+pub fn resetSession() Error!void {
+    return resetSessionFor(try currentSession());
+}
+
 // --- Host unit tests ---
+
+pub fn testResetNetMock() void {
+    if (comptime !builtin.is_test) @compileError("testResetNetMock is test-only");
+    TestNetMgr.reset();
+}
+
+pub fn testPushReply(msg: []const u8) void {
+    if (comptime !builtin.is_test) @compileError("testPushReply is test-only");
+    TestNetMgr.pushReply(msg);
+}
+
+pub fn testSentCount() usize {
+    if (comptime !builtin.is_test) @compileError("testSentCount is test-only");
+    return TestNetMgr.sent_count;
+}
+
+pub fn testSentFrame(idx: usize) []const u8 {
+    if (comptime !builtin.is_test) @compileError("testSentFrame is test-only");
+    return TestNetMgr.sent_msgs[idx][0..TestNetMgr.sent_lens[idx]];
+}
 
 const TestHal = struct {
     pub fn disableInterrupts() usize {

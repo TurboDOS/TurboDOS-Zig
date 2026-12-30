@@ -199,7 +199,7 @@ def run_arch(
 
     drive_a = os.path.join(tmp, f"{label}_driveA")
     os.makedirs(drive_a, exist_ok=True)
-    for name in ("SETATTN", "RAW8TST", "SPIN", "VER", "SHUTDOWN"):
+    for name in ("SETATTN", "RAW8TST", "SPIN", "VER", "USER", "SHUTDOWN"):
         shutil.copy(os.path.join(bin_dir, f"{name}.{ext}"), os.path.join(drive_a, f"{name}.{ext}"))
 
     tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, label)
@@ -226,7 +226,15 @@ def run_arch(
 
     sess = QemuSession(qemu_cmd, tdfsd_proc)
     try:
-        sess.wait_for(b"0A}", timeout=25.0)
+        # 0) Early-boot typeahead preservation: send `USER 5\r` immediately after the
+        #    early boot banner (while kmain is initializing conmgr/attachUart/link_v3,
+        #    before 0A} prompt) and verify every byte reaches the shell -> 5A}.
+        sess.wait_for(b"TurboDOS-Zig 0.1", timeout=25.0)
+        sess.proc.stdin.write(b"USER 5\r")
+        sess.proc.stdin.flush()
+        boot_out = sess.wait_for(b"5A}", timeout=25.0).decode("latin1", "replace")
+        assert "0A}" in boot_out, f"{label}: missing initial 0A}} prompt before 5A}}:\n{boot_out}"
+        sess.run_cmd("0:", expect_prompt=b"0A}")
 
         # 1) Initial SETATTN status
         out = sess.run_cmd("SETATTN")
