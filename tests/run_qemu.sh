@@ -113,6 +113,8 @@ if not os.path.exists("/usr/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin"):
     if os.path.exists(deb_fw):
         rv32_bios_args = ["-bios", deb_fw]
 
+paste_payload = "".join(f"P{i:03d}-ABCD\n" for i in range(100)).encode("ascii")  # 1,000 bytes
+
 cases = [
     (
         "RV64",
@@ -127,7 +129,7 @@ cases = [
             "EchoTest-RV64!",
             "Ctrl-D received, shutting down.",
         ],
-        b"EchoTest-RV64!",
+        b"EchoTest-RV64!" + paste_payload,
     ),
     (
         "RV32",
@@ -142,7 +144,18 @@ cases = [
             "EchoTest-RV32!",
             "Ctrl-D received, shutting down.",
         ],
-        b"EchoTest-RV32!",
+        b"EchoTest-RV32!" + paste_payload,
+    ),
+    (
+        "RV32-2G",
+        ["qemu-system-riscv32", "-machine", "virt", "-m", "2048", "-nographic", *rv32_bios_args, "-kernel", rv32_elf],
+        [
+            "TurboDOS-Zig 0.1 (RV32, ext=.R32, platform=qemu-riscv-virt)",
+            "DTB: RAM=0x80000000..0x100000000 (2048 MiB)",
+            "Timer 50Hz OK: 0 -> 10 ticks",
+            "Ctrl-D received, shutting down.",
+        ],
+        b"OK2G",
     ),
 ]
 
@@ -186,10 +199,24 @@ for name, cmd, expected_strings, echo_payload in cases:
         if timer_line_time is not None and timer_line_time < 0.15:
             raise RuntimeError(f"{name}: 10 ticks elapsed too fast ({timer_line_time:.3f}s)")
 
-        # Send typed echo payload and then Ctrl-D (0x04)
+        # Send typed/pasted echo payload all at once, wait until echoed, then Ctrl-D (0x04)
         proc.stdin.write(echo_payload)
         proc.stdin.flush()
-        time.sleep(0.15)
+        expected_str = echo_payload.decode("ascii")
+        echo_deadline = time.monotonic() + 5.0
+        while time.monotonic() < echo_deadline:
+            try:
+                chunk = proc.stdout.read(4096)
+                if chunk:
+                    buf.extend(chunk)
+                    if expected_str in buf.decode("utf-8", errors="replace"):
+                        break
+            except BlockingIOError:
+                pass
+            if proc.poll() is not None:
+                break
+            time.sleep(0.01)
+
         proc.stdin.write(b"\x04")
         proc.stdin.flush()
 
@@ -205,8 +232,10 @@ for name, cmd, expected_strings, echo_payload in cases:
         for needle in expected_strings:
             if needle not in full_text:
                 raise RuntimeError(f"{name}: missing expected output {needle!r}\nFull output:\n{full_text}")
+        if expected_str not in full_text:
+            raise RuntimeError(f"{name}: echoed payload ({len(echo_payload)} bytes) incomplete or corrupted!\nFull output:\n{full_text}")
 
-        print(f"{name} PASS (boot+10ticks={timer_line_time:.3f}s, exit=0)")
+        print(f"{name} PASS (boot+10ticks={timer_line_time:.3f}s, echoed={len(echo_payload)}B, exit=0)")
     except Exception:
         proc.kill()
         proc.wait(timeout=2)

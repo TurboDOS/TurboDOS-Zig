@@ -22,6 +22,7 @@ var uart_base: usize = 0;
 var rx_buf: [RX_BUF_SIZE]u8 = @splat(0);
 var rx_head: usize = 0;
 var rx_tail: usize = 0;
+var rx_paused: bool = false;
 
 inline fn regPtr(offset: usize) *volatile u8 {
     return @ptrFromInt(uart_base + offset);
@@ -31,6 +32,7 @@ pub fn init(base_addr: usize) void {
     uart_base = base_addr;
     rx_head = 0;
     rx_tail = 0;
+    rx_paused = false;
 
     // Mask UART interrupts while configuring FIFO and line format.
     regPtr(REG_IER).* = 0x00;
@@ -46,31 +48,47 @@ pub fn init(base_addr: usize) void {
 
 pub fn enableRxInterrupt() void {
     if (uart_base == 0) return;
+    rx_paused = false;
     regPtr(REG_IER).* = IER_ERBFI;
 }
 
 /// Called from the external interrupt handler (PLIC IRQ).
+/// When the software ring is full, masks ERBFI without reading RBR so hardware/QEMU
+/// applies back-pressure instead of dropping input bytes.
 pub fn handleInterrupt() void {
     if (uart_base == 0) return;
     while ((regPtr(REG_LSR).* & LSR_DR) != 0) {
-        const ch = regPtr(REG_RBR).*;
         const head = @atomicLoad(usize, &rx_head, .monotonic);
         const tail = @atomicLoad(usize, &rx_tail, .acquire);
         const next = (head + 1) & RX_BUF_MASK;
-        if (next != tail) {
-            rx_buf[head] = ch;
-            @atomicStore(usize, &rx_head, next, .release);
+        if (next == tail) {
+            regPtr(REG_IER).* = 0x00;
+            rx_paused = true;
+            break;
         }
+        rx_buf[head] = regPtr(REG_RBR).*;
+        @atomicStore(usize, &rx_head, next, .release);
     }
 }
 
 /// Non-blocking read from the interrupt-filled RX ring buffer.
-pub fn tryRead() ?u8 {
+/// Caller must hold interrupts disabled so re-enabling ERBFI cannot race with the ISR.
+pub fn tryReadLocked() ?u8 {
     const tail = @atomicLoad(usize, &rx_tail, .monotonic);
     const head = @atomicLoad(usize, &rx_head, .acquire);
-    if (tail == head) return null;
+    if (tail == head) {
+        if (rx_paused and uart_base != 0) {
+            rx_paused = false;
+            regPtr(REG_IER).* = IER_ERBFI;
+        }
+        return null;
+    }
     const ch = rx_buf[tail];
     @atomicStore(usize, &rx_tail, (tail + 1) & RX_BUF_MASK, .release);
+    if (rx_paused and uart_base != 0) {
+        rx_paused = false;
+        regPtr(REG_IER).* = IER_ERBFI;
+    }
     return ch;
 }
 

@@ -116,7 +116,9 @@ pub fn consoleWrite(bytes: []const u8) void {
 }
 
 pub fn consoleTryRead() ?u8 {
-    return uart.tryRead();
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.tryReadLocked();
 }
 
 pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptHandler) void {

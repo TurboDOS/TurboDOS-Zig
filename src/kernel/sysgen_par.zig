@@ -97,11 +97,18 @@ pub const SysConfig = extern struct {
     }
 
     pub fn isValid(self: *const SysConfig) bool {
-        return std.mem.eql(u8, &self.magic, &MAGIC) and
-            self.version == VERSION and
-            self.struct_size == @sizeOf(SysConfig) and
-            self.tpamb >= 1 and self.tpamb <= MAX_TPAMB and
-            self.nmbckt >= 1 and self.nmbckt <= 4;
+        if (!std.mem.eql(u8, &self.magic, &MAGIC) or
+            self.version != VERSION or
+            self.struct_size != @sizeOf(SysConfig) or
+            self.tpamb < 1 or self.tpamb > MAX_TPAMB or
+            self.nmbckt < 1 or self.nmbckt > 4)
+        {
+            return false;
+        }
+        for (0..self.nmbckt) |i| {
+            if (self.cktast[i].driver == .none) return false;
+        }
+        return true;
     }
 };
 
@@ -177,6 +184,7 @@ pub const ParseError = error{
     TooManyEntries,
     UnexpectedDriverName,
     UnboundDriver,
+    MissingCircuitDriver,
     MissingKeyBeforeContinuation,
 };
 
@@ -309,6 +317,10 @@ pub fn parsePar(
 
         var rhs: []const u8 = clean;
         if (std.mem.indexOfScalar(u8, clean, '=')) |eq_idx| {
+            if (ckt_tokens % 2 != 0 or dsk_tokens % 2 != 0 or ptr_tokens % 2 != 0 or que_tokens % 2 != 0) {
+                setDiag(diag, line_no, clean, "incomplete table entry pair before new key");
+                return error.SyntaxError;
+            }
             const key_str = trimWs(clean[0..eq_idx]);
             if (key_str.len == 0) {
                 setDiag(diag, line_no, clean, "missing key before '='");
@@ -320,6 +332,13 @@ pub fn parsePar(
             };
             current_key = parsed_key;
             scalar_count = 0;
+            switch (parsed_key) {
+                .CKTAST => ckt_tokens = 0,
+                .DSKAST => dsk_tokens = 0,
+                .PTRAST => ptr_tokens = 0,
+                .QUEAST => que_tokens = 0,
+                else => {},
+            }
             rhs = trimWs(clean[eq_idx + 1 ..]);
             if (rhs.len == 0) {
                 setDiag(diag, line_no, key_str, "missing value after '='");
@@ -481,6 +500,13 @@ pub fn parsePar(
         return error.SyntaxError;
     }
 
+    for (0..cfg.nmbckt) |i| {
+        if (cfg.cktast[i].driver == .none) {
+            setDiag(diag, line_no, "CKTAST", "missing circuit driver entry for NMBCKT");
+            return error.MissingCircuitDriver;
+        }
+    }
+
     return cfg;
 }
 
@@ -517,7 +543,7 @@ test "parse valid RV64SLV.PAR" {
         \\AUTUSR = 0x80
         \\COMPAT = 0x80
         \\SRHDRV = 0xFF
-        \\ATNCHR = 0x10
+        \\ATNCHR = 0x13
         \\DEFDID = (0x0101)
         \\NMBCKT = 1
         \\CKTAST = (0x0100),(CKTDRA)
@@ -530,6 +556,7 @@ test "parse valid RV64SLV.PAR" {
     const cfg = try parsePar(par, .{ .cktdra = .cktvio }, null);
     try std.testing.expect(cfg.isValid());
     try std.testing.expectEqual(@as(u8, 0x80), cfg.autusr);
+    try std.testing.expectEqual(@as(u8, 0x13), cfg.atnchr);
     try std.testing.expectEqual(@as(u16, 0x0101), cfg.defdid);
     try std.testing.expectEqual(@as(u16, 0x0100), cfg.cktast[0].addr);
     try std.testing.expectEqual(CircuitDriver.cktvio, cfg.cktast[0].driver);
@@ -558,7 +585,64 @@ test "multi-line CKTAST with trailing comma" {
         \\TPAMB = 16
     ;
     const cfg = try parsePar(par, .{ .cktdra = .cktvio }, null);
+    try std.testing.expect(cfg.isValid());
     try std.testing.expectEqual(@as(u8, 2), cfg.nmbckt);
     try std.testing.expectEqual(@as(u16, 0x0100), cfg.cktast[0].addr);
     try std.testing.expectEqual(@as(u16, 0x0200), cfg.cktast[1].addr);
+}
+
+test "reject incomplete .PAR files and invalid patched SysConfig" {
+    // Empty file
+    try std.testing.expectError(error.MissingCircuitDriver, parsePar("", .{ .cktdra = .cktvio }, null));
+    // File without CKTAST
+    try std.testing.expectError(error.MissingCircuitDriver, parsePar("TPAMB = 16\n", .{ .cktdra = .cktvio }, null));
+    // NMBCKT = 2 with only one CKTAST pair
+    const par =
+        \\NMBCKT = 2
+        \\CKTAST = (0x0100),(CKTDRA)
+        \\TPAMB = 16
+    ;
+    try std.testing.expectError(error.MissingCircuitDriver, parsePar(par, .{ .cktdra = .cktvio }, null));
+
+    // isValid() also rejects missing driver (e.g. post-link patched block)
+    var cfg = SysConfig.defaultConfig();
+    try std.testing.expect(!cfg.isValid());
+    cfg.cktast[0] = .{ .addr = 0x0100, .driver = .cktvio, .slot = .cktdra };
+    try std.testing.expect(cfg.isValid());
+    cfg.nmbckt = 2;
+    try std.testing.expect(!cfg.isValid());
+}
+
+test "repeated table key replaces from index 0 and rejects unfinished pair" {
+    const par =
+        \\NMBCKT = 1
+        \\CKTAST = (0x0100),(CKTDRA)
+        \\CKTAST = (0x0201),(CKTDRA)
+        \\DSKAST = 0x80,(0x0101)
+        \\DSKAST = 0x85,(0x0201)
+        \\PTRAST = 0x80,(0x0101)
+        \\PTRAST = 0x81,(0x0201)
+        \\QUEAST = 0x80,(0x0101)
+        \\QUEAST = 0x82,(0x0201)
+        \\TPAMB = 16
+    ;
+    const cfg = try parsePar(par, .{ .cktdra = .cktvio }, null);
+    try std.testing.expect(cfg.isValid());
+    try std.testing.expectEqual(@as(u16, 0x0201), cfg.cktast[0].addr);
+    try std.testing.expectEqual(CircuitDriver.none, cfg.cktast[1].driver);
+    try std.testing.expectEqual(@as(u8, 0x85), cfg.dskast[0].flag);
+    try std.testing.expectEqual(@as(u16, 0x0201), cfg.dskast[0].target);
+    try std.testing.expectEqual(@as(u8, 0xFF), cfg.dskast[1].flag);
+    try std.testing.expectEqual(@as(u8, 0x81), cfg.ptrast[0].flag);
+    try std.testing.expectEqual(@as(u8, 0xFF), cfg.ptrast[1].flag);
+    try std.testing.expectEqual(@as(u8, 0x82), cfg.queast[0].flag);
+    try std.testing.expectEqual(@as(u8, 0xFF), cfg.queast[1].flag);
+
+    // Unfinished pair before a new key must still error
+    const bad =
+        \\CKTAST = (0x0100),(CKTDRA)
+        \\DSKAST = 0x80
+        \\TPAMB = 16
+    ;
+    try std.testing.expectError(error.SyntaxError, parsePar(bad, .{ .cktdra = .cktvio }, null));
 }
