@@ -4,8 +4,10 @@
 //! 1. Modern VirtIO-MMIO v2 MAC discovery + `HELLO` v3 dynamic node assignment (0x0120..0x01FE).
 //! 2. Real TurboDOS `T-10` (get date/time) & `C-17` (search first) `DATA` exchange + piggybacked ACK.
 //! 3. Simulated dropped TX/RX frame retry recovery (500 ms timer, zero error).
-//! 4. Keepalive `PING`/`PONG` soak driven by host test script (`SOAK_SECONDS`).
-//! 5. Live `tdfsd` kill & restart recovery (`PeerRestarted` + fresh `HELLO` + `T-10`).
+//! 4. 6 lost TX copies (`PeerCrashed`) + exact same `T-10` request recovery.
+//! 5. Keepalive `PING`/`PONG` soak driven by host test script (`SOAK_SECONDS`).
+//! 6. `SIGSTOP`/`SIGCONT` pause (~10 s) of `tdfsd` + exact same `T-10` request recovery.
+//! 7. Live `tdfsd` kill & restart recovery (`PeerRestarted` + fresh `HELLO` + `T-10`).
 
 const std = @import("std");
 const hal = @import("hal");
@@ -113,7 +115,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     });
     link_v3.start();
 
-    // [1/5] Wait for HELLO v3 handshake & dynamic node assignment (0x0120..0x01FE).
+    // [1/7] Wait for HELLO v3 handshake & dynamic node assignment (0x0120..0x01FE).
     var waited: u32 = 0;
     while (!link_v3.isUp() and waited < 500) : (waited += 1) {
         dspchr.delay(1);
@@ -124,14 +126,14 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     const peer_node = link_v3.peerNode();
     require(my_node >= 0x0120 and my_node <= 0x01FE, "assigned node outside 0x0120..0x01FE");
     require(peer_node == 0x0101, "expected peer node 0x0101");
-    printFmt("LINK_TEST: [1/5] HELLO v3 handshake & assign: PASS (node=0x{x:0>4}, peer=0x{x:0>4})\r\n", .{
+    printFmt("LINK_TEST: [1/7] HELLO v3 handshake & assign: PASS (node=0x{x:0>4}, peer=0x{x:0>4})\r\n", .{
         my_node,
         peer_node,
     });
 
     var saw_restart = false;
 
-    // [2/5] Real TurboDOS T-10 and C-17 DATA exchange + piggybacked ACK.
+    // [2/7] Real TurboDOS T-10 and C-17 DATA exchange + piggybacked ACK.
     const t10_req = buildT10GetDateTime(my_node, peer_node);
     link_v3.sendData(&t10_req) catch |err| {
         printFmt("T-10 sendData failed: {s}\r\n", .{@errorName(err)});
@@ -152,11 +154,11 @@ pub fn runnerProc(_: usize) callconv(.c) void {
 
     const st_after_data = link_v3.stats();
     require(st_after_data.piggy_acks_recv >= 1, "expected piggybacked ACK from tdfsd");
-    printFmt("LINK_TEST: [2/5] TurboDOS T-10 & C-17 DATA exchange: PASS (piggy_rx={d})\r\n", .{
+    printFmt("LINK_TEST: [2/7] TurboDOS T-10 & C-17 DATA exchange: PASS (piggy_rx={d})\r\n", .{
         st_after_data.piggy_acks_recv,
     });
 
-    // [3/5] Simulated dropped TX (2 frames) and dropped RX (1 frame) recovery.
+    // [3/7] Simulated dropped TX (2 frames) and dropped RX (1 frame) recovery.
     link_v3.debug_drop_next_tx_count = 2;
     link_v3.sendData(&t10_req) catch |err| {
         printFmt("Dropped-TX T-10 sendData failed: {s}\r\n", .{@errorName(err)});
@@ -179,13 +181,38 @@ pub fn runnerProc(_: usize) callconv(.c) void {
 
     const st_after_rx_drop = link_v3.stats();
     require(st_after_rx_drop.debug_dropped_rx == 1, "expected 1 dropped RX frame");
-    printFmt("LINK_TEST: [3/5] Dropped TX/RX frame retry recovery: PASS (retries={d}, drop_tx={d}, drop_rx={d})\r\n", .{
+    printFmt("LINK_TEST: [3/7] Dropped TX/RX frame retry recovery: PASS (retries={d}, drop_tx={d}, drop_rx={d})\r\n", .{
         st_after_rx_drop.tx_retries,
         st_after_rx_drop.debug_dropped_tx,
         st_after_rx_drop.debug_dropped_rx,
     });
 
-    // [4/5] Keepalive PING/PONG soak until host sends 'C' on UART.
+    // [4/7] 6 lost TX copies (PeerCrashed) + exact same T-10 request recovery.
+    link_v3.debug_drop_next_tx_count = 6;
+    if (link_v3.sendData(&t10_req)) |_| {
+        require(false, "expected error.PeerCrashed after 6 lost TX copies");
+    } else |err| {
+        require(err == error.PeerCrashed, "expected error.PeerCrashed after 6 lost TX copies");
+    }
+    const crash_ev = link_v3.nextEvent();
+    switch (crash_ev) {
+        .peer_crashed => |n| require(n == peer_node, "peer_crashed node mismatch"),
+        else => require(false, "expected peer_crashed event after 6 lost TX copies"),
+    }
+    require(link_v3.isUp(), "link should remain up after 6-send TX timeout");
+    link_v3.sendData(&t10_req) catch |err| {
+        printFmt("Post-6-drop T-10 sendData failed: {s}\r\n", .{@errorName(err)});
+        require(false, "post-6-drop T-10 failed");
+    };
+    const post_crash_rep = waitDataReply(my_node, peer_node, &saw_restart);
+    require(post_crash_rep.len == 19, "post-6-drop T-10 reply len mismatch");
+    printFmt("LINK_TEST: [4/7] 6 lost TX copies (PeerCrashed) + same T-10 recovery: PASS (drop_tx={d})\r\n", .{
+        link_v3.stats().debug_dropped_tx,
+    });
+
+    // [5/7] Keepalive PING/PONG soak until host sends 'C' on UART.
+    const crashes_before_soak = link_v3.stats().peer_crashes;
+    const pings_before_soak = link_v3.stats().pings_sent;
     hal.consoleWrite("LINK_TEST: READY_FOR_SOAK\r\n");
     while (true) {
         if (link_v3.tryNextEvent()) |ev| {
@@ -210,16 +237,62 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     require(soak_rep.len == 19, "post-soak T-10 reply len mismatch");
 
     const st_after_soak = link_v3.stats();
-    require(st_after_soak.pings_sent >= 1, "expected keepalive PINGs during soak");
-    require(st_after_soak.peer_crashes == 0, "unexpected peer crash during soak");
+    require(st_after_soak.pings_sent > pings_before_soak, "expected keepalive PINGs during soak");
+    require(st_after_soak.peer_crashes == crashes_before_soak, "unexpected peer crash during soak");
     require(st_after_soak.bad_frames == 0, "unexpected bad frames during soak");
-    printFmt("LINK_TEST: [4/5] Keepalive soak PASS (pings={d}, tx={d}, rx={d})\r\n", .{
+    printFmt("LINK_TEST: [5/7] Keepalive soak PASS (pings={d}, tx={d}, rx={d})\r\n", .{
         st_after_soak.pings_sent,
         st_after_soak.tx_frames,
         st_after_soak.rx_frames,
     });
 
-    // [5/5] Live tdfsd restart recovery.
+    // [6/7] SIGSTOP/SIGCONT pause (~10 s) of private tdfsd + same T-10 request recovery.
+    const crashes_before_pause = st_after_soak.peer_crashes;
+    const restarts_before_pause = st_after_soak.peer_restarts;
+    hal.consoleWrite("LINK_TEST: READY_FOR_PAUSE\r\n");
+
+    var saw_pause_crash = false;
+    var wait_pause_crash: u32 = 0;
+    while (!saw_pause_crash and wait_pause_crash < 1000) : (wait_pause_crash += 1) {
+        if (link_v3.tryNextEvent()) |ev| {
+            switch (ev) {
+                .peer_crashed => saw_pause_crash = true,
+                .peer_restarted => require(false, "unexpected peer_restarted during tdfsd pause"),
+                .data, .unreach => {},
+            }
+        }
+        if (!saw_pause_crash) dspchr.delay(1);
+    }
+    require(saw_pause_crash, "did not observe silence timeout peer_crashed during tdfsd SIGSTOP");
+    require(!link_v3.isUp(), "link should be down after silence timeout");
+
+    var wait_resume: u32 = 0;
+    while (!link_v3.isUp() and wait_resume < 750) : (wait_resume += 1) {
+        if (link_v3.tryNextEvent()) |ev| {
+            switch (ev) {
+                .peer_restarted => require(false, "unexpected peer_restarted on SIGCONT (boot_id should match)"),
+                .peer_crashed, .data, .unreach => {},
+            }
+        }
+        dspchr.delay(1);
+    }
+    require(link_v3.isUp(), "link did not re-establish after tdfsd SIGCONT");
+    require(link_v3.myNode() == my_node, "node changed across tdfsd SIGSTOP/SIGCONT");
+    require(link_v3.stats().peer_restarts == restarts_before_pause, "unexpected peer_restart count change on SIGCONT");
+    require(link_v3.stats().peer_crashes == crashes_before_pause + 1, "expected +1 peer_crash from silence timeout");
+
+    link_v3.sendData(&t10_req) catch |err| {
+        printFmt("Post-pause T-10 sendData failed: {s}\r\n", .{@errorName(err)});
+        require(false, "post-pause T-10 failed");
+    };
+    const pause_rep = waitDataReply(my_node, peer_node, &saw_restart);
+    require(pause_rep.len == 19, "post-pause T-10 reply len mismatch");
+    printFmt("LINK_TEST: [6/7] SIGSTOP/SIGCONT pause + same T-10 recovery: PASS (node=0x{x:0>4}, crashes={d})\r\n", .{
+        link_v3.myNode(),
+        link_v3.stats().peer_crashes,
+    });
+
+    // [7/7] Live tdfsd restart recovery.
     hal.consoleWrite("LINK_TEST: READY_FOR_RESTART\r\n");
     var wait_rst: u32 = 0;
     while (!saw_restart and wait_rst < 1000) : (wait_rst += 1) {
@@ -254,7 +327,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     const st_final = link_v3.stats();
     require(st_final.peer_restarts >= 1, "expected peer_restarts >= 1");
     require(dspchr.checkAllStacks(), "stack canary corrupted");
-    printFmt("LINK_TEST: [5/5] Live tdfsd restart recovery: PASS (node=0x{x:0>4}, restarts={d})\r\n", .{
+    printFmt("LINK_TEST: [7/7] Live tdfsd restart recovery: PASS (node=0x{x:0>4}, restarts={d})\r\n", .{
         new_node,
         st_final.peer_restarts,
     });

@@ -172,9 +172,14 @@ const LinkState = struct {
     ping_tick: u64 = 0,
     pings_sent: u8 = 0,
 
-    event_ring: [EVENT_QUEUE_CAP]Event = undefined,
+    event_ring: [EVENT_QUEUE_CAP]DataMsg = undefined,
     event_head: usize = 0,
     event_count: usize = 0,
+
+    // Sticky control notifications (never dropped even when event_ring is full).
+    pending_peer_restarted: ?u16 = null,
+    pending_peer_crashed: ?u16 = null,
+    pending_unreach: ?u16 = null,
 
     stats: Stats = .{},
 };
@@ -280,17 +285,59 @@ pub fn decodeFrame(raw: []const u8, my_mac: [6]u8) ?DecodedFrame {
     };
 }
 
-fn pushEventLocked(ev: Event) bool {
-    const is_data = (ev == .data);
-    // Reserve the last slot for control notifications (peer_crashed / peer_restarted / unreach).
-    const cap = if (is_data) EVENT_QUEUE_CAP - 1 else EVENT_QUEUE_CAP;
-    if (st.event_count >= cap) return false;
+fn pushDataEventLocked(msg: DataMsg) bool {
+    if (st.event_count >= EVENT_QUEUE_CAP) return false;
 
     const tail = (st.event_head + st.event_count) % EVENT_QUEUE_CAP;
-    st.event_ring[tail] = ev;
+    st.event_ring[tail] = msg;
     st.event_count += 1;
     event_sem.signal();
     return true;
+}
+
+fn recordPeerRestartedLocked(node: u16) void {
+    const was_pending = (st.pending_peer_restarted != null);
+    st.pending_peer_restarted = node;
+    if (!was_pending) event_sem.signal();
+}
+
+fn recordPeerCrashedLocked(node: u16) void {
+    const was_pending = (st.pending_peer_crashed != null);
+    st.pending_peer_crashed = node;
+    if (!was_pending) event_sem.signal();
+}
+
+fn recordUnreachLocked(node: u16) void {
+    const was_pending = (st.pending_unreach != null);
+    st.pending_unreach = node;
+    if (!was_pending) event_sem.signal();
+}
+
+fn hasPendingEventLocked() bool {
+    return st.pending_peer_restarted != null or
+        st.pending_peer_crashed != null or
+        st.pending_unreach != null or
+        st.event_count > 0;
+}
+
+fn popEventLocked() Event {
+    if (st.pending_peer_restarted) |node| {
+        st.pending_peer_restarted = null;
+        return .{ .peer_restarted = node };
+    }
+    if (st.pending_peer_crashed) |node| {
+        st.pending_peer_crashed = null;
+        return .{ .peer_crashed = node };
+    }
+    if (st.pending_unreach) |node| {
+        st.pending_unreach = null;
+        return .{ .unreach = node };
+    }
+    std.debug.assert(st.event_count > 0);
+    const msg = st.event_ring[st.event_head];
+    st.event_head = (st.event_head + 1) % EVENT_QUEUE_CAP;
+    st.event_count -= 1;
+    return .{ .data = msg };
 }
 
 fn sendRawFrame(dst: [6]u8, frame_type: u8, seq: u8, payload: []const u8) bool {
@@ -388,7 +435,7 @@ fn handleHello(src_mac: [6]u8, seq: u8, payload: []const u8, now: u64) void {
         if (st.tx_awaiting_ack) {
             finishTxLocked(error.PeerRestarted);
         }
-        _ = pushEventLocked(.{ .peer_restarted = peer_node });
+        recordPeerRestartedLocked(peer_node);
     }
 
     st.peer_known = true;
@@ -451,7 +498,7 @@ fn handleData(seq_byte: u8, payload: []const u8, now: u64) void {
     @memcpy(msg.data[0..payload.len], payload);
 
     // Acknowledge only after storing in the event queue (backpressure via retry).
-    if (!pushEventLocked(.{ .data = msg })) {
+    if (!pushDataEventLocked(msg)) {
         return;
     }
 
@@ -472,7 +519,7 @@ fn handleUnreach(payload: []const u8) void {
         return;
     }
     const lost_node = le16Read(payload[0..2]);
-    _ = pushEventLocked(.{ .unreach = lost_node });
+    recordUnreachLocked(lost_node);
 }
 
 fn processRxFrame(raw: []const u8, now: u64) void {
@@ -539,11 +586,9 @@ fn processStep(now: u64) void {
         if (st.tx_sends >= MAX_TX_SENDS) {
             const crashed_node = st.peer_node;
             st.stats.peer_crashes += 1;
-            st.tx_seq = 0;
-            st.last_rx_seq = null;
             st.ack_pending = null;
             finishTxLocked(error.PeerCrashed);
-            _ = pushEventLocked(.{ .peer_crashed = crashed_node });
+            recordPeerCrashedLocked(crashed_node);
         } else if (st.hello_ok) {
             transmitData(now);
         }
@@ -567,16 +612,13 @@ fn processStep(now: u64) void {
         if (st.pings_sent >= MAX_SILENCE_PINGS) {
             const crashed_node = st.peer_node;
             st.stats.peer_crashes += 1;
-            st.tx_seq = 0;
-            st.last_rx_seq = null;
             st.ack_pending = null;
             if (st.tx_awaiting_ack) {
                 finishTxLocked(error.PeerCrashed);
             }
-            _ = pushEventLocked(.{ .peer_crashed = crashed_node });
+            recordPeerCrashedLocked(crashed_node);
             st.peer_known = false;
             st.hello_ok = false;
-            st.peer_boot_known = false;
             st.peer_mac = BROADCAST_MAC;
             st.my_node = st.cfg.par_node;
             st.pings_sent = 0;
@@ -721,23 +763,17 @@ pub fn nextEvent() Event {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
 
-    const ev = st.event_ring[st.event_head];
-    st.event_head = (st.event_head + 1) % EVENT_QUEUE_CAP;
-    st.event_count -= 1;
-    return ev;
+    return popEventLocked();
 }
 
 pub fn tryNextEvent() ?Event {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
 
-    if (st.event_count == 0) return null;
+    if (!hasPendingEventLocked()) return null;
     // Drain one count from event_sem without blocking.
     event_sem.wait();
-    const ev = st.event_ring[st.event_head];
-    st.event_head = (st.event_head + 1) % EVENT_QUEUE_CAP;
-    st.event_count -= 1;
-    return ev;
+    return popEventLocked();
 }
 
 pub fn stats() Stats {
@@ -956,4 +992,169 @@ test "link_v3 HELLO v3 dynamic node assignment, piggyback ACK, retries, and rest
     processStep(tick + 3);
     const unreach_ev = tryNextEvent().?;
     try std.testing.expectEqual(@as(u16, 0x0122), unreach_ev.unreach);
+}
+
+test "link_v3 6-send TX timeout and silence timeout preserve sequence state" {
+    TestHal.reset();
+    init(.{ .par_node = NODE_ANY, .default_peer_node = 0x0101 });
+    st.started = true;
+
+    const peer_mac = [6]u8{ 0x02, 0x00, 0x54, 0x44, 0x46, 0x53 };
+    var rx_wire: [MAX_ETH_FRAME]u8 = undefined;
+
+    const srv_hello = [_]u8{ 3, HF_SERVER | HF_CTRL, 0x01, 0x01, 0x44, 0x33, 0x22, 0x11, 0x20, 0x01 };
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_HELLO, 1, &srv_hello));
+    processStep(1);
+    try std.testing.expect(isUp());
+
+    // Complete one TX DATA and one RX DATA so tx_seq == 1 and last_rx_seq == 1.
+    var msg: [19]u8 = @splat(0);
+    msg[0] = 19;
+    msg[10] = 0x01;
+    @memcpy(st.tx_buf[0..19], &msg);
+    st.tx_len = 19;
+    st.tx_sends = 0;
+    st.tx_awaiting_ack = true;
+    st.tx_kick_pending = true;
+    processStep(2);
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_ACK, 0, &.{}));
+    processStep(3);
+    try std.testing.expectEqual(@as(u1, 1), st.tx_seq);
+
+    msg[10] = 0x80;
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_DATA, 0 | SEQ_ACKNOW, &msg));
+    processStep(4);
+    _ = tryNextEvent().?;
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_DATA, 1, &msg));
+    processStep(5);
+    _ = tryNextEvent().?;
+    try std.testing.expectEqual(@as(?u1, 1), st.last_rx_seq);
+    try std.testing.expectEqual(@as(?u1, 1), st.ack_pending);
+
+    // 1. 6-send TX timeout preserves tx_seq == 1 and last_rx_seq == 1, clears ack_pending.
+    st.tx_len = 19;
+    st.tx_sends = 0;
+    st.tx_awaiting_ack = true;
+    st.tx_kick_pending = true;
+    processStep(6);
+    var tick: u64 = 6;
+    for (0..6) |_| {
+        tick += RETRY_TICKS;
+        processStep(tick);
+    }
+    try std.testing.expectEqual(error.PeerCrashed, st.tx_result.?);
+    try std.testing.expectEqual(@as(u1, 1), st.tx_seq);
+    try std.testing.expectEqual(@as(?u1, 1), st.last_rx_seq);
+    try std.testing.expect(st.ack_pending == null);
+    try std.testing.expectEqual(@as(u16, 0x0101), tryNextEvent().?.peer_crashed);
+
+    // 2. Silence timeout preserves tx_seq, last_rx_seq, peer_boot_known, peer_boot_id.
+    tick += PING_IDLE_TICKS;
+    for (0..MAX_SILENCE_PINGS) |_| {
+        processStep(tick);
+        tick += PING_IDLE_TICKS;
+    }
+    processStep(tick); // 4th ping_tick triggers silence timeout
+    try std.testing.expect(!isUp());
+    try std.testing.expectEqual(@as(u1, 1), st.tx_seq);
+    try std.testing.expectEqual(@as(?u1, 1), st.last_rx_seq);
+    try std.testing.expect(st.peer_boot_known);
+    try std.testing.expectEqual(@as(u32, 0x11223344), st.peer_boot_id);
+    try std.testing.expectEqual(@as(u16, 0x0101), tryNextEvent().?.peer_crashed);
+
+    // 3. Resuming peer with same boot_id keeps tx_seq == 1 and last_rx_seq == 1.
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_HELLO, 1, &srv_hello));
+    processStep(tick + 1);
+    try std.testing.expect(isUp());
+    try std.testing.expectEqual(@as(u1, 1), st.tx_seq);
+    try std.testing.expectEqual(@as(?u1, 1), st.last_rx_seq);
+    try std.testing.expect(tryNextEvent() == null);
+}
+
+test "link_v3 full event_ring never drops peer_crashed, peer_restarted, or unreach" {
+    TestHal.reset();
+    init(.{ .par_node = NODE_ANY, .default_peer_node = 0x0101 });
+    st.started = true;
+
+    const peer_mac = [6]u8{ 0x02, 0x00, 0x54, 0x44, 0x46, 0x53 };
+    var rx_wire: [MAX_ETH_FRAME]u8 = undefined;
+
+    const srv_hello = [_]u8{ 3, HF_SERVER | HF_CTRL, 0x01, 0x01, 0x44, 0x33, 0x22, 0x11, 0x20, 0x01 };
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_HELLO, 1, &srv_hello));
+    processStep(1);
+    try std.testing.expect(isUp());
+
+    // Fill event_ring 100% (EVENT_QUEUE_CAP = 8) with DATA messages.
+    var msg: [19]u8 = @splat(0);
+    msg[0] = 19;
+    msg[10] = 0x80;
+    for (0..EVENT_QUEUE_CAP) |i| {
+        msg[11] = @intCast(i);
+        const seq_bit: u8 = @intCast(i & 1);
+        TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_DATA, seq_bit | SEQ_ACKNOW, &msg));
+        processStep(2 + i);
+    }
+    try std.testing.expectEqual(EVENT_QUEUE_CAP, st.event_count);
+    try std.testing.expectEqual(@as(isize, EVENT_QUEUE_CAP), event_sem.count);
+
+    // A 9th DATA frame must be backpressured without losing anything.
+    msg[11] = 99;
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_DATA, 0 | SEQ_ACKNOW, &msg));
+    processStep(20);
+    try std.testing.expectEqual(EVENT_QUEUE_CAP, st.event_count);
+
+    // While event_ring is 100% full, trigger peer_crashed, unreach, and peer_restarted.
+    @memcpy(st.tx_buf[0..19], &msg);
+    st.tx_len = 19;
+    st.tx_sends = 0;
+    st.tx_awaiting_ack = true;
+    st.tx_kick_pending = true;
+    processStep(21);
+    var tick: u64 = 21;
+    for (0..6) |_| {
+        tick += RETRY_TICKS;
+        processStep(tick);
+    }
+
+    const unreach_pl = [_]u8{ 0x22, 0x01 };
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_UNREACH, 0, &unreach_pl));
+    processStep(tick + 1);
+
+    const srv_hello2 = [_]u8{ 3, HF_SERVER | HF_CTRL, 0x01, 0x01, 0x88, 0x77, 0x66, 0x55, 0x21, 0x01 };
+    TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_HELLO, 0, &srv_hello2));
+    processStep(tick + 2);
+
+    try std.testing.expectEqual(@as(isize, EVENT_QUEUE_CAP + 3), event_sem.count);
+
+    var got_restarted = false;
+    var got_crashed = false;
+    var got_unreach = false;
+    var got_data: usize = 0;
+
+    while (tryNextEvent()) |ev| {
+        switch (ev) {
+            .peer_restarted => |n| {
+                try std.testing.expectEqual(@as(u16, 0x0101), n);
+                got_restarted = true;
+            },
+            .peer_crashed => |n| {
+                try std.testing.expectEqual(@as(u16, 0x0101), n);
+                got_crashed = true;
+            },
+            .unreach => |n| {
+                try std.testing.expectEqual(@as(u16, 0x0122), n);
+                got_unreach = true;
+            },
+            .data => |d| {
+                try std.testing.expectEqual(@as(u8, @intCast(got_data)), d.data[11]);
+                got_data += 1;
+            },
+        }
+    }
+
+    try std.testing.expect(got_restarted);
+    try std.testing.expect(got_crashed);
+    try std.testing.expect(got_unreach);
+    try std.testing.expectEqual(EVENT_QUEUE_CAP, got_data);
+    try std.testing.expectEqual(@as(isize, 0), event_sem.count);
 }

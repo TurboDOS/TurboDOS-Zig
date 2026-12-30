@@ -326,14 +326,16 @@ print("Legacy VirtIO-MMIO v1 rejection PASS")
 PYEOF
 
 echo "=== [8/8] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
-TDFSD_BIN="${TDFSD_BIN:-/home/jrl/src/turbodos-lab/tdfsd/tdfsd}"
+TDFSD_BIN="${TDFSD_BIN:-${ROOT}/../tdfsd/tdfsd}"
 if [[ ! -x "${TDFSD_BIN}" ]]; then
-    echo "ERROR: tdfsd binary not found at ${TDFSD_BIN}" >&2
+    echo "ERROR: executable tdfsd binary not found at ${TDFSD_BIN}." >&2
+    echo "Set TDFSD_BIN=/path/to/tdfsd or place a built tdfsd checkout beside TurboDOS-Zig (../tdfsd/tdfsd)." >&2
     exit 1
 fi
 
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${TMP_DIR}/tdos-rv64-link.elf" "${TMP_DIR}/tdos-rv32-link.elf" "${SOAK_SECONDS:-15}" <<'PYEOF'
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -445,9 +447,10 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
         os.set_blocking(qemu_proc.stdout.fileno(), False)
         buf = bytearray()
 
-        wait_for(qemu_proc, buf, "LINK_TEST: [1/5]", 15.0, name)
-        wait_for(qemu_proc, buf, "LINK_TEST: [2/5]", 10.0, name)
-        wait_for(qemu_proc, buf, "LINK_TEST: [3/5]", 15.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [1/7]", 15.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [2/7]", 10.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [3/7]", 15.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [4/7]", 15.0, name)
         wait_for(qemu_proc, buf, "LINK_TEST: READY_FOR_SOAK", 10.0, name)
 
         print(f"  Soaking {name} keepalive for {soak_s}s...")
@@ -455,7 +458,15 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
         qemu_proc.stdin.write(b"C")
         qemu_proc.stdin.flush()
 
-        wait_for(qemu_proc, buf, "LINK_TEST: [4/5]", 10.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [5/7]", 10.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: READY_FOR_PAUSE", 10.0, name)
+
+        print(f"  Pausing {name} private tdfsd (SIGSTOP) for 10s...")
+        tdfsd_proc.send_signal(signal.SIGSTOP)
+        time.sleep(10.0)
+        tdfsd_proc.send_signal(signal.SIGCONT)
+
+        wait_for(qemu_proc, buf, "LINK_TEST: [6/7]", 15.0, name)
         wait_for(qemu_proc, buf, "LINK_TEST: READY_FOR_RESTART", 5.0, name)
 
         # Restart private tdfsd on the same UDP port (fresh boot_id).
@@ -468,7 +479,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
         tcp_port2 = alloc_free_port(socket.SOCK_STREAM)
         tdfsd_proc, tdfsd_log = start_tdfsd(work_dir, tcp_port2, tdfsd_udp, os.path.join(work_dir, "tdfsd2.log"))
 
-        wait_for(qemu_proc, buf, "LINK_TEST: [5/5]", 20.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [7/7]", 20.0, name)
         wait_for(qemu_proc, buf, "LINK_TEST_PASS", 5.0, name)
 
         os.set_blocking(qemu_proc.stdout.fileno(), True)
