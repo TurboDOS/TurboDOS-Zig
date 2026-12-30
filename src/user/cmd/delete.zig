@@ -221,34 +221,63 @@ fn deleteWildcardCpm(parsed_fcb: *const [36]u8, opt_n: bool, opt_y: bool) usize 
     return 0;
 }
 
+const DeleteTarget = struct {
+    drv: u8,
+    user: u8,
+    dir_path: []const u8,
+    parsed_fcb: tdos.path.ParsedFcb,
+};
+
+const DeleteSpecError = error{
+    InvalidDrive,
+    InvalidUser,
+    InvalidFilename,
+};
+
+fn parseDeleteTarget(spec: []const u8, cur_drv: u8, cur_user: u8) DeleteSpecError!DeleteTarget {
+    const sp = tdos.path.splitUserDriveDirAndLeaf(spec) catch |err| switch (err) {
+        error.InvalidDrive => return error.InvalidDrive,
+        error.InvalidUser => return error.InvalidUser,
+        error.InvalidPath, error.InvalidFilename => return error.InvalidFilename,
+    };
+    if (sp.leaf.len == 0) return error.InvalidFilename;
+
+    var parsed_fcb = tdos.path.parseFcb(sp.leaf) catch return error.InvalidFilename;
+    if (!parsed_fcb.has_name) return error.InvalidFilename;
+
+    const drv = sp.drive orelse cur_drv;
+    parsed_fcb.fcb[0] = drv + 1;
+    return .{
+        .drv = drv,
+        .user = sp.user orelse cur_user,
+        .dir_path = sp.dir_path,
+        .parsed_fcb = parsed_fcb,
+    };
+}
+
 fn runDelete(spec: []const u8, opt_n: bool, opt_y: bool) usize {
-    const sp = tdos.path.splitDirAndLeaf(spec) catch |err| {
+    const cur_drv = tdos.sys.drvGet();
+    const orig_user: u8 = @truncate(tdos.sys.fUserNum(0xFF));
+    const target = parseDeleteTarget(spec, cur_drv, orig_user) catch |err| {
         switch (err) {
             error.InvalidDrive => tdos.io.writeLine("Invalid drive"),
-            error.InvalidPath, error.InvalidFilename => tdos.io.writeLine("Invalid filename"),
+            error.InvalidUser => tdos.io.writeLine("Invalid user number"),
+            error.InvalidFilename => tdos.io.writeLine("Invalid filename"),
         }
         return 1;
     };
-    if (sp.leaf.len == 0) {
-        tdos.io.writeLine("Invalid filename");
-        return 1;
-    }
 
-    var parsed_fcb = tdos.path.parseFcb(sp.leaf) catch {
-        tdos.io.writeLine("Invalid filename");
-        return 1;
+    if (target.user != orig_user) {
+        _ = tdos.sys.fUserNum(target.user);
+    }
+    defer if (target.user != orig_user) {
+        _ = tdos.sys.fUserNum(orig_user);
     };
-    if (!parsed_fcb.has_name) {
-        tdos.io.writeLine("Invalid filename");
-        return 1;
-    }
 
-    const drv = sp.drive orelse tdos.sys.drvGet();
-    parsed_fcb.fcb[0] = drv + 1;
-
+    const drv = target.drv;
     const caps = tdos.fs_cap.probeDrive(drv);
-    const user = tdos.sys.fUserNum(0xFF);
-    const use_fatdir = caps.has_fatdir and (user == 0 or caps.kind == .fat);
+    const active_user: u8 = @truncate(tdos.sys.fUserNum(0xFF));
+    const use_fatdir = caps.has_fatdir and (active_user == 0 or caps.kind == .fat);
 
     var saved_cwd_buf: [124]u8 = @splat(0);
     var saved_slash_buf: [124]u8 = undefined;
@@ -258,7 +287,7 @@ fn runDelete(spec: []const u8, opt_n: bool, opt_y: bool) usize {
         _ = tdos.tdos.fatdirChdir(drv, saved_cwd);
     };
 
-    if (sp.dir_path.len > 0) {
+    if (target.dir_path.len > 0) {
         if (!use_fatdir) {
             tdos.io.writeLine("No directories on this drive");
             return 1;
@@ -267,21 +296,22 @@ fn runDelete(spec: []const u8, opt_n: bool, opt_y: bool) usize {
         if (cwd_info.al == 0) {
             saved_cwd = tdos.path.translateSlashes(tdos.path.trimNul(&saved_cwd_buf), &saved_slash_buf);
         }
-        if (tdos.tdos.fatdirChdir(drv, sp.dir_path) != 0) {
+        if (tdos.tdos.fatdirChdir(drv, target.dir_path) != 0) {
             tdos.io.writeLine("Directory not found");
             return 1;
         }
         cwd_changed = true;
     }
 
-    if (!parsed_fcb.has_wild) {
-        return deleteSingle(drv, use_fatdir, &parsed_fcb, opt_y);
+    if (!target.parsed_fcb.has_wild) {
+        return deleteSingle(drv, use_fatdir, &target.parsed_fcb, opt_y);
     }
 
     if (use_fatdir) {
-        return deleteWildcardFatdir(drv, parsed_fcb.fcb[1..12], opt_n, opt_y);
+        return deleteWildcardFatdir(drv, target.parsed_fcb.fcb[1..12], opt_n, opt_y);
     }
-    return deleteWildcardCpm(&parsed_fcb.fcb, opt_n, opt_y);
+    var wild_fcb = target.parsed_fcb.fcb;
+    return deleteWildcardCpm(&wild_fcb, opt_n, opt_y);
 }
 
 export fn main() callconv(.c) usize {
@@ -290,7 +320,7 @@ export fn main() callconv(.c) usize {
 
     const parsed_args = tdos.prompt.parseConfirmArgs(tail, 1) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: DELETE {[d:][path/]filespec} {;N|;Y}"),
+            error.TooManyArgs => tdos.io.writeLine("Usage: DELETE {[u][d:][path/]filespec} {;N|;Y}"),
             error.InvalidOption => tdos.io.writeLine("Invalid option"),
             error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
         }
@@ -302,7 +332,7 @@ export fn main() callconv(.c) usize {
     }
 
     if (parsed_args.flags.opt_n or parsed_args.flags.opt_y) {
-        tdos.io.writeLine("Usage: DELETE {[d:][path/]filespec} {;N|;Y}");
+        tdos.io.writeLine("Usage: DELETE {[u][d:][path/]filespec} {;N|;Y}");
         return 1;
     }
 
@@ -310,7 +340,7 @@ export fn main() callconv(.c) usize {
     while (tdos.prompt.readInteractiveSpec(&line_buf)) |line| {
         const line_args = tdos.prompt.parseConfirmArgs(line, 1) catch |err| {
             switch (err) {
-                error.TooManyArgs => tdos.io.writeLine("Usage: [d:][path/]filespec {;N|;Y}"),
+                error.TooManyArgs => tdos.io.writeLine("Usage: [u][d:][path/]filespec {;N|;Y}"),
                 error.InvalidOption => tdos.io.writeLine("Invalid option"),
                 error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
             }
@@ -320,4 +350,36 @@ export fn main() callconv(.c) usize {
         _ = runDelete(line_args.positional[0], line_args.flags.opt_n, line_args.flags.opt_y);
     }
     return 0;
+}
+
+test "parseDeleteTarget handles user-prefixed drive specs, paths, and errors" {
+    const t1 = try parseDeleteTarget("0B:BX.DO$", 0, 3);
+    try std.testing.expectEqual(@as(u8, 1), t1.drv);
+    try std.testing.expectEqual(@as(u8, 0), t1.user);
+    try std.testing.expectEqual(@as(u8, 2), t1.parsed_fcb.fcb[0]);
+    try std.testing.expectEqualSlices(u8, "BX      DO$", t1.parsed_fcb.fcb[1..12]);
+
+    const t2 = try parseDeleteTarget("3A:FOO.TXT", 1, 0);
+    try std.testing.expectEqual(@as(u8, 0), t2.drv);
+    try std.testing.expectEqual(@as(u8, 3), t2.user);
+    try std.testing.expectEqualSlices(u8, "FOO     TXT", t2.parsed_fcb.fcb[1..12]);
+
+    const t3 = try parseDeleteTarget("B0:BX.DO$", 0, 5);
+    try std.testing.expectEqual(@as(u8, 1), t3.drv);
+    try std.testing.expectEqual(@as(u8, 0), t3.user);
+
+    const t4 = try parseDeleteTarget("7:/SUB/*.TMP", 2, 0);
+    try std.testing.expectEqual(@as(u8, 2), t4.drv);
+    try std.testing.expectEqual(@as(u8, 7), t4.user);
+    try std.testing.expectEqualStrings("/SUB", t4.dir_path);
+    try std.testing.expect(t4.parsed_fcb.has_wild);
+
+    const t5 = try parseDeleteTarget("BAR.DAT", 1, 4);
+    try std.testing.expectEqual(@as(u8, 1), t5.drv);
+    try std.testing.expectEqual(@as(u8, 4), t5.user);
+
+    try std.testing.expectError(error.InvalidUser, parseDeleteTarget("32A:FOO.TXT", 0, 0));
+    try std.testing.expectError(error.InvalidDrive, parseDeleteTarget("Q:FOO.TXT", 0, 0));
+    try std.testing.expectError(error.InvalidFilename, parseDeleteTarget("A:\\FOO.TXT", 0, 0));
+    try std.testing.expectError(error.InvalidFilename, parseDeleteTarget("0B:", 0, 0));
 }

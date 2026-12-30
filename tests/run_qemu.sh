@@ -799,10 +799,10 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
 
     for cmd_name in (
         "VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE", "DIR", "TYPE", "DELETE", "RENAME",
-        "COPY", "SET", "SHOW", "DUMP", "LABEL",
+        "COPY", "SET", "SHOW", "DUMP", "LABEL", "DO",
     ):
         shutil.copy2(os.path.join(prog_dir, f"{cmd_name}.{ext}"), os.path.join(drv_a, f"{cmd_name}.{ext}"))
-    for global_cmd in ("VER", "USER"):
+    for global_cmd in ("VER", "USER", "DELETE"):
         os.setxattr(os.path.join(drv_a, f"{global_cmd}.{ext}"), "user.turbodos.attr", b"\x10")
 
     with open(os.path.join(drv_c, "CFILE.TXT"), "wb") as f:
@@ -1349,6 +1349,237 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         run_cmd(qemu_proc, buf, "RMDIR SUB", "0A}", 12.0, name)
         run_cmd(qemu_proc, buf, "DELETE WCP*.DAT ;N", "0A}", 12.0, name)
         run_cmd(qemu_proc, buf, "DELETE B:HELLO.TXT", "0A}", 12.0, name)
+
+        # 10c. DOMGR & pure-Zig DO utility (12 comprehensive tests)
+        def run_do_until(cmd_str, marker, prompt="0A}", timeout_s=20.0, prompts=2):
+            start = len(buf)
+            qemu_proc.stdin.write(cmd_str.encode("ascii") + b"\r")
+            qemu_proc.stdin.flush()
+            wait_for_since(qemu_proc, buf, start, marker, timeout_s, f"{name} DO ({cmd_str}) marker")
+            pos = buf.index(marker.encode("ascii"), start) + len(marker)
+            for p_num in range(prompts):
+                wait_for_since(qemu_proc, buf, pos, prompt, timeout_s, f"{name} DO ({cmd_str}) prompt {p_num + 1}/{prompts}")
+                pos = buf.index(prompt.encode("ascii"), pos) + len(prompt)
+            if prompts == 1:
+                # Confirm no trailing second prompt arrives once the command settles.
+                time.sleep(0.05)
+                while True:
+                    try:
+                        chunk = qemu_proc.stdout.read(4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    except BlockingIOError:
+                        break
+            return buf[start:].decode("utf-8", errors="replace")
+
+        with open(os.path.join(drv_a, "ONE.TXT"), "wb") as f:
+            f.write(b"ONE_TXT_MARKER\r\n")
+        with open(os.path.join(drv_a, "INNER.DO"), "wb") as f:
+            f.write(b"USER 2\r\nUSER\r\nUSER 0\r\n")
+        with open(os.path.join(drv_a, "OUTER1.DO"), "wb") as f:
+            f.write(b"DO INNER\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "OUTER2.DO"), "wb") as f:
+            f.write(b"DO INNER\r\nDO INNER\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "X.DO"), "wb") as f:
+            f.write(b"TYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "UG4DEL.DO"), "wb") as f:
+            f.write(b"DELETE\r\nUD1.TMP\r\nUD2.TMP\r\n\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "YNJOB.DO"), "wb") as f:
+            f.write(b"DELETE YN*.TMP ;Y\r\ny\r\nn\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "LONG.DO"), "wb") as f:
+            for _ in range(160):
+                f.write(b"0:\r\n")
+            for _ in range(160):
+                f.write(b"0A:\r\n")
+            f.write(b"USER 7\r\nUSER\r\nUSER 0\r\nTYPE ONE.TXT\r\n")
+        assert os.path.getsize(os.path.join(drv_a, "LONG.DO")) > 1400
+        with open(os.path.join(drv_a, "BADIN.DO"), "wb") as f:
+            f.write(b"NOSUCH\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "BADOUT.DO"), "wb") as f:
+            f.write(b"DO BADIN\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "WAITIN.DO"), "wb") as f:
+            f.write(b"TYPE BIG.TXT\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "WAITOUT.DO"), "wb") as f:
+            f.write(b"DO WAITIN\r\nTYPE ONE.TXT\r\n")
+        with open(os.path.join(drv_a, "NOCRLF.DO"), "wb") as f:
+            f.write(b"TYPE ONE.TXT")
+        with open(os.path.join(drv_a, "NOCRLF2.DO"), "wb") as f:
+            f.write(b"USER 4\r\nUSER\r\nUSER 0")
+        with open(os.path.join(drv_a, "PARAM.DO"), "wb") as f:
+            f.write(b"TYPE {1}\r\nUSER {2}\r\n{3,VER}\r\n")
+        with open(os.path.join(drv_a, "PARAM2.DO"), "wb") as f:
+            f.write(b"TYPE {1,ONE.TXT}\r\n{2,VER}\r\n")
+
+        # (1) Nested DO in middle of file
+        out = run_do_until("DO OUTER1", "ONE_TXT_MARKER")
+        assert "Current user: 2" in out and out.index("Current user: 2") < out.index("ONE_TXT_MARKER"), (
+            f"{name} DO OUTER1 order mismatch:\n{out}"
+        )
+
+        # (2) Nested DO twice in a row
+        out = run_do_until("DO OUTER2", "ONE_TXT_MARKER")
+        assert out.count("Current user: 2") == 2 and out.rindex("Current user: 2") < out.index("ONE_TXT_MARKER"), (
+            f"{name} DO OUTER2 mismatch:\n{out}"
+        )
+
+        # (3) DO X\VER (chained command after DO)
+        out = run_do_until("DO X\\VER", "BDOS=0x0022", prompts=1)
+        assert "ONE_TXT_MARKER" in out and out.index("ONE_TXT_MARKER") < out.index("BDOS=0x0022"), (
+            f"{name} DO X\\VER order mismatch:\n{out}"
+        )
+
+        # (4) UG4 interactive DELETE inside a .DO file
+        for fname in ("UD1.TMP", "UD2.TMP", "UD3.TMP"):
+            with open(os.path.join(drv_a, fname), "wb") as f:
+                f.write(b"tmp\r\n")
+        run_do_until("DO UG4DEL", "ONE_TXT_MARKER")
+        assert not os.path.exists(os.path.join(drv_a, "UD1.TMP")) and not os.path.exists(os.path.join(drv_a, "UD2.TMP")), (
+            f"{name} DO UG4DEL did not delete UD1/UD2"
+        )
+        assert os.path.exists(os.path.join(drv_a, "UD3.TMP")), f"{name} DO UG4DEL deleted UD3.TMP!"
+
+        # (5) y/n prompt inside a .DO file
+        for fname in ("YN1.TMP", "YN2.TMP"):
+            with open(os.path.join(drv_a, fname), "wb") as f:
+                f.write(b"yn\r\n")
+        run_do_until("DO YNJOB", "ONE_TXT_MARKER")
+        assert not os.path.exists(os.path.join(drv_a, "YN1.TMP")), f"{name} DO YNJOB did not delete YN1.TMP"
+        assert os.path.exists(os.path.join(drv_a, "YN2.TMP")), f"{name} DO YNJOB deleted YN2.TMP!"
+        run_cmd(qemu_proc, buf, "DELETE UD3.TMP", "0A}", 8.0, name)
+        run_cmd(qemu_proc, buf, "DELETE YN2.TMP", "0A}", 8.0, name)
+
+        # (6) Multi-record .DO file (> 1400 bytes / > 11 records)
+        out = run_do_until("DO LONG", "ONE_TXT_MARKER", timeout_s=30.0)
+        assert "Current user: 7" in out and out.index("Current user: 7") < out.index("ONE_TXT_MARKER"), (
+            f"{name} DO LONG failed:\n{out[-1000:]}"
+        )
+
+        # (7) Wrong command in inner .DO cancels both inner and outer .DO files
+        out = run_do_until("DO BADOUT", "NOSUCH <-- Command not found", prompts=1)
+        assert "ONE_TXT_MARKER" not in out, f"{name} DO BADOUT did not cancel remaining commands:\n{out}"
+
+        # (8) Ctrl-C (\x03 and \x13\x03) sent while nested .DO file is running cancels inner and outer .DO files
+        wdo_start = len(buf)
+        qemu_proc.stdin.write(b"DO WAITOUT\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, wdo_start, "LINE 0000:", 12.0, name)
+        qemu_proc.stdin.write(b"\x03")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, wdo_start, "^C", 15.0, name)
+        c_pos = buf.index(b"^C", wdo_start) + 2
+        wait_for_since(qemu_proc, buf, c_pos, "0A}", 8.0, name)
+        wdo_out = buf[wdo_start:].decode("utf-8", errors="replace")
+        assert "ONE_TXT_MARKER" not in wdo_out, (
+            f"{name} DO bare Ctrl-C did not cancel inner/outer DO:\n{wdo_out[-800:]}"
+        )
+
+        wdo2_start = len(buf)
+        qemu_proc.stdin.write(b"DO WAITOUT\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, wdo2_start, "LINE 0000:", 12.0, name)
+        qemu_proc.stdin.write(b"\x13\x03")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, wdo2_start, "^C", 8.0, name)
+        c2_pos = buf.index(b"^C", wdo2_start) + 2
+        wait_for_since(qemu_proc, buf, c2_pos, "0A}", 8.0, name)
+        wdo2_out = buf[wdo2_start:].decode("utf-8", errors="replace")
+        assert "BIG_TXT_END_MARKER" not in wdo2_out and "ONE_TXT_MARKER" not in wdo2_out, (
+            f"{name} DO Ctrl-S+Ctrl-C did not abort and cancel inner/outer DO:\n{wdo2_out[-800:]}"
+        )
+
+        # (9) .DO file without trailing CR/LF (standalone and chained with \VER)
+        run_do_until("DO NOCRLF", "ONE_TXT_MARKER", prompts=1)
+        out = run_do_until("DO NOCRLF2\\VER", "BDOS=0x0022", prompts=1)
+        assert "Current user: 4" in out and out.index("Current user: 4") < out.index("BDOS=0x0022"), (
+            f"{name} DO NOCRLF2\\VER mismatch:\n{out}"
+        )
+
+        # (10) Parameterized DO with {1}, {2}, {3,default}, "" empty arg, quoted arg, and .DO$ auto-delete
+        out = run_do_until('DO PARAM ONE.TXT ""', "PARAM.DO$")
+        assert "ONE_TXT_MARKER" in out and "Current user: 0" in out and "BDOS=0x0022" in out, (
+            f"{name} DO PARAM mismatch:\n{out}"
+        )
+        assert not os.path.exists(os.path.join(drv_a, "PARAM.DO$")), f"{name} PARAM.DO$ not auto-deleted"
+
+        out = run_do_until('DO PARAM2 "" "TYPE ONE.TXT"', "PARAM2.DO$")
+        assert out.count("ONE_TXT_MARKER") == 2, f"{name} DO PARAM2 mismatch:\n{out}"
+        assert not os.path.exists(os.path.join(drv_a, "PARAM2.DO$")), f"{name} PARAM2.DO$ not auto-deleted"
+
+        out = run_cmd(qemu_proc, buf, "DO NOSUCH", "0A}", 8.0, name)
+        assert "Unable to activate DO file" in out, f"{name} DO NOSUCH error missing:\n{out}"
+
+        with open(os.path.join(drv_b, "BX.DO"), "wb") as f:
+            f.write(b"TYPE ONE.TXT\r\n")
+        run_do_until("DO B:BX", "ONE_TXT_MARKER")
+        os.remove(os.path.join(drv_b, "BX.DO"))
+
+        # (11) Tail-recursive DO LOOP (no trailing CR/LF) runs >= 25 rounds (>17) without stack overflow
+        with open(os.path.join(drv_a, "LOOP.DO"), "wb") as f:
+            f.write(b"VER\r\nDO LOOP")
+        loop_start = len(buf)
+        qemu_proc.stdin.write(b"DO LOOP\r")
+        qemu_proc.stdin.flush()
+        t_loop = time.monotonic()
+        while time.monotonic() - t_loop < 30.0:
+            try:
+                chunk = qemu_proc.stdout.read(4096)
+                if chunk:
+                    buf.extend(chunk)
+            except BlockingIOError:
+                pass
+            loop_text = buf[loop_start:].decode("utf-8", errors="replace")
+            if "*** KERNEL PANIC ***" in loop_text or "[TRAP]" in loop_text:
+                raise RuntimeError(f"{name}: kernel panic/trap during DO LOOP:\n{loop_text[-1000:]}")
+            if "Unable to activate DO file" in loop_text:
+                raise RuntimeError(f"{name}: DO LOOP failed with Unable to activate DO file:\n{loop_text[-1000:]}")
+            if loop_text.count("TurboDOS-Zig") >= 25:
+                break
+            if qemu_proc.poll() is not None:
+                raise RuntimeError(f"{name}: QEMU exited prematurely during DO LOOP")
+            time.sleep(0.01)
+        else:
+            raise RuntimeError(f"{name}: timed out waiting for 25 rounds of DO LOOP")
+        qemu_proc.stdin.write(b"\x03")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, loop_start, "^C", 10.0, name)
+        loop_c_pos = buf.index(b"^C", loop_start) + 2
+        wait_for_since(qemu_proc, buf, loop_c_pos, "0A}", 8.0, name)
+        loop_out = buf[loop_start:].decode("utf-8", errors="replace")
+        assert loop_out.count("TurboDOS-Zig") >= 25, f"{name} DO LOOP count < 25:\n{loop_out[-800:]}"
+        assert "Unable to activate DO file" not in loop_out, f"{name} DO LOOP hit activation error:\n{loop_out[-800:]}"
+
+        # (12) Parameterized DO B:BXARG creates B:BXARG.DO$ (not A:), switches to USER 3, and
+        #      DELETE 0B:BXARG.DO$ cleans up B:; also verify user-prefixed DELETE directly.
+        with open(os.path.join(drv_b, "BXARG.DO"), "wb") as f:
+            f.write(b"TYPE {1}\r\nUSER 3\r\nVER\r\n")
+        out = run_do_until("DO B:BXARG ONE.TXT", "BXARG.DO$", prompt="3A}")
+        assert "ONE_TXT_MARKER" in out and "BDOS=0x0022" in out, f"{name} DO B:BXARG mismatch:\n{out}"
+        assert not os.path.exists(os.path.join(drv_a, "BXARG.DO$")), f"{name} stray BXARG.DO$ created on A:"
+        assert not os.path.exists(os.path.join(drv_b, "BXARG.DO$")), f"{name} BXARG.DO$ not deleted from B:"
+
+        with open(os.path.join(drv_b, "DELUSR.TMP"), "wb") as f:
+            f.write(b"user0\r\n")
+        out = run_cmd(qemu_proc, buf, "DELETE 0B:DELUSR.TMP", "3A}", 8.0, name)
+        assert "DELUSR.TMP" in out and not os.path.exists(os.path.join(drv_b, "DELUSR.TMP")), (
+            f"{name} DELETE 0B:DELUSR.TMP from USER 3 failed:\n{out}"
+        )
+        run_cmd(qemu_proc, buf, "0:", "0A}", 8.0, name)
+
+        os.makedirs(os.path.join(drv_b, "3"), exist_ok=True)
+        with open(os.path.join(drv_b, "3", "DELUSR3.TMP"), "wb") as f:
+            f.write(b"user3\r\n")
+        out = run_cmd(qemu_proc, buf, "DELETE 3B:DELUSR3.TMP", "0A}", 8.0, name)
+        assert "DELUSR3.TMP" in out and not os.path.exists(os.path.join(drv_b, "3", "DELUSR3.TMP")), (
+            f"{name} DELETE 3B:DELUSR3.TMP from USER 0 failed:\n{out}"
+        )
+        os.remove(os.path.join(drv_b, "BXARG.DO"))
+
+        for df in ("ONE.TXT", "INNER.DO", "OUTER1.DO", "OUTER2.DO", "X.DO", "UG4DEL.DO",
+                   "YNJOB.DO", "LONG.DO", "BADIN.DO", "BADOUT.DO", "WAITIN.DO", "WAITOUT.DO",
+                   "NOCRLF.DO", "NOCRLF2.DO", "PARAM.DO", "PARAM2.DO", "LOOP.DO"):
+            os.remove(os.path.join(drv_a, df))
+        print(f"  [{name}] DOMGR & DO (all 12 scenarios) PASS")
 
         # 11. Bare Ctrl-D at empty prompt does NOT shut down; SHUTDOWN command shuts down cleanly.
         ctrl_d_start = len(buf)
