@@ -26,8 +26,8 @@ The same `src/kernel/` also runs on a 64-bit PC in QEMU (`-machine pc` or `q35`)
 
 ```sh
 .tools/zig build -Dgen=sys/X64SLV.GEN
-TDFSD_BIN=/path/to/tdfsd tests/run_x64.py          # the checks of run_qemu.sh, on the PC
-tests/compare86/compare86.py SYSDIR86              # against a real 8086 slave (OSSLAVEV.SYS)
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_x64.py          # the checks of run_qemu.sh, on the PC
+TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # against a real 8086 slave (OSSLAVEV.SYS)
 ```
 
 It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 1 GB of RAM, and has not been tried on a real PC. It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.
