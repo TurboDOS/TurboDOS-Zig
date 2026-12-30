@@ -3,11 +3,13 @@
 //! Connects DTB discovery, PLIC, 16550A UART0, and 50 Hz SBI timer.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const csr = @import("../../arch/riscv/csr.zig");
 const ctx_mod = @import("../../arch/riscv/context.zig");
 const plic = @import("../../arch/riscv/plic.zig");
 const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
+const virtio_net = @import("../../drivers/virtio_net.zig");
 const hal = @import("../../hal.zig");
 
 extern fn trap_entry() callconv(.c) void;
@@ -28,6 +30,11 @@ var tick_counter: u64 = 0;
 
 var console_rx_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
+var link_handler: ?hal.InterruptHandler = null;
+
+fn enablePlicIrq(irq: u32) void {
+    plic.enableIrq(irq, 1);
+}
 
 pub fn init(hartid: usize, dtb_phys: usize) void {
     info = dtb.parse(dtb_phys) catch |err| {
@@ -51,6 +58,27 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
         plic.enableIrq(info.uart_irq, 1);
     }
     uart.enableRxInterrupt();
+
+    if (build_options.has_cktvio) {
+        _ = virtio_net.init(&info, enablePlicIrq) catch |err| {
+            if (err == error.LegacyDeviceVersion) {
+                const fail = virtio_net.last_probe_failure;
+                var buf: [200]u8 = undefined;
+                const msg = std.fmt.bufPrint(
+                    &buf,
+                    "\r\nFATAL: virtio-net at 0x{x} has VirtIO MMIO version {d} (legacy v1). Pass -global virtio-mmio.force-legacy=false to QEMU.\r\n",
+                    .{ fail.base, fail.version },
+                ) catch "\r\nFATAL: legacy virtio-net detected; pass -global virtio-mmio.force-legacy=false\r\n";
+                uart.write(msg);
+            } else {
+                var buf: [128]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "\r\nFATAL: virtio-net init failed: {s}\r\n", .{@errorName(err)}) catch
+                    "\r\nFATAL: virtio-net init failed\r\n";
+                uart.write(msg);
+            }
+            csr.sbiShutdown(true);
+        };
+    }
 
     // Direct trap vector mode (lower 2 bits = 0).
     csr.writeStvec(@intFromPtr(&trap_entry) & ~@as(usize, 0x3));
@@ -90,6 +118,10 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
                     if (irq == info.uart_irq) {
                         uart.handleInterrupt();
                         if (console_rx_handler) |h| h();
+                    } else if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
+                        if (virtio_net.handleInterrupt()) {
+                            if (link_handler) |h| h();
+                        }
                     }
                     plic.complete(irq);
                 }
@@ -131,7 +163,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
     switch (source) {
         .console_rx => console_rx_handler = handler,
         .timer => timer_handler = handler,
-        .link => {},
+        .link => link_handler = handler,
     }
 }
 
@@ -194,6 +226,40 @@ pub fn consoleDeviceAddr() usize {
 
 pub fn timebaseFrequency() u64 {
     return info.timebase_freq;
+}
+
+pub fn linkAvailable() bool {
+    return build_options.has_cktvio and virtio_net.isAvailable();
+}
+
+pub fn linkMac() [6]u8 {
+    if (!build_options.has_cktvio or !virtio_net.isAvailable()) return @splat(0);
+    return virtio_net.macAddress();
+}
+
+pub fn linkSend(frame: []const u8) bool {
+    if (!build_options.has_cktvio or !virtio_net.isAvailable()) return false;
+    return virtio_net.sendFrame(frame);
+}
+
+pub fn linkTryReceive(buf: []u8) ?usize {
+    if (!build_options.has_cktvio or !virtio_net.isAvailable()) return null;
+    return virtio_net.tryReceiveFrame(buf);
+}
+
+pub fn bootEntropy() u32 {
+    var h: u64 = csr.readTime() ^ 0x9E37_79B9_7F4A_7C15;
+    const mac = linkMac();
+    for (mac) |b| {
+        h ^= b;
+        h *%= 0x100000001B3;
+    }
+    h ^= @as(u64, ticks50Hz()) << 16;
+    h = (h ^ (h >> 30)) *% 0xBF58476D1CE4E5B9;
+    h = (h ^ (h >> 27)) *% 0x94D049BB133111EB;
+    h ^= h >> 31;
+    const out: u32 = @truncate(h ^ (h >> 32));
+    return if (out == 0) 1 else out;
 }
 
 pub fn shutdown() noreturn {

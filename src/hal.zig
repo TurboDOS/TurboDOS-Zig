@@ -102,6 +102,26 @@ pub fn timebaseFrequency() u64 {
     return impl.timebaseFrequency();
 }
 
+pub fn linkAvailable() bool {
+    return impl.linkAvailable();
+}
+
+pub fn linkMac() [6]u8 {
+    return impl.linkMac();
+}
+
+pub fn linkSend(frame: []const u8) bool {
+    return impl.linkSend(frame);
+}
+
+pub fn linkTryReceive(buf: []u8) ?usize {
+    return impl.linkTryReceive(buf);
+}
+
+pub fn bootEntropy() u32 {
+    return impl.bootEntropy();
+}
+
 pub fn shutdown() noreturn {
     impl.shutdown();
 }

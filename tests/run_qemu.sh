@@ -15,10 +15,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/6] Running host unit tests (sysgen_par & memmgr) ==="
+echo "=== [1/8] Running host unit tests (sysgen_par, memmgr & link_v3) ==="
 (cd "${ROOT}" && "${ZIG}" build test)
 
-echo "=== [2/6] Running negative .GEN / .PAR build checks ==="
+echo "=== [2/8] Running negative .GEN / .PAR build checks ==="
 cat > "${TMP_DIR}/BAD_KEY.GEN" <<'EOF'
 ARCH_RV64
 PLAT_QEMU_VIRT
@@ -85,7 +85,7 @@ grep -qi "planned but not built" "${TMP_DIR}/unbuilt.log" || {
 }
 echo "Negative test PASS: planned-but-unbuilt .GEN module rejected."
 
-echo "=== [3/6] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
+echo "=== [3/8] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
@@ -97,7 +97,7 @@ readelf -S "${RV32_ELF}" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par miss
 ls -l "${RV64_ELF}" "${RV32_ELF}"
 size "${RV64_ELF}" "${RV32_ELF}"
 
-echo "=== [4/6] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
+echo "=== [4/8] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
 python3 - "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import subprocess
@@ -209,17 +209,22 @@ for name, cmd, expected_strings, echo_payload in cases:
         raise
 PYEOF
 
-echo "=== [5/6] Building -Dtest_dspchr=true RV64 and RV32 kernels ==="
+echo "=== [5/8] Building -Dtest_dspchr=true and -Dtest_link=true RV64 & RV32 kernels ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_dspchr=true)
 cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-dspchr.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_dspchr=true)
 cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-dspchr.elf"
 
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_link=true)
+cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-link.elf"
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_link=true)
+cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-link.elf"
+
 # Restore normal kernels in zig-out/bin/
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
-echo "=== [6/6] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
+echo "=== [6/8] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
 python3 - "${TMP_DIR}/tdos-rv64-dspchr.elf" "${TMP_DIR}/tdos-rv32-dspchr.elf" <<'PYEOF'
 import os
 import subprocess
@@ -266,4 +271,194 @@ for name, cmd in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== All Step 1.1 & Step 1.2 checks passed ==="
+echo "=== [7/8] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
+python3 - "${RV64_ELF}" <<'PYEOF'
+import subprocess
+import sys
+
+rv64_elf = sys.argv[1]
+cmd = [
+    "qemu-system-riscv64",
+    "-machine", "virt",
+    "-m", "128",
+    "-nographic",
+    "-kernel", rv64_elf,
+    "-netdev", "user,id=n0",
+    "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:04:99",
+]
+res = subprocess.run(cmd, capture_output=True, text=True, timeout=10.0)
+if "-global virtio-mmio.force-legacy=false" not in res.stdout:
+    raise RuntimeError(f"Expected legacy virtio-mmio error message, got:\n{res.stdout}\n{res.stderr}")
+print("Legacy VirtIO-MMIO v1 rejection PASS")
+PYEOF
+
+echo "=== [8/8] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
+TDFSD_BIN="${TDFSD_BIN:-/home/jrl/src/turbodos-lab/tdfsd/tdfsd}"
+if [[ ! -x "${TDFSD_BIN}" ]]; then
+    echo "ERROR: tdfsd binary not found at ${TDFSD_BIN}" >&2
+    exit 1
+fi
+
+python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${TMP_DIR}/tdos-rv64-link.elf" "${TMP_DIR}/tdos-rv32-link.elf" "${SOAK_SECONDS:-15}" <<'PYEOF'
+import os
+import socket
+import subprocess
+import sys
+import time
+
+tmp_dir, tdfsd_bin, rv64_elf, rv32_elf, soak_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+
+def alloc_free_port(kind):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+rv32_bios_args = []
+if not os.path.exists("/usr/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin"):
+    deb_fw = "/usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin"
+    if os.path.exists(deb_fw):
+        rv32_bios_args = ["-bios", deb_fw]
+
+def wait_for(proc, buf, needle, timeout_s, label):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        try:
+            chunk = proc.stdout.read(4096)
+            if chunk:
+                buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        text = buf.decode("utf-8", errors="replace")
+        if "LINK_TEST_FAIL" in text or "*** KERNEL PANIC ***" in text or "[TRAP]" in text:
+            raise RuntimeError(f"{label}: kernel reported failure:\n{text}")
+        if needle in text:
+            return text
+        if proc.poll() is not None:
+            raise RuntimeError(f"{label}: QEMU exited prematurely ({proc.returncode}) waiting for {needle!r}:\n{text}")
+        time.sleep(0.02)
+    text = buf.decode("utf-8", errors="replace")
+    raise RuntimeError(f"{label}: timed out waiting for {needle!r}:\n{text}")
+
+def start_tdfsd(work_dir, tcp_port, udp_port, log_path):
+    conf_path = os.path.join(work_dir, "tdfsd.conf")
+    sys_dir = os.path.join(work_dir, "sys")
+    drv_a = os.path.join(work_dir, "A")
+    nodefile = os.path.join(work_dir, "nodes")
+    os.makedirs(sys_dir, exist_ok=True)
+    os.makedirs(drv_a, exist_ok=True)
+    with open(os.path.join(drv_a, "HELLO.TXT"), "wb") as f:
+        f.write(b"Hello from TurboDOS-Zig Step 1.3!\r\n")
+    with open(conf_path, "w") as f:
+        f.write(
+            f"listen = 127.0.0.1:{tcp_port}\n"
+            f"node = 0x0101\n"
+            f"sysdir = {sys_dir}\n"
+            f"drive A = {drv_a}\n"
+            f"ether = udp:127.0.0.1:{udp_port}\n"
+            f"mac = 02:00:54:44:46:53\n"
+            f"assign = 0x0120-0x01FE\n"
+            f"nodefile = {nodefile}\n"
+        )
+    log_f = open(log_path, "wb")
+    p = subprocess.Popen(
+        [tdfsd_bin, "-v", "-c", conf_path],
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+    )
+    time.sleep(0.15)
+    if p.poll() is not None:
+        log_f.close()
+        with open(log_path, "r", errors="replace") as lf:
+            raise RuntimeError(f"private tdfsd exited early ({p.returncode}):\n{lf.read()}")
+    return p, log_f
+
+cases = [
+    ("RV64", "qemu-system-riscv64", [], rv64_elf, "52:54:00:00:04:01"),
+    ("RV32", "qemu-system-riscv32", rv32_bios_args, rv32_elf, "52:54:00:00:04:02"),
+]
+
+for name, qemu_bin, extra_args, elf_path, mac in cases:
+    print(f"--- Running Step 1.3 live link test on {name} ---")
+    work_dir = os.path.join(tmp_dir, f"tdfsd_{name.lower()}")
+    os.makedirs(work_dir, exist_ok=True)
+    tcp_port = alloc_free_port(socket.SOCK_STREAM)
+    tdfsd_udp = alloc_free_port(socket.SOCK_DGRAM)
+    qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+    while qemu_udp == tdfsd_udp:
+        qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+
+    tdfsd_proc = None
+    tdfsd_log = None
+    qemu_proc = None
+    try:
+        tdfsd_proc, tdfsd_log = start_tdfsd(work_dir, tcp_port, tdfsd_udp, os.path.join(work_dir, "tdfsd1.log"))
+        cmd = [
+            qemu_bin,
+            "-machine", "virt",
+            "-m", "128",
+            "-nographic",
+            "-global", "virtio-mmio.force-legacy=false",
+            *extra_args,
+            "-kernel", elf_path,
+            "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={qemu_udp},remote.type=inet,remote.host=127.0.0.1,remote.port={tdfsd_udp}",
+            "-device", f"virtio-net-device,netdev=n0,mac={mac}",
+        ]
+        qemu_proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        os.set_blocking(qemu_proc.stdout.fileno(), False)
+        buf = bytearray()
+
+        wait_for(qemu_proc, buf, "LINK_TEST: [1/5]", 15.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [2/5]", 10.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: [3/5]", 15.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: READY_FOR_SOAK", 10.0, name)
+
+        print(f"  Soaking {name} keepalive for {soak_s}s...")
+        time.sleep(soak_s)
+        qemu_proc.stdin.write(b"C")
+        qemu_proc.stdin.flush()
+
+        wait_for(qemu_proc, buf, "LINK_TEST: [4/5]", 10.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST: READY_FOR_RESTART", 5.0, name)
+
+        # Restart private tdfsd on the same UDP port (fresh boot_id).
+        tdfsd_proc.terminate()
+        tdfsd_proc.wait(timeout=5.0)
+        tdfsd_log.close()
+        tdfsd_proc = None
+        tdfsd_log = None
+
+        tcp_port2 = alloc_free_port(socket.SOCK_STREAM)
+        tdfsd_proc, tdfsd_log = start_tdfsd(work_dir, tcp_port2, tdfsd_udp, os.path.join(work_dir, "tdfsd2.log"))
+
+        wait_for(qemu_proc, buf, "LINK_TEST: [5/5]", 20.0, name)
+        wait_for(qemu_proc, buf, "LINK_TEST_PASS", 5.0, name)
+
+        os.set_blocking(qemu_proc.stdout.fileno(), True)
+        rest, _ = qemu_proc.communicate(timeout=5.0)
+        if rest:
+            buf.extend(rest)
+        full_text = buf.decode("utf-8", errors="replace")
+        if qemu_proc.returncode != 0:
+            raise RuntimeError(f"{name}: QEMU exited with {qemu_proc.returncode}\n{full_text}")
+
+        print(f"{name} Step 1.3 PASS (exit=0)")
+        for line in full_text.splitlines():
+            if line.startswith(("LINK_TEST:", "LINK_TEST_PASS")):
+                print(f"  {line}")
+    finally:
+        if qemu_proc is not None and qemu_proc.poll() is None:
+            qemu_proc.kill()
+            qemu_proc.wait(timeout=2)
+        if tdfsd_proc is not None and tdfsd_proc.poll() is None:
+            tdfsd_proc.terminate()
+            tdfsd_proc.wait(timeout=2)
+        if tdfsd_log is not None and not tdfsd_log.closed:
+            tdfsd_log.close()
+PYEOF
+
+echo "=== All Step 1.1, Step 1.2 & Step 1.3 checks passed ==="

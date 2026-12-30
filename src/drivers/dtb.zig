@@ -12,6 +12,13 @@ const FDT_PROP: u32 = 0x00000003;
 const FDT_NOP: u32 = 0x00000004;
 const FDT_END: u32 = 0x00000009;
 
+pub const MAX_VIRTIO_MMIO: usize = 8;
+
+pub const VirtioMmioDevice = struct {
+    base: usize = 0,
+    irq: u32 = 0,
+};
+
 pub const DtbInfo = struct {
     dtb_start: usize = 0,
     dtb_size: usize = 0,
@@ -21,6 +28,8 @@ pub const DtbInfo = struct {
     uart_irq: u32 = 0,
     plic_base: usize = 0,
     timebase_freq: u64 = 0,
+    virtio_mmio: [MAX_VIRTIO_MMIO]VirtioMmioDevice = @splat(.{}),
+    virtio_mmio_count: usize = 0,
     has_ram: bool = false,
     has_uart: bool = false,
     has_plic: bool = false,
@@ -104,6 +113,7 @@ const NodeAccum = struct {
     is_memory: bool = false,
     is_uart: bool = false,
     is_plic: bool = false,
+    is_virtio_mmio: bool = false,
     has_reg: bool = false,
     reg_base: u64 = 0,
     reg_size: u64 = 0,
@@ -129,6 +139,13 @@ fn commitNode(acc: *NodeAccum, info: *DtbInfo) void {
     if (acc.is_plic and acc.has_reg and !info.has_plic) {
         info.plic_base = @intCast(acc.reg_base);
         info.has_plic = true;
+    }
+    if (acc.is_virtio_mmio and acc.has_reg and info.virtio_mmio_count < MAX_VIRTIO_MMIO) {
+        info.virtio_mmio[info.virtio_mmio_count] = .{
+            .base = @intCast(acc.reg_base),
+            .irq = acc.irq,
+        };
+        info.virtio_mmio_count += 1;
     }
 }
 
@@ -220,6 +237,8 @@ pub fn parse(dtb_phys: usize) DtbError!DtbInfo {
                         compatibleContains(prop_val, "riscv,plic0"))
                     {
                         cur.is_plic = true;
+                    } else if (compatibleContains(prop_val, "virtio,mmio")) {
+                        cur.is_virtio_mmio = true;
                     }
                 } else if (std.mem.eql(u8, prop_name, "reg") and depth >= 2) {
                     const ac = addr_cells[depth - 2];

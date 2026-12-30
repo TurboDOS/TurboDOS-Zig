@@ -141,6 +141,14 @@ pub inline fn wfi() void {
     asm volatile ("wfi");
 }
 
+pub inline fn fenceIo() void {
+    asm volatile ("fence iorw, iorw"
+        :
+        :
+        : .{ .memory = true }
+    );
+}
+
 pub inline fn disableInterrupts() usize {
     return clearSstatus(SSTATUS_SIE);
 }

@@ -8,6 +8,7 @@ const hal = @import("hal");
 const sysgen_par = @import("sysgen_par.zig");
 const memmgr = @import("memmgr.zig");
 const dspchr = @import("dspchr.zig");
+const link_v3 = @import("link_v3.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -95,7 +96,18 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         const dspchr_test = @import("dspchr_test.zig");
         _ = dspchr.createProcess("dspchr_test", dspchr_test.runnerProc, 0) catch
             @panic("failed to create dspchr_test process");
+    } else if (build_options.test_link) {
+        const link_test = @import("link_test.zig");
+        _ = dspchr.createProcess("link_test", link_test.runnerProc, 0) catch
+            @panic("failed to create link_test process");
     } else {
+        if (build_options.has_cktvio and hal.linkAvailable()) {
+            link_v3.init(.{
+                .par_node = cfg.cktast[0].addr,
+                .default_peer_node = cfg.defdid,
+            });
+            link_v3.start();
+        }
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");
     }
