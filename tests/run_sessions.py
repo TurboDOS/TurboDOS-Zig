@@ -756,6 +756,176 @@ def run_blkdebug_sessions_test(tmp: str, elf: str, bin_dir: str) -> None:
     print("RV64 blkdebug 2-session suite (Review Points 2 & 3 + fsck.fat) PASS")
 
 
+def fsck_fat_powerloss(
+    img_path: str,
+    step: str,
+    require_lost: bool = False,
+    clean_file: str | None = None,
+) -> str:
+    """Runs `fsck.fat -n -v` after a crash and asserts zero structural corruption."""
+    res = subprocess.run(
+        ["fsck.fat", "-n", "-v", img_path],
+        env=ENV_WITH_SBIN,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out = res.stdout.decode("latin1", "replace") + res.stderr.decode("latin1", "replace")
+    forbidden_markers = (
+        "Contains a free cluster",
+        "Cluster chain length",
+        "File size is",
+        "Truncating file",
+        "Circular cluster chain",
+        "Shared cluster",
+        "share clusters",
+        "Wrong checksum",
+    )
+    hits = [m for m in forbidden_markers if m in out]
+    if hits:
+        raise RuntimeError(f"RV64PWR [{step}] fsck.fat corruption hits={hits}:\n{out}")
+    if require_lost and ("Reclaimed " not in out and "unclaimed" not in out.lower()):
+        raise RuntimeError(f"RV64PWR [{step}] expected lost/unclaimed clusters in fsck.fat output:\n{out}")
+    if clean_file is not None:
+        for line in out.splitlines():
+            if clean_file in line:
+                raise RuntimeError(
+                    f"RV64PWR [{step}] post-crash file {clean_file} mentioned in fsck.fat:\n{out}"
+                )
+    return out
+
+
+def run_powerloss_kill_test(tmp: str, elf: str, bin_dir: str) -> None:
+    """Kills QEMU mid-write across >256 FAT16 clusters (3 rounds) and verifies fsck.fat + recovery."""
+    drive_a = os.path.join(tmp, "RV64_pwr_driveA")
+    populate_remote_a(drive_a, bin_dir, "R64")
+
+    # 768 KiB = 1536 clusters (512B/cluster) so every round crosses multiple 256-cluster FAT sectors.
+    big_bytes = bytes(((i * 73 + 19) & 0xFF) for i in range(768 * 1024))
+    with open(os.path.join(drive_a, "BIG.BIN"), "wb") as f:
+        f.write(big_bytes)
+
+    new_bytes = bytes(((i * 37 + 13) & 0xFF) for i in range(3000))
+    with open(os.path.join(drive_a, "NEW.TXT"), "wb") as f:
+        f.write(new_bytes)
+
+    fat16_img = os.path.join(tmp, "RV64_pwr_fat16.img")
+    with open(fat16_img, "wb") as f:
+        f.truncate(3 * 1024 * 1024)
+    run_tool(["mkfs.fat", "-F", "16", "-s", "1", "-f", "2", "-n", "PWR16", fat16_img])
+    fsck_fat(fat16_img, "RV64PWR", "baseline B: FAT16")
+
+    with open(fat16_img, "rb") as f:
+        bpb = f.read(512)
+    spc = bpb[13]
+    rsvd_secs = struct.unpack_from("<H", bpb, 14)[0]
+    num_fats = bpb[16]
+    root_ent_cnt = struct.unpack_from("<H", bpb, 17)[0]
+    tot_secs = struct.unpack_from("<H", bpb, 19)[0] or struct.unpack_from("<I", bpb, 32)[0]
+    fat_sz16 = struct.unpack_from("<H", bpb, 22)[0]
+    assert spc == 1 and num_fats == 2, f"Unexpected FAT16 geometry: spc={spc}, num_fats={num_fats}"
+    root_secs = (root_ent_cnt * 32 + 511) // 512
+    data_secs = tot_secs - (rsvd_secs + num_fats * fat_sz16 + root_secs)
+    total_clusters = data_secs // spc
+    assert 4085 <= total_clusters < 65525, f"Expected FAT16 cluster count >= 4085, got {total_clusters}"
+
+    fat0_off = rsvd_secs * 512
+    fat0_len = fat_sz16 * 512
+
+    def count_fat16_used() -> int:
+        with open(fat16_img, "rb") as f:
+            f.seek(fat0_off)
+            fat0 = f.read(fat0_len)
+        used = 0
+        for c in range(2, total_clusters + 2):
+            if struct.unpack_from("<H", fat0, c * 2)[0] != 0:
+                used += 1
+        return used
+
+    def start_pwr_session(tag: str) -> QemuSession:
+        tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, tag)
+        qemu_cmd = [
+            "qemu-system-riscv64", "-machine", "virt", "-m", "128M", "-nographic",
+            "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+            "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+            "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:08:0A",
+            "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file={fat16_img}",
+            "-device", "virtio-blk-device,drive=d0",
+        ]
+        return QemuSession(qemu_cmd, tdfsd_proc)
+
+    kill_targets = (270, 520, 770)
+    for rnd, target_new in enumerate(kill_targets):
+        baseline_used = count_fat16_used()
+        sess = start_pwr_session(f"RV64_pwr_kill_{rnd}")
+        try:
+            sess.wait_for(b"0A}", timeout=25.0)
+            sess.proc.stdin.write(f"COPY A:BIG.BIN B:BIG{rnd}.BIN ;N\r".encode("ascii"))
+            sess.proc.stdin.flush()
+
+            fd = sess.proc.stdout.fileno()
+            deadline = time.monotonic() + 30.0
+            new_used = 0
+            while True:
+                r, _, _ = select.select([fd], [], [], 0.01)
+                if r:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        raise RuntimeError(f"RV64PWR round {rnd}: QEMU exited prematurely during COPY")
+                    sess.buf.extend(chunk)
+                    if b"0A}" in sess.buf:
+                        raise AssertionError(
+                            f"RV64PWR round {rnd}: COPY BIG{rnd}.BIN finished before kill (new_used={new_used})"
+                        )
+                new_used = count_fat16_used() - baseline_used
+                if new_used >= target_new:
+                    sess.proc.kill()
+                    sess.proc.wait(timeout=5.0)
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"RV64PWR round {rnd}: timeout waiting for {target_new} clusters (got {new_used})"
+                    )
+        finally:
+            sess.close()
+
+        assert new_used >= target_new and new_used > 256, (
+            f"RV64PWR round {rnd}: expected >256 clusters written before kill, got {new_used}"
+        )
+        fsck_fat_powerloss(
+            fat16_img,
+            f"round {rnd} after SIGKILL (new_clusters={new_used})",
+            require_lost=True,
+        )
+
+        # Reboot on the SAME un-repaired FAT16 image, write NEW<r>.TXT, verify readback & fsck.fat.
+        sess2 = start_pwr_session(f"RV64_pwr_rec_{rnd}")
+        try:
+            sess2.wait_for(b"0A}", timeout=25.0)
+            out = sess2.run_cmd(f"COPY A:NEW.TXT B:NEW{rnd}.TXT ;N")
+            assert "copied to" in out, f"RV64PWR round {rnd}: post-crash COPY NEW{rnd}.TXT failed:\n{out}"
+            chk_out = sess2.run_cmd(f"COPY B:NEW{rnd}.TXT A:CHK{rnd}.TXT ;N")
+            assert "copied to" in chk_out, f"RV64PWR round {rnd}: readback COPY CHK{rnd}.TXT failed:\n{chk_out}"
+            sess2.proc.stdin.write(b"SHUTDOWN\r")
+            sess2.proc.stdin.flush()
+            sess2.proc.wait(timeout=10.0)
+        finally:
+            sess2.close()
+
+        fsck_fat_powerloss(
+            fat16_img,
+            f"round {rnd} post-crash COPY NEW{rnd}.TXT",
+            require_lost=False,
+            clean_file=f"NEW{rnd}.TXT",
+        )
+        with open(os.path.join(drive_a, f"CHK{rnd}.TXT"), "rb") as f:
+            got_bytes = f.read()
+        assert got_bytes == new_bytes, (
+            f"RV64PWR round {rnd}: NEW{rnd}.TXT mismatch ({len(got_bytes)} vs {len(new_bytes)} bytes)"
+        )
+
+    print("RV64 FAT16 power-loss kill test (3 rounds, >256 clusters, fsck.fat + post-crash COPY) PASS")
+
+
 def main() -> int:
     if not os.path.exists(TDFSD_BIN):
         raise RuntimeError(f"tdfsd binary not found at {TDFSD_BIN} (set TDFSD_BIN)")
@@ -780,6 +950,7 @@ def main() -> int:
                 rv64_bundle = bundle
         if rv64_bundle is not None:
             run_blkdebug_sessions_test(tmp, rv64_bundle[0], rv64_bundle[1])
+            run_powerloss_kill_test(tmp, rv64_bundle[0], rv64_bundle[1])
 
     print(f"ALL MULTI-SESSION TESTS PASSED ({', '.join(a.upper() for a in req)})")
     return 0

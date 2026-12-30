@@ -250,6 +250,7 @@ fn markDirty(slot: *CacheSlot, kind: SectorKind) void {
 
 var sector_cache: [CACHE_SLOTS]CacheSlot = @splat(.{});
 var cache_clock: u64 = 0;
+var flushing_foreign_session: bool = false;
 
 fn invalidateCache() void {
     sector_cache = @splat(.{});
@@ -447,6 +448,10 @@ fn validateClusterChainNonInteractive(vol: *const FatVolume, start_cluster: u32)
 }
 
 fn flushOtherSessionDirtyNonInteractive(drv: u8, dev_idx: u8, other_sid: u16) void {
+    if (flushing_foreign_session) return;
+    flushing_foreign_session = true;
+    defer flushing_foreign_session = false;
+
     var had_flushed = false;
     var failed = false;
 
@@ -660,11 +665,17 @@ fn flushSlot(slot: *CacheSlot) Error!void {
 }
 
 fn flushDirtyKind(dev_idx: u8, kind: SectorKind) Error!bool {
+    const cur_sid = currentFs().session_id;
     var had_dirty = false;
     for (&sector_cache) |*slot| {
         if (slot.valid and slot.dirty and slot.dev_idx == dev_idx and slot.kind == kind) {
-            try flushSlot(slot);
-            had_dirty = true;
+            if (!flushing_foreign_session and slot.owner_session != 0 and slot.owner_session != cur_sid) {
+                flushOtherSessionDirtyNonInteractive(slot.drv_idx, slot.dev_idx, slot.owner_session);
+                had_dirty = true;
+            } else {
+                try flushSlot(slot);
+                had_dirty = true;
+            }
         }
     }
     return had_dirty;
@@ -702,7 +713,9 @@ fn loadCacheSlot(drv_idx: u8, dev_idx: u8, lba: u64, interactive: bool) Error!*C
     const victim = &sector_cache[victim_idx];
     if (victim.valid and victim.dirty) {
         const cur_sid = currentFs().session_id;
-        if (!interactive or (victim.owner_session != 0 and victim.owner_session != cur_sid)) {
+        if (flushing_foreign_session) {
+            if (!flushSlotNonInteractive(victim)) return error.IoError;
+        } else if (victim.owner_session != 0 and victim.owner_session != cur_sid) {
             flushOtherSessionDirtyNonInteractive(victim.drv_idx, victim.dev_idx, victim.owner_session);
         }
         if (victim.valid and victim.dirty) {
@@ -1639,6 +1652,14 @@ fn zeroCluster(vol: *const FatVolume, cluster: u32) Error!void {
     }
 }
 
+fn fatEntrySector(vol: *const FatVolume, cluster: u32) u64 {
+    return switch (vol.fat_type) {
+        .fat12 => (@as(u64, cluster) + (@as(u64, cluster) >> 1)) / 512,
+        .fat16 => (@as(u64, cluster) * 2) / 512,
+        .fat32 => (@as(u64, cluster) * 4) / 512,
+    };
+}
+
 fn allocCluster(vol: *FatVolume, prev_cluster: ?u32) Error!?u32 {
     const end_c: u32 = vol.cluster_count + 2;
     var hint = vol.next_free_hint;
@@ -1665,6 +1686,15 @@ fn allocCluster(vol: *FatVolume, prev_cluster: ?u32) Error!?u32 {
 
     try writeFatEntry(vol, new_clus, fatEocValue(vol.fat_type));
     if (prev_cluster) |prev| {
+        // When linking across FAT sector boundaries, commit the new cluster's EOC
+        // to disk before writing `FAT[prev] = new_clus` so no cache eviction or
+        // power loss can ever leave an on-disk chain pointing to a free cluster.
+        const crosses_sector = fatEntrySector(vol, new_clus) != fatEntrySector(vol, prev) or
+            (vol.fat_type == .fat12 and (((@as(u64, new_clus) + (@as(u64, new_clus) >> 1)) % 512) == 511));
+        if (crosses_sector) {
+            _ = try flushDirtyKind(vol.dev_idx, .data);
+            _ = try flushDirtyKind(vol.dev_idx, .fat);
+        }
         try writeFatEntry(vol, prev, new_clus);
     }
 
@@ -6172,5 +6202,232 @@ test "Point 2: multi-session disk-error abort isolation (Case A healthy session 
     std.mem.writeInt(u32, h2_fcb[32..36], 0, .little);
     try std.testing.expectEqual(@as(u8, 0xFF), try setLen(1, &h2_fcb));
     try std.testing.expectEqual(@as(u8, 0xFF), try fClose(1, &h2_fcb));
+    try std.testing.expectEqual(@as(usize, 0), openFileCount());
+}
+
+test "power-loss invariant: FAT16 >256-cluster writes never point to free clusters or flush dir early (1 and 2 sessions)" {
+    const alloc = std.testing.allocator;
+    const fat0_start: u64 = 1;
+    const fat_size_sectors: u64 = 17;
+    const num_fats: u8 = 2;
+    const root_ent_cnt: u16 = 128;
+    const root_start_lba: u64 = fat0_start + num_fats * fat_size_sectors; // 35
+    const root_secs: u64 = (@as(u64, root_ent_cnt) * 32) / 512; // 8
+    const data_start_lba: u64 = root_start_lba + root_secs; // 43
+    const cluster_count: u32 = 4200;
+    const total_secs: usize = @intCast(data_start_lba + cluster_count); // 4243
+
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    writeBpb(img[0..512], 1, 1, num_fats, root_ent_cnt, @intCast(total_secs), @intCast(fat_size_sectors), 0, 0, 0);
+    setFat16(img, fat0_start, 0, 0xFFF8);
+    setFat16(img, fat0_start, 1, 0xFFFF);
+    setFat16(img, fat0_start + fat_size_sectors, 0, 0xFFF8);
+    setFat16(img, fat0_start + fat_size_sectors, 1, 0xFFFF);
+
+    const Verifier = struct {
+        var disk_img: []u8 = &.{};
+        var root_writes: usize = 0;
+        var fat0_writes: usize = 0;
+        var link_to_free_violations: usize = 0;
+        var fail_all_writes: bool = false;
+
+        fn resetState(data: []u8) void {
+            disk_img = data;
+            root_writes = 0;
+            fat0_writes = 0;
+            link_to_free_violations = 0;
+            fail_all_writes = false;
+        }
+
+        fn readSectors(dev_idx: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+            return mockReadSectors(dev_idx, lba, count, buf);
+        }
+
+        fn writeSectors(dev_idx: usize, lba: u64, count: usize, buf: []const u8) blkdev.Error!void {
+            if (fail_all_writes) return error.IoError;
+            try mockWriteSectors(dev_idx, lba, count, buf);
+            for (0..count) |s| {
+                const cur_lba = lba + s;
+                if (cur_lba == root_start_lba) {
+                    root_writes += 1;
+                }
+                if (cur_lba >= fat0_start and cur_lba < fat0_start + fat_size_sectors) {
+                    fat0_writes += 1;
+                    for (2..cluster_count + 2) |c| {
+                        const off: usize = @intCast(fat0_start * 512 + @as(u64, c) * 2);
+                        const val = std.mem.readInt(u16, disk_img[off..][0..2], .little);
+                        if (val >= 2 and val < cluster_count + 2) {
+                            const target_off: usize = @intCast(fat0_start * 512 + @as(u64, val) * 2);
+                            const target_val = std.mem.readInt(u16, disk_img[target_off..][0..2], .little);
+                            if (target_val == 0) {
+                                link_to_free_violations += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn chainLength(start_cluster: u32) !u32 {
+            var cur = start_cluster;
+            var len: u32 = 0;
+            while (true) {
+                try std.testing.expect(cur >= 2 and cur < cluster_count + 2);
+                len += 1;
+                try std.testing.expect(len <= cluster_count);
+                const off: usize = @intCast(fat0_start * 512 + @as(u64, cur) * 2);
+                const next = std.mem.readInt(u16, disk_img[off..][0..2], .little);
+                try std.testing.expect(next != 0);
+                if (next >= 0xFFF8) return len;
+                cur = next;
+            }
+        }
+    };
+
+    const PwrEnv = struct {
+        var s1: SessionFsState = .{ .session_id = 1 };
+        var s2: SessionFsState = .{ .session_id = 2 };
+        var cur: ?*SessionFsState = null;
+
+        fn provide() ?*SessionFsState {
+            return cur;
+        }
+
+        fn iter(ctx: *anyopaque, visit: SessionFsVisitor) void {
+            if (visit(ctx, &s1)) return;
+            _ = visit(ctx, &s2);
+        }
+    };
+    PwrEnv.s1 = .{ .session_id = 1 };
+    PwrEnv.s2 = .{ .session_id = 2 };
+    PwrEnv.cur = &PwrEnv.s1;
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+    fault_state = .{ .disk = &disk };
+    Verifier.resetState(img);
+
+    reset();
+    setBlockOps(.{
+        .readSectors = Verifier.readSectors,
+        .writeSectors = Verifier.writeSectors,
+        .flush = mockFlush,
+        .sectorCount = mockSectorCount,
+        .sectorSize = mockSectorSize,
+        .isReadOnly = mockIsReadOnly,
+    });
+    netreq.setDiskErrorHandler(FaultDiskState.handler);
+    setSessionFsProvider(PwrEnv.provide);
+    setSessionFsIter(PwrEnv.iter);
+    defer {
+        setSessionFsProvider(null);
+        setSessionFsIter(null);
+        netreq.setDiskErrorHandler(null);
+        resetBlockOps();
+    }
+
+    configureDrive(0, 0, 0);
+
+    // --- Part A: Single session >256-cluster write ---
+    var big1 = makeFcb(1, "BIG     BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(0, 0, 0x80, &big1));
+
+    const root_off: usize = @intCast(root_start_lba * 512);
+    try std.testing.expectEqualStrings("BIG     BIN", img[root_off .. root_off + 11]);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, img[root_off + 26 ..][0..2], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, img[root_off + 28 ..][0..4], .little));
+
+    Verifier.root_writes = 0;
+    Verifier.fat0_writes = 0;
+    var dma: [128]u8 = undefined;
+    for (0..1120) |r| {
+        @memset(&dma, @truncate(r));
+        try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(0, &big1, &dma));
+    }
+
+    // Before fClose, dir entry must NOT have been prematurely flushed during FAT sector eviction.
+    try std.testing.expectEqual(@as(usize, 0), Verifier.root_writes);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, img[root_off + 26 ..][0..2], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, img[root_off + 28 ..][0..4], .little));
+    try std.testing.expect(Verifier.fat0_writes > 0);
+    try std.testing.expectEqual(@as(usize, 0), Verifier.link_to_free_violations);
+
+    try std.testing.expectEqual(@as(u8, 0), try fClose(0, &big1));
+    const big1_clus = std.mem.readInt(u16, img[root_off + 26 ..][0..2], .little);
+    const big1_size = std.mem.readInt(u32, img[root_off + 28 ..][0..4], .little);
+    try std.testing.expect(big1_clus >= 2);
+    try std.testing.expectEqual(@as(u32, 1120 * 128), big1_size);
+    try std.testing.expectEqual(@as(u32, 280), try Verifier.chainLength(big1_clus));
+    try std.testing.expectEqual(@as(usize, 0), Verifier.link_to_free_violations);
+
+    // --- Part B: Two sessions (dir entry flushed on session handoff, then >256 more clusters written) ---
+    PwrEnv.cur = &PwrEnv.s2;
+    var big2 = makeFcb(1, "BIG2    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(0, 0, 0x80, &big2));
+    for (0..80) |r| {
+        @memset(&dma, @truncate(0x40 + r));
+        try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(0, &big2, &dma));
+    }
+
+    // Session 1 creates SMALL.TXT -> prepareSessionMutate flushes BIG2.BIN's dir entry to disk!
+    PwrEnv.cur = &PwrEnv.s1;
+    var small = makeFcb(1, "SMALL   TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(0, 0, 0x80, &small));
+
+    const ent2_off = root_off + 32;
+    try std.testing.expectEqualStrings("BIG2    BIN", img[ent2_off .. ent2_off + 11]);
+    const big2_clus_mid = std.mem.readInt(u16, img[ent2_off + 26 ..][0..2], .little);
+    try std.testing.expect(big2_clus_mid >= 2);
+    try std.testing.expectEqual(@as(u32, 80 * 128), std.mem.readInt(u32, img[ent2_off + 28 ..][0..4], .little));
+
+    // Session 2 writes 280 more clusters crossing FAT sector boundaries with BIG2.BIN dir entry already on disk.
+    PwrEnv.cur = &PwrEnv.s2;
+    for (80..1200) |r| {
+        @memset(&dma, @truncate(0x40 + r));
+        try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(0, &big2, &dma));
+    }
+    try std.testing.expectEqual(@as(usize, 0), Verifier.link_to_free_violations);
+
+    PwrEnv.cur = &PwrEnv.s1;
+    try std.testing.expectEqual(@as(u8, 0), try fClose(0, &small));
+    PwrEnv.cur = &PwrEnv.s2;
+    try std.testing.expectEqual(@as(u8, 0), try fClose(0, &big2));
+
+    const big2_clus = std.mem.readInt(u16, img[ent2_off + 26 ..][0..2], .little);
+    const big2_size = std.mem.readInt(u32, img[ent2_off + 28 ..][0..4], .little);
+    try std.testing.expectEqual(@as(u32, 1200 * 128), big2_size);
+    try std.testing.expectEqual(@as(u32, 300), try Verifier.chainLength(big2_clus));
+    const ent3_off = root_off + 64;
+    try std.testing.expectEqualStrings("SMALL   TXT", img[ent3_off .. ent3_off + 11]);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, img[ent3_off + 26 ..][0..2], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, img[ent3_off + 28 ..][0..4], .little));
+    try std.testing.expectEqual(@as(usize, 0), Verifier.link_to_free_violations);
+
+    // --- Part C: Interactive prompt preserved on own-session eviction during getFatSectorSlot(..., false) ---
+    PwrEnv.cur = &PwrEnv.s1;
+    invalidateCache();
+    for (0..CACHE_SLOTS) |i| {
+        const slot = try getSectorMut(0, 0, data_start_lba + 2000 + i);
+        @memset(&slot.data, @truncate(0xA0 + i));
+        markDirty(slot, .data);
+    }
+    for (&sector_cache) |slot| {
+        try std.testing.expect(slot.valid and slot.dirty and slot.owner_session == 1);
+    }
+
+    const vol = switch (drives[0].mount) {
+        .mounted => |v| v,
+        .unprobed => unreachable,
+    };
+    Verifier.fail_all_writes = true;
+    fault_state.next_choice = 'A';
+    fault_state.prompt_calls = 0;
+    try std.testing.expectError(error.ServerAbort, getFatSectorSlot(&vol, 15, false));
+    try std.testing.expect(fault_state.prompt_calls > 0);
+    Verifier.fail_all_writes = false;
     try std.testing.expectEqual(@as(usize, 0), openFileCount());
 }
