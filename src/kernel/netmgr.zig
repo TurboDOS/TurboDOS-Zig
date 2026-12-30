@@ -54,6 +54,7 @@ pub const Mailbox = struct {
     opr: u8 = 0,
     local_node: u16 = 0,
     remote_node: u16 = 0,
+    opened_epoch: u64 = 0,
     sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
     head: ?*ReplyItem = null,
     tail: ?*ReplyItem = null,
@@ -122,6 +123,7 @@ pub fn openMailbox(opr: u8, local_node: u16, remote_node: u16) Error!*Mailbox {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
 
+    const epoch = link_v3.crashEpoch();
     for (&mailboxes) |*mbx| {
         if (!mbx.in_use) {
             mbx.* = .{
@@ -129,6 +131,7 @@ pub fn openMailbox(opr: u8, local_node: u16, remote_node: u16) Error!*Mailbox {
                 .opr = opr,
                 .local_node = local_node,
                 .remote_node = remote_node,
+                .opened_epoch = epoch,
                 .sem = dspchr.Semaphore.init(0),
                 .head = null,
                 .tail = null,
@@ -283,12 +286,15 @@ fn deliverReply(msg: []const u8, my_node: u16) void {
     stat_counters.unmatched_replies += 1;
 }
 
-fn wakeWaitersForNode(node: u16, wake_all_on_peer: bool, err: Error) void {
+fn abortMailboxesInternal(node: u16, wake_all_on_peer: bool, err: Error, event_epoch: ?u64) void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
 
     for (&mailboxes) |*mbx| {
         if (!mbx.in_use) continue;
+        if (event_epoch) |ep| {
+            if (mbx.opened_epoch >= ep) continue;
+        }
         if (mbx.remote_node == node or (wake_all_on_peer and node == link_v3.peerNode())) {
             if (mbx.abort_err == null) {
                 mbx.abort_err = err;
@@ -300,6 +306,10 @@ fn wakeWaitersForNode(node: u16, wake_all_on_peer: bool, err: Error) void {
             }
         }
     }
+}
+
+pub fn abortMailboxesForNode(node: u16, err: Error, event_epoch: u64) void {
+    abortMailboxesInternal(node, true, err, event_epoch);
 }
 
 fn handleEvent(ev: link_v3.Event, my_node: u16, nosvc_capture: ?*[msgfmt.MSG_MAX_LEN]u8) ?usize {
@@ -322,19 +332,19 @@ fn handleEvent(ev: link_v3.Event, my_node: u16, nosvc_capture: ?*[msgfmt.MSG_MAX
             sendNoWait(nosvc_buf[0..n]) catch {};
             return n;
         },
-        .peer_crashed => |node| {
-            wakeWaitersForNode(node, true, error.PeerCrashed);
+        .peer_crashed => |ne| {
+            abortMailboxesForNode(ne.node, error.PeerCrashed, ne.epoch);
             return null;
         },
-        .peer_restarted => |node| {
-            wakeWaitersForNode(node, true, error.PeerRestarted);
+        .peer_restarted => |ne| {
+            abortMailboxesForNode(ne.node, error.PeerRestarted, ne.epoch);
             return null;
         },
         .unreach => |node| {
             const irq = hal.disableInterrupts();
             stat_counters.unreach_wakeups += 1;
             hal.restoreInterrupts(irq);
-            wakeWaitersForNode(node, false, error.PeerCrashed);
+            abortMailboxesInternal(node, false, error.PeerCrashed, null);
             return null;
         },
     }
@@ -415,15 +425,21 @@ const TestLink = struct {
         }
     };
 
+    pub const NodeEvent = struct {
+        node: u16,
+        epoch: u64,
+    };
+
     pub const Event = union(enum) {
         data: DataMsg,
-        peer_crashed: u16,
-        peer_restarted: u16,
+        peer_crashed: NodeEvent,
+        peer_restarted: NodeEvent,
         unreach: u16,
     };
 
     var cur_my_node: u16 = 0x0120;
     var cur_peer_node: u16 = 0x0101;
+    var cur_crash_epoch: u64 = 0;
     var tx_capture: [8][msgfmt.MSG_MAX_LEN]u8 = undefined;
     var tx_lens: [8]usize = @splat(0);
     var tx_count: usize = 0;
@@ -431,7 +447,12 @@ const TestLink = struct {
     fn reset() void {
         cur_my_node = 0x0120;
         cur_peer_node = 0x0101;
+        cur_crash_epoch = 0;
         tx_count = 0;
+    }
+
+    pub fn crashEpoch() u64 {
+        return cur_crash_epoch;
     }
 
     pub fn myNode() u16 {
@@ -541,8 +562,53 @@ test "netmgr reply matching by opr + did and crash/restart/unreach wakeups" {
     try std.testing.expectEqual(@as(isize, 1), mbx_b.sem.count);
     try std.testing.expectError(error.PeerCrashed, receiveMailbox(mbx_b, &out));
 
-    // .peer_restarted 0x0101 wakes mbx_a with error.PeerRestarted.
-    _ = handleIncomingForTest(.{ .peer_restarted = 0x0101 }, 0x0120, null);
+    // .peer_restarted 0x0101 with epoch=1 wakes mbx_a (opened_epoch=0 < 1) with error.PeerRestarted.
+    TestLink.cur_crash_epoch = 1;
+    _ = handleIncomingForTest(.{ .peer_restarted = .{ .node = 0x0101, .epoch = 1 } }, 0x0120, null);
     try std.testing.expectEqual(@as(isize, 1), mbx_a.sem.count);
     try std.testing.expectError(error.PeerRestarted, receiveMailbox(mbx_a, &out));
+}
+
+test "netmgr stale peer_crashed does not abort mailbox opened at or after crash epoch" {
+    TestLink.reset();
+    init();
+
+    // Mailbox opened BEFORE crash (epoch 0).
+    const pre_crash_mbx = try openMailbox(10, 0x0120, 0x0101);
+    defer closeMailbox(pre_crash_mbx);
+    try std.testing.expectEqual(@as(u64, 0), pre_crash_mbx.opened_epoch);
+
+    // Crash happens: epoch advances to 1 before netmgrRxProc consumes the event.
+    TestLink.cur_crash_epoch = 1;
+
+    // Caller immediately opens retry mailbox at epoch 1.
+    const retry_mbx = try openMailbox(11, 0x0120, 0x0101);
+    defer closeMailbox(retry_mbx);
+    try std.testing.expectEqual(@as(u64, 1), retry_mbx.opened_epoch);
+
+    // Stale peer_crashed(epoch=1) arrives: must abort pre_crash_mbx (0 < 1), NOT retry_mbx (1 < 1 false).
+    _ = handleIncomingForTest(.{ .peer_crashed = .{ .node = 0x0101, .epoch = 1 } }, 0x0120, null);
+    try std.testing.expectEqual(@as(isize, 1), pre_crash_mbx.sem.count);
+    try std.testing.expectEqual(@as(isize, 0), retry_mbx.sem.count);
+    try std.testing.expect(retry_mbx.abort_err == null);
+
+    var out: [msgfmt.MSG_MAX_LEN]u8 = undefined;
+    try std.testing.expectError(error.PeerCrashed, receiveMailbox(pre_crash_mbx, &out));
+
+    // Real reply arrives for retry_mbx: delivered cleanly with unmatched_replies == 0.
+    var rep: TestLink.DataMsg = .{ .len = 19 };
+    rep.data[0] = 19;
+    rep.data[1] = 0x20;
+    rep.data[2] = 0x01;
+    rep.data[4] = 0x01;
+    rep.data[5] = 0x01;
+    rep.data[8] = 11;
+    rep.data[10] = msgfmt.FCD_REPLY;
+    rep.data[11] = 0x00;
+    _ = handleIncomingForTest(.{ .data = rep }, 0x0120, null);
+
+    try std.testing.expectEqual(@as(isize, 1), retry_mbx.sem.count);
+    const got = try receiveMailbox(retry_mbx, &out);
+    try std.testing.expectEqual(@as(usize, 19), got);
+    try std.testing.expectEqual(@as(u64, 0), stats().unmatched_replies);
 }

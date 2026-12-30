@@ -37,6 +37,18 @@ var tx_wait_handler: ?hal.TxWaitHandler = null;
 var reserved_buf: [dtb.MAX_RESERVED_RANGES]hal.PhysRange = @splat(.{ .start = 0, .size = 0 });
 var reserved_len: usize = 0;
 
+fn fenceIo() void {
+    csr.fenceIo();
+}
+
+fn irqDisable() usize {
+    return csr.disableInterrupts();
+}
+
+fn irqRestore(state: usize) void {
+    csr.restoreInterrupts(state);
+}
+
 fn enablePlicIrq(irq: u32) void {
     plic.enableIrq(irq, 1);
 }
@@ -73,7 +85,12 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
     uart.enableRxInterrupt();
 
     if (build_options.has_cktvio) {
-        _ = virtio_net.init(&info, enablePlicIrq) catch |err| {
+        _ = virtio_net.init(&info, .{
+            .fenceIo = fenceIo,
+            .disableInterrupts = irqDisable,
+            .restoreInterrupts = irqRestore,
+            .enableIrq = enablePlicIrq,
+        }) catch |err| {
             if (err == error.LegacyDeviceVersion) {
                 const fail = virtio_net.last_probe_failure;
                 var buf: [200]u8 = undefined;
@@ -310,6 +327,10 @@ pub fn linkTryReceive(buf: []u8) ?usize {
 
 pub fn bootEntropy() u32 {
     var h: u64 = csr.readTime() ^ 0x9E37_79B9_7F4A_7C15;
+    for (info.rng_seed[0..info.rng_seed_len]) |b| {
+        h ^= b;
+        h *%= 0x100000001B3;
+    }
     const mac = linkMac();
     for (mac) |b| {
         h ^= b;
