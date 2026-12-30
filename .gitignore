@@ -1,0 +1,8 @@
+.zig-cache/
+zig-out/
+.tools/
+*.elf
+*.bin
+*.o
+*.log
+tmp/
