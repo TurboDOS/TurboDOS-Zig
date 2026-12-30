@@ -316,14 +316,14 @@ pub fn openLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Er
     return try tdfsd_fs.openLen(fcb);
 }
 
-pub fn makeLen(current_drive: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
+pub fn makeLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (isDriveRo(drv)) return 0xFF;
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
-            return try fat_fs.makeLen(drv, current_user, fcb);
+            return try fat_fs.makeLen(drv, current_user, compat, fcb);
         }
         return error.LocalDriveNotImplemented;
     }
@@ -706,7 +706,7 @@ test "vfs local FAT write routing (makeLen, setLen, mkdir, rmdir, T-41 BL=3,4,6,
     var fcb: [36]u8 = @splat(0);
     fcb[0] = 2; // B:
     @memcpy(fcb[1..12], "VFS     BIN");
-    try std.testing.expectEqual(@as(u8, 0), try makeLen(1, 0, &fcb));
+    try std.testing.expectEqual(@as(u8, 0), try makeLen(1, 0, 0x80, &fcb));
     std.mem.writeInt(u32, fcb[32..36], 512, .little);
     try std.testing.expectEqual(@as(u8, 0), try setLen(1, &fcb));
     flushAll();
@@ -716,5 +716,5 @@ test "vfs local FAT write routing (makeLen, setLen, mkdir, rmdir, T-41 BL=3,4,6,
     defer resetRoVector();
     try std.testing.expectEqual(@as(u8, 5), try mkdir(1, "B:RODIR"));
     try std.testing.expectEqual(@as(u8, 5), (try localUserFunc(1, 4, 1, &buf)).al);
-    try std.testing.expectEqual(@as(u8, 0xFF), try makeLen(1, 0, &fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), try makeLen(1, 0, 0x80, &fcb));
 }

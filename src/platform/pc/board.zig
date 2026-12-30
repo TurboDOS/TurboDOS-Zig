@@ -219,28 +219,52 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         return 0;
     }
 
+    var woke = false;
     if (irq == COM1_IRQ) {
         const ev = uart.handleInterrupt();
         // The PIC sees only edges: drop the line so that a request that came
         // in meanwhile raises it again.
         uart.rearmInterrupts();
         if (ev.rx_ready) {
-            if (console_rx_handler) |h| h();
+            if (console_rx_handler) |h| {
+                h();
+                woke = true;
+            }
         }
         if (ev.tx_drained) {
-            if (console_tx_handler) |h| h();
+            if (console_tx_handler) |h| {
+                h();
+                woke = true;
+            }
         }
     }
     // PCI IRQs can be shared on the 8259 PIC: check all matching VirtIO devices.
     if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
         if (virtio_net.handleInterrupt()) {
-            if (link_handler) |h| h();
+            if (link_handler) |h| {
+                h();
+                woke = true;
+            }
         }
     }
     if (build_options.has_disk_virtio and virtio_blk.handleIrq(@intCast(irq))) {
-        if (disk_handler) |h| h();
+        if (disk_handler) |h| {
+            h();
+            woke = true;
+        }
     }
     pic.endOfInterrupt(irq);
+    if (from_user and woke) {
+        if (user_tick_handler) |uh| {
+            cpu.enableInterrupts();
+            const keep_going = uh();
+            _ = cpu.disableInterrupts();
+            if (!keep_going) {
+                user_exit_result = .aborted;
+                return 1;
+            }
+        }
+    }
     return 0;
 }
 

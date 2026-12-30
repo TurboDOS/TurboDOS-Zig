@@ -57,6 +57,17 @@ pub fn setConsoleProvider(p: ?ConsoleProvider) void {
     console_provider = p;
 }
 
+pub const ExitingProvider = *const fn () bool;
+var exiting_provider: ?ExitingProvider = null;
+
+pub fn setExitingProvider(p: ?ExitingProvider) void {
+    exiting_provider = p;
+}
+
+fn isExiting() bool {
+    return if (exiting_provider) |f| f() else false;
+}
+
 fn activeConsole() *ConsoleState {
     return if (console_provider) |f| (f() orelse &fallback_console) else &fallback_console;
 }
@@ -376,7 +387,7 @@ pub fn setAttentionChar(ch: u8) void {
 fn readAttendKey(con: *ConsoleState) u8 {
     while (true) {
         const irq = hal.disableInterrupts();
-        if (con.abort_requested) {
+        if (con.abort_requested or isExiting()) {
             hal.restoreInterrupts(irq);
             return 0x03;
         }
@@ -410,7 +421,7 @@ pub fn checkAttention() Error!void {
     while (true) {
         const irq = hal.disableInterrupts();
         drainHardwareRxLocked(con);
-        if (con.abort_requested) {
+        if (isExiting() or con.abort_requested) {
             hal.restoreInterrupts(irq);
             return error.Aborted;
         }
@@ -465,13 +476,17 @@ pub fn isAbortRequested() bool {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked(con);
-    return con.abort_requested;
+    return con.abort_requested or isExiting();
 }
 
 pub fn clearAbort() void {
     const con = activeConsole();
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
+    if (isExiting()) {
+        con.abort_requested = true;
+        return;
+    }
     con.abort_requested = false;
     con.atn_pending = false;
     con.attending = false;
@@ -493,7 +508,7 @@ pub fn hasInput() bool {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked(con);
-    if (con.abort_requested or con.atn_pending) return false;
+    if (con.abort_requested or isExiting() or con.atn_pending) return false;
     return con.rx_tail != con.rx_head;
 }
 
@@ -502,7 +517,7 @@ pub fn tryReadChar() ?u8 {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked(con);
-    if (con.abort_requested or con.atn_pending) return null;
+    if (con.abort_requested or isExiting() or con.atn_pending) return null;
     if (popRxLocked(con)) |ch| {
         if (con.rx_sem.count > 0) {
             con.rx_sem.count -= 1;
@@ -521,7 +536,7 @@ pub fn readChar() Error!u8 {
         {
             const irq = hal.disableInterrupts();
             drainHardwareRxLocked(con);
-            if (con.abort_requested) {
+            if (con.abort_requested or isExiting()) {
                 hal.restoreInterrupts(irq);
                 return error.Aborted;
             }
@@ -572,7 +587,7 @@ pub fn readRawByte() Error!u8 {
         {
             const irq = hal.disableInterrupts();
             drainHardwareRxLocked(con);
-            if (con.abort_requested) {
+            if (con.abort_requested or isExiting()) {
                 hal.restoreInterrupts(irq);
                 return error.Aborted;
             }
@@ -717,7 +732,7 @@ fn readConsoleChar(con: *ConsoleState) u8 {
         {
             const irq = hal.disableInterrupts();
             drainHardwareRxLocked(con);
-            if (con.abort_requested) {
+            if (con.abort_requested or isExiting()) {
                 hal.restoreInterrupts(irq);
                 return 'A';
             }
@@ -728,6 +743,10 @@ fn readConsoleChar(con: *ConsoleState) u8 {
                 drainHardwareRxLocked(con);
                 hal.restoreInterrupts(irq);
                 return ch;
+            }
+            if (!isUartConsole(con)) {
+                hal.restoreInterrupts(irq);
+                return 'A';
             }
             con.rx_sem.count = 0;
             hal.restoreInterrupts(irq);
@@ -841,6 +860,10 @@ pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
     if (auto_abort_raw) {
         writeStr("A\r\n");
         drainRxUntilQuiet(con, 50, 500);
+        return 'A';
+    }
+    if (!isUartAttached(con)) {
+        writeStr("A (background session)\r\n");
         return 'A';
     }
 

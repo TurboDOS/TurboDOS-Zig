@@ -588,6 +588,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         cancelDoAndLines();
         return;
     };
+    if (session.isCurrentExiting()) return error.Aborted;
 
     // Reset loader session so the loaded program starts with FCD_FIRST (0x29).
     netreq.resetSession() catch {};
@@ -596,6 +597,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
 
     osntry.resetProgramState();
     conmgr.clearAbort();
+    if (session.isCurrentExiting()) return error.Aborted;
 
     const user_sp = elf_load.TPA_BASE + tpa_size;
     const fp_ptr = session.currentFpState();

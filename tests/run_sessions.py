@@ -14,10 +14,12 @@ Tests on each architecture:
 """
 
 import os
+import re
 import select
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -259,12 +261,15 @@ def populate_remote_a(drive_a: str, bin_dir: str, ext: str) -> None:
     cmds = [
         "DIR", "TYPE", "CD", "DRIVE", "VER", "USER",
         "SETATTN", "SESSION", "SHUTDOWN", "SESTST",
+        "DELETE", "RENAME", "COPY", "SPIN",
     ]
     for name in cmds:
         src = os.path.join(bin_dir, f"{name}.{ext}")
         dst = os.path.join(drive_a, f"{name}.{ext}")
         shutil.copy(src, dst)
         os.setxattr(dst, "user.turbodos.attr", b"\x10")
+    with open(os.path.join(drive_a, "ONE.TXT"), "wb") as f:
+        f.write(b"PR27 ONE.TXT 128-BYTE PAYLOAD\r\n".ljust(128, b"X"))
 
 
 def pty_read_once(sess: QemuSession, sid: int, ticks: int = 10) -> str:
@@ -296,6 +301,25 @@ def pty_wait(
     )
 
 
+def spawn_session(sess: QemuSession, label: str) -> int:
+    out = sess.run_cmd("SESSION NEW")
+    m = re.search(r"Session (\d+) started", out)
+    assert m is not None, f"{label}: SESSION NEW failed:\n{out}"
+    return int(m.group(1))
+
+
+def assert_session_absent(sess: QemuSession, sid: int, label: str) -> None:
+    out = sess.run_cmd("SESSION")
+    for ln in out.splitlines():
+        parts = ln.split()
+        if not parts or parts[0] == "ID" or parts[0].startswith("0A}"):
+            continue
+        row_id = parts[1] if parts[0] == "*" and len(parts) > 1 else parts[0]
+        if row_id.isdigit():
+            assert int(row_id) != sid, f"{label}: Session {sid} still listed in SESSION:\n{out}"
+            assert "EXIT" not in parts, f"{label}: EXIT state found in SESSION:\n{out}"
+
+
 def run_arch_suite(
     tmp: str,
     label: str,
@@ -307,7 +331,7 @@ def run_arch_suite(
     qemu_bin: str,
     extra_qemu: list[str],
     tpamb: int = 16,
-) -> None:
+) -> tuple[str, str]:
     dskast = "0x80,(0x0101), 0x00,(0x0000)"
     elf, bin_dir = build_bundle(tmp, f"{label}SES", arch_mod, plat_mod, elf_name, dskast, tpamb=tpamb)
     drive_a = os.path.join(tmp, f"{label}_ses_driveA")
@@ -520,6 +544,92 @@ def run_arch_suite(
             f"{label}: SESSION END 1 did not refuse last active session:\n{out}"
         )
 
+        # --- Test 5 (Review Point 1): Cross-session open-file protection & OPENMODE ---
+        sid5 = spawn_session(sess, label)
+        out = sess.run_cmd(f"SESTST PTY {sid5} SESTST FATWRITE B:H.DAT")
+        assert "PTY SENT" in out
+        pty_wait(sess, sid5, "FATWRITE READY", label)
+
+        out = sess.run_cmd("DELETE B:H.DAT ;N")
+        assert "not deleted" in out, f"{label}: DELETE B:H.DAT should fail while open:\n{out}"
+
+        out = sess.run_cmd("RENAME B:H.DAT B:HX.DAT ;N")
+        assert "renamed" not in out.lower(), f"{label}: RENAME B:H.DAT unexpectedly succeeded:\n{out}"
+        out = sess.run_cmd("DIR B:H.DAT")
+        assert "H       .DAT" in out, f"{label}: H.DAT missing after refused RENAME:\n{out}"
+
+        out = sess.run_cmd("COPY A:ONE.TXT B:H.DAT ;N")
+        assert "Unable to create destination file" in out, (
+            f"{label}: COPY over open B:H.DAT should fail:\n{out}"
+        )
+
+        out = sess.run_cmd("SESTST OPENMODE B:H.DAT PERMWRITE")
+        assert "OPENMODE PERMWRITE 0 8" in out, (
+            f"{label}: expected OPENMODE PERMWRITE 0 8 while open in other session:\n{out}"
+        )
+
+        out = sess.run_cmd("SESTST OPENMODE B:H.DAT EXCL")
+        assert "OPENMODE EXCL 255" in out, (
+            f"{label}: expected OPENMODE EXCL 255 while open in other session:\n{out}"
+        )
+
+        out = sess.run_cmd(f"SESTST PTYRAW {sid5} G")
+        assert "PTY SENT" in out
+        p5 = pty_wait(sess, sid5, "FATWRITE OK", label)
+        if "0A}" not in p5:
+            pty_wait(sess, sid5, "0A}", label)
+
+        out = sess.run_cmd("DELETE B:H.DAT ;N")
+        assert "not deleted" not in out and "H.DAT" in out, (
+            f"{label}: DELETE B:H.DAT after close failed:\n{out}"
+        )
+        out = sess.run_cmd("DIR B:H.DAT")
+        assert "No file" in out, f"{label}: B:H.DAT still present after DELETE:\n{out}"
+
+        out = sess.run_cmd(f"SESSION END {sid5}")
+        assert f"Session {sid5} ended" in out, f"{label}: SESSION END {sid5} failed:\n{out}"
+        assert_session_absent(sess, sid5, label)
+
+        # --- Test 6 (Review Point 4): SESSION END during rapid chained program loads ---
+        for rnd in range(3):
+            sid6 = spawn_session(sess, label)
+            out = sess.run_cmd(f"SESTST PTY {sid6} VER | VER | VER | SPIN")
+            assert "PTY SENT" in out
+            out = sess.run_cmd(f"SESSION END {sid6}")
+            assert f"Session {sid6} ended" in out, (
+                f"{label} round {rnd}: SESSION END {sid6} failed/timed out:\n{out}"
+            )
+            assert_session_absent(sess, sid6, label)
+
+        # --- Test 7 (Review Point 5): Foreground responsiveness beside SPIN ---
+        sid7 = spawn_session(sess, label)
+        out = sess.run_cmd(f"SESTST PTY {sid7} SPIN")
+        assert "PTY SENT" in out
+        pty_wait(sess, sid7, "SPINNING", label, max_rounds=15, ticks=5)
+        out = sess.run_cmd("SESSION")
+        assert any(
+            (ln.split()[1] if ln.split()[0] == "*" else ln.split()[0]) == str(sid7)
+            and "USER" in ln.split()
+            for ln in out.splitlines()
+            if ln.split() and ln.split()[0] != "ID"
+        ), f"{label}: Session {sid7} not in USER state running SPIN:\n{out}"
+
+        t0 = time.monotonic()
+        out = sess.run_cmd("VER")
+        ver_sec = time.monotonic() - t0
+        assert "TurboDOS-Zig" in out, f"{label}: VER failed beside SPIN:\n{out}"
+        assert ver_sec < 1.5, f"{label}: VER beside SPIN too slow: {ver_sec:.3f}s >= 1.5s"
+
+        t0 = time.monotonic()
+        out = sess.run_cmd("DIR B:")
+        dir_sec = time.monotonic() - t0
+        assert "SUB1" in out, f"{label}: DIR B: failed beside SPIN:\n{out}"
+        assert dir_sec < 2.0, f"{label}: DIR B: beside SPIN too slow: {dir_sec:.3f}s >= 2.0s"
+
+        out = sess.run_cmd(f"SESSION END {sid7}")
+        assert f"Session {sid7} ended" in out, f"{label}: SESSION END {sid7} failed:\n{out}"
+        assert_session_absent(sess, sid7, label)
+
         # Clean shutdown
         sess.proc.stdin.write(b"SHUTDOWN\r")
         sess.proc.stdin.flush()
@@ -528,7 +638,122 @@ def run_arch_suite(
         sess.close()
 
     fsck_fat(fat32_img, label, "final B: FAT32 after SHUTDOWN", FAT32_PART_OFF)
-    print(f"{label} multi-session suite (SESSION, MEMFP, tdfsd/FAT32 locks, FATWRITE, HANGRAW, fsck.fat) PASS")
+    print(
+        f"{label} multi-session suite (Tests 1-7, VER={ver_sec:.3f}s, DIR B:={dir_sec:.3f}s, fsck.fat) PASS"
+    )
+    return elf, bin_dir
+
+
+def run_blkdebug_sessions_test(tmp: str, elf: str, bin_dir: str) -> None:
+    """RV64 blkdebug 2-session tests for PR #27 Review Points 2 & 3."""
+    drive_a = os.path.join(tmp, "RV64_blkdbg_driveA")
+    populate_remote_a(drive_a, bin_dir, "R64")
+
+    # MBR-partitioned FAT32 image (70 MiB, -s 2 -> 1 KiB clusters) so H.DAT (8 records = 1 KiB)
+    # fits in cluster 3 while KEEP.BIN / BADBG.BIN land on clusters 4..6.
+    fat32_img = os.path.join(tmp, "RV64_blkdbg_fat32.img")
+    total_mb = 70
+    with open(fat32_img, "wb") as f:
+        f.truncate(total_mb * 1024 * 1024)
+    run_tool(["sfdisk", fat32_img], input_bytes=f"label: dos\n{FAT32_PART_LBA},,c\n".encode("ascii"))
+    part_img = os.path.join(tmp, "RV64_blkdbg_fat32_part.img")
+    with open(part_img, "wb") as f:
+        f.truncate(total_mb * 1024 * 1024 - FAT32_PART_OFF)
+    run_tool(["mkfs.fat", "-F", "32", "-s", "2", "-n", "BLKDBG32", part_img])
+    with open(part_img, "rb") as f:
+        bpb = f.read(512)
+    sec_per_clus = bpb[13]
+    rsvd_secs = struct.unpack_from("<H", bpb, 14)[0]
+    num_fats = bpb[16]
+    fat_sz32 = struct.unpack_from("<I", bpb, 36)[0]
+    data_start_lba = FAT32_PART_LBA + rsvd_secs + num_fats * fat_sz32
+    assert sec_per_clus == 2, f"Expected sec_per_clus=2, got {sec_per_clus}"
+
+    with open(part_img, "rb") as src, open(fat32_img, "r+b") as dst:
+        dst.seek(FAT32_PART_OFF)
+        shutil.copyfileobj(src, dst)
+    os.unlink(part_img)
+    fsck_fat(fat32_img, "RV64BLKDBG", "baseline B: FAT32", FAT32_PART_OFF)
+
+    # Inject permanent write error on clusters 4, 5, and 6 (cluster 3 stays healthy for H.DAT).
+    cfg_path = os.path.join(tmp, "RV64_blkdbg_sessions.conf")
+    with open(cfg_path, "w") as f:
+        for clus in (4, 5, 6):
+            first_sec = data_start_lba + (clus - 2) * sec_per_clus
+            for s in range(sec_per_clus):
+                f.write(
+                    "[inject-error]\n"
+                    'event = "none"\n'
+                    'iotype = "write"\n'
+                    'errno = "5"\n'
+                    f'sector = "{first_sec + s}"\n\n'
+                )
+
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "RV64_blkdbg")
+    qemu_cmd = [
+        "qemu-system-riscv64", "-machine", "virt", "-m", "128M", "-nographic",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:08:09",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file=blkdebug:{cfg_path}:{fat32_img}",
+        "-device", "virtio-blk-device,drive=d0",
+    ]
+
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+
+        # --- Review Point 2: Write error + Abort on Session 1 preserves Session 2's dirty H.DAT ---
+        sid2 = spawn_session(sess, "RV64BLKDBG")
+        assert sid2 == 2, f"Expected Session 2, got {sid2}"
+        out = sess.run_cmd("SESTST PTY 2 SESTST FATWRITE B:H.DAT")
+        assert "PTY SENT" in out
+        pty_wait(sess, 2, "FATWRITE READY", "RV64BLKDBG")
+
+        sess.proc.stdin.write(b"COPY A:ONE.TXT B:KEEP.BIN ;N\r")
+        sess.proc.stdin.flush()
+        err_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error, Drive B" in err_out, f"Expected Write Error on B::\n{err_out}"
+        sess.proc.stdin.write(b"A")
+        sess.proc.stdin.flush()
+        after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "Write Error" not in after, f"Unexpected re-prompt after Abort:\n{after}"
+
+        out = sess.run_cmd("SESTST PTYRAW 2 G")
+        assert "PTY SENT" in out
+        p2 = pty_wait(sess, 2, "FATWRITE OK", "RV64BLKDBG")
+        if "0A}" not in p2:
+            pty_wait(sess, 2, "0A}", "RV64BLKDBG")
+
+        # --- Review Point 3: Background Session 2 write error auto-aborts without freezing Session 1 ---
+        out = sess.run_cmd("SESTST PTY 2 COPY A:ONE.TXT B:BADBG.BIN ;N")
+        assert "PTY SENT" in out
+
+        t0 = time.monotonic()
+        dir_out = sess.run_cmd("DIR B:", timeout=5.0)
+        dir_elapsed = time.monotonic() - t0
+        assert dir_elapsed < 5.0, f"DIR B: took too long ({dir_elapsed:.2f}s)"
+        assert "H       .DAT" in dir_out, f"H.DAT missing in DIR B::\n{dir_out}"
+
+        p2_err = pty_read_once(sess, 2, ticks=40)
+        if "A (background session)" not in p2_err:
+            p2_err += pty_wait(sess, 2, "A (background session)", "RV64BLKDBG", max_rounds=10, ticks=10)
+        assert "Write Error, Drive B" in p2_err, f"Missing Write Error in Session 2 PTY:\n{p2_err}"
+        assert "A (background session)" in p2_err, (
+            f"Missing auto-abort marker in Session 2 PTY:\n{p2_err}"
+        )
+
+        out = sess.run_cmd("SESSION END 2")
+        assert "Session 2 ended" in out, f"SESSION END 2 failed:\n{out}"
+
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    fsck_fat(fat32_img, "RV64BLKDBG", "final B: FAT32 after SHUTDOWN", FAT32_PART_OFF)
+    print("RV64 blkdebug 2-session suite (Review Points 2 & 3 + fsck.fat) PASS")
 
 
 def main() -> int:
@@ -546,10 +771,15 @@ def main() -> int:
         if a not in arch_map:
             raise SystemExit(f"Unknown architecture '{a}' (expected one of: rv64, rv32, x64)")
 
+    rv64_bundle: tuple[str, str] | None = None
     with tempfile.TemporaryDirectory(prefix="tdos-sessions-") as tmp:
         for a in req:
             label, arch_mod, plat_mod, elf_name, ext, is_x64, qemu_bin, extra_qemu, tpamb = arch_map[a]
-            run_arch_suite(tmp, label, arch_mod, plat_mod, elf_name, ext, is_x64, qemu_bin, extra_qemu, tpamb=tpamb)
+            bundle = run_arch_suite(tmp, label, arch_mod, plat_mod, elf_name, ext, is_x64, qemu_bin, extra_qemu, tpamb=tpamb)
+            if a == "rv64":
+                rv64_bundle = bundle
+        if rv64_bundle is not None:
+            run_blkdebug_sessions_test(tmp, rv64_bundle[0], rv64_bundle[1])
 
     print(f"ALL MULTI-SESSION TESTS PASSED ({', '.join(a.upper() for a in req)})")
     return 0

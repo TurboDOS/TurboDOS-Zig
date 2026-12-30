@@ -787,7 +787,7 @@ pub fn tdosOpenLen(fcb: *[36]u8) Error!u16 {
 pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
     const sess = try netreq.currentSession();
-    return try vfs.makeLen(sess.current_drive, sess.user, fcb);
+    return try vfs.makeLen(sess.current_drive, sess.user, sess.compat, fcb);
 }
 
 pub fn tdosSetLen(fcb: *[36]u8) Error!u16 {
@@ -901,6 +901,7 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 const rc: u16 = switch (session.requestEnd(req.dx)) {
                     .ok => 0,
                     .last_session => 1,
+                    .timeout => 2,
                     .not_found => 0xFF,
                 };
                 req.ax_out = rc;

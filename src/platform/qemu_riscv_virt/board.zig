@@ -214,22 +214,46 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
             csr.CAUSE_SUPERVISOR_EXTERNAL => {
                 const irq = plic.claim();
                 if (irq != 0) {
+                    var woke = false;
                     if (irq == info.uart_irq) {
                         const ev = uart.handleInterrupt();
                         if (ev.rx_ready) {
-                            if (console_rx_handler) |h| h();
+                            if (console_rx_handler) |h| {
+                                h();
+                                woke = true;
+                            }
                         }
                         if (ev.tx_drained) {
-                            if (console_tx_handler) |h| h();
+                            if (console_tx_handler) |h| {
+                                h();
+                                woke = true;
+                            }
                         }
                     } else if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
                         if (virtio_net.handleInterrupt()) {
-                            if (link_handler) |h| h();
+                            if (link_handler) |h| {
+                                h();
+                                woke = true;
+                            }
                         }
                     } else if (build_options.has_disk_virtio and virtio_blk.handleIrq(irq)) {
-                        if (disk_handler) |h| h();
+                        if (disk_handler) |h| {
+                            h();
+                            woke = true;
+                        }
                     }
                     plic.complete(irq);
+                    if (from_user and woke) {
+                        if (user_tick_handler) |uh| {
+                            enableInterrupts();
+                            const keep_going = uh();
+                            _ = disableInterrupts();
+                            if (!keep_going) {
+                                user_exit_result = .aborted;
+                                return 1;
+                            }
+                        }
+                    }
                 }
             },
             else => {},

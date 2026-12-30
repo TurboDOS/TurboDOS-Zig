@@ -98,7 +98,7 @@ fn onUserSyscall(func: usize, a0: usize, a1: usize, a2: usize) hal.SyscallResult
 
 fn onUserTick() bool {
     conmgr.checkAttention() catch return false;
-    dspchr.delay(0);
+    dspchr.yieldUser();
     conmgr.checkAttention() catch return false;
     return true;
 }

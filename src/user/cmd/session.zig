@@ -163,6 +163,10 @@ export fn main() callconv(.c) usize {
                 tdos.io.writeLine("Cannot end the last active session");
                 return 1;
             },
+            2 => {
+                tdos.io.writeFmt("Session {d} is still exiting (timed out waiting)\r\n", .{id});
+                return 1;
+            },
             else => {
                 tdos.io.writeFmt("Session {d} not found\r\n", .{id});
                 return 1;

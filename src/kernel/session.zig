@@ -71,6 +71,7 @@ pub const EndResult = enum {
     ok,
     not_found,
     last_session,
+    timeout,
 };
 
 pub const ConsoleState = if (builtin.is_test) struct {
@@ -179,6 +180,7 @@ pub fn init() void {
     osntry.setStateProvider(provideOsState);
     if (comptime !builtin.is_test) {
         conmgr.setConsoleProvider(provideConsole);
+        conmgr.setExitingProvider(isCurrentExiting);
     }
     cmdint.setLineStateProvider(provideLineState);
     domgr.setManagerProvider(provideDoMgr);
@@ -394,8 +396,7 @@ pub fn requestEnd(id: SessionId) EndResult {
     else
         (findById(id) orelse return .not_found);
 
-    if (target.exiting) return .ok;
-    if (activeNonExitingCount() <= 1) return .last_session;
+    if (!target.exiting and activeNonExitingCount() <= 1) return .last_session;
 
     const target_id = target.id;
     target.exiting = true;
@@ -417,6 +418,9 @@ pub fn requestEnd(id: SessionId) EndResult {
         var waited: usize = 0;
         while (target.in_use and target.id == target_id and waited < 250) : (waited += 1) {
             dspchr.delay(1);
+        }
+        if (target.in_use and target.id == target_id) {
+            return .timeout;
         }
     }
     return .ok;
@@ -719,4 +723,39 @@ test "session.destroy(s2) called from s1 closes s2's do-files and sends T-0 with
     destroy(s1);
     try std.testing.expectEqual(@as(?*SessionCtx, null), current());
     try std.testing.expectEqual(@as(usize, 0), activeCount());
+}
+
+test "isCurrentExiting and requestEnd retry behavior" {
+    init();
+    defer {
+        osntry.setStateProvider(null);
+        cmdint.setLineStateProvider(null);
+        domgr.setManagerProvider(null);
+        vfs.setSessionFsProvider(null);
+        vfs.setSessionFsIter(null);
+        netreq.setSessionProvider(null);
+        test_current = null;
+    }
+
+    const s1 = try create();
+    const s2 = try create();
+    test_current = s1;
+
+    try std.testing.expect(!isCurrentExiting());
+    s1.exiting = true;
+    try std.testing.expect(isCurrentExiting());
+    s1.exiting = false;
+    try std.testing.expect(!isCurrentExiting());
+
+    // Even if s2 is already marked exiting (e.g. a retry after timeout),
+    // requestEnd(s2.id) does not short-circuit and still proceeds to end s2.
+    s2.exiting = true;
+    try std.testing.expectEqual(@as(usize, 1), activeNonExitingCount());
+    try std.testing.expectEqual(EndResult.ok, requestEnd(s2.id));
+    try std.testing.expect(!s2.in_use);
+
+    // Now s1 is the only active non-exiting session -> .last_session.
+    try std.testing.expectEqual(EndResult.last_session, requestEnd(s1.id));
+
+    destroy(s1);
 }

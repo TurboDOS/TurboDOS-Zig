@@ -252,6 +252,8 @@ fn cmdFatwrite(rest: *[]const u8) usize {
     _ = tdos.sys.fDelete(&del_fcb);
 
     var fcb = parsed.fcb;
+    fcb[5] &= 0x7F;
+    fcb[6] &= 0x7F;
     if (tdos.sys.fMake(&fcb) != 0) return 1;
 
     var dma: [128]u8 = @splat(0);
@@ -273,6 +275,8 @@ fn cmdFatwrite(rest: *[]const u8) usize {
     if (closeFull(&fcb) != 0) return 1;
 
     var rfcb = parsed.fcb;
+    rfcb[5] &= 0x7F;
+    rfcb[6] &= 0x7F;
     if (tdos.sys.fOpen(&rfcb) != 0) return 1;
     for (0..8) |i| {
         @memset(&dma, 0);
@@ -286,6 +290,65 @@ fn cmdFatwrite(rest: *[]const u8) usize {
 
     tdos.io.writeLine("FATWRITE OK");
     return 0;
+}
+
+fn cmdOpenmode(rest: *[]const u8) usize {
+    const file_tok = tdos.args.nextToken(rest) orelse {
+        tdos.io.writeLine("Usage: SESTST OPENMODE <drv:file> <PERMWRITE | EXCL>");
+        return 1;
+    };
+    const mode_tok = tdos.args.nextToken(rest) orelse {
+        tdos.io.writeLine("Usage: SESTST OPENMODE <drv:file> <PERMWRITE | EXCL>");
+        return 1;
+    };
+    if (tdos.args.nextToken(rest) != null) {
+        tdos.io.writeLine("Usage: SESTST OPENMODE <drv:file> <PERMWRITE | EXCL>");
+        return 1;
+    }
+
+    const parsed = tdos.path.parseFcb(file_tok) catch {
+        tdos.io.writeLine("OPENMODE INVALID FILE");
+        return 1;
+    };
+    if (!parsed.has_name or parsed.has_wild) {
+        tdos.io.writeLine("OPENMODE INVALID FILE");
+        return 1;
+    }
+
+    var fcb = parsed.fcb;
+    if (std.ascii.eqlIgnoreCase(mode_tok, "EXCL")) {
+        fcb[5] |= 0x80;
+        fcb[6] |= 0x80;
+        const rc = tdos.sys.fOpen(&fcb);
+        tdos.io.writeFmt("OPENMODE EXCL {d}\r\n", .{rc});
+        if (rc == 0) {
+            _ = closeFull(&fcb);
+        }
+        return 0;
+    }
+
+    if (std.ascii.eqlIgnoreCase(mode_tok, "PERMWRITE")) {
+        fcb[5] &= 0x7F;
+        fcb[6] &= 0x7F;
+        const open_rc = tdos.sys.fOpen(&fcb);
+        if (open_rc != 0) {
+            tdos.io.writeFmt("OPENMODE PERMWRITE {d} 255\r\n", .{open_rc});
+            return 0;
+        }
+        var dma: [128]u8 = @splat(0xEE);
+        if (tdos.sys.fDmaOff(&dma) != 0) {
+            _ = closeFull(&fcb);
+            return 1;
+        }
+        setFcbRec(&fcb, 0);
+        const write_rc = tdos.sys.fWriteRand(&fcb);
+        tdos.io.writeFmt("OPENMODE PERMWRITE 0 {d}\r\n", .{write_rc});
+        _ = closeFull(&fcb);
+        return 0;
+    }
+
+    tdos.io.writeLine("Usage: SESTST OPENMODE <drv:file> <PERMWRITE | EXCL>");
+    return 1;
 }
 
 fn cmdHangraw(rest: *[]const u8) usize {
@@ -331,7 +394,9 @@ fn cmdPty(rest: *[]const u8, append_cr: bool) usize {
     if (payload.len == 0 or payload.len > 127) return 1;
 
     var buf: [128]u8 = undefined;
-    @memcpy(buf[0..payload.len], payload);
+    for (payload, 0..) |ch, i| {
+        buf[i] = if (ch == '|') '\\' else ch;
+    }
     var total = payload.len;
     if (append_cr) {
         buf[total] = '\r';
@@ -385,13 +450,14 @@ export fn main() callconv(.c) usize {
     var rest = tdos.args.readTail(&tail_buf);
 
     const sub = tdos.args.nextToken(&rest) orelse {
-        tdos.io.writeLine("Usage: SESTST <MEMFP|LOCK|FATWRITE|HANGRAW|PTY|PTYRAW|PTYREAD> ...");
+        tdos.io.writeLine("Usage: SESTST <MEMFP|LOCK|FATWRITE|OPENMODE|HANGRAW|PTY|PTYRAW|PTYREAD> ...");
         return 1;
     };
 
     if (std.ascii.eqlIgnoreCase(sub, "MEMFP")) return cmdMemfp(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "LOCK")) return cmdLock(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "FATWRITE")) return cmdFatwrite(&rest);
+    if (std.ascii.eqlIgnoreCase(sub, "OPENMODE")) return cmdOpenmode(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "HANGRAW")) return cmdHangraw(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "PTY")) return cmdPty(&rest, true);
     if (std.ascii.eqlIgnoreCase(sub, "PTYRAW")) return cmdPty(&rest, false);
