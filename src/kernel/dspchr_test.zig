@@ -7,7 +7,9 @@
 //! 4. `linkPoll` runs at dispatch, signals once, and `unlinkPoll`s cleanly.
 //! 5. Idle machine sits in `wfi` across a 10-tick sleep with no runnable tasks.
 //! 6. 100,000 context switches between two yielding processes + `checkAllStacks()`.
-//! 7. Clean SBI shutdown with `DSPCHR_TEST_PASS`.
+//! 7. Poll routine runs continuously while idle (`wfi` skipped when `active_polls > 0`).
+//! 8. Unique PID allocation across 300 spawns while a sleeper process stays alive.
+//! 9. Clean SBI shutdown with `DSPCHR_TEST_PASS`.
 
 const std = @import("std");
 const hal = @import("hal");
@@ -102,6 +104,29 @@ fn pongProc(_: usize) callconv(.c) void {
     yield_done.signal();
 }
 
+// --- Test 7 state: Continuous poll while idle ---
+const FAST_POLL_CTX: usize = 0x7777;
+var fast_poll_calls: usize = 0;
+
+fn fastPollRoutine(ctx: usize) void {
+    require(ctx == FAST_POLL_CTX, "fast poll ctx mismatch");
+    fast_poll_calls += 1;
+}
+
+// --- Test 8 state: Unique PID allocation ---
+var sleeper_stop: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var sleeper_done: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var short_done: dspchr.Semaphore = dspchr.Semaphore.init(0);
+
+fn sleeperProc(_: usize) callconv(.c) void {
+    sleeper_stop.wait();
+    sleeper_done.signal();
+}
+
+fn shortLivedProc(_: usize) callconv(.c) void {
+    short_done.signal();
+}
+
 pub fn runnerProc(_: usize) callconv(.c) void {
     const mm = memmgr.stats();
     printFmt("MEMMGR: managed=0x{x}..0x{x}, pages={d} free={d}, bitmap=0x{x} ({d} pg)\r\n", .{
@@ -137,7 +162,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     fifo_sem.wait();
     fifo_sem.wait();
     require(fifo_sem.count == 0, "counting semaphore decrement mismatch");
-    hal.consoleWrite("[1/6] Semaphore FIFO (A->B->C) & counting: PASS\r\n");
+    hal.consoleWrite("[1/8] Semaphore FIFO (A->B->C) & counting: PASS\r\n");
 
     // Gate 2: delay(ticks) accuracy within +/- 1 tick
     dspchr.delay(1); // align near tick boundary
@@ -150,7 +175,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     dspchr.delay(10);
     const dt10 = hal.ticks50Hz() - t10_start;
     require(dt10 >= 9 and dt10 <= 11, "delay(10) out of +/-1 tick tolerance");
-    printFmt("[2/6] Delay accuracy (delay(5)={d}, delay(10)={d}): PASS\r\n", .{ dt5, dt10 });
+    printFmt("[2/8] Delay accuracy (delay(5)={d}, delay(10)={d}): PASS\r\n", .{ dt5, dt10 });
 
     // Gate 3: MessageNode send/receive FIFO between two processes
     _ = dspchr.createProcess("sender", msgSender, 0) catch @panic("create sender");
@@ -164,7 +189,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
         memmgr.freeMsgBuf(buf);
     }
     sender_done.wait();
-    hal.consoleWrite("[3/6] MessageNode FIFO send/receive (5x256B): PASS\r\n");
+    hal.consoleWrite("[3/8] MessageNode FIFO send/receive (5x256B): PASS\r\n");
 
     // Gate 4: linkPoll runs at dispatch, signals once, unlinkPoll removes cleanly
     poll_calls = 0;
@@ -176,7 +201,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     }
     dspchr.delay(2);
     require(poll_calls == 1, "poll routine ran more or less than once");
-    hal.consoleWrite("[4/6] linkPoll/unlinkPoll single-shot dispatch: PASS\r\n");
+    hal.consoleWrite("[4/8] linkPoll/unlinkPoll single-shot dispatch: PASS\r\n");
 
     // Gate 5: Idle machine sits in WFI while sleeping 10 ticks with no runnable tasks
     dspchr.delay(1); // ensure helper processes finished exiting
@@ -185,7 +210,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     dspchr.delay(10);
     const wfi_delta = dspchr.idleWfiCount() - wfi_before;
     require(wfi_delta >= 8 and wfi_delta <= 25, "idle WFI count outside expected range for 10 ticks");
-    printFmt("[5/6] Idle WFI sleep (10 ticks, wfi_delta={d}): PASS\r\n", .{wfi_delta});
+    printFmt("[5/8] Idle WFI sleep (10 ticks, wfi_delta={d}): PASS\r\n", .{wfi_delta});
 
     // Gate 6: 100,000 context switches + checkAllStacks + page allocator round-trip
     const pages_before = memmgr.freePageCount();
@@ -214,7 +239,39 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     require(ping_count == SWITCH_ITERS_EACH and pong_count == SWITCH_ITERS_EACH, "ping/pong count mismatch");
     require(sw_delta >= 100_000, "fewer than 100,000 context switches");
     require(dspchr.checkAllStacks(), "stack canary corrupted");
-    printFmt("[6/6] 100k switches (delta={d}) & stack canaries intact: PASS\r\n", .{sw_delta});
+    printFmt("[6/8] 100k switches (delta={d}) & stack canaries intact: PASS\r\n", .{sw_delta});
+
+    // Gate 7: Poll routine speed while idle (must NOT block in WFI when active_polls > 0)
+    dspchr.delay(1);
+    require(dspchr.readyCount() == 0, "expected no other runnable tasks during fast poll test");
+    fast_poll_calls = 0;
+    const wfi_poll_before = dspchr.idleWfiCount();
+    dspchr.linkPoll(fastPollRoutine, FAST_POLL_CTX) catch @panic("linkPoll fast failed");
+    dspchr.delay(5);
+    dspchr.unlinkPoll(fastPollRoutine, FAST_POLL_CTX);
+    const wfi_poll_delta = dspchr.idleWfiCount() - wfi_poll_before;
+    require(fast_poll_calls > 200, "poll routine ran too few times while idle");
+    require(wfi_poll_delta == 0, "idle executed WFI while poll routine was active");
+    printFmt("[7/8] Poll while idle (calls={d}, wfi_delta={d}): PASS\r\n", .{ fast_poll_calls, wfi_poll_delta });
+
+    // Gate 8: Unique PID allocation across 300 short-lived processes while sleeper stays alive
+    const sleeper = dspchr.createProcess("sleeper", sleeperProc, 0) catch @panic("create sleeper");
+    const sleeper_pid = sleeper.id;
+    require(sleeper_pid != 0, "sleeper PID must be non-zero");
+
+    var spawn_i: usize = 0;
+    while (spawn_i < 300) : (spawn_i += 1) {
+        const p = dspchr.createProcess("short", shortLivedProc, 0) catch @panic("create short");
+        require(p.id != 0, "short PID must be non-zero");
+        require(p.id != sleeper_pid, "sleeper PID was reassigned to short-lived process");
+        short_done.wait();
+        dspchr.delay(0);
+    }
+    require(sleeper.id == sleeper_pid, "sleeper PID changed");
+    sleeper_stop.signal();
+    sleeper_done.wait();
+    require(dspchr.checkAllStacks(), "stack canary corrupted after PID wrap test");
+    printFmt("[8/8] Unique PID allocation (sleeper={d}, 300 spawns): PASS\r\n", .{sleeper_pid});
 
     hal.consoleWrite("DSPCHR_TEST_PASS\r\n");
     hal.shutdown();

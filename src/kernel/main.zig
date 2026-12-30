@@ -22,9 +22,29 @@ fn printFmt(comptime fmt: []const u8, args: anytype) void {
 }
 
 var console_rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var console_tx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var console_tx_armed: bool = false;
 
 fn onConsoleRx() void {
     console_rx_sem.signal();
+}
+
+fn onConsoleTx() void {
+    if (console_tx_sem.count < 0 or console_tx_armed) {
+        console_tx_armed = false;
+        console_tx_sem.signal();
+    }
+}
+
+fn waitConsoleTx() void {
+    const irq = hal.disableInterrupts();
+    if (hal.consoleTxReady()) {
+        hal.restoreInterrupts(irq);
+        return;
+    }
+    console_tx_armed = true;
+    hal.restoreInterrupts(irq);
+    console_tx_sem.wait();
 }
 
 fn consoleEchoProc(_: usize) callconv(.c) void {
@@ -60,7 +80,10 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     }
 
     const dtb = hal.dtbRange();
-    const ram_mb = hal.ramSize() / (1024 * 1024);
+    const ram_start: u64 = hal.ramStart();
+    const ram_size: u64 = hal.ramSize();
+    const ram_end: u64 = ram_start + ram_size;
+    const ram_mb: u64 = ram_size / (1024 * 1024);
 
     hal.consoleWrite("\r\n");
     printFmt("TurboDOS-Zig 0.1 ({s}, ext={s}, platform={s})\r\n", .{
@@ -69,8 +92,8 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         hal.platform_name,
     });
     printFmt("DTB: RAM=0x{x}..0x{x} ({d} MiB), DTB=0x{x}+0x{x}, UART=0x{x}, TB={d} Hz\r\n", .{
-        hal.ramStart(),
-        hal.ramStart() + hal.ramSize(),
+        ram_start,
+        ram_end,
         ram_mb,
         dtb.start,
         dtb.size,
@@ -90,6 +113,8 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
 
     memmgr.init();
     dspchr.init();
+    hal.setInterruptHandler(.console_tx, onConsoleTx);
+    hal.setTxWaitHandler(waitConsoleTx);
 
     if (build_options.test_dspchr) {
         const dspchr_test = @import("dspchr_test.zig");
