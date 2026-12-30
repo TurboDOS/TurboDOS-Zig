@@ -196,7 +196,7 @@ pub fn runnerProc(_: usize) callconv(.c) void {
     }
     const crash_ev = link_v3.nextEvent();
     switch (crash_ev) {
-        .peer_crashed => |n| require(n == peer_node, "peer_crashed node mismatch"),
+        .peer_crashed => |ev| require(ev.node == peer_node, "peer_crashed node mismatch"),
         else => require(false, "expected peer_crashed event after 6 lost TX copies"),
     }
     require(link_v3.isUp(), "link should remain up after 6-send TX timeout");

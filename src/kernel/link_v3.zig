@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 
 const hal = if (builtin.is_test) TestHal else @import("hal");
 const dspchr = if (builtin.is_test) TestDspchr else @import("dspchr.zig");
-const enable_debug_hooks: bool = if (builtin.is_test) true else @import("build_options").test_link;
+const enable_debug_hooks: bool = if (builtin.is_test) true else (@import("build_options").test_link or @import("build_options").test_netreq);
 
 pub const ETH_TDFS: u16 = 0x88B5;
 pub const ETH_HDR_LEN: usize = 14;
@@ -106,10 +106,15 @@ pub const DataMsg = struct {
     }
 };
 
+pub const NodeEvent = struct {
+    node: u16,
+    epoch: u64,
+};
+
 pub const Event = union(enum) {
     data: DataMsg,
-    peer_crashed: u16,
-    peer_restarted: u16,
+    peer_crashed: NodeEvent,
+    peer_restarted: NodeEvent,
     unreach: u16,
 };
 
@@ -177,9 +182,10 @@ const LinkState = struct {
     event_count: usize = 0,
 
     // Sticky control notifications (never dropped even when event_ring is full).
-    pending_peer_restarted: ?u16 = null,
-    pending_peer_crashed: ?u16 = null,
+    pending_peer_restarted: ?NodeEvent = null,
+    pending_peer_crashed: ?NodeEvent = null,
     pending_unreach: ?u16 = null,
+    crash_epoch: u64 = 0,
 
     stats: Stats = .{},
 };
@@ -296,14 +302,16 @@ fn pushDataEventLocked(msg: DataMsg) bool {
 }
 
 fn recordPeerRestartedLocked(node: u16) void {
+    st.crash_epoch += 1;
     const was_pending = (st.pending_peer_restarted != null);
-    st.pending_peer_restarted = node;
+    st.pending_peer_restarted = .{ .node = node, .epoch = st.crash_epoch };
     if (!was_pending) event_sem.signal();
 }
 
 fn recordPeerCrashedLocked(node: u16) void {
+    st.crash_epoch += 1;
     const was_pending = (st.pending_peer_crashed != null);
-    st.pending_peer_crashed = node;
+    st.pending_peer_crashed = .{ .node = node, .epoch = st.crash_epoch };
     if (!was_pending) event_sem.signal();
 }
 
@@ -728,6 +736,12 @@ pub fn peerMac() [6]u8 {
     return st.peer_mac;
 }
 
+pub fn crashEpoch() u64 {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return st.crash_epoch;
+}
+
 pub fn sendData(payload: []const u8) SendError!void {
     if (!st.initialized or !st.started) return error.NotInitialized;
     if (payload.len < MIN_TURBODOS_HDR or payload.len > MAX_MSG_LEN) return error.InvalidLength;
@@ -970,14 +984,18 @@ test "link_v3 HELLO v3 dynamic node assignment, piggyback ACK, retries, and rest
     try std.testing.expect(!st.tx_awaiting_ack);
     try std.testing.expectEqual(error.PeerCrashed, st.tx_result.?);
     const crash_ev = tryNextEvent().?;
-    try std.testing.expectEqual(@as(u16, 0x0101), crash_ev.peer_crashed);
+    try std.testing.expectEqual(@as(u16, 0x0101), crash_ev.peer_crashed.node);
+    try std.testing.expectEqual(@as(u64, 1), crash_ev.peer_crashed.epoch);
+    try std.testing.expectEqual(@as(u64, 1), crashEpoch());
 
     // 5. Peer restarts with new boot_id 0x55667788 -> emits peer_restarted and re-handshakes.
     const srv_hello2 = [_]u8{ 3, HF_SERVER | HF_CTRL, 0x01, 0x01, 0x88, 0x77, 0x66, 0x55, 0x00, 0x00 };
     TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_HELLO, 0, &srv_hello2));
     processStep(tick + 1);
     const rst_ev = tryNextEvent().?;
-    try std.testing.expectEqual(@as(u16, 0x0101), rst_ev.peer_restarted);
+    try std.testing.expectEqual(@as(u16, 0x0101), rst_ev.peer_restarted.node);
+    try std.testing.expectEqual(@as(u64, 2), rst_ev.peer_restarted.epoch);
+    try std.testing.expectEqual(@as(u64, 2), crashEpoch());
     try std.testing.expect(!isUp()); // waiting for assigned node
 
     const srv_hello2_assign = [_]u8{ 3, HF_SERVER | HF_CTRL, 0x01, 0x01, 0x88, 0x77, 0x66, 0x55, 0x21, 0x01 };
@@ -1046,7 +1064,7 @@ test "link_v3 6-send TX timeout and silence timeout preserve sequence state" {
     try std.testing.expectEqual(@as(u1, 1), st.tx_seq);
     try std.testing.expectEqual(@as(?u1, 1), st.last_rx_seq);
     try std.testing.expect(st.ack_pending == null);
-    try std.testing.expectEqual(@as(u16, 0x0101), tryNextEvent().?.peer_crashed);
+    try std.testing.expectEqual(@as(u16, 0x0101), tryNextEvent().?.peer_crashed.node);
 
     // 2. Silence timeout preserves tx_seq, last_rx_seq, peer_boot_known, peer_boot_id.
     tick += PING_IDLE_TICKS;
@@ -1060,7 +1078,7 @@ test "link_v3 6-send TX timeout and silence timeout preserve sequence state" {
     try std.testing.expectEqual(@as(?u1, 1), st.last_rx_seq);
     try std.testing.expect(st.peer_boot_known);
     try std.testing.expectEqual(@as(u32, 0x11223344), st.peer_boot_id);
-    try std.testing.expectEqual(@as(u16, 0x0101), tryNextEvent().?.peer_crashed);
+    try std.testing.expectEqual(@as(u16, 0x0101), tryNextEvent().?.peer_crashed.node);
 
     // 3. Resuming peer with same boot_id keeps tx_seq == 1 and last_rx_seq == 1.
     TestHal.pushRx(encodeFrame(&rx_wire, TestHal.mac, peer_mac, FT_HELLO, 1, &srv_hello));
@@ -1133,12 +1151,14 @@ test "link_v3 full event_ring never drops peer_crashed, peer_restarted, or unrea
 
     while (tryNextEvent()) |ev| {
         switch (ev) {
-            .peer_restarted => |n| {
-                try std.testing.expectEqual(@as(u16, 0x0101), n);
+            .peer_restarted => |ne| {
+                try std.testing.expectEqual(@as(u16, 0x0101), ne.node);
+                try std.testing.expect(ne.epoch > 0);
                 got_restarted = true;
             },
-            .peer_crashed => |n| {
-                try std.testing.expectEqual(@as(u16, 0x0101), n);
+            .peer_crashed => |ne| {
+                try std.testing.expectEqual(@as(u16, 0x0101), ne.node);
+                try std.testing.expect(ne.epoch > 0);
                 got_crashed = true;
             },
             .unreach => |n| {
