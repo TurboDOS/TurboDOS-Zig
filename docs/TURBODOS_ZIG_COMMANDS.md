@@ -129,7 +129,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 | Command | UG5 Syntax & Options | CP/M & FAT/`tdfsd` Behavior (Wave 1, `/` paths) | Phase 2 `VFS_*` / LFN Behavior |
 |---|---|---|---|
 | **`DIR`** | `DIR {[d:][path/]filespec} {;D} {;L}` | On CP/M: alphabetized listing, attributes, sizes, free space, `;L` to printer. On FAT/`tdfsd` (user 0): uses `FATDIR BL=5` (+ `C-102` fallback), lists `<DIR>` first, shows directory header & subdir count, accepts `/` paths (`DIR SUB`, `DIR B:/FOO/*.TXT`, `DIR ..`) without changing CWD, `;D` shows 4-digit modification date/time, `;L` prints. UG5 errors (`Directory not found`, `No directories on this drive`). | Uses `VFS_READDIR` for full LFNs, 64-bit sizes, and timestamps |
-| **`CD`** | `CD {d:}path` / `CD {d:}` | Changes directory via `FATDIR BL=0` (accepts `/` paths, `.`, `..`) or displays `<D>:<path>` (with `/`) via `FATDIR BL=1`. CP/M drives print `"No directories on this drive"`. | Long directory names via `VFS_*` |
+| **`CD`** | `CD {d:}path` / `CD {d:}` | Changes directory via `FATDIR BL=0` (accepts `/` paths, `.`, `..`) or displays `<D>:<path>` (with `/`) via `FATDIR BL=1`. CP/M drives print `"Not a FAT drive."` (matching UG5). | Long directory names via `VFS_*` |
 | **`MKDIR`** | `MKDIR {d:}path` | Creates directory via `FATDIR BL=3` (`/` paths); distinct UG5/FATDIR errors (`AL=3` path not found, `AL=5` exists/full/R-O, `0xFF` no directories). | LFN directories via `VFS_*` |
 | **`RMDIR`** | `RMDIR {d:}path` | Removes empty directory via `FATDIR BL=4` (`/` paths); distinct errors (`AL=3` not found, `AL=5` not empty / in use / R-O, `0xFF` no directories). | LFN directories via `VFS_*` |
 | **`TYPE`** | `TYPE [d:][path/]filename {;L}` | Displays file via `C-15`/`C-20` (stops at `^Z` on CP/M; exact byte length via `T-44`/`T-49` on FAT/`tdfsd`), supports `/` paths and `;L` (print to list device via `C-5`). | Opens LFN paths via `VFS_OPEN`/`VFS_READ` |
@@ -144,12 +144,12 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 
 | Command | UG5 Syntax & Options | Behavior & FAT / LFN Support |
 |---|---|---|
-| **`COPY`** | `COPY {[d:][path/]src} {[d:][path/]dst} {;A ;B ;C ;E ;N ;R ;X ;Y}` | Exact UG5 options (`;A` unarchived only + mark archived, `;B` binary/no-^Z, `;C` compare/verify, `;E` erase source, `;N`/`;Y` prompts, `;R` replace existing only, `;X` skip existing) + `*` interactive prompt. Preserves exact byte length via `T-44/45/48/49`; uses `VFS_*` bulk I/O & LFN in Phase 2, refusing silent LFN truncation to 8.3-only drives. |
-| **`SET`** | `SET {[d:][path/]filespec} {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;N ;Y ;D}` / `SET d: {;+R ;-R}` | Exact UG5 attribute options (`A` archived, `F` FIFO, `G` global, `R` read-only, `;D` directories, `;N`/`;Y`, `*` prompt) via `C-30` and `FATDIR BL=6`, plus read-only drive toggle. *(Optional FAT `;+S`/`+H` deferred as marked additions only if needed later.)* |
-| **`SHOW`** | `SHOW {[d:][path/]filespec} {;N ;Y}` / `SHOW d:` | Counterpart to `SET` per UG5: displays file attributes (`A`, `F`, `G`, `R`) or whether a drive is read-only. |
+| **`COPY`** | `COPY {[u][d:][path/]src} {[u][d:][path/]dst} {;A ;B ;C ;E ;N ;R ;X ;Y}` | Exact UG5 options (`;A` unarchived only + mark archived, `;B` copy a large file in sections across multiple disks, `;C` change destination disk when full, `;E` erase source, `;N`/`;Y` prompts, `;R` replace existing only, `;X` skip existing; `;B` and `;C` deferred until removable multi-disk support) + `*` interactive prompt + user-prefixed drive specs (`0A:`, `7B:`). Preserves exact byte length via `T-44/45/48/49`; uses `VFS_*` bulk I/O & LFN in Phase 2, refusing silent LFN truncation to 8.3-only drives. |
+| **`SET`** | `SET {[d:][path/]filespec} {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;+D ;-D ;N ;Y}` / `SET d: {;+R ;-R}` | Exact UG5 attribute options (`A` archived, `F` FIFO, `G` global, `R` read-only, 1.43 `;+D`/`;-D` directory, `;N`/`;Y`, `*` prompt) via `C-30` and `FATDIR BL=6`, plus read-only drive toggle. *(Optional FAT `;+S`/`+H` deferred as marked additions only if needed later.)* |
+| **`SHOW`** | `SHOW {[d:][path/]filespec} {;L ;N ;Y}` / `SHOW d:` | Counterpart to `SET` per UG5: displays file attributes (`A`, `F`, `G`, `R`), supports `;L` (print to list device), `;N`, `;Y`, or reports whether a drive is read-only. |
 | **`DUMP`** | `DUMP [d:][path/]filename {;L}` | Combined hex + ASCII dump per UG5, `/` path-aware, exact byte length on FAT/`tdfsd`, `;L` print option. |
-| **`LABEL`** | `LABEL d: {labelname}` | Displays or sets disk volume label (CP/M label entry or FAT volume label). |
-| **`DO`** | `DO [d:]filename {arg1 arg2 ...}` | Executes `.DO` batch files per UG5: `{1}`..`{n}` and `{n,default}` parameter substitution writes temporary `GENERATE.DO$` (whose last line deletes it) when at least one argument is supplied, queued via `BDOS 150` (`P_CLI` / `T-18`). |
+| **`LABEL`** | `LABEL filename` | Writes a disk volume label per UG5 (e.g. `LABEL B:PAYABLES.DAT`; write-only — volume labels are displayed via `DIR` or `DRIVE`). *(Note: `tdfsd` does not currently support disk labeling and returns `Unable to label disk`; local FAT volumes in Phase 2 will support it.)* |
+| **`DO`** | `DO [d:]filename {arg1 arg2 ...}` | Executes `.DO` batch files per UG4/UG5 via a dedicated kernel `DOMGR` module (`T-16` Activate Do-File, `T-18` Send Command Line, and `CONMGR` `CNGET` console-input hook): `DO` performs `{1}`..`{n}` and `{n,default}` substitution (writing a temporary `.DO` file ending with `DELETE` when arguments are given) and invokes `T-16`; `DOMGR` streams 128-byte records with a nesting stack (no size limit, interactive prompts read from the `.DO` file, Ctrl-C/errors unwind all active `.DO` files). |
 
 ### Wave 3 — Phase 2 Local Disk & FAT32/exFAT Utilities
 *Lands alongside `virtio_blk.zig` and `src/kernel/fs/fat_fs.zig`.*
@@ -181,7 +181,8 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 2. **No silent LFN truncation:** When a Phase 2 `VFS_*` utility copies or moves a long filename (`My Document.txt`) to a `tdfsd` or CP/M drive where `VFS_*` returns `-ENOTSUP`:
    - If the filename is already a valid uppercase 8.3 name, it falls back seamlessly to `FATDIR` / FCB.
    - If not valid 8.3 and no explicit 8.3 destination name was given, the command prints a clear error (`Destination drive does not support long filenames`) without inventing a mangled `MYDOCU~1.TXT` name.
-3. **Mixed user areas and FAT drives:**
+3. **Mixed user areas, Global (`t2`) files, and FAT drives:**
+   - **Strict UG2 Global rule:** `CMDINT` has no user-0 fallback of its own — it simply opens commands via `C-15`. Under non-zero users (`1..31`), `C-15` (`FILMGR.A` `OPNFIL`/`GLOBTRY` and `tdfsd`) retries under user 0 and accepts only files marked **Global (`t2` / `;+G`)**. Phase 2 local disk backends must enforce the same Global open rule, and `SYSGEN` distribution images must mark system commands Global (`;+G`).
    - Switching to a FAT drive (`DH = 0xFA`) displays `B}` / `B/SUB}` (no user number) and runs file ops as user 0 without losing the user's saved CP/M/`tdfsd` user number (`USRSAV`), matching `CMDINT38.A`.
    - Switching back to a CP/M or `tdfsd` drive restores `0A}` / `3A}`.
 4. **Binary size discipline:**
@@ -211,7 +212,7 @@ Each PR stays small, passes host tests + RV64, RV32 (`tests/run_qemu.sh`), and x
 
 1. **Step 1.7 (PR #13):** `src/user/libtdos/` (Zig + minimal C `libcrv`), `STRESRV`, and `zig build par`.
 2. **Wave 1 Part 1 (PR #15):** Kernel syscall & `CMDINT` prep (`C-102`, `C-5`, `BDOS 150`, `T-41 PCPOWER `, `QRYDRV`/`PRPATH` prompt with `/`, bare `d:`/`u:`/`uD:`, `FCD_FIRST` after `elf_load`), pure-Zig `libtdos`, and first 8 external Zig commands (`VER`, `SHUTDOWN`, `USER`, `DRIVE`, `CD`, `MKDIR`, `RMDIR`, `DATE`).
-3. **Wave 1 Part 2:** Shared `libtdos/prompt.zig` + external Zig `DIR` (1.45 `<DIR>` / `/` paths / `;D` / `;L`), `TYPE` (`/` paths / `;L`), `DELETE` (UG5 prompts / read-only message / >256 batched / `FATDIR BL=5`), `RENAME` (UG5 `old new` / wildcards / `FATDIR BL=7`), and **retire all temporary built-ins from `src/kernel/cmdint.zig`**.
-4. **Companion doc PR in `TurboDOS86`:** Update `docs/plans/PLAN_TURBODOS_ZIG.md` to link to `docs/TURBODOS_ZIG_COMMANDS.md` and reflect the retirement of built-ins.
-5. **Wave 2:** External pure-Zig `COPY`, `SET`, `SHOW`, `DUMP`, `LABEL`, `DO`.
-6. **Phase 2:** `FsBackend` vtable + `virtio_blk` + `fat_fs` (FAT12/16/32) + `VFS_*` (`256..261`), Wave 3 local disk utilities (`TDFDISK`, `FORMAT`, `VERIFY`, `CHANGE`, `FIXDIR`/`FIXMAP`), and LFN support across Wave 1/2 utilities via `fs_cap`.
+3. **Wave 1 Part 2 (PR #17):** Shared `libtdos/prompt.zig` + external Zig `DIR` (1.45 `<DIR>` / `/` paths / `;D` / `;L`), `TYPE` (`/` paths / `;L`), `DELETE` (UG5 prompts / read-only message / >256 batched / `FATDIR BL=5`), `RENAME` (UG5 `old new` / unbounded wildcards / `FATDIR BL=7`), strict UG2 Global open behavior, and **retire all temporary built-ins from `src/kernel/cmdint.zig`**.
+4. **Wave 2 (PR #19):** External pure-Zig `COPY`, `SET`, `SHOW`, `DUMP`, `LABEL`.
+5. **Do-File Manager (`DOMGR` + `DO`):** Dedicated kernel `DOMGR` module (`T-16` Activate Do-File, `T-18` saved command-line stack, `CONMGR` `CNGET` hook) + external pure-Zig `DO` utility supporting nesting, interactive program input, and arbitrary file sizes.
+6. **Phase 2:** `FsBackend` vtable + `virtio_blk` + `fat_fs` (FAT12/16/32 with Global open rule & SYSGEN Global command attributes) + `VFS_*` (`256..261`), Wave 3 local disk utilities (`TDFDISK`, `FORMAT`, `VERIFY`, `CHANGE`, `FIXDIR`/`FIXMAP`), and LFN support across Wave 1/2 utilities via `fs_cap`.
