@@ -55,13 +55,15 @@ fn isPlannedUnbuilt(tok: []const u8) bool {
 }
 
 fn readBuildInputFile(b: *std.Build, file_path: []const u8) []const u8 {
+    // Re-run the fast configure phase on every `zig build` so edits, in-place
+    // replacements, or older-mtime restores of `.GEN`/`.PAR` files are always
+    // picked up; Zig's per-step compilation cache still skips unchanged objects.
+    b.graph.poisonCache();
     if (std.fs.path.isAbsolute(file_path)) {
-        b.dependOnFileContents(b.graph.cwdRelativePath(file_path));
         return Io.Dir.cwd().readFileAlloc(b.graph.io, file_path, b.allocator, .limited(1024 * 1024)) catch |err| {
             std.process.fatal("unable to read '{s}': {s}", .{ file_path, @errorName(err) });
         };
     } else {
-        b.dependOnFileContents(b.path(file_path));
         const p = b.root.join(b.allocator, file_path) catch @panic("OOM");
         return p.root_dir.handle.readFileAlloc(b.graph.io, p.sub_path, b.allocator, .limited(1024 * 1024)) catch |err| {
             std.process.fatal("unable to read '{s}': {s}", .{ file_path, @errorName(err) });
