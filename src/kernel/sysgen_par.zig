@@ -1,0 +1,648 @@
+//! TurboDOS `.PAR` parser and `.tdos_par` binary configuration block.
+//!
+//! Usable both at build time (`build.zig`) and at runtime (kernel / `par` tool)
+//! with zero heap allocation.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+pub const MAGIC: [4]u8 = .{ 'T', 'D', 'P', 'R' };
+pub const VERSION: u16 = 1;
+pub const MAX_TPAMB: u8 = 188;
+
+/// Circuit driver bound to a `.GEN` circuit slot (`CKTDRA`..`CKTDRD`).
+pub const CircuitDriver = enum(u8) {
+    none = 0,
+    cktvio = 1,
+};
+
+/// Symbolic circuit driver slot referenced in `.PAR` (`CKTDRA`..`CKTDRD`).
+pub const CircuitSlot = enum(u8) {
+    none = 0,
+    cktdra = 1,
+    cktdrb = 2,
+    cktdrc = 3,
+    cktdrd = 4,
+};
+
+/// Selected drivers from `.GEN` used to resolve symbolic driver names in `.PAR`.
+pub const GenDriverBindings = struct {
+    cktdra: CircuitDriver = .none,
+    cktdrb: CircuitDriver = .none,
+    cktdrc: CircuitDriver = .none,
+    cktdrd: CircuitDriver = .none,
+};
+
+/// Circuit assignment entry (`NMBCKT` entries active out of 4).
+pub const CktAstEntry = extern struct {
+    addr: u16,
+    driver: CircuitDriver,
+    slot: CircuitSlot,
+
+    pub const empty: CktAstEntry = .{
+        .addr = 0,
+        .driver = .none,
+        .slot = .none,
+    };
+};
+
+/// Drive / printer / queue assignment entry (16 entries for A:..P:).
+/// `flag`: 0x00..0x0F local unit, 0x80..0x8F remote unit, 0xFF invalid/unassigned.
+pub const DevAstEntry = extern struct {
+    flag: u8,
+    reserved: u8 = 0,
+    target: u16,
+
+    pub const invalid: DevAstEntry = .{
+        .flag = 0xFF,
+        .reserved = 0,
+        .target = 0,
+    };
+};
+
+/// Fixed-layout configuration block stored in `.tdos_par`.
+pub const SysConfig = extern struct {
+    magic: [4]u8,
+    version: u16,
+    struct_size: u16,
+    autusr: u8,
+    compat: u8,
+    srhdrv: u8,
+    atnchr: u8,
+    defdid: u16,
+    nmbckt: u8,
+    tpamb: u8,
+    cktast: [4]CktAstEntry,
+    dskast: [16]DevAstEntry,
+    ptrast: [16]DevAstEntry,
+    queast: [16]DevAstEntry,
+
+    pub fn defaultConfig() SysConfig {
+        return .{
+            .magic = MAGIC,
+            .version = VERSION,
+            .struct_size = @sizeOf(SysConfig),
+            .autusr = 0xFF,
+            .compat = 0x00,
+            .srhdrv = 0x00,
+            .atnchr = 0x13,
+            .defdid = 0x0000,
+            .nmbckt = 1,
+            .tpamb = 16,
+            .cktast = @splat(.empty),
+            .dskast = @splat(.invalid),
+            .ptrast = @splat(.invalid),
+            .queast = @splat(.invalid),
+        };
+    }
+
+    pub fn isValid(self: *const SysConfig) bool {
+        if (!std.mem.eql(u8, &self.magic, &MAGIC) or
+            self.version != VERSION or
+            self.struct_size != @sizeOf(SysConfig) or
+            self.tpamb < 1 or self.tpamb > MAX_TPAMB or
+            self.nmbckt < 1 or self.nmbckt > 4)
+        {
+            return false;
+        }
+        for (0..self.nmbckt) |i| {
+            if (self.cktast[i].driver == .none) return false;
+        }
+        return true;
+    }
+};
+
+comptime {
+    if (@sizeOf(CktAstEntry) != 4) @compileError("CktAstEntry size mismatch");
+    if (@offsetOf(CktAstEntry, "addr") != 0) @compileError("CktAstEntry.addr offset");
+    if (@offsetOf(CktAstEntry, "driver") != 2) @compileError("CktAstEntry.driver offset");
+    if (@offsetOf(CktAstEntry, "slot") != 3) @compileError("CktAstEntry.slot offset");
+
+    if (@sizeOf(DevAstEntry) != 4) @compileError("DevAstEntry size mismatch");
+    if (@offsetOf(DevAstEntry, "flag") != 0) @compileError("DevAstEntry.flag offset");
+    if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
+    if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
+
+    if (@sizeOf(SysConfig) != 224) @compileError("SysConfig size mismatch");
+    if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
+    if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
+    if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
+    if (@offsetOf(SysConfig, "autusr") != 8) @compileError("SysConfig.autusr offset");
+    if (@offsetOf(SysConfig, "compat") != 9) @compileError("SysConfig.compat offset");
+    if (@offsetOf(SysConfig, "srhdrv") != 10) @compileError("SysConfig.srhdrv offset");
+    if (@offsetOf(SysConfig, "atnchr") != 11) @compileError("SysConfig.atnchr offset");
+    if (@offsetOf(SysConfig, "defdid") != 12) @compileError("SysConfig.defdid offset");
+    if (@offsetOf(SysConfig, "nmbckt") != 14) @compileError("SysConfig.nmbckt offset");
+    if (@offsetOf(SysConfig, "tpamb") != 15) @compileError("SysConfig.tpamb offset");
+    if (@offsetOf(SysConfig, "cktast") != 16) @compileError("SysConfig.cktast offset");
+    if (@offsetOf(SysConfig, "dskast") != 32) @compileError("SysConfig.dskast offset");
+    if (@offsetOf(SysConfig, "ptrast") != 96) @compileError("SysConfig.ptrast offset");
+    if (@offsetOf(SysConfig, "queast") != 160) @compileError("SysConfig.queast offset");
+}
+
+/// Live `.tdos_par` configuration embedded in the kernel ELF.
+/// Read via `readConfig()` so volatile semantics prevent constant-folding across
+/// post-link `.tdos_par` patching.
+pub var sys_config: SysConfig linksection(".tdos_par") = if (builtin.os.tag == .freestanding) blk: {
+    const build_options = @import("build_options");
+    break :blk std.mem.bytesToValue(SysConfig, &build_options.sys_config_bytes);
+} else SysConfig.defaultConfig();
+
+/// Returns a stack copy of `sys_config` read via volatile loads.
+pub fn readConfig() SysConfig {
+    const ptr: *const volatile SysConfig = &sys_config;
+    var out: SysConfig = undefined;
+    const src: [*]const volatile u8 = @ptrCast(ptr);
+    const dst: [*]u8 = @ptrCast(&out);
+    for (0..@sizeOf(SysConfig)) |i| {
+        dst[i] = src[i];
+    }
+    return out;
+}
+
+pub const ParKey = enum {
+    AUTUSR,
+    COMPAT,
+    SRHDRV,
+    ATNCHR,
+    DEFDID,
+    NMBCKT,
+    CKTAST,
+    DSKAST,
+    PTRAST,
+    QUEAST,
+    TPAMB,
+};
+
+pub const ParseError = error{
+    UnknownParKey,
+    SyntaxError,
+    InvalidNumber,
+    ValueOutOfRange,
+    InvalidTpamb,
+    InvalidNmbckt,
+    TooManyEntries,
+    UnexpectedDriverName,
+    UnboundDriver,
+    MissingCircuitDriver,
+    MissingKeyBeforeContinuation,
+};
+
+pub const ParseDiagnostic = struct {
+    line: usize = 0,
+    token: []const u8 = "",
+    detail: []const u8 = "",
+};
+
+const ParsedValue = union(enum) {
+    number: u32,
+    driver: CircuitSlot,
+};
+
+fn setDiag(diag: ?*ParseDiagnostic, line: usize, token: []const u8, detail: []const u8) void {
+    if (diag) |d| {
+        d.* = .{ .line = line, .token = token, .detail = detail };
+    }
+}
+
+fn trimWs(s: []const u8) []const u8 {
+    return std.mem.trim(u8, s, " \t\r");
+}
+
+fn stripComment(line: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, line, ';')) |idx| {
+        return line[0..idx];
+    }
+    return line;
+}
+
+fn parseParKey(name: []const u8) ?ParKey {
+    const info = @typeInfo(ParKey).@"enum";
+    inline for (info.field_names, info.field_values) |field_name, field_value| {
+        if (std.ascii.eqlIgnoreCase(name, field_name)) {
+            return @enumFromInt(field_value);
+        }
+    }
+    return null;
+}
+
+fn parseIntLiteral(raw: []const u8) ParseError!u32 {
+    if (raw.len == 0) return error.InvalidNumber;
+    if (raw.len >= 3 and raw[0] == '0' and (raw[1] == 'x' or raw[1] == 'X')) {
+        return std.fmt.parseInt(u32, raw[2..], 16) catch return error.InvalidNumber;
+    }
+    if (raw.len >= 2 and raw[0] == '0') {
+        return std.fmt.parseInt(u32, raw, 8) catch return error.InvalidNumber;
+    }
+    return std.fmt.parseInt(u32, raw, 10) catch return error.InvalidNumber;
+}
+
+fn parseValueToken(raw_in: []const u8) ParseError!ParsedValue {
+    var s = trimWs(raw_in);
+    if (s.len == 0) return error.SyntaxError;
+
+    if (s[0] == '(' or s[s.len - 1] == ')') {
+        if (s.len < 2 or s[0] != '(' or s[s.len - 1] != ')') {
+            return error.SyntaxError;
+        }
+        s = trimWs(s[1 .. s.len - 1]);
+        if (s.len == 0) return error.SyntaxError;
+    }
+
+    if (std.ascii.eqlIgnoreCase(s, "CKTDRA")) return .{ .driver = .cktdra };
+    if (std.ascii.eqlIgnoreCase(s, "CKTDRB")) return .{ .driver = .cktdrb };
+    if (std.ascii.eqlIgnoreCase(s, "CKTDRC")) return .{ .driver = .cktdrc };
+    if (std.ascii.eqlIgnoreCase(s, "CKTDRD")) return .{ .driver = .cktdrd };
+
+    if (s[0] >= '0' and s[0] <= '9') {
+        return .{ .number = try parseIntLiteral(s) };
+    }
+    return error.InvalidNumber;
+}
+
+fn resolveDriver(slot: CircuitSlot, bindings: GenDriverBindings) ParseError!CircuitDriver {
+    const drv = switch (slot) {
+        .none => return error.UnexpectedDriverName,
+        .cktdra => bindings.cktdra,
+        .cktdrb => bindings.cktdrb,
+        .cktdrc => bindings.cktdrc,
+        .cktdrd => bindings.cktdrd,
+    };
+    if (drv == .none) return error.UnboundDriver;
+    return drv;
+}
+
+fn expectU8(val: ParsedValue) ParseError!u8 {
+    switch (val) {
+        .number => |n| {
+            if (n > 0xFF) return error.ValueOutOfRange;
+            return @intCast(n);
+        },
+        .driver => return error.UnexpectedDriverName,
+    }
+}
+
+fn expectU16(val: ParsedValue) ParseError!u16 {
+    switch (val) {
+        .number => |n| {
+            if (n > 0xFFFF) return error.ValueOutOfRange;
+            return @intCast(n);
+        },
+        .driver => return error.UnexpectedDriverName,
+    }
+}
+
+/// Parses a TurboDOS `.PAR` file into a `SysConfig`.
+/// Rejects any unknown `.PAR` key and rejects `TPAMB == 0` or `TPAMB > 188`.
+pub fn parsePar(
+    source: []const u8,
+    bindings: GenDriverBindings,
+    diag: ?*ParseDiagnostic,
+) ParseError!SysConfig {
+    var cfg = SysConfig.defaultConfig();
+
+    var current_key: ?ParKey = null;
+    var scalar_count: usize = 0;
+    var ckt_tokens: usize = 0;
+    var dsk_tokens: usize = 0;
+    var ptr_tokens: usize = 0;
+    var que_tokens: usize = 0;
+
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var line_no: usize = 0;
+    while (lines.next()) |raw_line| {
+        line_no += 1;
+        const clean = trimWs(stripComment(raw_line));
+        if (clean.len == 0) continue;
+
+        var rhs: []const u8 = clean;
+        if (std.mem.indexOfScalar(u8, clean, '=')) |eq_idx| {
+            if (ckt_tokens % 2 != 0 or dsk_tokens % 2 != 0 or ptr_tokens % 2 != 0 or que_tokens % 2 != 0) {
+                setDiag(diag, line_no, clean, "incomplete table entry pair before new key");
+                return error.SyntaxError;
+            }
+            const key_str = trimWs(clean[0..eq_idx]);
+            if (key_str.len == 0) {
+                setDiag(diag, line_no, clean, "missing key before '='");
+                return error.SyntaxError;
+            }
+            const parsed_key = parseParKey(key_str) orelse {
+                setDiag(diag, line_no, key_str, "unknown .PAR key");
+                return error.UnknownParKey;
+            };
+            current_key = parsed_key;
+            scalar_count = 0;
+            switch (parsed_key) {
+                .CKTAST => ckt_tokens = 0,
+                .DSKAST => dsk_tokens = 0,
+                .PTRAST => ptr_tokens = 0,
+                .QUEAST => que_tokens = 0,
+                else => {},
+            }
+            rhs = trimWs(clean[eq_idx + 1 ..]);
+            if (rhs.len == 0) {
+                setDiag(diag, line_no, key_str, "missing value after '='");
+                return error.SyntaxError;
+            }
+        } else if (current_key == null) {
+            setDiag(diag, line_no, clean, "expected 'KEY = value'");
+            return error.MissingKeyBeforeContinuation;
+        }
+
+        const key = current_key.?;
+        if (rhs.len > 0 and rhs[rhs.len - 1] == ',') {
+            rhs = trimWs(rhs[0 .. rhs.len - 1]);
+            if (rhs.len == 0) {
+                setDiag(diag, line_no, clean, "trailing comma with no value");
+                return error.SyntaxError;
+            }
+        }
+        var toks = std.mem.splitScalar(u8, rhs, ',');
+        while (toks.next()) |raw_tok| {
+            const tok = trimWs(raw_tok);
+            if (tok.len == 0) {
+                setDiag(diag, line_no, clean, "empty comma-separated value");
+                return error.SyntaxError;
+            }
+            const val = parseValueToken(tok) catch |err| {
+                setDiag(diag, line_no, tok, "invalid .PAR value");
+                return err;
+            };
+
+            switch (key) {
+                .AUTUSR => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "AUTUSR takes a single byte");
+                        return error.TooManyEntries;
+                    }
+                    cfg.autusr = expectU8(val) catch |err| {
+                        setDiag(diag, line_no, tok, "AUTUSR out of 0..255 range");
+                        return err;
+                    };
+                    scalar_count += 1;
+                },
+                .COMPAT => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "COMPAT takes a single byte");
+                        return error.TooManyEntries;
+                    }
+                    cfg.compat = expectU8(val) catch |err| {
+                        setDiag(diag, line_no, tok, "COMPAT out of 0..255 range");
+                        return err;
+                    };
+                    scalar_count += 1;
+                },
+                .SRHDRV => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "SRHDRV takes a single byte");
+                        return error.TooManyEntries;
+                    }
+                    cfg.srhdrv = expectU8(val) catch |err| {
+                        setDiag(diag, line_no, tok, "SRHDRV out of 0..255 range");
+                        return err;
+                    };
+                    scalar_count += 1;
+                },
+                .ATNCHR => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "ATNCHR takes a single byte");
+                        return error.TooManyEntries;
+                    }
+                    cfg.atnchr = expectU8(val) catch |err| {
+                        setDiag(diag, line_no, tok, "ATNCHR out of 0..255 range");
+                        return err;
+                    };
+                    scalar_count += 1;
+                },
+                .DEFDID => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "DEFDID takes a single word");
+                        return error.TooManyEntries;
+                    }
+                    cfg.defdid = expectU16(val) catch |err| {
+                        setDiag(diag, line_no, tok, "DEFDID out of 0..65535 range");
+                        return err;
+                    };
+                    scalar_count += 1;
+                },
+                .NMBCKT => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "NMBCKT takes a single byte");
+                        return error.TooManyEntries;
+                    }
+                    const n = expectU8(val) catch |err| {
+                        setDiag(diag, line_no, tok, "NMBCKT out of range");
+                        return err;
+                    };
+                    if (n < 1 or n > 4) {
+                        setDiag(diag, line_no, tok, "NMBCKT must be in 1..4");
+                        return error.InvalidNmbckt;
+                    }
+                    cfg.nmbckt = n;
+                    scalar_count += 1;
+                },
+                .TPAMB => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "TPAMB takes a single integer");
+                        return error.TooManyEntries;
+                    }
+                    const mb = switch (val) {
+                        .number => |n| n,
+                        .driver => {
+                            setDiag(diag, line_no, tok, "unexpected driver name for TPAMB");
+                            return error.UnexpectedDriverName;
+                        },
+                    };
+                    if (mb == 0 or mb > MAX_TPAMB) {
+                        setDiag(diag, line_no, tok, "TPAMB must be in 1..188");
+                        return error.InvalidTpamb;
+                    }
+                    cfg.tpamb = @intCast(mb);
+                    scalar_count += 1;
+                },
+                .CKTAST => {
+                    const idx = ckt_tokens / 2;
+                    if (idx >= cfg.cktast.len) {
+                        setDiag(diag, line_no, tok, "CKTAST supports at most 4 circuits");
+                        return error.TooManyEntries;
+                    }
+                    if (ckt_tokens % 2 == 0) {
+                        cfg.cktast[idx].addr = expectU16(val) catch |err| {
+                            setDiag(diag, line_no, tok, "CKTAST address out of range");
+                            return err;
+                        };
+                    } else {
+                        switch (val) {
+                            .driver => |slot| {
+                                cfg.cktast[idx].slot = slot;
+                                cfg.cktast[idx].driver = resolveDriver(slot, bindings) catch |err| {
+                                    setDiag(diag, line_no, tok, "circuit driver not enabled in .GEN");
+                                    return err;
+                                };
+                            },
+                            .number => {
+                                setDiag(diag, line_no, tok, "CKTAST driver must be CKTDRA..CKTDRD");
+                                return error.SyntaxError;
+                            },
+                        }
+                    }
+                    ckt_tokens += 1;
+                },
+                .DSKAST => try parseDevEntry(&cfg.dskast, &dsk_tokens, val, line_no, tok, diag),
+                .PTRAST => try parseDevEntry(&cfg.ptrast, &ptr_tokens, val, line_no, tok, diag),
+                .QUEAST => try parseDevEntry(&cfg.queast, &que_tokens, val, line_no, tok, diag),
+            }
+        }
+    }
+
+    if (ckt_tokens % 2 != 0 or dsk_tokens % 2 != 0 or ptr_tokens % 2 != 0 or que_tokens % 2 != 0) {
+        setDiag(diag, line_no, "", "incomplete table entry pair");
+        return error.SyntaxError;
+    }
+
+    for (0..cfg.nmbckt) |i| {
+        if (cfg.cktast[i].driver == .none) {
+            setDiag(diag, line_no, "CKTAST", "missing circuit driver entry for NMBCKT");
+            return error.MissingCircuitDriver;
+        }
+    }
+
+    return cfg;
+}
+
+fn parseDevEntry(
+    table: *[16]DevAstEntry,
+    token_count: *usize,
+    val: ParsedValue,
+    line_no: usize,
+    tok: []const u8,
+    diag: ?*ParseDiagnostic,
+) ParseError!void {
+    const idx = token_count.* / 2;
+    if (idx >= table.len) {
+        setDiag(diag, line_no, tok, "device table supports at most 16 entries (A:..P:)");
+        return error.TooManyEntries;
+    }
+    if (token_count.* % 2 == 0) {
+        table[idx].flag = expectU8(val) catch |err| {
+            setDiag(diag, line_no, tok, "device flag byte out of 0..255 range");
+            return err;
+        };
+    } else {
+        table[idx].target = expectU16(val) catch |err| {
+            setDiag(diag, line_no, tok, "device target word out of 0..65535 range");
+            return err;
+        };
+    }
+    token_count.* += 1;
+}
+
+test "parse valid RV64SLV.PAR" {
+    const par =
+        \\; comment
+        \\AUTUSR = 0x80
+        \\COMPAT = 0x80
+        \\SRHDRV = 0xFF
+        \\ATNCHR = 0x13
+        \\DEFDID = (0x0101)
+        \\NMBCKT = 1
+        \\CKTAST = (0x0100),(CKTDRA)
+        \\DSKAST = 0x80,(0x0101)
+        \\         0x81,(0x0101)
+        \\PTRAST = 0x80,(0x0101)
+        \\QUEAST = 0x80,(0x0101)
+        \\TPAMB = 16
+    ;
+    const cfg = try parsePar(par, .{ .cktdra = .cktvio }, null);
+    try std.testing.expect(cfg.isValid());
+    try std.testing.expectEqual(@as(u8, 0x80), cfg.autusr);
+    try std.testing.expectEqual(@as(u8, 0x13), cfg.atnchr);
+    try std.testing.expectEqual(@as(u16, 0x0101), cfg.defdid);
+    try std.testing.expectEqual(@as(u16, 0x0100), cfg.cktast[0].addr);
+    try std.testing.expectEqual(CircuitDriver.cktvio, cfg.cktast[0].driver);
+    try std.testing.expectEqual(@as(u8, 0x81), cfg.dskast[1].flag);
+    try std.testing.expectEqual(@as(u8, 0xFF), cfg.dskast[2].flag);
+    try std.testing.expectEqual(@as(u8, 16), cfg.tpamb);
+}
+
+test "reject unknown .PAR key" {
+    var diag: ParseDiagnostic = .{};
+    const res = parsePar("BOGUSKEY = 1\n", .{ .cktdra = .cktvio }, &diag);
+    try std.testing.expectError(error.UnknownParKey, res);
+    try std.testing.expectEqualStrings("BOGUSKEY", diag.token);
+}
+
+test "reject TPAMB > 188" {
+    const res = parsePar("TPAMB = 189\n", .{ .cktdra = .cktvio }, null);
+    try std.testing.expectError(error.InvalidTpamb, res);
+}
+
+test "multi-line CKTAST with trailing comma" {
+    const par =
+        \\NMBCKT = 2
+        \\CKTAST = (0x0100),(CKTDRA),
+        \\         (0x0200),(CKTDRA)
+        \\TPAMB = 16
+    ;
+    const cfg = try parsePar(par, .{ .cktdra = .cktvio }, null);
+    try std.testing.expect(cfg.isValid());
+    try std.testing.expectEqual(@as(u8, 2), cfg.nmbckt);
+    try std.testing.expectEqual(@as(u16, 0x0100), cfg.cktast[0].addr);
+    try std.testing.expectEqual(@as(u16, 0x0200), cfg.cktast[1].addr);
+}
+
+test "reject incomplete .PAR files and invalid patched SysConfig" {
+    // Empty file
+    try std.testing.expectError(error.MissingCircuitDriver, parsePar("", .{ .cktdra = .cktvio }, null));
+    // File without CKTAST
+    try std.testing.expectError(error.MissingCircuitDriver, parsePar("TPAMB = 16\n", .{ .cktdra = .cktvio }, null));
+    // NMBCKT = 2 with only one CKTAST pair
+    const par =
+        \\NMBCKT = 2
+        \\CKTAST = (0x0100),(CKTDRA)
+        \\TPAMB = 16
+    ;
+    try std.testing.expectError(error.MissingCircuitDriver, parsePar(par, .{ .cktdra = .cktvio }, null));
+
+    // isValid() also rejects missing driver (e.g. post-link patched block)
+    var cfg = SysConfig.defaultConfig();
+    try std.testing.expect(!cfg.isValid());
+    cfg.cktast[0] = .{ .addr = 0x0100, .driver = .cktvio, .slot = .cktdra };
+    try std.testing.expect(cfg.isValid());
+    cfg.nmbckt = 2;
+    try std.testing.expect(!cfg.isValid());
+}
+
+test "repeated table key replaces from index 0 and rejects unfinished pair" {
+    const par =
+        \\NMBCKT = 1
+        \\CKTAST = (0x0100),(CKTDRA)
+        \\CKTAST = (0x0201),(CKTDRA)
+        \\DSKAST = 0x80,(0x0101)
+        \\DSKAST = 0x85,(0x0201)
+        \\PTRAST = 0x80,(0x0101)
+        \\PTRAST = 0x81,(0x0201)
+        \\QUEAST = 0x80,(0x0101)
+        \\QUEAST = 0x82,(0x0201)
+        \\TPAMB = 16
+    ;
+    const cfg = try parsePar(par, .{ .cktdra = .cktvio }, null);
+    try std.testing.expect(cfg.isValid());
+    try std.testing.expectEqual(@as(u16, 0x0201), cfg.cktast[0].addr);
+    try std.testing.expectEqual(CircuitDriver.none, cfg.cktast[1].driver);
+    try std.testing.expectEqual(@as(u8, 0x85), cfg.dskast[0].flag);
+    try std.testing.expectEqual(@as(u16, 0x0201), cfg.dskast[0].target);
+    try std.testing.expectEqual(@as(u8, 0xFF), cfg.dskast[1].flag);
+    try std.testing.expectEqual(@as(u8, 0x81), cfg.ptrast[0].flag);
+    try std.testing.expectEqual(@as(u8, 0xFF), cfg.ptrast[1].flag);
+    try std.testing.expectEqual(@as(u8, 0x82), cfg.queast[0].flag);
+    try std.testing.expectEqual(@as(u8, 0xFF), cfg.queast[1].flag);
+
+    // Unfinished pair before a new key must still error
+    const bad =
+        \\CKTAST = (0x0100),(CKTDRA)
+        \\DSKAST = 0x80
+        \\TPAMB = 16
+    ;
+    try std.testing.expectError(error.SyntaxError, parsePar(bad, .{ .cktdra = .cktvio }, null));
+}

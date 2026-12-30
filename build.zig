@@ -1,0 +1,228 @@
+const std = @import("std");
+const Io = std.Io;
+const sysgen_par = @import("src/kernel/sysgen_par.zig");
+
+pub const Arch = enum {
+    rv64,
+    rv32,
+};
+
+pub const Platform = enum {
+    qemu_riscv_virt,
+};
+
+const GenConfig = struct {
+    arch: ?Arch = null,
+    platform: ?Platform = null,
+    has_stdslave: bool = false,
+    has_conuart: bool = false,
+    has_cktvio: bool = false,
+    bindings: sysgen_par.GenDriverBindings = .{},
+};
+
+const planned_unbuilt_modules = [_][]const u8{
+    "NETSVC",
+    "VFS_FAT32",
+    "VFS_EXFAT",
+    "STDSINGL",
+    "STDMASTR",
+    "STDSPOOL",
+    "STDSLAVX",
+    "STDLOADR",
+    "CONREM",
+    "CKTSER",
+    "RTCDRV",
+    "DISK_VIRTIO",
+    "ARCH_X86_64",
+    "ARCH_AARCH64",
+    "PLAT_VF2",
+    "PLAT_DUOS",
+    "PLAT_RP2350",
+    "USRSUP",
+    "SPOOLR",
+    "QUEMGR",
+    "NETFWD",
+    "FLUSHR",
+    "CPMSUP",
+    "MPMSUP",
+};
+
+fn isPlannedUnbuilt(tok: []const u8) bool {
+    for (planned_unbuilt_modules) |name| {
+        if (std.ascii.eqlIgnoreCase(tok, name)) return true;
+    }
+    return false;
+}
+
+fn readBuildInputFile(b: *std.Build, file_path: []const u8) []const u8 {
+    if (std.fs.path.isAbsolute(file_path)) {
+        b.dependOnFileContents(b.graph.cwdRelativePath(file_path));
+        return Io.Dir.cwd().readFileAlloc(b.graph.io, file_path, b.allocator, .limited(1024 * 1024)) catch |err| {
+            std.process.fatal("unable to read '{s}': {s}", .{ file_path, @errorName(err) });
+        };
+    } else {
+        b.dependOnFileContents(b.path(file_path));
+        const p = b.root.join(b.allocator, file_path) catch @panic("OOM");
+        return p.root_dir.handle.readFileAlloc(b.graph.io, p.sub_path, b.allocator, .limited(1024 * 1024)) catch |err| {
+            std.process.fatal("unable to read '{s}': {s}", .{ file_path, @errorName(err) });
+        };
+    }
+}
+
+fn deriveParPath(allocator: std.mem.Allocator, gen_path: []const u8) []const u8 {
+    if (gen_path.len >= 4 and std.ascii.eqlIgnoreCase(gen_path[gen_path.len - 4 ..], ".gen")) {
+        const stem = gen_path[0 .. gen_path.len - 4];
+        return std.fmt.allocPrint(allocator, "{s}.PAR", .{stem}) catch @panic("OOM");
+    }
+    std.process.fatal("-Dgen path '{s}' must end with .GEN", .{gen_path});
+}
+
+fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
+    var cfg: GenConfig = .{};
+
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var line_no: usize = 0;
+    while (lines.next()) |raw_line| {
+        line_no += 1;
+        const no_comment = if (std.mem.indexOfScalar(u8, raw_line, ';')) |idx| raw_line[0..idx] else raw_line;
+        const clean = std.mem.trim(u8, no_comment, " \t\r");
+        if (clean.len == 0) continue;
+
+        var toks = std.mem.tokenizeAny(u8, clean, " \t,");
+        while (toks.next()) |tok| {
+            if (std.ascii.eqlIgnoreCase(tok, "ARCH_RV64")) {
+                if (cfg.arch != null and cfg.arch.? != .rv64) {
+                    std.process.fatal("{s}:{d}: conflicting architecture module '{s}'", .{ gen_path, line_no, tok });
+                }
+                cfg.arch = .rv64;
+            } else if (std.ascii.eqlIgnoreCase(tok, "ARCH_RV32")) {
+                if (cfg.arch != null and cfg.arch.? != .rv32) {
+                    std.process.fatal("{s}:{d}: conflicting architecture module '{s}'", .{ gen_path, line_no, tok });
+                }
+                cfg.arch = .rv32;
+            } else if (std.ascii.eqlIgnoreCase(tok, "PLAT_QEMU_VIRT")) {
+                cfg.platform = .qemu_riscv_virt;
+            } else if (std.ascii.eqlIgnoreCase(tok, "STDSLAVE")) {
+                cfg.has_stdslave = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CONUART")) {
+                cfg.has_conuart = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
+                cfg.has_cktvio = true;
+                cfg.bindings.cktdra = .cktvio;
+            } else if (isPlannedUnbuilt(tok)) {
+                std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
+            } else {
+                std.process.fatal("{s}:{d}: unknown module '{s}' in .GEN file", .{ gen_path, line_no, tok });
+            }
+        }
+    }
+
+    if (cfg.arch == null) std.process.fatal("{s}: missing ARCH_RV64 or ARCH_RV32", .{gen_path});
+    if (cfg.platform == null) std.process.fatal("{s}: missing PLAT_QEMU_VIRT", .{gen_path});
+    if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
+    if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
+    if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
+
+    return cfg;
+}
+
+pub fn build(b: *std.Build) void {
+    const gen_path = b.option([]const u8, "gen", "Path to TurboDOS .GEN file (default: sys/RV64SLV.GEN)") orelse
+        "sys/RV64SLV.GEN";
+
+    const gen_src = readBuildInputFile(b, gen_path);
+    const gen_cfg = parseGen(gen_src, gen_path);
+
+    const par_path = deriveParPath(b.allocator, gen_path);
+    const par_src = readBuildInputFile(b, par_path);
+
+    var diag: sysgen_par.ParseDiagnostic = .{};
+    const par_cfg = sysgen_par.parsePar(par_src, gen_cfg.bindings, &diag) catch |err| {
+        std.process.fatal("{s}:{d}: {s} ({s}) near '{s}'", .{
+            par_path,
+            diag.line,
+            @errorName(err),
+            diag.detail,
+            diag.token,
+        });
+    };
+
+    const arch = gen_cfg.arch.?;
+    const target_query: std.Target.Query = switch (arch) {
+        .rv64 => .{
+            .cpu_arch = .riscv64,
+            .os_tag = .freestanding,
+            .abi = .none,
+            .cpu_model = .{ .explicit = &std.Target.riscv.cpu.baseline_rv64 },
+            .cpu_features_sub = std.Target.riscv.featureSet(&.{ .d, .f }),
+        },
+        .rv32 => .{
+            .cpu_arch = .riscv32,
+            .os_tag = .freestanding,
+            .abi = .none,
+            .cpu_model = .{ .explicit = &std.Target.riscv.cpu.baseline_rv32 },
+            .cpu_features_sub = std.Target.riscv.featureSet(&.{ .d, .f }),
+        },
+    };
+    const target = b.resolveTargetQuery(target_query);
+    const optimize: std.builtin.OptimizeMode = .ReleaseSafe;
+
+    const opts = b.addOptions();
+    opts.addOption(Arch, "arch", arch);
+    opts.addOption(Platform, "platform", gen_cfg.platform.?);
+    opts.addOption([@sizeOf(sysgen_par.SysConfig)]u8, "sys_config_bytes", std.mem.asBytes(&par_cfg).*);
+    opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
+    opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
+    opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
+
+    const opts_mod = opts.createModule();
+
+    const hal_mod = b.createModule(.{
+        .root_source_file = b.path("src/hal.zig"),
+        .target = target,
+        .optimize = optimize,
+        .code_model = if (arch == .rv64) .medium else .default,
+    });
+    hal_mod.addImport("build_options", opts_mod);
+
+    const kernel_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .code_model = if (arch == .rv64) .medium else .default,
+    });
+    kernel_mod.addImport("build_options", opts_mod);
+    kernel_mod.addImport("hal", hal_mod);
+    kernel_mod.addIncludePath(b.path("src/arch/riscv"));
+    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/boot.S"));
+    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/trap.S"));
+
+    const exe_name = switch (arch) {
+        .rv64 => "tdos-rv64.elf",
+        .rv32 => "tdos-rv32.elf",
+    };
+    const linker_script = switch (arch) {
+        .rv64 => b.path("src/platform/qemu_riscv_virt/kernel_rv64.ld"),
+        .rv32 => b.path("src/platform/qemu_riscv_virt/kernel_rv32.ld"),
+    };
+
+    const exe = b.addExecutable(.{
+        .name = exe_name,
+        .root_module = kernel_mod,
+    });
+    exe.setLinkerScript(linker_script);
+    b.installArtifact(exe);
+
+    // Host unit tests for `.PAR` parser and `SysConfig` layout.
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/sysgen_par.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const par_tests = b.addTest(.{
+        .root_module = test_mod,
+    });
+    const run_par_tests = b.addRunArtifact(par_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par");
+    test_step.dependOn(&run_par_tests.step);
+}
