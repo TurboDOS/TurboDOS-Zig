@@ -47,7 +47,7 @@ var user_tick_handler: ?hal.UserTickHandler = null;
 var user_exit_result: hal.UserExit = .aborted;
 
 var net_pci_dev: virtio_pci.PciDevice = .{};
-var blk_pci_devs: [4]virtio_pci.PciDevice = @splat(.{});
+var blk_pci_devs: [dtb.MAX_VIRTIO_MMIO]virtio_pci.PciDevice = @splat(.{});
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     var buf: [160]u8 = undefined;
@@ -173,6 +173,7 @@ fn initDisks() void {
         .disableInterrupts = irqDisable,
         .restoreInterrupts = irqRestore,
         .enableIrq = pic.enableIrq,
+        .log = uart.write,
         .readReg = virtio_pci.readReg,
         .writeReg = virtio_pci.writeReg,
         .readConfigByte = virtio_pci.readConfigByte,

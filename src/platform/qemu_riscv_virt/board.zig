@@ -128,6 +128,7 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
             .disableInterrupts = irqDisable,
             .restoreInterrupts = irqRestore,
             .enableIrq = enablePlicIrq,
+            .log = uart.write,
         }) catch |err| {
             if (err == error.LegacyDeviceVersion) {
                 const fail = virtio_blk.last_probe_failure;

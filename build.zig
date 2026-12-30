@@ -588,6 +588,14 @@ pub fn build(b: *std.Build) void {
     const blkdev_tests = b.addTest(.{
         .root_module = blkdev_test_mod,
     });
+    const virtio_blk_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/drivers/virtio_blk.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const virtio_blk_tests = b.addTest(.{
+        .root_module = virtio_blk_test_mod,
+    });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -603,7 +611,8 @@ pub fn build(b: *std.Build) void {
     const run_args_tests = b.addRunArtifact(args_tests);
     const run_date_tests = b.addRunArtifact(date_tests);
     const run_blkdev_tests = b.addRunArtifact(blkdev_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, par_tool, libtdos, and blkdev");
+    const run_virtio_blk_tests = b.addRunArtifact(virtio_blk_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
@@ -622,4 +631,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_args_tests.step);
     test_step.dependOn(&run_date_tests.step);
     test_step.dependOn(&run_blkdev_tests.step);
+    test_step.dependOn(&run_virtio_blk_tests.step);
 }

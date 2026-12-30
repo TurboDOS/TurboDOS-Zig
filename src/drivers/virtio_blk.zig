@@ -15,6 +15,7 @@ pub const PlatformOps = struct {
     disableInterrupts: *const fn () usize,
     restoreInterrupts: *const fn (usize) void,
     enableIrq: *const fn (u32) void,
+    log: ?*const fn (msg: []const u8) void = null,
     /// Set where the registers are not plain virtio-mmio (see virtio_pci.zig).
     readReg: ?*const fn (base: usize, offset: usize) u32 = null,
     writeReg: ?*const fn (base: usize, offset: usize, val: u32) void = null,
@@ -142,6 +143,7 @@ pub const InitError = error{
     FeaturesRejected,
     QueueTooSmall,
     QueueAlreadyReady,
+    UnsupportedBlockSize,
 };
 
 pub const IoError = error{
@@ -192,6 +194,10 @@ var device_count: usize = 0;
 var ops: PlatformOps = undefined;
 var wait_handler: ?WaitIoHandler = null;
 pub var last_probe_failure: ProbeFailure = .{};
+
+inline fn logMsg(msg: []const u8) void {
+    if (ops.log) |f| f(msg);
+}
 
 inline fn regRead(base: usize, offset: usize) u32 {
     if (ops.readReg) |f| return f(base, offset);
@@ -272,10 +278,9 @@ fn setupQueue(base: usize, queue_idx: u32, q: *QueueMem) InitError!void {
 
 fn initOneDevice(dev_idx: usize, base: usize, irq: u32) InitError!void {
     const dev = &devices[dev_idx];
-    dev.active = false;
+    dev.* = .{};
     dev.base = base;
     dev.irq = irq;
-    dev.last_used = 0;
 
     // 1. Reset device.
     regWrite(base, REG_STATUS, 0);
@@ -314,16 +319,27 @@ fn initOneDevice(dev_idx: usize, base: usize, irq: u32) InitError!void {
         return error.FeaturesRejected;
     }
 
-    // 5. Inspect device configuration: 64-bit capacity in 512-byte sectors.
+    // 5. Inspect device configuration: 64-bit capacity and request sectors are
+    //    always in 512-byte units (VirtIO 1.2 sections 5.2.4 and 5.2.6).
+    //    Reject devices whose logical block size is explicitly non-512.
+    if ((negotiated_lo & VIRTIO_BLK_F_BLK_SIZE) != 0) {
+        const cfg_blk_size = readConfigU32(base, REG_CONFIG + CFG_BLK_SIZE_OFF);
+        if (cfg_blk_size != 0 and cfg_blk_size != SECTOR_SIZE) {
+            var buf: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &buf,
+                "virtio-blk at 0x{x}: unsupported block size {d} (expected {d}); skipping\r\n",
+                .{ base, cfg_blk_size, SECTOR_SIZE },
+            ) catch "virtio-blk: unsupported block size (expected 512); skipping\r\n";
+            logMsg(msg);
+            regWrite(base, REG_STATUS, status | STATUS_FAILED);
+            return error.UnsupportedBlockSize;
+        }
+    }
     dev.capacity = readConfigU64(base, REG_CONFIG + CFG_CAPACITY_OFF);
     dev.read_only = (negotiated_lo & VIRTIO_BLK_F_RO) != 0;
     dev.flush_supported = (negotiated_lo & VIRTIO_BLK_F_FLUSH) != 0;
-    if ((negotiated_lo & VIRTIO_BLK_F_BLK_SIZE) != 0) {
-        const cfg_blk_size = readConfigU32(base, REG_CONFIG + CFG_BLK_SIZE_OFF);
-        dev.sector_size = if (cfg_blk_size != 0) cfg_blk_size else SECTOR_SIZE;
-    } else {
-        dev.sector_size = SECTOR_SIZE;
-    }
+    dev.sector_size = SECTOR_SIZE;
 
     var name_buf: [16]u8 = @splat(0);
     const name_s = std.fmt.bufPrint(&name_buf, "vd{d}", .{dev_idx}) catch "vd?";
@@ -369,7 +385,10 @@ pub fn init(dtb_info: *const dtb.DtbInfo, platform_ops: PlatformOps) InitError!u
         }
 
         if (device_count >= MAX_DEVICES) break;
-        try initOneDevice(device_count, slot.base, slot.irq);
+        initOneDevice(device_count, slot.base, slot.irq) catch |err| switch (err) {
+            error.UnsupportedBlockSize => continue,
+            else => return err,
+        };
         device_count += 1;
     }
 
@@ -540,4 +559,113 @@ pub fn flush(dev_idx: usize) IoError!void {
     const dev = &devices[dev_idx];
     if (!dev.flush_supported) return;
     try submitAndWait(dev_idx, VIRTIO_BLK_T_FLUSH, 0, 0, false);
+}
+
+// --- Host unit tests ---
+
+const MockVirtioBlk = struct {
+    dev_features_lo: u32 = VIRTIO_BLK_F_BLK_SIZE,
+    dev_features_hi: u32 = VIRTIO_F_VERSION_1_BIT,
+    feat_sel: u32 = 0,
+    drv_feat_sel: u32 = 0,
+    status: u32 = 0,
+    queue_ready: u32 = 0,
+    queue_num_max: u32 = QUEUE_SIZE,
+    capacity: u64 = 2048,
+    blk_size: u32 = 512,
+    irq_enabled: bool = false,
+};
+
+var mock_logs: [512]u8 = @splat(0);
+var mock_log_len: usize = 0;
+
+fn mockFenceIo() void {}
+fn mockDisableInterrupts() usize {
+    return 0;
+}
+fn mockRestoreInterrupts(_: usize) void {}
+fn mockEnableIrq(_: u32) void {}
+fn mockLog(msg: []const u8) void {
+    const avail = mock_logs.len - mock_log_len;
+    const n = @min(msg.len, avail);
+    @memcpy(mock_logs[mock_log_len .. mock_log_len + n], msg[0..n]);
+    mock_log_len += n;
+}
+
+fn mockReadReg(base: usize, offset: usize) u32 {
+    const m: *MockVirtioBlk = @ptrFromInt(base);
+    return switch (offset) {
+        REG_MAGIC_VALUE => VIRTIO_MAGIC,
+        REG_VERSION => VIRTIO_VERSION_MODERN,
+        REG_DEVICE_ID => VIRTIO_DEV_BLK,
+        REG_DEVICE_FEATURES => if (m.feat_sel == 0) m.dev_features_lo else m.dev_features_hi,
+        REG_QUEUE_NUM_MAX => m.queue_num_max,
+        REG_QUEUE_READY => m.queue_ready,
+        REG_STATUS => m.status,
+        else => 0,
+    };
+}
+
+fn mockWriteReg(base: usize, offset: usize, val: u32) void {
+    const m: *MockVirtioBlk = @ptrFromInt(base);
+    switch (offset) {
+        REG_DEVICE_FEATURES_SEL => m.feat_sel = val,
+        REG_DRIVER_FEATURES_SEL => m.drv_feat_sel = val,
+        REG_QUEUE_READY => m.queue_ready = val,
+        REG_STATUS => m.status = val,
+        else => {},
+    }
+}
+
+fn mockReadConfigByte(base: usize, offset: usize) u8 {
+    const m: *const MockVirtioBlk = @ptrFromInt(base);
+    if (offset >= REG_CONFIG + CFG_CAPACITY_OFF and offset < REG_CONFIG + CFG_CAPACITY_OFF + 8) {
+        const shift: u6 = @intCast((offset - (REG_CONFIG + CFG_CAPACITY_OFF)) * 8);
+        return @truncate(m.capacity >> shift);
+    }
+    if (offset >= REG_CONFIG + CFG_BLK_SIZE_OFF and offset < REG_CONFIG + CFG_BLK_SIZE_OFF + 4) {
+        const shift: u5 = @intCast((offset - (REG_CONFIG + CFG_BLK_SIZE_OFF)) * 8);
+        return @truncate(m.blk_size >> shift);
+    }
+    return 0;
+}
+
+test "virtio_blk rejects non-512 blk_size, marks STATUS_FAILED, and probes subsequent devices" {
+    mock_log_len = 0;
+
+    var bad_4k: MockVirtioBlk = .{ .capacity = 2048, .blk_size = 4096 };
+    var good_512: MockVirtioBlk = .{ .capacity = 1024, .blk_size = 512 };
+    var good_zero: MockVirtioBlk = .{ .capacity = 256, .blk_size = 0 };
+
+    var info: dtb.DtbInfo = .{};
+    info.virtio_mmio[0] = .{ .base = @intFromPtr(&bad_4k), .irq = 1 };
+    info.virtio_mmio[1] = .{ .base = @intFromPtr(&good_512), .irq = 2 };
+    info.virtio_mmio[2] = .{ .base = @intFromPtr(&good_zero), .irq = 3 };
+    info.virtio_mmio_count = 3;
+
+    const count = try init(&info, .{
+        .fenceIo = mockFenceIo,
+        .disableInterrupts = mockDisableInterrupts,
+        .restoreInterrupts = mockRestoreInterrupts,
+        .enableIrq = mockEnableIrq,
+        .log = mockLog,
+        .readReg = mockReadReg,
+        .writeReg = mockWriteReg,
+        .readConfigByte = mockReadConfigByte,
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expect((bad_4k.status & STATUS_FAILED) != 0);
+    try std.testing.expect((bad_4k.status & STATUS_DRIVER_OK) == 0);
+    try std.testing.expect(std.mem.indexOf(u8, mock_logs[0..mock_log_len], "unsupported block size 4096 (expected 512)") != null);
+
+    const d0 = deviceInfo(0).?;
+    try std.testing.expectEqual(@as(u64, 1024), d0.sector_count);
+    try std.testing.expectEqual(@as(u32, 512), d0.sector_size);
+    try std.testing.expectEqualStrings("vd0", d0.nameSlice());
+
+    const d1 = deviceInfo(1).?;
+    try std.testing.expectEqual(@as(u64, 256), d1.sector_count);
+    try std.testing.expectEqual(@as(u32, 512), d1.sector_size);
+    try std.testing.expectEqualStrings("vd1", d1.nameSlice());
 }
