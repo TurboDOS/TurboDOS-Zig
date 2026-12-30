@@ -265,10 +265,6 @@ pub fn fDmaOff(dma: *[128]u8) usize {
     return fDmaOffAddr(@intFromPtr(dma));
 }
 
-pub fn drvRoVec() u16 {
-    return @truncate(ecall(29, 0, 0, 0));
-}
-
 pub fn fSetAttribAddr(fcb_addr: usize) usize {
     return ecall(30, fcb_addr, 0, 0);
 }
@@ -287,6 +283,18 @@ pub fn fUserNum(val: u8) usize {
 
 pub fn fReadRandAddr(fcb_addr: usize) usize {
     return ecall(33, fcb_addr, 0, 0);
+}
+
+pub fn drvWriteProtect() u8 {
+    return @truncate(ecall(28, 0, 0, 0));
+}
+
+pub fn drvRoVec() u16 {
+    return @truncate(ecall(29, 0, 0, 0));
+}
+
+pub fn drvReset(mask: u16) u8 {
+    return @truncate(ecall(37, mask, 0, 0));
 }
 
 pub fn fReadRand(fcb: *[36]u8) u8 {

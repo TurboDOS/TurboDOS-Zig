@@ -15,97 +15,14 @@ const SpecError = error{
     InvalidFilename,
 };
 
-const ParsedRenameSpec = struct {
-    drive: ?u8,
-    user: ?u8,
-    dir_path: []const u8,
-    leaf: []const u8,
-};
-
-fn parseDecimalUser(s: []const u8) SpecError!u8 {
-    if (s.len == 0) return error.InvalidDrive;
-    for (s) |c| {
-        if (!std.ascii.isDigit(c)) return error.InvalidDrive;
-    }
-    const val = std.fmt.parseInt(u8, s, 10) catch return error.InvalidUser;
-    if (val > 31) return error.InvalidUser;
-    return val;
-}
-
-fn parseDriveUserPrefix(body: []const u8) SpecError!struct { drive: ?u8, user: ?u8 } {
-    if (body.len == 0) return error.InvalidDrive;
-
-    if (body.len == 1 and std.ascii.isAlphabetic(body[0])) {
-        const c = std.ascii.toUpper(body[0]);
-        if (c < 'A' or c > 'P') return error.InvalidDrive;
-        return .{ .drive = c - 'A', .user = null };
-    }
-
-    var all_digits = true;
-    for (body) |c| {
-        if (!std.ascii.isDigit(c)) {
-            all_digits = false;
-            break;
-        }
-    }
-    if (all_digits) {
-        return .{ .drive = null, .user = try parseDecimalUser(body) };
-    }
-
-    if (body.len >= 2 and std.ascii.isAlphabetic(body[0])) {
-        const c = std.ascii.toUpper(body[0]);
-        if (c < 'A' or c > 'P') return error.InvalidDrive;
-        const u = try parseDecimalUser(body[1..]);
-        return .{ .drive = c - 'A', .user = u };
-    }
-
-    if (body.len >= 2 and std.ascii.isAlphabetic(body[body.len - 1])) {
-        const c = std.ascii.toUpper(body[body.len - 1]);
-        if (c < 'A' or c > 'P') return error.InvalidDrive;
-        const u = try parseDecimalUser(body[0 .. body.len - 1]);
-        return .{ .drive = c - 'A', .user = u };
-    }
-
-    return error.InvalidDrive;
-}
+const ParsedRenameSpec = tdos.path.SplitUserDriveDirLeaf;
 
 pub fn parseRenameSpec(raw_spec: []const u8) SpecError!ParsedRenameSpec {
-    const spec = std.mem.trim(u8, raw_spec, " \t\r\n");
-    if (spec.len == 0) return error.InvalidFilename;
-    if (std.mem.indexOfScalar(u8, spec, '\\') != null) return error.InvalidPath;
-
-    var drive: ?u8 = null;
-    var user: ?u8 = null;
-    var rest = spec;
-
-    const first_slash = std.mem.indexOfScalar(u8, spec, '/');
-    if (std.mem.indexOfScalar(u8, spec, ':')) |colon| {
-        if (first_slash == null or colon < first_slash.?) {
-            const p = try parseDriveUserPrefix(spec[0..colon]);
-            drive = p.drive;
-            user = p.user;
-            rest = spec[colon + 1 ..];
-            if (std.mem.indexOfScalar(u8, rest, ':') != null) {
-                return error.InvalidDrive;
-            }
-        }
-    }
-
-    if (std.mem.lastIndexOfScalar(u8, rest, '/')) |slash| {
-        const dir_path = if (slash == 0) "/" else rest[0..slash];
-        return .{
-            .drive = drive,
-            .user = user,
-            .dir_path = dir_path,
-            .leaf = rest[slash + 1 ..],
-        };
-    }
-
-    return .{
-        .drive = drive,
-        .user = user,
-        .dir_path = "",
-        .leaf = rest,
+    return tdos.path.splitUserDriveDirAndLeaf(raw_spec) catch |err| switch (err) {
+        error.InvalidDrive => return error.InvalidDrive,
+        error.InvalidUser => return error.InvalidUser,
+        error.InvalidPath => return error.InvalidPath,
+        error.InvalidFilename => return error.InvalidFilename,
     };
 }
 
@@ -607,30 +524,6 @@ fn runRenameCore(
 
 // --- Target runtime bindings (`tpaHeapSlice` + `tdos` syscalls) ---
 
-extern var __bss_end: u8;
-
-inline fn currentSp() usize {
-    return switch (builtin.cpu.arch) {
-        .x86_64 => asm volatile ("mov %%rsp, %[sp]"
-            : [sp] "=r" (-> usize),
-        ),
-        .riscv32, .riscv64 => asm volatile ("mv %[sp], sp"
-            : [sp] "=r" (-> usize),
-        ),
-        else => @compileError("unsupported architecture"),
-    };
-}
-
-fn tpaHeapSlice() []u8 {
-    const stack_guard: usize = 64 * 1024;
-    const start = std.mem.alignForward(usize, @intFromPtr(&__bss_end), 16);
-    const sp = currentSp();
-    if (sp <= stack_guard) return &.{};
-    const limit = std.mem.alignBackward(usize, sp - stack_guard, 16);
-    if (limit <= start) return &.{};
-    return @as([*]u8, @ptrFromInt(start))[0 .. limit - start];
-}
-
 const RealCtx = struct {
     srch_fcb: [36]u8 = @splat(0),
 };
@@ -731,7 +624,7 @@ fn runRename(old_spec: []const u8, new_spec: []const u8, opt_n: bool, opt_y: boo
         .writeStr = realWriteStr,
     };
 
-    var fba = std.heap.FixedBufferAllocator.init(tpaHeapSlice());
+    var fba = std.heap.FixedBufferAllocator.init(tdos.tdos.tpaHeapSlice());
     return runRenameCore(ops, fba.allocator(), old_spec, new_spec, opt_n, opt_y);
 }
 
