@@ -20,6 +20,8 @@ const netreq = @import("netreq.zig");
 const vfs = @import("vfs.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 const conmgr = @import("conmgr.zig");
+const domgr = @import("domgr.zig");
+const cmdint = @import("cmdint.zig");
 
 pub const Error = error{
     Aborted,
@@ -99,8 +101,6 @@ pub const ProcessState = struct {
     return_code: u16 = 0,
     string_delim: u8 = '$',
     last_lock_count_m1: u8 = 0,
-    pending_cli_buf: [160]u8 = @splat(0),
-    pending_cli_len: usize = 0,
 };
 
 pub var state: ProcessState = .{};
@@ -108,18 +108,12 @@ pub var state: ProcessState = .{};
 pub fn init() void {
     state = .{};
     vfs.resetRoVector();
+    domgr.cancelAll();
+    cmdint.clearSavedLines();
 }
 
 pub fn clearPendingCli() void {
-    state.pending_cli_len = 0;
-}
-
-pub fn takePendingCli(out: *[160]u8) ?[]const u8 {
-    if (state.pending_cli_len == 0) return null;
-    const n = @min(state.pending_cli_len, out.len);
-    @memcpy(out[0..n], state.pending_cli_buf[0..n]);
-    state.pending_cli_len = 0;
-    return out[0..n];
+    cmdint.clearSavedLines();
 }
 
 pub fn currentDrive() Error!u8 {
@@ -665,8 +659,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
     }
 
     conmgr.checkAttention() catch {
-        clearPendingCli();
-        return .aborted;
+        return abortWithCleanup();
     };
 
     const outcome: DispatchOutcome = switch (func) {
@@ -785,17 +778,17 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         142 => .{ .ok = @intCast(pDispatch() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         150 => blk: {
             if (a0 == 0) {
-                clearPendingCli();
+                cmdint.clearSavedLines();
                 break :blk .{ .ok = 0 };
             }
             var buf: [160]u8 = undefined;
             if (!readUserCString(a0, &buf, mem)) break :blk .{ .ok = 0xFFFF };
             const len = std.mem.indexOfScalar(u8, &buf, 0) orelse break :blk .{ .ok = 0xFFFF };
             if (len == 0) {
-                clearPendingCli();
-            } else {
-                @memcpy(state.pending_cli_buf[0..len], buf[0..len]);
-                state.pending_cli_len = len;
+                break :blk .{ .ok = 0 };
+            }
+            if (!cmdint.sendCommandLine(buf[0..len])) {
+                break :blk .{ .ok = 0xFF };
             }
             break :blk .{ .ok = 0 };
         },
@@ -858,6 +851,15 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             break :blk .{ .ok = @intCast(res) };
         },
         242...248, 250...255 => .{ .ok = 0xFFFF },
+        249 => blk: {
+            if (a0 == 0) {
+                domgr.cancelAll();
+                break :blk .{ .ok = 0 };
+            }
+            var fcb12: [12]u8 = undefined;
+            if (!mem.copyFromUser(&fcb12, a0)) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = domgr.activate(&fcb12) };
+        },
         256...261 => .{ .ok = vfs.vfsNotSupported() },
         else => .{ .ok = 0xFFFF },
     };
@@ -865,6 +867,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
 }
 
 fn abortWithCleanup() DispatchOutcome {
-    clearPendingCli();
+    domgr.cancelAll();
+    cmdint.clearSavedLines();
     return .aborted;
 }

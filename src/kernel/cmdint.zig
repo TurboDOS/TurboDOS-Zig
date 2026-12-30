@@ -21,6 +21,145 @@ const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 const vfs = if (builtin.is_test) struct {} else @import("vfs.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
+const domgr = if (builtin.is_test) struct {} else @import("domgr.zig");
+
+pub const MAX_SAVED_LINES: usize = 16;
+pub const MAX_LINE_LEN: usize = 160;
+
+pub const SavedLine = struct {
+    text: [MAX_LINE_LEN]u8 = @splat(0),
+    len: u8 = 0,
+    quiet: bool = false,
+    clbflg: bool = false,
+};
+
+pub const LineState = struct {
+    cur_buf: [MAX_LINE_LEN]u8 = @splat(0),
+    cur_pos: usize = 0,
+    cur_len: usize = 0,
+    cur_quiet: bool = false,
+    restore_flag: bool = false,
+    saved: [MAX_SAVED_LINES]SavedLine = @splat(.{}),
+    saved_len: usize = 0,
+
+    pub fn clear(self: *LineState) void {
+        self.cur_pos = 0;
+        self.cur_len = 0;
+        self.cur_quiet = false;
+        self.restore_flag = false;
+        self.saved_len = 0;
+    }
+
+    pub fn hasPendingOrSaved(self: *const LineState) bool {
+        return self.cur_pos < self.cur_len or self.saved_len > 0 or self.restore_flag;
+    }
+
+    pub fn setLine(self: *LineState, line: []const u8) void {
+        const n = @min(line.len, MAX_LINE_LEN);
+        @memcpy(self.cur_buf[0..n], line[0..n]);
+        self.cur_pos = 0;
+        self.cur_len = n;
+        self.cur_quiet = (n > 0 and self.cur_buf[0] == '\\');
+    }
+
+    fn pushCurrent(self: *LineState) bool {
+        if (self.saved_len >= MAX_SAVED_LINES) return false;
+        const rem = std.mem.trim(u8, self.cur_buf[self.cur_pos..self.cur_len], " \t\r\n");
+        var entry: SavedLine = .{
+            .len = @intCast(rem.len),
+            .quiet = self.cur_quiet,
+            .clbflg = self.restore_flag,
+        };
+        if (rem.len > 0) {
+            @memcpy(entry.text[0..rem.len], rem);
+        }
+        self.saved[self.saved_len] = entry;
+        self.saved_len += 1;
+        return true;
+    }
+
+    /// `SAVCLB`: saves any remaining command text (or an empty marker if outer
+    /// saved lines exist so nested EOFs do not prematurely pop outer lines).
+    pub fn saveCommandLine(self: *LineState) bool {
+        const rem = std.mem.trim(u8, self.cur_buf[self.cur_pos..self.cur_len], " \t\r\n");
+        if (rem.len > 0 or self.saved_len > 0 or self.restore_flag) {
+            if (!self.pushCurrent()) return false;
+        }
+        self.cur_pos = 0;
+        self.cur_len = 0;
+        self.cur_quiet = false;
+        self.restore_flag = false;
+        return true;
+    }
+
+    /// `SCLFCN` (`T-18` / `BDOS 150` `P_CLI`): stacks any remaining current command
+    /// text/restore_flag, installs `line` as active, and sets `cur_quiet` on leading `\`.
+    pub fn sendCommandLine(self: *LineState, line: []const u8) bool {
+        if (line.len == 0) return true;
+        const rem = std.mem.trim(u8, self.cur_buf[self.cur_pos..self.cur_len], " \t\r\n");
+        const should_restore = (rem.len > 0 or self.restore_flag);
+        if (should_restore) {
+            if (!self.pushCurrent()) return false;
+        }
+        self.setLine(line);
+        self.restore_flag = should_restore;
+        return true;
+    }
+
+    /// `SETCBF`: requests restoring the newest saved command line after the active line.
+    pub fn setRestoreFlag(self: *LineState) void {
+        self.restore_flag = true;
+    }
+
+    /// Pops one saved command line if `restore_flag` is set.
+    pub fn popRestoredLine(self: *LineState) bool {
+        if (!self.restore_flag) return false;
+        self.restore_flag = false;
+        if (self.saved_len == 0) return false;
+        self.saved_len -= 1;
+        const entry = self.saved[self.saved_len];
+        self.restore_flag = entry.clbflg;
+        self.cur_quiet = entry.quiet;
+        self.cur_pos = 0;
+        self.cur_len = entry.len;
+        if (entry.len > 0) {
+            @memcpy(self.cur_buf[0..entry.len], entry.text[0..entry.len]);
+        }
+        return true;
+    }
+
+    pub fn nextPendingCommand(self: *LineState) ?SplitCmd {
+        var rest: []const u8 = self.cur_buf[self.cur_pos..self.cur_len];
+        const res = nextChainedCommand(&rest);
+        self.cur_pos = self.cur_len - rest.len;
+        if (res == null) {
+            self.cur_pos = self.cur_len;
+        }
+        return res;
+    }
+};
+
+var line_state: LineState = .{};
+
+pub fn saveCommandLine() bool {
+    return line_state.saveCommandLine();
+}
+
+pub fn clearSavedLines() void {
+    line_state.clear();
+}
+
+pub fn setRestoreFlag() void {
+    line_state.setRestoreFlag();
+}
+
+pub fn sendCommandLine(line: []const u8) bool {
+    return line_state.sendCommandLine(line);
+}
+
+pub fn hasPendingOrSaved() bool {
+    return line_state.hasPendingOrSaved();
+}
 
 pub const FcbParseError = error{
     InvalidDrive,
@@ -361,15 +500,22 @@ fn tryOpenOnDriveWithRootFallback(fcb: *[36]u8, target_drv: u8, cur_drv: u8, try
     return try osntry.fOpen(fcb);
 }
 
+fn cancelDoAndLines() void {
+    domgr.cancelAll();
+    line_state.clear();
+}
+
 noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     var parsed = parseFcb(cmd) catch {
         conmgr.writeStr(cmd);
         conmgr.writeStr(" <-- Invalid command\r\n");
+        cancelDoAndLines();
         return;
     };
     if (!parsed.has_name or parsed.has_wild) {
         conmgr.writeStr(cmd);
         conmgr.writeStr(" <-- Invalid command\r\n");
+        cancelDoAndLines();
         return;
     }
 
@@ -400,6 +546,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     if (open_rc != 0) {
         conmgr.writeStr(cmd);
         conmgr.writeStr(" <-- Command not found\r\n");
+        cancelDoAndLines();
         return;
     }
 
@@ -414,6 +561,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         netreq.callCFunction(&close_regs, &parsed.fcb, null, null) catch {};
         osntry.endProgramCleanup();
         writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
+        cancelDoAndLines();
         return;
     };
     defer hal.mmuDestroyUser();
@@ -422,6 +570,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const entry = elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size) catch |err| {
         if (err == error.Aborted) return error.Aborted;
         writeFmt("Program load unsuccessful ({s})\r\n", .{@errorName(err)});
+        cancelDoAndLines();
         return;
     };
 
@@ -449,10 +598,11 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
                 f.sepc,
                 f.stval,
             });
+            cancelDoAndLines();
         },
         .aborted => {
             conmgr.writeStr("\r\n^C\r\n");
-            osntry.clearPendingCli();
+            cancelDoAndLines();
             conmgr.clearAbort();
         },
     }
@@ -467,6 +617,7 @@ fn executeSingleCommand(split: SplitCmd) !void {
                 const rc = try osntry.drvSet(d);
                 if (rc != 0) {
                     conmgr.writeStr("Invalid drive\r\n");
+                    cancelDoAndLines();
                     return;
                 }
             }
@@ -477,10 +628,12 @@ fn executeSingleCommand(split: SplitCmd) !void {
         } else |err| switch (err) {
             error.InvalidDrive => {
                 conmgr.writeStr("Invalid drive\r\n");
+                cancelDoAndLines();
                 return;
             },
             error.InvalidUser => {
                 conmgr.writeStr("Invalid user number (0..31)\r\n");
+                cancelDoAndLines();
                 return;
             },
             error.NotSwitch => {},
@@ -488,13 +641,6 @@ fn executeSingleCommand(split: SplitCmd) !void {
     }
 
     try tryRunProgram(cmd, split.args);
-}
-
-fn executeCommand(line: []const u8) !void {
-    var rest = line;
-    while (nextChainedCommand(&rest)) |split| {
-        try executeSingleCommand(split);
-    }
 }
 
 pub fn shellProc(_: usize) callconv(.c) void {
@@ -510,46 +656,52 @@ pub fn shellProc(_: usize) callconv(.c) void {
         link_v3.peerNode(),
     });
 
-    var line_buf: [160]u8 = undefined;
-    var pending_buf: [160]u8 = undefined;
+    var line_buf: [MAX_LINE_LEN]u8 = undefined;
     while (true) {
         conmgr.clearAbort();
-        const line: []const u8 = if (osntry.takePendingCli(&pending_buf)) |cli|
-            cli
-        else blk: {
-            printPrompt();
-            const len = conmgr.readLine(&line_buf) catch |err| {
+        if (line_state.nextPendingCommand()) |split| {
+            executeSingleCommand(split) catch |err| {
                 switch (err) {
-                    error.Aborted => {
-                        osntry.clearPendingCli();
+                    error.Aborted, error.ServerAbort => {
+                        conmgr.writeStr("\r\n^C\r\n");
+                        cancelDoAndLines();
+                        osntry.endProgramCleanup();
                         conmgr.clearAbort();
-                        continue;
                     },
-                    error.EndOfInput => continue,
+                    error.LocalDriveNotImplemented => {
+                        conmgr.writeStr("Local drive not implemented\r\n");
+                        cancelDoAndLines();
+                    },
+                    error.InvalidDrive => {
+                        conmgr.writeStr("Invalid drive\r\n");
+                        cancelDoAndLines();
+                    },
+                    else => {
+                        writeFmt("Error: {s}\r\n", .{@errorName(err)});
+                        cancelDoAndLines();
+                    },
                 }
             };
-            break :blk line_buf[0..len];
-        };
+            continue;
+        }
 
-        executeCommand(line) catch |err| {
+        if (line_state.popRestoredLine()) {
+            continue;
+        }
+
+        line_state.cur_quiet = false;
+        printPrompt();
+        const len = conmgr.readLine(&line_buf) catch |err| {
             switch (err) {
-                error.Aborted, error.ServerAbort => {
-                    conmgr.writeStr("\r\n^C\r\n");
-                    osntry.clearPendingCli();
-                    osntry.endProgramCleanup();
+                error.Aborted => {
+                    cancelDoAndLines();
                     conmgr.clearAbort();
+                    continue;
                 },
-                error.LocalDriveNotImplemented => {
-                    conmgr.writeStr("Local drive not implemented\r\n");
-                },
-                error.InvalidDrive => {
-                    conmgr.writeStr("Invalid drive\r\n");
-                },
-                else => {
-                    writeFmt("Error: {s}\r\n", .{@errorName(err)});
-                },
+                error.EndOfInput => continue,
             }
         };
+        line_state.setLine(line_buf[0..len]);
     }
 }
 
@@ -697,4 +849,73 @@ test "AUTUSR = 0x83 sets both prompt user (3A}) and netreq session user to 3" {
     var prompt_buf: [16]u8 = undefined;
     const prompt = formatPrompt(sess.user, sess.current_drive, &prompt_buf);
     try std.testing.expectEqualStrings("3A}", prompt);
+}
+
+test "LineState handles DO X\\VER, nested DO, P_CLI, and stack overflow" {
+    var ls: LineState = .{};
+
+    // 1. DO X\VER: DO X saves VER, X.DO runs, EOF sets restore_flag -> VER pops and runs.
+    ls.setLine("DO X\\VER");
+    const first = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("DO", first.cmd);
+    try std.testing.expectEqualStrings("X", first.args);
+    try std.testing.expect(ls.saveCommandLine());
+    try std.testing.expect(ls.nextPendingCommand() == null);
+    try std.testing.expect(!ls.popRestoredLine());
+
+    // Inside X.DO: run USER
+    ls.setLine("USER");
+    const x1 = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("USER", x1.cmd);
+    try std.testing.expect(ls.nextPendingCommand() == null);
+
+    // X.DO hits EOF -> setRestoreFlag -> pop VER
+    ls.setRestoreFlag();
+    try std.testing.expect(ls.popRestoredLine());
+    const restored = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("VER", restored.cmd);
+    try std.testing.expect(ls.nextPendingCommand() == null);
+    try std.testing.expect(!ls.popRestoredLine());
+
+    // 2. Nested DO inside DO OUTER\VER + P_CLI("1:") inside INNER.DO
+    ls.clear();
+    ls.setLine("DO OUTER\\VER");
+    _ = ls.nextPendingCommand().?;
+    try std.testing.expect(ls.saveCommandLine()); // saves "VER"
+
+    // OUTER.DO runs DO INNER (no \)
+    ls.setLine("DO INNER");
+    _ = ls.nextPendingCommand().?;
+    try std.testing.expect(ls.saveCommandLine()); // pushes empty marker so INNER EOF doesn't pop VER
+
+    // INNER.DO runs USER 1 -> P_CLI("1:")
+    ls.setLine("USER 1");
+    _ = ls.nextPendingCommand().?;
+    try std.testing.expect(ls.sendCommandLine("\\1:"));
+    try std.testing.expect(ls.cur_quiet);
+    const cli_cmd = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("1:", cli_cmd.cmd);
+    try std.testing.expect(!ls.popRestoredLine()); // VER must NOT pop yet!
+
+    // INNER.DO hits EOF -> pops OUTER's empty marker, VER still protected
+    ls.setRestoreFlag();
+    try std.testing.expect(ls.popRestoredLine());
+    try std.testing.expect(ls.nextPendingCommand() == null);
+
+    // OUTER.DO hits EOF -> pops VER!
+    ls.setRestoreFlag();
+    try std.testing.expect(ls.popRestoredLine());
+    const outer_restored = ls.nextPendingCommand().?;
+    try std.testing.expectEqualStrings("VER", outer_restored.cmd);
+
+    // 3. Stack overflow returns false
+    ls.clear();
+    for (0..MAX_SAVED_LINES) |_| {
+        ls.setLine("A\\B");
+        _ = ls.nextPendingCommand().?;
+        try std.testing.expect(ls.saveCommandLine());
+    }
+    ls.setLine("A\\B");
+    _ = ls.nextPendingCommand().?;
+    try std.testing.expect(!ls.saveCommandLine());
 }

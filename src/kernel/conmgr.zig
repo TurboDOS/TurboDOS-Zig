@@ -16,6 +16,8 @@ const std = @import("std");
 const hal = @import("hal");
 const dspchr = @import("dspchr.zig");
 const netreq = @import("netreq.zig");
+const domgr = @import("domgr.zig");
+const cmdint = @import("cmdint.zig");
 
 pub const Error = error{
     Aborted,
@@ -181,12 +183,14 @@ pub fn checkAttention() Error!void {
                     return;
                 },
                 0x03 => {
-                    // Ctrl-C: clear attention, flush type-ahead, abort
+                    // Ctrl-C: clear attention, flush type-ahead, cancel do-files/lines, abort
                     const irq2 = hal.disableInterrupts();
                     attending = false;
                     triggerAbortLocked();
                     while (hal.consoleTryRead() != null) {}
                     hal.restoreInterrupts(irq2);
+                    domgr.cancelAll();
+                    cmdint.clearSavedLines();
                     return error.Aborted;
                 },
                 else => {
@@ -263,11 +267,23 @@ pub fn readChar() Error!u8 {
                     rx_sem.count -= 1;
                 }
                 drainHardwareRxLocked();
+                if (ch == 0x03 and (domgr.isActive() or cmdint.hasPendingOrSaved())) {
+                    triggerAbortLocked();
+                    while (hal.consoleTryRead() != null) {}
+                    hal.restoreInterrupts(irq);
+                    domgr.cancelAll();
+                    cmdint.clearSavedLines();
+                    return error.Aborted;
+                }
                 hal.restoreInterrupts(irq);
                 return ch;
             }
             rx_sem.count = 0;
             hal.restoreInterrupts(irq);
+        }
+
+        if (domgr.isActive()) {
+            return domgr.nextChar();
         }
 
         rx_sem.wait();

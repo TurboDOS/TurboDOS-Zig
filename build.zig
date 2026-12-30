@@ -420,6 +420,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "SHOW", .src = "src/user/cmd/show.zig" },
             .{ .name = "DUMP", .src = "src/user/cmd/dump.zig" },
             .{ .name = "LABEL", .src = "src/user/cmd/label.zig" },
+            .{ .name = "DO", .src = "src/user/cmd/do.zig" },
         };
 
         for (wave1_cmds) |cmd_prog| {
@@ -535,6 +536,14 @@ pub fn build(b: *std.Build) void {
     });
     const cmdint_tests = b.addTest(.{
         .root_module = cmdint_test_mod,
+    });
+    const domgr_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/domgr.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const domgr_tests = b.addTest(.{
+        .root_module = domgr_test_mod,
     });
     const user_mem_test_mod = b.createModule(.{
         .root_source_file = b.path("src/arch/riscv/user_mem.zig"),
@@ -659,6 +668,13 @@ pub fn build(b: *std.Build) void {
     });
     label_test_mod.addImport("libtdos", libtdos_host_mod);
     const label_tests = b.addTest(.{ .root_module = label_test_mod });
+    const do_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/do.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    do_test_mod.addImport("libtdos", libtdos_host_mod);
+    const do_tests = b.addTest(.{ .root_module = do_test_mod });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -667,6 +683,7 @@ pub fn build(b: *std.Build) void {
     const run_netreq_tests = b.addRunArtifact(netreq_tests);
     const run_vfs_tests = b.addRunArtifact(vfs_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
+    const run_domgr_tests = b.addRunArtifact(domgr_tests);
     const run_user_mem_tests = b.addRunArtifact(user_mem_tests);
     const run_elf_load_tests = b.addRunArtifact(elf_load_tests);
     const run_par_tool_tests = b.addRunArtifact(par_tool_tests);
@@ -682,7 +699,8 @@ pub fn build(b: *std.Build) void {
     const run_set_tests = b.addRunArtifact(set_tests);
     const run_show_tests = b.addRunArtifact(show_tests);
     const run_label_tests = b.addRunArtifact(label_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
+    const run_do_tests = b.addRunArtifact(do_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, domgr, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
@@ -691,6 +709,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_netreq_tests.step);
     test_step.dependOn(&run_vfs_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
+    test_step.dependOn(&run_domgr_tests.step);
     test_step.dependOn(&run_user_mem_tests.step);
     if (b.graph.host.result.cpu.arch == .x86_64) {
         test_step.dependOn(&b.addRunArtifact(user_mem_x64_tests).step);
@@ -709,4 +728,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_set_tests.step);
     test_step.dependOn(&run_show_tests.step);
     test_step.dependOn(&run_label_tests.step);
+    test_step.dependOn(&run_do_tests.step);
 }
