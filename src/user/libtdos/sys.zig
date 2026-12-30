@@ -98,6 +98,14 @@ pub fn cWrite(ch: u8) void {
     _ = ecall(2, ch, 0, 0);
 }
 
+pub fn cRawRead() u8 {
+    return @truncate(ecall(3, 0, 0, 0));
+}
+
+pub fn cRawWrite(ch: u8) void {
+    _ = ecall(4, ch, 0, 0);
+}
+
 pub fn cListWrite(ch: u8) usize {
     return ecall(5, ch, 0, 0);
 }

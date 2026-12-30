@@ -18,6 +18,7 @@ const dspchr = @import("dspchr.zig");
 const netreq = @import("netreq.zig");
 const domgr = @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
+const vterm = @import("vterm.zig");
 
 pub const Error = error{
     Aborted,
@@ -27,7 +28,7 @@ pub const Error = error{
 const RX_CAP: usize = 256;
 const RX_MASK: usize = RX_CAP - 1;
 
-var atn_char: u8 = 0x13; // default Ctrl-S
+var primary_vterm: vterm.VTerm = .{};
 var atn_pending: bool = false;
 var attending: bool = false;
 var abort_requested: bool = false;
@@ -78,23 +79,37 @@ fn signalAttentionWakeupLocked() void {
     }
 }
 
+fn syncHardwareAttentionLocked() void {
+    const eff_atn = primary_vterm.effectiveAttentionChar();
+    hal.setAttentionChar(eff_atn);
+    if (eff_atn == null) {
+        atn_pending = false;
+        attending = false;
+    }
+}
+
 /// Drains available hardware RX bytes into `conmgr`'s ring buffer, stopping as
 /// soon as `rx_buf` is full so `uart16550` applies RX back-pressure without
 /// dropping bytes. Recognizes `ATNCHR` without swallowing subsequent keys in
 /// the ISR (`checkAttention()` / `attend()` handles them in process context).
 /// Caller MUST hold interrupts disabled.
 fn drainHardwareRxLocked() void {
+    const eff_atn = primary_vterm.effectiveAttentionChar();
     while (true) {
-        if (hal.takeAttentionFlag()) {
-            atn_pending = true;
-            signalAttentionWakeupLocked();
-            break;
-        }
-        if (atn_pending) {
-            if (attending) {
-                atn_sem.signal();
+        if (eff_atn != null) {
+            if (hal.takeAttentionFlag()) {
+                atn_pending = true;
+                signalAttentionWakeupLocked();
+                break;
             }
-            break;
+            if (atn_pending) {
+                if (attending) {
+                    atn_sem.signal();
+                }
+                break;
+            }
+        } else {
+            _ = hal.takeAttentionFlag();
         }
         const next = (rx_head + 1) & RX_MASK;
         if (next == rx_tail) {
@@ -102,10 +117,12 @@ fn drainHardwareRxLocked() void {
             break;
         }
         const ch = hal.consoleTryRead() orelse break;
-        if (ch == atn_char) {
-            atn_pending = true;
-            signalAttentionWakeupLocked();
-            break;
+        if (eff_atn) |atn_ch| {
+            if (ch == atn_ch) {
+                atn_pending = true;
+                signalAttentionWakeupLocked();
+                break;
+            }
         }
         _ = pushRxLocked(ch);
     }
@@ -117,7 +134,7 @@ fn onConsoleRx() void {
 
 pub fn init(atnchr: u8) void {
     const irq = hal.disableInterrupts();
-    atn_char = atnchr;
+    primary_vterm = .{ .atn_char = atnchr };
     atn_pending = false;
     attending = false;
     abort_requested = false;
@@ -127,12 +144,46 @@ pub fn init(atnchr: u8) void {
     rx_tail = 0;
     rx_sem = dspchr.Semaphore.init(0);
     atn_sem = dspchr.Semaphore.init(0);
-    hal.setAttentionChar(atnchr);
+    syncHardwareAttentionLocked();
     hal.setInterruptHandler(.console_rx, onConsoleRx);
     drainHardwareRxLocked();
     hal.restoreInterrupts(irq);
 
     netreq.setDiskErrorHandler(diskErrorPrompt);
+}
+
+pub fn getStatus() vterm.ConCtlStatus {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return primary_vterm.fillStatus();
+}
+
+pub fn setProgramMode(mode: vterm.ConsoleMode) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    primary_vterm.setProgramMode(mode);
+    syncHardwareAttentionLocked();
+}
+
+pub fn clearProgramMode() void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    primary_vterm.clearProgramMode();
+    syncHardwareAttentionLocked();
+}
+
+pub fn setSessionMode(mode: vterm.ConsoleMode) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    primary_vterm.setSessionMode(mode);
+    syncHardwareAttentionLocked();
+}
+
+pub fn setAttentionChar(ch: u8) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    primary_vterm.setAttentionChar(ch);
+    syncHardwareAttentionLocked();
 }
 
 fn readAttendKey() u8 {
@@ -160,6 +211,10 @@ pub fn checkAttention() Error!void {
         if (abort_requested) {
             hal.restoreInterrupts(irq);
             return error.Aborted;
+        }
+        if (primary_vterm.effectiveAttentionChar() == null) {
+            hal.restoreInterrupts(irq);
+            return;
         }
         if (!atn_pending) {
             hal.restoreInterrupts(irq);
@@ -267,7 +322,7 @@ pub fn readChar() Error!u8 {
                     rx_sem.count -= 1;
                 }
                 drainHardwareRxLocked();
-                if (ch == 0x03 and (domgr.isActive() or cmdint.hasPendingOrSaved())) {
+                if (!primary_vterm.isRawPassthrough() and ch == 0x03 and (domgr.isActive() or cmdint.hasPendingOrSaved())) {
                     triggerAbortLocked();
                     while (hal.consoleTryRead() != null) {}
                     hal.restoreInterrupts(irq);
@@ -288,6 +343,45 @@ pub fn readChar() Error!u8 {
 
         rx_sem.wait();
     }
+}
+
+/// Reads one raw byte (`0x00..0xFF`) without `.DO` diversion or `Ctrl-C`/`ATNCHR`
+/// interception when `primary_vterm.isRawPassthrough()` is active; otherwise
+/// delegates to `readChar()`.
+pub fn readRawByte() Error!u8 {
+    if (!primary_vterm.isRawPassthrough()) {
+        return readChar();
+    }
+    while (true) {
+        try checkAttention();
+        {
+            const irq = hal.disableInterrupts();
+            drainHardwareRxLocked();
+            if (abort_requested) {
+                hal.restoreInterrupts(irq);
+                return error.Aborted;
+            }
+            if (atn_pending and primary_vterm.effectiveAttentionChar() != null) {
+                hal.restoreInterrupts(irq);
+                continue;
+            }
+            if (popRxLocked()) |ch| {
+                if (rx_sem.count > 0) {
+                    rx_sem.count -= 1;
+                }
+                drainHardwareRxLocked();
+                hal.restoreInterrupts(irq);
+                return ch;
+            }
+            rx_sem.count = 0;
+            hal.restoreInterrupts(irq);
+        }
+        rx_sem.wait();
+    }
+}
+
+pub fn writeRawByte(ch: u8) void {
+    hal.consoleWrite(&.{ch});
 }
 
 pub fn writeByte(ch: u8) void {

@@ -117,7 +117,7 @@ pub fn consoleTryRead() ?u8 {
     return impl.consoleTryRead();
 }
 
-pub fn setAttentionChar(ch: u8) void {
+pub fn setAttentionChar(ch: ?u8) void {
     impl.setAttentionChar(ch);
 }
 

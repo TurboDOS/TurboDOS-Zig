@@ -105,9 +105,10 @@ pub fn enableRxInterrupt() void {
     updateIer();
 }
 
-/// Configures the attention character (e.g. Ctrl-S) recognized even when RX is full.
+/// Configures the attention character (e.g. Ctrl-S) recognized even when RX is full,
+/// or `null` to disable ISR-level attention detection completely.
 /// Caller must hold interrupts disabled.
-pub fn setAttentionCharLocked(ch: u8) void {
+pub fn setAttentionCharLocked(ch: ?u8) void {
     atn_char = ch;
     atn_seen = false;
 }

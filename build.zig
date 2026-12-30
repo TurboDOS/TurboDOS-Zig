@@ -332,6 +332,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "CMPTEST", .src = "src/user/test_progs/cmptest.zig" },
             .{ .name = "FILDAT", .src = "src/user/test_progs/fildat.zig" },
             .{ .name = "FATTEST", .src = "src/user/test_progs/fattest.zig" },
+            .{ .name = "RAW8TST", .src = "src/user/test_progs/raw8tst.zig" },
         };
 
         for (test_progs) |tp| {
@@ -428,6 +429,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "DUMP", .src = "src/user/cmd/dump.zig" },
             .{ .name = "LABEL", .src = "src/user/cmd/label.zig" },
             .{ .name = "DO", .src = "src/user/cmd/do.zig" },
+            .{ .name = "SETATTN", .src = "src/user/cmd/setattn.zig" },
         };
 
         for (wave1_cmds) |cmd_prog| {
@@ -535,6 +537,14 @@ pub fn build(b: *std.Build) void {
     });
     const vfs_tests = b.addTest(.{
         .root_module = vfs_test_mod,
+    });
+    const vterm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/vterm.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const vterm_tests = b.addTest(.{
+        .root_module = vterm_test_mod,
     });
     const osntry_test_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/osntry.zig"),
@@ -704,6 +714,7 @@ pub fn build(b: *std.Build) void {
     const run_netmgr_tests = b.addRunArtifact(netmgr_tests);
     const run_netreq_tests = b.addRunArtifact(netreq_tests);
     const run_vfs_tests = b.addRunArtifact(vfs_tests);
+    const run_vterm_tests = b.addRunArtifact(vterm_tests);
     const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
     const run_domgr_tests = b.addRunArtifact(domgr_tests);
@@ -732,6 +743,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_netmgr_tests.step);
     test_step.dependOn(&run_netreq_tests.step);
     test_step.dependOn(&run_vfs_tests.step);
+    test_step.dependOn(&run_vterm_tests.step);
     test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
     test_step.dependOn(&run_domgr_tests.step);
