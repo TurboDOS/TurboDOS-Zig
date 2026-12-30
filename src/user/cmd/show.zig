@@ -87,8 +87,8 @@ fn collectShowFatdir(
     var pos: u16 = 0;
     var entry: tdos.tdos.FatDirEntry = .{};
 
-    // Include directories (0x10) + normal files
-    while (ops.fatdirFind(ops.ctx, drv, pos, 0x10, pat11, 0xFFFF, &entry) == 0) {
+    // Include directories (0x10), Hidden (0x02), and System/Global (0x04) + normal files.
+    while (ops.fatdirFind(ops.ctx, drv, pos, 0x16, pat11, 0xFFFF, &entry) == 0) {
         pos = entry.pos;
         if (entry.name11[0] == '.') continue;
         const gop = try idx_map.getOrPut(alloc, entry.name11);
@@ -97,6 +97,7 @@ fn collectShowFatdir(
             try items.append(alloc, .{
                 .name11 = entry.name11,
                 .is_ro = (entry.attr & 0x01) != 0,
+                .is_global = (entry.attr & 0x04) != 0,
                 .is_dir = (entry.attr & 0x10) != 0,
                 .is_archive = (entry.attr & 0x20) != 0,
             });

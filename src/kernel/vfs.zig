@@ -389,12 +389,16 @@ pub fn localUserFunc(
         0 => { // CHDIR
             const b = buf orelse return regs;
             const end = std.mem.indexOfScalar(u8, b, 0) orelse b.len;
-            regs.al = fat_fs.chdir(drv, b[0..end]) catch 0xFF;
+            regs.al = fat_fs.chdir(drv, b[0..end]) catch |err| {
+                if (err == error.ServerAbort) return err;
+                return regs;
+            };
         },
         1 => { // GETCWD
             const b = buf orelse return regs;
             var path_buf: [124]u8 = @splat(0);
-            const info = fat_fs.getcwdInfo(drv, &path_buf) catch {
+            const info = fat_fs.getcwdInfo(drv, &path_buf) catch |err| {
+                if (err == error.ServerAbort) return err;
                 regs.al = 0xFF;
                 return regs;
             };
@@ -406,7 +410,10 @@ pub fn localUserFunc(
             }
         },
         2 => { // TEST / SPACE
-            regs.al = fat_fs.fatdirTest(drv, dh, buf) catch 0xFF;
+            regs.al = fat_fs.fatdirTest(drv, dh, buf) catch |err| {
+                if (err == error.ServerAbort) return err;
+                return regs;
+            };
         },
         3 => { // MKDIR (read-only in Step 1)
             regs.al = fat_fs.fatdirMkdir(drv, "");
@@ -416,11 +423,17 @@ pub fn localUserFunc(
         },
         5 => { // DOFIND
             const b = buf orelse return regs;
-            regs.al = fat_fs.fatdirFind(drv, b) catch 0xFF;
+            regs.al = fat_fs.fatdirFind(drv, b) catch |err| {
+                if (err == error.ServerAbort) return err;
+                return regs;
+            };
         },
         6 => { // DOATTR
             const b = buf orelse return regs;
-            regs.al = fat_fs.fatdirAttr(drv, dh, b) catch 0xFF;
+            regs.al = fat_fs.fatdirAttr(drv, dh, b) catch |err| {
+                if (err == error.ServerAbort) return err;
+                return regs;
+            };
         },
         7 => { // RENAME (read-only in Step 1)
             regs.al = fat_fs.fatdirRename(drv, "", "");

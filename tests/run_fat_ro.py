@@ -441,12 +441,17 @@ def run_arch_suite(
         assert "Deeply nested file on local FAT32." in out, f"{label}: TYPE NESTED.TXT failed:\n{out}"
         sess.run_cmd("CD /", expect_prompt=b"B}")
 
-        # 2) DIR & DIR ;D on B: (FAT32), C: (FAT16), D: (FAT12)
+        # 2) DIR & DIR ;D on B: (FAT32), C: (FAT16), D: (FAT12) — including +s Global files!
         out = sess.run_cmd("DIR", expect_prompt=b"B}")
         assert "README  .TXT" in out and "SUB      <DIR>" in out and "SUB.OLD  <DIR>" in out, f"{label}: DIR B: failed:\n{out}"
+        assert "PUBLIC  .TXT" in out and f"GLOBRUN .{ext}" in out, f"{label}: DIR B: missing +s Global files:\n{out}"
         assert "K free" in out, f"{label}: DIR B: missing free KB:\n{out}"
+        out = sess.run_cmd("DIR B:PUBLIC.TXT", expect_prompt=b"B}")
+        assert "PUBLIC  .TXT" in out and "No file" not in out, f"{label}: DIR B:PUBLIC.TXT failed:\n{out}"
+        out = sess.run_cmd("SHOW B:PUBLIC.TXT", expect_prompt=b"B}")
+        assert "PUBLIC  .TXT" in out and "Global" in out, f"{label}: SHOW B:PUBLIC.TXT failed:\n{out}"
         out = sess.run_cmd("DIR ;D", expect_prompt=b"B}")
-        assert "SUB.OLD" in out and "README  .TXT" in out and "<DIR>" in out, f"{label}: DIR B: ;D failed:\n{out}"
+        assert "SUB.OLD" in out and "README  .TXT" in out and "PUBLIC  .TXT" in out and "<DIR>" in out, f"{label}: DIR B: ;D failed:\n{out}"
         out = sess.run_cmd("DIR SUB/DEEP", expect_prompt=b"B}")
         assert "NESTED  .TXT" in out, f"{label}: DIR SUB/DEEP failed:\n{out}"
 
@@ -585,7 +590,7 @@ def run_local_drive_a_rv64(tmp: str) -> None:
     try:
         sess.wait_for(b"A}", timeout=25.0)
         out = sess.run_cmd("DIR", expect_prompt=b"A}")
-        assert "SUB      <DIR>" in out and "HELLO   .R64" in out, f"Local A: DIR failed:\n{out}"
+        assert "SUB      <DIR>" in out and "HELLO   .R64" in out and "VER     .R64" in out, f"Local A: DIR failed:\n{out}"
         sess.run_cmd("CD SUB", expect_prompt=b"A/SUB}")
         out = sess.run_cmd("TYPE NOTE.TXT", expect_prompt=b"A/SUB}")
         assert "Booted straight from local FAT32 drive A!" in out, f"Local A: TYPE NOTE.TXT failed:\n{out}"
@@ -613,6 +618,118 @@ def run_local_drive_a_rv64(tmp: str) -> None:
     print("RV64 local FAT32 drive A: boot + SRHDRV + Global test PASS")
 
 
+def run_disk_error_rv64(tmp: str) -> None:
+    """Injects real sector read errors via QEMU blkdebug and tests missing/unformatted C:."""
+    dskast = (
+        "0x80,(0x0101), "
+        "0x00,(0x0000), "
+        "0x01,(0x0000)"
+    )
+    elf, bin_dir = build_fat_bundle(tmp, "RV64DERR", "ARCH_RV64", "PLAT_QEMU_VIRT", "tdos-rv64.elf", dskast)
+    drive_a = os.path.join(tmp, "derr_driveA")
+    populate_remote_a(drive_a, bin_dir, "R64")
+
+    # B: small FAT16 superfloppy with two files whose exact LBAs we locate for blkdebug.
+    img_b = os.path.join(tmp, "derr_fat16.img")
+    with open(img_b, "wb") as f:
+        f.truncate(8 * 1024 * 1024)
+    run_tool(["mkfs.fat", "-F", "16", "-s", "2", "-n", "DERRFAT", img_b])
+
+    retry_marker = b"BLKDEBUG_RETRY_FILE_OK_12345\r\n"
+    abort_marker = b"BLKDEBUG_ABORT_FILE_NEVER_PRINT\r\n"
+    p_retry = os.path.join(tmp, "RETRY.TXT")
+    p_abort = os.path.join(tmp, "ABORT.TXT")
+    with open(p_retry, "wb") as f:
+        f.write(retry_marker)
+    with open(p_abort, "wb") as f:
+        f.write(abort_marker)
+    mcopy_in(img_b, p_retry, "RETRY.TXT")
+    mcopy_in(img_b, p_abort, "ABORT.TXT")
+
+    with open(img_b, "rb") as f:
+        raw_b = f.read()
+    retry_lba = raw_b.index(retry_marker) // 512
+    abort_lba = raw_b.index(abort_marker) // 512
+
+    # C: blank/unformatted 1 MiB disk -> Not Ready Error, Drive C [Retry, Abort]
+    img_c = os.path.join(tmp, "derr_blank.img")
+    with open(img_c, "wb") as f:
+        f.truncate(1024 * 1024)
+
+    blkdbg_cfg = os.path.join(tmp, "blkdebug.conf")
+    with open(blkdbg_cfg, "w") as f:
+        f.write(
+            "[inject-error]\n"
+            'event = "read_aio"\n'
+            'errno = "5"\n'
+            f'sector = "{retry_lba}"\n'
+            'once = "on"\n\n'
+            "[inject-error]\n"
+            'event = "read_aio"\n'
+            'errno = "5"\n'
+            f'sector = "{abort_lba}"\n'
+        )
+
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "DERR")
+    qemu_cmd = [
+        "qemu-system-riscv64",
+        "-machine", "virt",
+        "-m", "128",
+        "-nographic",
+        "-global", "virtio-mmio.force-legacy=false",
+        "-kernel", elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:06:0A",
+        "-drive", f"if=none,id=d0,format=raw,file=blkdebug:{blkdbg_cfg}:{img_b}",
+        "-device", "virtio-blk-device,drive=d0",
+        "-drive", f"if=none,id=d1,format=raw,file={img_c}",
+        "-device", "virtio-blk-device,drive=d1",
+    ]
+
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=25.0)
+
+        # 1) Transient read error on B:RETRY.TXT -> prompt -> 'R' Retry -> full file prints!
+        sess.proc.stdin.write(b"TYPE B:RETRY.TXT\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Read Error, Drive B," in p_out, f"Missing Read Error prompt:\n{p_out}"
+        sess.proc.stdin.write(b"R")
+        sess.proc.stdin.flush()
+        r_out = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "BLKDEBUG_RETRY_FILE_OK_12345" in r_out, f"Retry did not deliver file:\n{r_out}"
+
+        # 2) Persistent read error on B:ABORT.TXT -> prompt -> 'A' Abort -> clean return to 0A}!
+        sess.proc.stdin.write(b"TYPE B:ABORT.TXT\r")
+        sess.proc.stdin.flush()
+        p_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
+        assert "Read Error, Drive B," in p_out, f"Missing Read Error prompt:\n{p_out}"
+        sess.proc.stdin.write(b"A")
+        sess.proc.stdin.flush()
+        a_out = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "BLKDEBUG_ABORT_FILE_NEVER_PRINT" not in a_out, f"Aborted read leaked data:\n{a_out}"
+
+        # 3) Unformatted C: -> DIR C: and DRIVE C: report Not Ready Error (not "No file"/"Invalid drive")!
+        for cmd in ("DIR C:", "DRIVE C:"):
+            sess.proc.stdin.write((cmd + "\r").encode("ascii"))
+            sess.proc.stdin.flush()
+            nr_out = sess.wait_for(b"[Retry, Abort] ", timeout=15.0).decode("latin1", "replace")
+            assert "Not Ready Error, Drive C" in nr_out, f"{cmd}: missing Not Ready Error:\n{nr_out}"
+            sess.proc.stdin.write(b"A")
+            sess.proc.stdin.flush()
+            after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+            assert "No file" not in after and "Invalid drive" not in after, f"{cmd}: bad post-abort output:\n{after}"
+
+        sess.proc.stdin.write(b"SHUTDOWN\r")
+        sess.proc.stdin.flush()
+        sess.proc.wait(timeout=10.0)
+    finally:
+        sess.close()
+
+    print("RV64 local disk error (blkdebug Read Error R/A + Not Ready Error C:) test PASS")
+
+
 def main() -> int:
     if not os.path.exists(TDFSD_BIN):
         raise RuntimeError(f"tdfsd binary not found at {TDFSD_BIN} (set TDFSD_BIN)")
@@ -621,6 +738,7 @@ def main() -> int:
         run_arch_suite(tmp, "RV32", "ARCH_RV32", "PLAT_QEMU_VIRT", "tdos-rv32.elf", "R32", False, "qemu-system-riscv32", rv32_bios_args(), tpamb=8)
         run_arch_suite(tmp, "X64", "ARCH_X86_64", "PLAT_PC", "tdos-x64.elf", "X64", True, "qemu-system-x86_64", [], tpamb=16)
         run_local_drive_a_rv64(tmp)
+        run_disk_error_rv64(tmp)
 
     print("ALL PHASE 2 STEP 1 (FAT READ-ONLY) TESTS PASSED")
     return 0

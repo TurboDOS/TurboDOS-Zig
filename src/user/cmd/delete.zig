@@ -45,7 +45,7 @@ fn deleteSingle(drv: u8, use_fatdir: bool, parsed_fcb: *const tdos.path.ParsedFc
     var is_ro = false;
     if (use_fatdir) {
         var entry: tdos.tdos.FatDirEntry = .{};
-        if (tdos.tdos.fatdirFind(drv, 0, 0x00, parsed_fcb.fcb[1..12], 0xFFFF, &entry) != 0) {
+        if (tdos.tdos.fatdirFind(drv, 0, 0x06, parsed_fcb.fcb[1..12], 0xFFFF, &entry) != 0) {
             tdos.io.writeLine("File not found");
             return 1;
         }
@@ -88,7 +88,7 @@ fn deleteWildcardFatdir(drv: u8, pat11: *const [11]u8, opt_n: bool, opt_y: bool)
     var mode: tdos.prompt.ConfirmMode = .all;
     var entry: tdos.tdos.FatDirEntry = .{};
 
-    while (tdos.tdos.fatdirFind(drv, pos, 0x00, pat11, 0xFFFF, &entry) == 0) {
+    while (tdos.tdos.fatdirFind(drv, pos, 0x06, pat11, 0xFFFF, &entry) == 0) {
         if ((entry.attr & 0x10) != 0) {
             pos = entry.pos;
             continue;

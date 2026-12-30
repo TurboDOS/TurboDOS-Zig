@@ -45,6 +45,7 @@ pub const Error = error{
     BadCluster,
     PathTooLong,
     InvalidArgument,
+    ServerAbort,
 } || blkdev.Error;
 
 pub const FatType = enum {
@@ -221,7 +222,38 @@ fn nextCacheStamp() u64 {
     return cache_clock;
 }
 
-fn getSector(dev_idx: u8, lba: u64) Error!*const [512]u8 {
+fn readSectorWithRetry(
+    drv_idx: u8,
+    dev_idx: u8,
+    lba: u64,
+    out: *[512]u8,
+    interactive: bool,
+) Error!bool {
+    while (true) {
+        block_ops.readSectors(dev_idx, lba, 1, out) catch |err| {
+            if (!interactive) return err;
+            const info: netreq.DiskErrorInfo = .{
+                .err_type = 0, // Read Error
+                .drive = drv_idx,
+                .track = @truncate(lba >> 5),
+                .sector = @intCast(lba & 31),
+                .count = 1,
+            };
+            const choice = netreq.promptDiskError(&info, 0xFFFF) orelse return err;
+            switch (choice) {
+                'R', 'r' => continue,
+                'I', 'i' => {
+                    @memset(out, 0);
+                    return true; // ignored: do not cache failed sector
+                },
+                else => return error.ServerAbort,
+            }
+        };
+        return false;
+    }
+}
+
+fn getSectorWithMode(drv_idx: u8, dev_idx: u8, lba: u64, interactive: bool) Error!*const [512]u8 {
     for (&sector_cache) |*slot| {
         if (slot.valid and slot.dev_idx == dev_idx and slot.lba == lba) {
             slot.stamp = nextCacheStamp();
@@ -244,17 +276,24 @@ fn getSector(dev_idx: u8, lba: u64) Error!*const [512]u8 {
 
     const victim = &sector_cache[victim_idx];
     victim.valid = false;
-    try block_ops.readSectors(dev_idx, lba, 1, &victim.data);
-    victim.valid = true;
-    victim.dev_idx = dev_idx;
-    victim.lba = lba;
-    victim.stamp = nextCacheStamp();
+    const ignored = try readSectorWithRetry(drv_idx, dev_idx, lba, &victim.data, interactive);
+    if (!ignored) {
+        victim.valid = true;
+        victim.dev_idx = dev_idx;
+        victim.lba = lba;
+        victim.stamp = nextCacheStamp();
+    }
     return &victim.data;
+}
+
+fn getSector(drv_idx: u8, dev_idx: u8, lba: u64) Error!*const [512]u8 {
+    return getSectorWithMode(drv_idx, dev_idx, lba, true);
 }
 
 // --- Volume & Drive State ---
 
 pub const FatVolume = struct {
+    drv_idx: u8 = 0,
     dev_idx: u8 = 0,
     fat_type: FatType = .fat16,
     part_lba: u64 = 0,
@@ -275,7 +314,6 @@ pub const FatVolume = struct {
 const MountState = union(enum) {
     unprobed,
     mounted: FatVolume,
-    failed,
 };
 
 const DriveState = struct {
@@ -408,6 +446,7 @@ fn isFatPartitionType(ptype: u8) bool {
 
 fn validateFatBpb(
     sec: *const [512]u8,
+    drv_idx: u8,
     dev_idx: u8,
     part_lba: u64,
     part_sectors: u64,
@@ -486,6 +525,7 @@ fn validateFatBpb(
     const data_start_lba = part_lba + data_off;
 
     return .{
+        .drv_idx = drv_idx,
         .dev_idx = dev_idx,
         .fat_type = fat_type,
         .part_lba = part_lba,
@@ -506,9 +546,11 @@ fn validateFatBpb(
 
 fn tryMountMbrPartition(
     entry: MbrPartEntry,
+    drv_idx: u8,
     dev_idx: u8,
     disk_sectors: u64,
-) ?FatVolume {
+    interactive: bool,
+) Error!?FatVolume {
     if (entry.boot_ind != 0x00 and entry.boot_ind != 0x80) return null;
     if (!isFatPartitionType(entry.part_type)) return null;
     const start_lba = std.mem.littleToNative(u32, entry.start_lba);
@@ -517,17 +559,17 @@ fn tryMountMbrPartition(
     const part_end = std.math.add(u64, start_lba, sec_cnt) catch return null;
     if (part_end > disk_sectors) return null;
 
-    const psec = getSector(dev_idx, start_lba) catch return null;
-    return validateFatBpb(psec, dev_idx, start_lba, sec_cnt, disk_sectors);
+    const psec = try getSectorWithMode(drv_idx, dev_idx, start_lba, interactive);
+    return validateFatBpb(psec, drv_idx, dev_idx, start_lba, sec_cnt, disk_sectors);
 }
 
-fn computeFreeClusters(vol: *FatVolume, bpb_sec: *const [512]u8) Error!void {
+fn computeFreeClusters(vol: *FatVolume, bpb_sec: *const [512]u8, interactive: bool) Error!void {
     if (vol.fat_type == .fat32) {
         const ext32: *const BpbFat32Ext = @ptrCast(bpb_sec[@sizeOf(BpbCommon) .. @sizeOf(BpbCommon) + @sizeOf(BpbFat32Ext)]);
         const fs_info_sec = std.mem.littleToNative(u16, ext32.fs_info);
         const rsvd_sec = std.mem.littleToNative(u16, @as(*const BpbCommon, @ptrCast(bpb_sec[0..@sizeOf(BpbCommon)])).rsvd_sec_cnt);
         if (fs_info_sec > 0 and fs_info_sec < rsvd_sec) {
-            if (getSector(vol.dev_idx, vol.part_lba + fs_info_sec)) |fsec| {
+            if (getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.part_lba + fs_info_sec, interactive)) |fsec| {
                 const fsi: *const FsInfoSector = @ptrCast(fsec);
                 const lead = std.mem.littleToNative(u32, fsi.lead_sig);
                 const struc = std.mem.littleToNative(u32, fsi.struc_sig);
@@ -539,7 +581,9 @@ fn computeFreeClusters(vol: *FatVolume, bpb_sec: *const [512]u8) Error!void {
                     vol.free_clusters = free_cnt;
                     return;
                 }
-            } else |_| {}
+            } else |err| {
+                if (err == error.ServerAbort) return err;
+            }
         }
     }
 
@@ -547,80 +591,109 @@ fn computeFreeClusters(vol: *FatVolume, bpb_sec: *const [512]u8) Error!void {
     var c: u32 = 2;
     const end_c = vol.cluster_count + 2;
     while (c < end_c) : (c += 1) {
-        const val = try readFatRaw(vol, c);
+        const val = try readFatRawMode(vol, c, interactive);
         if (val == 0) free_cnt += 1;
     }
     vol.free_clusters = free_cnt;
 }
 
-fn ensureMounted(drv_idx: u8) Error!*const FatVolume {
+fn promptNotReady(drv_idx: u8, interactive: bool) Error!bool {
+    if (!interactive) return error.NotReady;
+    const info: netreq.DiskErrorInfo = .{
+        .err_type = 2, // Not Ready Error
+        .drive = drv_idx,
+        .track = 0,
+        .sector = 0,
+        .count = 0,
+    };
+    const choice = netreq.promptDiskError(&info, 0xFFFF) orelse return error.NotReady;
+    return switch (choice) {
+        'R', 'r' => true,
+        else => error.ServerAbort,
+    };
+}
+
+fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*const FatVolume {
     if (drv_idx >= MAX_DRIVES) return error.InvalidDrive;
     const d = &drives[drv_idx];
     if (!d.configured) return error.InvalidDrive;
 
-    switch (d.mount) {
-        .mounted => |*vol| return vol,
-        .failed => return error.NotReady,
-        .unprobed => {},
-    }
-
-    d.mount = .failed;
-    if (d.dev_idx >= blkdev.MAX_DEVICES or d.part_sel > 4) return error.NotReady;
-    if (block_ops.sectorSize(d.dev_idx) != 512) return error.NotReady;
-    const disk_sectors = block_ops.sectorCount(d.dev_idx);
-    if (disk_sectors == 0) return error.NotReady;
-
-    const sec0_copy: [512]u8 = (getSector(d.dev_idx, 0) catch return error.IoError).*;
-    const sec0 = &sec0_copy;
-    var mounted_vol: ?FatVolume = null;
-    var bpb_lba: u64 = 0;
-
-    if (d.part_sel >= 1 and d.part_sel <= 4) {
-        const mbr: *const MbrSector = @ptrCast(sec0);
-        if (std.mem.littleToNative(u16, mbr.signature) != 0xAA55) return error.NotReady;
-        const entry = mbr.partitions[d.part_sel - 1];
-        if (tryMountMbrPartition(entry, d.dev_idx, disk_sectors)) |v| {
-            mounted_vol = v;
-            bpb_lba = v.part_lba;
+    while (true) {
+        switch (d.mount) {
+            .mounted => |*vol| return vol,
+            .unprobed => {},
         }
-    } else {
-        // Auto mode: check MBR FAT partitions first if valid MBR signature present,
-        // so an MBR over a previously superfloppy-formatted disk doesn't shadow MBR.
-        const mbr: *const MbrSector = @ptrCast(sec0);
-        if (std.mem.littleToNative(u16, mbr.signature) == 0xAA55) {
-            for (mbr.partitions) |entry| {
-                if (tryMountMbrPartition(entry, d.dev_idx, disk_sectors)) |v| {
+
+        if (d.dev_idx >= blkdev.MAX_DEVICES or d.part_sel > 4 or
+            block_ops.sectorSize(d.dev_idx) != 512)
+        {
+            if (try promptNotReady(drv_idx, interactive)) continue;
+        }
+        const disk_sectors = block_ops.sectorCount(d.dev_idx);
+        if (disk_sectors == 0) {
+            if (try promptNotReady(drv_idx, interactive)) continue;
+        }
+
+        const sec0_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, 0, interactive)).*;
+        const sec0 = &sec0_copy;
+        var mounted_vol: ?FatVolume = null;
+        var bpb_lba: u64 = 0;
+
+        if (d.part_sel >= 1 and d.part_sel <= 4) {
+            const mbr: *const MbrSector = @ptrCast(sec0);
+            if (std.mem.littleToNative(u16, mbr.signature) == 0xAA55) {
+                const entry = mbr.partitions[d.part_sel - 1];
+                if (try tryMountMbrPartition(entry, drv_idx, d.dev_idx, disk_sectors, interactive)) |v| {
                     mounted_vol = v;
                     bpb_lba = v.part_lba;
-                    break;
+                }
+            }
+        } else {
+            // Auto mode: check MBR FAT partitions first if valid MBR signature present,
+            // so an MBR over a previously superfloppy-formatted disk doesn't shadow MBR.
+            const mbr: *const MbrSector = @ptrCast(sec0);
+            if (std.mem.littleToNative(u16, mbr.signature) == 0xAA55) {
+                for (mbr.partitions) |entry| {
+                    if (try tryMountMbrPartition(entry, drv_idx, d.dev_idx, disk_sectors, interactive)) |v| {
+                        mounted_vol = v;
+                        bpb_lba = v.part_lba;
+                        break;
+                    }
+                }
+            }
+            if (mounted_vol == null) {
+                if (validateFatBpb(sec0, drv_idx, d.dev_idx, 0, disk_sectors, disk_sectors)) |v| {
+                    mounted_vol = v;
+                    bpb_lba = 0;
                 }
             }
         }
-        if (mounted_vol == null) {
-            if (validateFatBpb(sec0, d.dev_idx, 0, disk_sectors, disk_sectors)) |v| {
-                mounted_vol = v;
-                bpb_lba = 0;
-            }
-        }
+
+        var vol = mounted_vol orelse {
+            if (try promptNotReady(drv_idx, interactive)) continue;
+            return error.NotReady;
+        };
+        const bpb_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, bpb_lba, interactive)).*;
+        try computeFreeClusters(&vol, &bpb_copy, interactive);
+
+        d.mount = .{ .mounted = vol };
+        d.cwd_cluster = 0;
+        d.cwd_path = initRootPath();
+        d.cwd_len = 1;
+        return switch (d.mount) {
+            .mounted => |*v| v,
+            else => unreachable,
+        };
     }
+}
 
-    var vol = mounted_vol orelse return error.NotReady;
-    const bpb_copy: [512]u8 = (getSector(d.dev_idx, bpb_lba) catch return error.IoError).*;
-    try computeFreeClusters(&vol, &bpb_copy);
-
-    d.mount = .{ .mounted = vol };
-    d.cwd_cluster = 0;
-    d.cwd_path = initRootPath();
-    d.cwd_len = 1;
-    return switch (d.mount) {
-        .mounted => |*v| v,
-        else => unreachable,
-    };
+fn ensureMounted(drv_idx: u8) Error!*const FatVolume {
+    return ensureMountedInternal(drv_idx, true);
 }
 
 // --- FAT Cluster Chain Helpers ---
 
-fn readFatRaw(vol: *const FatVolume, cluster: u32) Error!u32 {
+fn readFatRawMode(vol: *const FatVolume, cluster: u32, interactive: bool) Error!u32 {
     if (cluster < 2 or cluster >= vol.cluster_count + 2) return error.CorruptFat;
 
     switch (vol.fat_type) {
@@ -630,11 +703,11 @@ fn readFatRaw(vol: *const FatVolume, cluster: u32) Error!u32 {
             const ent_off: usize = @intCast(fat_offset % 512);
             if (sec_off >= vol.fat_size_sectors) return error.CorruptFat;
 
-            const sec0 = try getSector(vol.dev_idx, vol.fat_start_lba + sec_off);
+            const sec0 = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off, interactive);
             const b0: u16 = sec0[ent_off];
             const b1: u16 = if (ent_off == 511) blk: {
                 if (sec_off + 1 >= vol.fat_size_sectors) return error.CorruptFat;
-                const sec1 = try getSector(vol.dev_idx, vol.fat_start_lba + sec_off + 1);
+                const sec1 = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off + 1, interactive);
                 break :blk sec1[0];
             } else sec0[ent_off + 1];
 
@@ -646,7 +719,7 @@ fn readFatRaw(vol: *const FatVolume, cluster: u32) Error!u32 {
             const sec_off = fat_offset / 512;
             const ent_off: usize = @intCast(fat_offset % 512);
             if (sec_off >= vol.fat_size_sectors) return error.CorruptFat;
-            const sec = try getSector(vol.dev_idx, vol.fat_start_lba + sec_off);
+            const sec = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off, interactive);
             return std.mem.readInt(u16, sec[ent_off..][0..2], .little);
         },
         .fat32 => {
@@ -654,10 +727,14 @@ fn readFatRaw(vol: *const FatVolume, cluster: u32) Error!u32 {
             const sec_off = fat_offset / 512;
             const ent_off: usize = @intCast(fat_offset % 512);
             if (sec_off >= vol.fat_size_sectors) return error.CorruptFat;
-            const sec = try getSector(vol.dev_idx, vol.fat_start_lba + sec_off);
+            const sec = try getSectorWithMode(vol.drv_idx, vol.dev_idx, vol.fat_start_lba + sec_off, interactive);
             return std.mem.readInt(u32, sec[ent_off..][0..4], .little) & 0x0FFFFFFF;
         },
     }
+}
+
+fn readFatRaw(vol: *const FatVolume, cluster: u32) Error!u32 {
+    return readFatRawMode(vol, cluster, true);
 }
 
 fn nextCluster(vol: *const FatVolume, cluster: u32) Error!?u32 {
@@ -739,7 +816,7 @@ const DirCursor = struct {
     fn next(self: *DirCursor) Error!?struct { idx: u32, entry: DirEntry } {
         if (self.is_fixed_root) {
             if (self.idx >= self.vol.root_ent_cnt) return null;
-            const sec = try getSector(self.vol.dev_idx, self.vol.root_start_lba + (self.idx / 16));
+            const sec = try getSector(self.vol.drv_idx, self.vol.dev_idx, self.vol.root_start_lba + (self.idx / 16));
             const off: usize = (self.idx % 16) * 32;
             const ent: *const DirEntry = @ptrCast(&sec[off]);
             const cur_idx = self.idx;
@@ -757,7 +834,7 @@ const DirCursor = struct {
 
         const ent_in_clus = self.idx % entries_per_clus;
         const lba = clusterToLba(self.vol, self.cur_cluster) + (ent_in_clus / 16);
-        const sec = try getSector(self.vol.dev_idx, lba);
+        const sec = try getSector(self.vol.drv_idx, self.vol.dev_idx, lba);
         const off: usize = (ent_in_clus % 16) * 32;
         const ent: *const DirEntry = @ptrCast(&sec[off]);
         const cur_idx = self.idx;
@@ -1275,7 +1352,7 @@ fn readRecordAt(vol: *const FatVolume, slot: *OpenFile, rec: u32, dma_out: *[128
     }
 
     const lba = clusterToLba(vol, slot.cur_cluster) + sec_in_clus;
-    const sec = try getSector(vol.dev_idx, lba);
+    const sec = try getSector(vol.drv_idx, vol.dev_idx, lba);
 
     const to_read: usize = @intCast(@min(@as(u64, 128), @as(u64, slot.file_size) - byte_off));
     @memcpy(dma_out[0..to_read], sec[off_in_sec .. off_in_sec + to_read]);
@@ -1290,7 +1367,9 @@ pub fn fReadSeq(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
     const slot = lookupOpenSlot(drv, fcb) orelse return 0xFF;
 
     if (fcb[32] >= 128) return 1;
-    const rec: u32 = (@as(u32, fcb[14] & 0x7F) << 12) |
+    // S2 (fcb[14]) is a full 8-bit byte per FILMGR.A (NEXTEXT) & FATMGR.A (DORW),
+    // giving up to 256 * 32 * 128 = 1,048,576 records (128 MiB).
+    const rec: u32 = (@as(u32, fcb[14]) << 12) |
         (@as(u32, fcb[12] & 0x1F) << 7) |
         @as(u32, fcb[32] & 0x7F);
 
@@ -1298,12 +1377,12 @@ pub fn fReadSeq(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
     if (rc == 0) {
         fcb[32] += 1;
         if (fcb[32] >= 128) {
-            if (!(fcb[14] == 0x7F and fcb[12] == 31)) {
+            if (!(fcb[14] == 0xFF and fcb[12] == 31)) {
                 fcb[32] = 0;
                 fcb[12] += 1;
                 if (fcb[12] >= 32) {
                     fcb[12] = 0;
-                    fcb[14] = (fcb[14] +% 1) & 0x7F;
+                    fcb[14] +%= 1;
                 }
             }
         }
@@ -1318,12 +1397,13 @@ pub fn fReadRand(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
     const rec: u32 = @as(u32, fcb[33]) |
         (@as(u32, fcb[34]) << 8) |
         (@as(u32, fcb[35]) << 16);
+    if (rec >= 0x100000) return 6; // FATMGR.A: seek past 128 MiB CP/M record limit
 
-    // Sync CR/EX/S2 from random record number.
+    // Sync CR/EX/S2 from random record number (full 8-bit S2).
     fcb[32] = @intCast(rec & 0x7F);
     const total_ext = rec >> 7;
     fcb[12] = @intCast(total_ext & 0x1F);
-    fcb[14] = @intCast((total_ext >> 5) & 0x7F);
+    fcb[14] = @intCast((total_ext >> 5) & 0xFF);
 
     return try readRecordAt(vol, slot, rec, dma_out);
 }
@@ -1345,8 +1425,8 @@ pub fn fSize(drv: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
 }
 
 pub fn fRandRec(fcb: *[36]u8) u8 {
-    const rec: u32 = (@as(u32, fcb[14] & 0x7F) << 12) |
-        (@as(u32, fcb[12] & 0x1F) << 7) |
+    const rec: u32 = ((@as(u32, fcb[14]) << 12) |
+        (@as(u32, fcb[12] & 0x1F) << 7)) +
         @as(u32, fcb[32]);
     fcb[33] = @truncate(rec);
     fcb[34] = @truncate(rec >> 8);
@@ -1400,7 +1480,7 @@ pub fn allocInfo(drv: u8) Error!tdfsd_fs.AllocInfo {
 }
 
 pub fn driveStatus(drv: u8) netreq.Regs {
-    _ = ensureMounted(drv) catch {
+    _ = ensureMountedInternal(drv, false) catch {
         return .{ .al = 0xFF, .bl = 0, .bh = 0 };
     };
     return .{ .al = 0, .bl = 1, .bh = 1 };
@@ -1860,4 +1940,257 @@ test "MBR-partitioned FAT32 mount, FSInfo, cyclic FAT guard, and corrupt BPB rej
     std.mem.writeInt(u16, pboot[11..13], 1024, .little);
     unmountAll();
     try std.testing.expectError(error.NotReady, ensureMounted(2));
+}
+
+// Sparse synthetic FAT32 disk for testing files > 64 MiB (up to 128 MiB) without
+// allocating 128 MiB of host RAM. Uses 32 KiB clusters (spc=64), 70000 clusters.
+const SparseBigDisk = struct {
+    const SPC: u8 = 64;
+    const RSVD: u16 = 32;
+    const FAT_SECS: u32 = 550; // 550 * 128 = 70400 FAT32 entries
+    const CLUSTERS: u32 = 70000;
+    const DATA_LBA: u64 = RSVD + 2 * FAT_SECS; // 1132
+    const TOT_SECS: u64 = DATA_LBA + @as(u64, CLUSTERS) * SPC;
+    const FILE_SIZE: u32 = 128 * 1024 * 1024; // full 128 MiB (0x100000 records)
+    const FILE_START_CLUS: u32 = 3; // contiguous clusters 3..4098 (4096 * 32 KiB = 128 MiB)
+    const FILE_CLUSTERS: u32 = FILE_SIZE / (@as(u32, SPC) * 512);
+
+    fn readSectors(_: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+        if (count != 1 or buf.len != 512) return error.InvalidBufferSize;
+        if (lba >= TOT_SECS) return error.OutOfBounds;
+        @memset(buf, 0);
+        if (lba == 0) {
+            writeBpb(buf[0..512], SPC, RSVD, 2, 0, 0, 0, @intCast(TOT_SECS), FAT_SECS, 2);
+            return;
+        }
+        if (lba == 1) {
+            std.mem.writeInt(u32, buf[0..4], 0x41615252, .little);
+            std.mem.writeInt(u32, buf[484..488], 0x61417272, .little);
+            std.mem.writeInt(u32, buf[488..492], CLUSTERS - FILE_CLUSTERS - 1, .little);
+            std.mem.writeInt(u32, buf[508..512], 0xAA550000, .little);
+            return;
+        }
+        if (lba >= RSVD and lba < RSVD + FAT_SECS) {
+            const base_clus: u32 = @intCast((lba - RSVD) * 128);
+            for (0..128) |i| {
+                const c = base_clus + @as(u32, @intCast(i));
+                const val: u32 = if (c == 0)
+                    0x0FFFFFF8
+                else if (c == 1 or c == 2)
+                    0x0FFFFFFF
+                else if (c >= FILE_START_CLUS and c < FILE_START_CLUS + FILE_CLUSTERS - 1)
+                    c + 1
+                else if (c == FILE_START_CLUS + FILE_CLUSTERS - 1)
+                    0x0FFFFFFF
+                else
+                    0;
+                std.mem.writeInt(u32, buf[i * 4 ..][0..4], val, .little);
+            }
+            return;
+        }
+        if (lba == DATA_LBA) {
+            writeDirEnt(buf[0..32], "HUGE    BIN", ATTR_ARCHIVE, FILE_START_CLUS, FILE_SIZE, 0, 0);
+            return;
+        }
+        const file_data_lba = DATA_LBA + @as(u64, FILE_START_CLUS - 2) * SPC;
+        if (lba >= file_data_lba and lba < file_data_lba + @as(u64, FILE_CLUSTERS) * SPC) {
+            const rel_sec: u32 = @intCast(lba - file_data_lba);
+            // Stamp each 128-byte record with its little-endian record index for verification.
+            for (0..4) |r| {
+                const rec_idx: u32 = rel_sec * 4 + @as(u32, @intCast(r));
+                std.mem.writeInt(u32, buf[r * 128 ..][0..4], rec_idx, .little);
+            }
+        }
+    }
+
+    fn sectorCount(_: usize) u64 {
+        return TOT_SECS;
+    }
+    fn sectorSize(_: usize) u32 {
+        return 512;
+    }
+};
+
+test "full 8-bit S2 reads files past 64 MiB up to 128 MiB and C-33 rejects >= 0x100000 with 6" {
+    reset();
+    setBlockOps(.{
+        .readSectors = SparseBigDisk.readSectors,
+        .sectorCount = SparseBigDisk.sectorCount,
+        .sectorSize = SparseBigDisk.sectorSize,
+    });
+    defer resetBlockOps();
+    configureDrive(1, 0, 0);
+
+    var fcb = makeFcb(2, "HUGE    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try openLen(1, 0, &fcb));
+    try std.testing.expectEqual(@as(u32, SparseBigDisk.FILE_SIZE), std.mem.readInt(u32, fcb[32..36], .little));
+    fcb[12] = 0;
+    fcb[14] = 0;
+    fcb[32] = 0;
+
+    var dma: [128]u8 = undefined;
+
+    // Seek via C-33 to record 0x7FFFF (128 bytes before 64 MiB), then read sequentially past 64 MiB.
+    std.mem.writeInt(u24, fcb[33..36], 0x7FFFF, .little);
+    try std.testing.expectEqual(@as(u8, 0), try fReadRand(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u32, 0x7FFFF), std.mem.readInt(u32, dma[0..4], .little));
+    try std.testing.expectEqual(@as(u8, 0x7F), fcb[14]);
+    try std.testing.expectEqual(@as(u8, 31), fcb[12]);
+    try std.testing.expectEqual(@as(u8, 127), fcb[32]);
+
+    // Sequential read of 0x7FFFF advances S2 from 0x7F -> 0x80 (crossing 64 MiB!).
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u32, 0x7FFFF), std.mem.readInt(u32, dma[0..4], .little));
+    try std.testing.expectEqual(@as(u8, 0x80), fcb[14]);
+    try std.testing.expectEqual(@as(u8, 0), fcb[12]);
+    try std.testing.expectEqual(@as(u8, 0), fcb[32]);
+
+    // Sequential read of 0x80000 and 0x80001 (past 64 MiB) succeeds!
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u32, 0x80000), std.mem.readInt(u32, dma[0..4], .little));
+    try std.testing.expectEqual(@as(u8, 0), fRandRec(&fcb));
+    try std.testing.expectEqual(@as(u32, 0x80001), std.mem.readInt(u24, fcb[33..36], .little));
+
+    // Read at 70 MiB (record 573440 = 0x8C000) and at final record 0xFFFFF (128 MiB - 128).
+    std.mem.writeInt(u24, fcb[33..36], 0x8C000, .little);
+    try std.testing.expectEqual(@as(u8, 0), try fReadRand(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u32, 0x8C000), std.mem.readInt(u32, dma[0..4], .little));
+
+    std.mem.writeInt(u24, fcb[33..36], 0xFFFFF, .little);
+    try std.testing.expectEqual(@as(u8, 0), try fReadRand(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u32, 0xFFFFF), std.mem.readInt(u32, dma[0..4], .little));
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u32, 0xFFFFF), std.mem.readInt(u32, dma[0..4], .little));
+    // Next sequential read at 128 MiB boundary returns 1 (EOF).
+    try std.testing.expectEqual(@as(u8, 1), try fReadSeq(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u8, 0), fRandRec(&fcb));
+    try std.testing.expectEqual(@as(u32, 0x100000), std.mem.readInt(u24, fcb[33..36], .little));
+
+    // C-33 with record >= 0x100000 returns 6 (FATMGR.A out-of-range seek).
+    std.mem.writeInt(u24, fcb[33..36], 0x100000, .little);
+    try std.testing.expectEqual(@as(u8, 6), try fReadRand(1, &fcb, &dma));
+}
+
+const FaultDiskState = struct {
+    disk: *TestDisk = undefined,
+    fail_lba: ?u64 = null,
+    fail_remaining: usize = 0,
+    next_choice: u8 = 'A',
+    prompt_calls: usize = 0,
+    last_info: netreq.DiskErrorInfo = .{
+        .err_type = 0xFF,
+        .drive = 0xFF,
+        .track = 0,
+        .sector = 0,
+        .count = 0,
+    },
+    last_node: u16 = 0,
+
+    fn readSectors(dev_idx: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+        if (fault_state.fail_lba) |fl| {
+            if (fl == lba and fault_state.fail_remaining > 0) {
+                fault_state.fail_remaining -= 1;
+                return error.IoError;
+            }
+        }
+        return mockReadSectors(dev_idx, lba, count, buf);
+    }
+
+    fn handler(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
+        fault_state.prompt_calls += 1;
+        fault_state.last_info = info.*;
+        fault_state.last_node = server_node;
+        return fault_state.next_choice;
+    }
+};
+
+var fault_state: FaultDiskState = .{};
+
+test "disk error handler: Retry/Ignore/Abort, Not Ready Error, and .unprobed recovery after mount I/O error" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    setFat12(img, 1, 0, 0xFF8);
+    setFat12(img, 1, 1, 0xFFF);
+    setFat12(img, 1, 2, 0xFFF);
+    const root_lba: usize = 1 + 4;
+    const data_lba: usize = root_lba + 4;
+    writeDirEnt(img[root_lba * 512 ..][0..32], "DATA    TXT", ATTR_ARCHIVE, 2, 12, 0, 0);
+    @memcpy(img[data_lba * 512 ..][0..12], "HELLO_RETRY!");
+
+    var blank_img: [512 * 16]u8 = @splat(0);
+    var disk: TestDisk = .{ .data = img };
+    var blank_disk: TestDisk = .{ .data = &blank_img };
+
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+    test_disks[1] = &blank_disk;
+    fault_state = .{ .disk = &disk };
+
+    reset();
+    setBlockOps(.{
+        .readSectors = FaultDiskState.readSectors,
+        .sectorCount = mockSectorCount,
+        .sectorSize = mockSectorSize,
+    });
+    defer {
+        netreq.setDiskErrorHandler(null);
+        resetBlockOps();
+    }
+    netreq.setDiskErrorHandler(FaultDiskState.handler);
+
+    configureDrive(1, 0, 0); // B: valid FAT12
+    configureDrive(2, 1, 0); // C: blank/unformatted
+
+    // 1. I/O error on first access (LBA 0) + Abort leaves B: .unprobed (not permanently failed!).
+    fault_state.fail_lba = 0;
+    fault_state.fail_remaining = 1;
+    fault_state.next_choice = 'A';
+    try std.testing.expectError(error.ServerAbort, allocInfo(1));
+    try std.testing.expectEqual(@as(u8, 0), fault_state.last_info.err_type);
+    try std.testing.expectEqual(@as(u8, 1), fault_state.last_info.drive);
+    try std.testing.expectEqual(@as(u16, 0xFFFF), fault_state.last_node);
+
+    // Next access after error clears mounts B: cleanly!
+    const ai = try allocInfo(1);
+    try std.testing.expect(ai.total_blks > 0);
+
+    // 2. Unformatted C: reports err_type == 2 (Not Ready Error) and aborts cleanly.
+    fault_state.next_choice = 'A';
+    try std.testing.expectError(error.ServerAbort, allocInfo(2));
+    try std.testing.expectEqual(@as(u8, 2), fault_state.last_info.err_type);
+    try std.testing.expectEqual(@as(u8, 2), fault_state.last_info.drive);
+
+    // 3. Transient mid-file read error + 'R' Retry recovers full file bytes.
+    var fcb = makeFcb(2, "DATA    TXT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, &fcb));
+    invalidateCache();
+    fault_state.fail_lba = data_lba;
+    fault_state.fail_remaining = 1;
+    fault_state.next_choice = 'R';
+    var dma: [128]u8 = undefined;
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+    try std.testing.expectEqualStrings("HELLO_RETRY!", dma[0..12]);
+
+    // 4. Read error + 'I' Ignore returns zeroed bytes WITHOUT caching the failed sector.
+    invalidateCache();
+    fcb[12] = 0;
+    fcb[14] = 0;
+    fcb[32] = 0;
+    fault_state.fail_lba = data_lba;
+    fault_state.fail_remaining = 1;
+    fault_state.next_choice = 'I';
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+    try std.testing.expect(std.mem.allEqual(u8, dma[0..12], 0));
+
+    // Subsequent read (after transient error cleared) must read real data, not stale ignored zeros!
+    fcb[12] = 0;
+    fcb[14] = 0;
+    fcb[32] = 0;
+    try std.testing.expectEqual(@as(u8, 0), try fReadSeq(1, &fcb, &dma));
+    try std.testing.expectEqualStrings("HELLO_RETRY!", dma[0..12]);
 }

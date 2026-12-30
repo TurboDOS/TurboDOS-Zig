@@ -31,3 +31,14 @@ TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # agai
 ```
 
 It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 1 GB of RAM, and has not been tried on a real PC. It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.
+
+## Local FAT Drives (`VFS_FAT32`)
+
+Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-only FAT12/16/32 support on VirtIO block devices (Phase 2 Step 1):
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
+```
+
+- Partitioning: recognises MBR partition tables (`1..4` or auto-selected first FAT partition) and unpartitioned superfloppy volumes; GPT partition tables are not yet recognised.
+- Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
