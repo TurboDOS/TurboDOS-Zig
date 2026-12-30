@@ -185,6 +185,17 @@ pub fn setDiskErrorHandler(handler: ?DiskErrorHandler) void {
     disk_error_handler = handler;
 }
 
+/// Invokes the registered console disk-error prompt callback (if any).
+/// Local disk backends pass `server_node = 0xFFFF` (matching TurboDOS `DSKERR`).
+pub fn promptDiskError(info: *const DiskErrorInfo, server_node: u16) ?u8 {
+    const handler = blk: {
+        const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+        break :blk disk_error_handler;
+    };
+    return if (handler) |cb| cb(info, server_node) else null;
+}
+
 pub fn currentSession() Error!*Session {
     const pid = dspchr.currentPid();
     return sessionForPid(pid);

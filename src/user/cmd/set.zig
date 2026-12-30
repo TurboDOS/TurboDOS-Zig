@@ -96,7 +96,7 @@ fn collectFat(
 
     var pos: u16 = 0;
     var entry: tdos.tdos.FatDirEntry = .{};
-    const sattr: u8 = if (include_dirs) 0x10 else 0x00;
+    const sattr: u8 = if (include_dirs) 0x16 else 0x06;
     while (ops.fatdirFind(ops.ctx, drv, pos, sattr, pat11, 0xFFFF, &entry) == 0) {
         pos = entry.pos;
         if (!include_dirs and (entry.attr & 0x10) != 0) continue;
@@ -107,6 +107,7 @@ fn collectFat(
                 .name11 = entry.name11,
                 .attr_f2 = (entry.attr & 0x10) != 0,
                 .attr_t1 = (entry.attr & 0x01) != 0,
+                .attr_t2 = (entry.attr & 0x04) != 0,
                 .attr_t3 = (entry.attr & 0x20) != 0,
                 .dos_attr = entry.attr,
             });

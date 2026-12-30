@@ -189,19 +189,21 @@ fn kernelSetUser(user: u8) void {
 
 fn kernelFcbOpen(cur_drv: u8, fcb: *[36]u8) u8 {
     var regs: netreq.Regs = .{ .cl = 15 };
-    vfs.fcbOp(15, cur_drv, &regs, fcb, null, null) catch return 0xFF;
+    vfs.setKernelOpenMode(true);
+    defer vfs.setKernelOpenMode(false);
+    vfs.fcbOp(15, cur_drv, kernelCurrentUser(), &regs, fcb, null, null) catch return 0xFF;
     return regs.al;
 }
 
 fn kernelFcbReadSeq(cur_drv: u8, fcb: *[36]u8, dma_out: *[128]u8) u8 {
     var regs: netreq.Regs = .{ .cl = 20 };
-    vfs.fcbOp(20, cur_drv, &regs, fcb, null, dma_out) catch return 0xFF;
+    vfs.fcbOp(20, cur_drv, kernelCurrentUser(), &regs, fcb, null, dma_out) catch return 0xFF;
     return regs.al;
 }
 
 fn kernelFcbClose(cur_drv: u8, fcb: *[36]u8) u8 {
     var regs: netreq.Regs = .{ .cl = 16 };
-    vfs.fcbOp(16, cur_drv, &regs, fcb, null, null) catch return 0xFF;
+    vfs.fcbOp(16, cur_drv, kernelCurrentUser(), &regs, fcb, null, null) catch return 0xFF;
     return regs.al;
 }
 

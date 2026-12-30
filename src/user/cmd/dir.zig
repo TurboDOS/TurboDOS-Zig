@@ -134,9 +134,9 @@ fn dirFatdir(
     var file_count: usize = 0;
     var entry: tdos.tdos.FatDirEntry = .{};
 
-    // Pass 1: subdirectories (<DIR>) sorted first.
+    // Pass 1: subdirectories (<DIR>) sorted first (0x16 includes Hidden/System/Dir, matching DIR.A).
     var pos: u16 = 0;
-    while (tdos.tdos.fatdirFind(drv, pos, 0x10, &pat11, 0xFFFF, &entry) == 0) {
+    while (tdos.tdos.fatdirFind(drv, pos, 0x16, &pat11, 0xFFFF, &entry) == 0) {
         pos = entry.pos;
         if ((entry.attr & 0x10) == 0) continue;
         if (entry.name11[0] == '.') continue;
@@ -153,9 +153,9 @@ fn dirFatdir(
         }
     }
 
-    // Pass 2: normal files sorted after directories.
+    // Pass 2: normal files (including System/Global + Hidden, matching DIR.A) sorted after directories.
     pos = 0;
-    while (tdos.tdos.fatdirFind(drv, pos, 0x00, &pat11, 0xFFFF, &entry) == 0) {
+    while (tdos.tdos.fatdirFind(drv, pos, 0x06, &pat11, 0xFFFF, &entry) == 0) {
         pos = entry.pos;
         if ((entry.attr & 0x10) != 0) continue;
         file_count += 1;

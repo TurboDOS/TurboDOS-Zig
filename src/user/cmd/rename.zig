@@ -133,7 +133,7 @@ fn lookupSingleFatdir(
     };
 
     var entry: tdos.tdos.FatDirEntry = .{};
-    if (ops.fatdirFind(ops.ctx, drv, 0, 0x10, name11, 0xFFFF, &entry) != 0) {
+    if (ops.fatdirFind(ops.ctx, drv, 0, 0x16, name11, 0xFFFF, &entry) != 0) {
         return null;
     }
     const is_dir = (entry.attr & 0x10) != 0;
@@ -181,7 +181,7 @@ fn collectWildcardFatdir(
 
     var pos: u16 = 0;
     var entry: tdos.tdos.FatDirEntry = .{};
-    while (ops.fatdirFind(ops.ctx, drv, pos, 0x00, pat11, 0xFFFF, &entry) == 0) {
+    while (ops.fatdirFind(ops.ctx, drv, pos, 0x06, pat11, 0xFFFF, &entry) == 0) {
         pos = entry.pos;
         if ((entry.attr & 0x10) != 0) continue;
         try matches.append(alloc, .{
@@ -240,7 +240,7 @@ fn collectExistingTargetsFatdir(
 
     var pos: u16 = 0;
     var entry: tdos.tdos.FatDirEntry = .{};
-    while (ops.fatdirFind(ops.ctx, drv, pos, 0x10, pat11, 0xFFFF, &entry) == 0) {
+    while (ops.fatdirFind(ops.ctx, drv, pos, 0x16, pat11, 0xFFFF, &entry) == 0) {
         pos = entry.pos;
         if (entry.name11[0] == '.') continue;
         try existing.put(alloc, entry.name11, {});

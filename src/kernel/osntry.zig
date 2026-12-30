@@ -139,6 +139,7 @@ pub fn checkAbort() Error!void {
 /// Section 4.7 program end / abort cleanup: runs `T-28` (end print job,
 /// ignoring errors if no printer) and `T-0` (`netreq.resetSession()`).
 pub fn endProgramCleanup() void {
+    vfs.closeProgramHandles();
     var regs: netreq.Regs = .{ .cl = 28 };
     netreq.callTFunction(&regs, null, null, null) catch {};
     netreq.resetSession() catch {};
@@ -322,11 +323,12 @@ pub fn sOsVer() Error!u16 {
 
 fn callFcb(fn_num: u8, fcb: *[36]u8, has_dma_in: bool, has_dma_out: bool, ch: u8) Error!u8 {
     try checkAbort();
-    const cur_drv = (try netreq.currentSession()).current_drive;
+    const sess = try netreq.currentSession();
     var regs: netreq.Regs = .{ .cl = fn_num, .ch = ch };
     try vfs.fcbOp(
         fn_num,
-        cur_drv,
+        sess.current_drive,
+        sess.user,
         &regs,
         fcb,
         if (has_dma_in) &state.dma_buf else null,
@@ -569,7 +571,8 @@ pub fn tdosRmdir(path: []const u8) Error!u16 {
 
 pub fn tdosOpenLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
-    return try vfs.openLen((try netreq.currentSession()).current_drive, fcb);
+    const sess = try netreq.currentSession();
+    return try vfs.openLen(sess.current_drive, sess.user, fcb);
 }
 
 pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
@@ -616,6 +619,17 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 req.ax_out = 0xFF;
                 return 0xFF;
             },
+        }
+    }
+    if ((req.route_ch & 0xF0) == 0x10) {
+        const drv = req.route_ch & 0x0F;
+        if (vfs.isLocalDrive(drv)) {
+            const res = try vfs.localUserFunc(drv, req.func_bl, req.dx, buf);
+            req.ax_out = res.al;
+            req.bx_out = @as(u16, res.bl) | (@as(u16, res.bh) << 8);
+            req.cx_out = @as(u16, res.cl) | (@as(u16, res.ch) << 8);
+            req.dx_out = @as(u16, res.dl) | (@as(u16, res.dh) << 8);
+            return res.al;
         }
     }
     const res = try tdfsd_fs.userFunc(

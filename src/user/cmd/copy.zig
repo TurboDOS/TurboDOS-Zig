@@ -221,7 +221,7 @@ fn checkDstExists(
     if (dst.use_fatdir) {
         _ = ops.fatdirChdir(ops.ctx, dst.drv, dst.abs_dir[0..dst.abs_dir_len]);
         var entry: tdos.tdos.FatDirEntry = .{};
-        if (ops.fatdirFind(ops.ctx, dst.drv, 0, 0x00, dst11, 0xFFFF, &entry) == 0) {
+        if (ops.fatdirFind(ops.ctx, dst.drv, 0, 0x06, dst11, 0xFFFF, &entry) == 0) {
             out_is_ro.* = (entry.attr & 0x01) != 0;
             return true;
         }
