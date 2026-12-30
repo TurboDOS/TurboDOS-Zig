@@ -1,7 +1,5 @@
 //! 16550A UART driver with interrupt-driven RX & TX ring buffers and polled fallback.
 
-const builtin = @import("builtin");
-
 const REG_RBR: usize = 0; // Receive Buffer Register (read)
 const REG_THR: usize = 0; // Transmitter Holding Register (write)
 const REG_IER: usize = 1; // Interrupt Enable Register
@@ -43,17 +41,22 @@ var tx_head: usize = 0;
 var tx_tail: usize = 0;
 var tx_active: bool = false;
 
-/// On a PC the registers are I/O ports, elsewhere memory.
-const port_io = builtin.cpu.arch == .x86_64;
-const port = if (port_io) @import("../arch/x86_64/port.zig") else struct {};
+/// Register access, from the platform where the registers are not in memory
+/// (I/O ports on a PC).
+pub const RegOps = struct {
+    read: ?*const fn (base: usize, offset: usize) u8 = null,
+    write: ?*const fn (base: usize, offset: usize, val: u8) void = null,
+};
+
+var reg_ops: RegOps = .{};
 
 inline fn regRead(offset: usize) u8 {
-    if (port_io) return port.in8(@intCast(uart_base + offset));
+    if (reg_ops.read) |f| return f(uart_base, offset);
     return @as(*volatile u8, @ptrFromInt(uart_base + offset)).*;
 }
 
 inline fn regWrite(offset: usize, val: u8) void {
-    if (port_io) return port.out8(@intCast(uart_base + offset), val);
+    if (reg_ops.write) |f| return f(uart_base, offset, val);
     @as(*volatile u8, @ptrFromInt(uart_base + offset)).* = val;
 }
 
@@ -69,7 +72,8 @@ inline fn updateIer() void {
     regWrite(REG_IER, ier);
 }
 
-pub fn init(base_addr: usize) void {
+pub fn init(base_addr: usize, ops: RegOps) void {
+    reg_ops = ops;
     uart_base = base_addr;
     rx_head = 0;
     rx_tail = 0;

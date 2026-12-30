@@ -89,6 +89,7 @@ _start:
     movl    %eax, %gs
     movq    $__stack_top, %rsp
     movq    $0, kernel_pml4(%rip)   /* drop the identity map: NULL now faults */
+    movq    $0, boot_pdpt(%rip)     /* and its alias at 0xFFFFFF8000000000 */
     movq    %cr3, %rax
     movq    %rax, %cr3
 

@@ -172,7 +172,8 @@ pub inline fn allowUserAccess() void {
     if (smap_on) asm volatile ("stac" ::: .{ .memory = true });
 }
 
-/// Also on every entry from a program, which can set the AC flag itself.
+/// Also on every trap: a program can set the AC flag itself, and an interrupt
+/// in the middle of a user copy arrives with it set.
 pub inline fn denyUserAccess() void {
     if (smap_on) asm volatile ("clac" ::: .{ .memory = true });
 }
@@ -208,6 +209,11 @@ pub inline fn interruptsEnabled() bool {
 
 /// Sleeps until an interrupt has been served; leaves the interrupt flag as it
 /// was. `sti` takes effect after `hlt` starts, so no wake-up can be lost.
+/// Stops the CPU for good: only an NMI ends `hlt` with interrupts off.
+pub fn haltForever() noreturn {
+    while (true) asm volatile ("cli; hlt");
+}
+
 pub inline fn waitInterrupt() void {
     const was_on = interruptsEnabled();
     asm volatile (

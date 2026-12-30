@@ -56,10 +56,7 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 fn powerOff() noreturn {
     _ = cpu.disableInterrupts();
     port.out16(0x604, 0x2000);
-    while (true) {
-        cpu.waitInterrupt();
-        _ = cpu.disableInterrupts();
-    }
+    cpu.haltForever();
 }
 
 fn pciAddress(devfn: u8, offset: u8) u32 {
@@ -74,6 +71,14 @@ fn pciRead(devfn: u8, offset: u8) u32 {
 fn pciWrite(devfn: u8, offset: u8, val: u32) void {
     port.out32(0xCF8, pciAddress(devfn, offset));
     port.out32(0xCFC, val);
+}
+
+fn uartRead(base: usize, offset: usize) u8 {
+    return port.in8(@intCast(base + offset));
+}
+
+fn uartWrite(base: usize, offset: usize, val: u8) void {
+    port.out8(@intCast(base + offset), val);
 }
 
 fn mapMmio(phys: u64, len: u32) ?usize {
@@ -99,7 +104,7 @@ fn virtToPhys(virt: usize) u64 {
 
 pub fn init(_: usize, start_info: usize) void {
     cpu.init();
-    uart.init(COM1);
+    uart.init(COM1, .{ .read = uartRead, .write = uartWrite });
 
     const kernel_phys = mmu.virtToPhys(@intFromPtr(&__kernel_start));
     const end = pvh.ramEndAbove(start_info, kernel_phys, mmu.KERNEL_OFFSET) catch |err|
@@ -186,7 +191,9 @@ fn handleIrq(irq: usize, from_user: bool) usize {
 /// Called by `trap.S` for every vector. Non-zero ends the running program.
 export fn trapDispatch(tf: *cpu.TrapFrame) callconv(.c) usize {
     const from_user = (tf.cs & 3) == 3;
-    if (from_user) cpu.denyUserAccess();
+    // Always: an interrupt can also arrive inside copyFromUser/copyToUser, and
+    // the CPU leaves AC set then. `iretq` gives the copy its AC back.
+    cpu.denyUserAccess();
 
     if (tf.vector >= cpu.VEC_IRQ0 and tf.vector < cpu.VEC_IRQ0 + 16) {
         return handleIrq(tf.vector - cpu.VEC_IRQ0, from_user);

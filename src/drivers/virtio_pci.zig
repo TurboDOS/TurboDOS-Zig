@@ -11,7 +11,7 @@ pub const ConfigOps = struct {
     mapMmio: *const fn (phys: u64, len: u32) ?usize,
 };
 
-pub const Error = error{ NoModernInterface, BarOutOfReach };
+pub const Error = error{ NoModernInterface, BarOutOfReach, NoInterruptLine };
 
 const VENDOR_VIRTIO: u16 = 0x1AF4;
 const NET_TRANSITIONAL: u16 = 0x1000;
@@ -62,7 +62,11 @@ pub fn probe(cfg: ConfigOps) Error!?u32 {
 
         cfg.write(df, 0x04, (cfg.read(df, 0x04) & 0xFFFF) | 0x0006); // memory, bus master
         try mapCapabilities(cfg, df);
-        return cfg.read(df, 0x3C) & 0xFF;
+        // Interrupt line as the firmware routed it: 0xFF is none, and 0 to 2
+        // belong to the timer, the keyboard and the cascade.
+        const line = cfg.read(df, 0x3C) & 0xFF;
+        if (line < 3 or line > 15) return error.NoInterruptLine;
+        return line;
     }
     return null;
 }
