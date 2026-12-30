@@ -2,8 +2,8 @@
 
 **Repository:** `TurboDOS/TurboDOS-Zig`  
 **Related Plans:** `TurboDOS86/docs/plans/PLAN_TURBODOS_ZIG.md`, `TurboDOS86/docs/plans/PLAN_MULTITASKING_TCPIP.md`, `docs/TURBODOS_ZIG_COMMANDS.md`  
-**References Studied:** `TurboDOS86/tools/tcpip386/telnet.c`, `TurboDOS86/pcsmp/CONVC.A`, `TurboDOS86/CONMGR.A`, `MJW-TDOS-Sources/src/{CONMDMPL.MAC,SETATTN.MAC,XM.MAC}`, `MJW-TDOS-Sources/16Bit/CONDRV.A`, QNX Neutrino, OpenVMS (`TTDRIVER`/`VTAn:`), LiberNT/NT  
-**Status:** Design proposal for review & advice (2026-12-30)
+**References Studied:** `TurboDOS86/docs/manuals/8086-implementors-guide/` (IIG1 "Process Level", IIG4 "Console Driver", IIG5 "User-Defined Functions" / `T-41`), `TurboDOS86/tools/tcpip386/telnet.c`, `TurboDOS86/pcsmp/CONVC.A`, `TurboDOS86/CONMGR.A`, `MJW-TDOS-Sources/src/{CONMDMPL.MAC,SETATTN.MAC,XM.MAC}`, `MJW-TDOS-Sources/16Bit/CONDRV.A`, QNX Neutrino, OpenVMS (`TTDRIVER`/`VTAn:`), LiberNT/NT  
+**Status:** Deferred until commands and local disks work (John, 2026-12-30). Design proposal only — do not start implementation yet.
 
 ---
 
@@ -86,7 +86,7 @@ pub const SessionCtx = struct {
 ```
 
 **Why this matters:**
-- **Zero interference between sessions:** Running `T-0` (`resetSession`) or faulting in Session 2 only closes Session 2's open files/locks and destroys Session 2's MMU space; Session 1 and `Session 0` services keep running untouched.
+- **Zero interference between sessions (including `tdfsd`):** Each session's `dspchr` process owns a distinct non-zero TurboDOS process ID (`MSGPID` / `MSGOPR`, already allocated uniquely in `dspchr.zig`) and its own `netreq.Session` server list. On the wire, `tdfsd` keys open files and record locks by `(node, pid)`, so a `T-0` (`resetSession`) or fault in Session 2 closes **only** Session 2's open files and locks; Session 1 and `Session 0` services keep running untouched. *(Verification gate for Step S3: two concurrent sessions holding independent `C-42` record locks — aborting or ending Session 2 must release Session 2's lock while keeping Session 1's lock intact.)*
 - **Scales cleanly:** Creating a new session allocates one `dspchr` process + `SessionCtx` + `VTerm` (~12 KB kernel RAM) — not a 1 MB VM. User TPA memory is allocated only while a program is actually running (or kept per active user program).
 - **Multi-CPU ready (Phase 2/3):** Because session state is per-process rather than global, adding SMP cores only requires locking shared `dspchr` queues, `memmgr`, and `netmgr` — not rewriting `osntry`/`conmgr`/`cmdint`.
 
@@ -135,13 +135,17 @@ pub const ConsoleMode = packed struct(u32) {
 2. **`conmgr.zig` layer:**
    - `checkAttention()` is a no-op when `atn_enable == false` (no self-patching `RET`!).
    - `C-6` (`C_RAWIO`, `DL = 0xFF/0xFE/0xFD` input, `0x00..0xFC` output) and `C-3`/`C-4` (`RCIFCN`/`RCOFCN`) pass all 256 byte values (`0x00..0xFF`) unmodified.
-   - Note: `C-6` with `DL = 0xFD..0xFF` is already reserved as input subfunctions in CP/M 3 / TurboDOS, so binary TX of bytes `0xFD`, `0xFE`, `0xFF` must use **`C-4` (`RCOFCN` Raw Console Output)** or **`C-2` (`C_WRITE`)** in `raw_8bit` mode (which passes all `0x00..0xFF` cleanly!).
+   - Note: `C-6` with `DL = 0xFD..0xFF` is already reserved as input subfunctions in CP/M 3 / TurboDOS, so binary TX of bytes `0x00..0xFF` uses **`C-4` (`RCOFCN` Raw Console Output)**, which passes straight to the driver in `CONMGR.A`. Leave **`C-2` (`C_WRITE`) unchanged** so its semantics never vary with console mode.
 3. **Network transport layer (Telnet / SSH):**
    - **SSH:** Already 8-bit clean on the channel; toggling `atn_enable = false, raw_8bit = true` is immediately sufficient for XMODEM/YMODEM/ZMODEM/Kermit over SSH!
    - **Telnet:** When `raw_8bit` transitions `false -> true`, the Telnet transport negotiates **RFC 856 `IAC WILL BINARY` + `IAC DO BINARY`** (still escaping literal `0xFF` as `IAC IAC` on the wire per Telnet framing, and disabling `CR -> CR NUL` / `CR LF -> CR` conversions!). When `raw_8bit` returns `true -> false`, it restores NVT ASCII mode cleanly.
-4. **Crash / abort safety (OpenVMS rundown rule):**
+4. **Crash / abort safety & escape path while attention is off (OpenVMS rundown rule):**
    - A file-transfer program (`XMODEM`, `ZMODEM`, `KERMIT`) calls `T-41` to enter `raw_8bit = true, atn_enable = false` with `scope = program` (default).
    - If the program exits normally, faults, or its transport disconnects, `endProgramCleanup()` automatically resets `program_mode = null`, immediately restoring `ATNCHR` detection!
+   - **Escape path if a program hangs while `atn_enable == false`:** Because the session's own console cannot deliver `ATNCHR` while passthrough is active, recovery must always have an out-of-band path:
+     1. **Transport disconnect / hangup** (TCP close, SSH EOF, or serial carrier drop) notifies the `VTerm` out-of-band, restores `atn_enable = true`, and aborts the hung program (or detaches if configured).
+     2. **Cross-session control** (from another local VC, serial console, or privileged session via `RESET` / session kill) can abort or reset the hung session directly.
+     3. **Optional inactivity/watchdog timeout** on `program_mode` (when requested by the caller or configured on a remote session) automatically restores `atn_enable = true` if no I/O progresses.
    - A manual `SETATTN OFF` / `SETATTN ON` command (matching MJW's utility) uses `scope = session` so a user can run legacy 8-bit/16-bit tools that don't know about `T-41`.
 
 ### 3.4 Programmatic Interface (`T-41` Local Module `"CONCTL  "`)
@@ -163,11 +167,13 @@ Rather than inventing ad-hoc syscalls outside `ROADMAP.md` §3.3, expose per-ses
 
 Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space and does not save/restore user FP registers across `dspchr` context switches. Supporting **N concurrent user sessions** requires two small HAL additions:
 1. **`hal.mmuSwitchUser(mmu_ctx: ?*hal.UserMmu)`:** Called by `dspchr` when switching to a process that owns a user address space (switching `satp` on RISC-V with ASID or `sfence.vma`, or `CR3` on x86-64). Kernel-only processes (`NETMGR`, `idle`, `NETSVC`) stay on the kernel page table (zero switch cost on x86-64 high-half kernel; lightweight on RISC-V).
-2. **`hal.fpSave(state)` / `hal.fpRestore(state)`:** Save/restore `f0..f31` + `fcsr` (RISC-V, inside `.option arch, +d` only when `sstatus.FS == Dirty`!) or `FXSAVE`/`FXRSTOR` (x86-64) **only when switching between two user-mode sessions** (zero cost when switching between user mode and kernel-only processes, because the kernel is compiled without FP/SSE!).
+2. **`hal.fpSave(state)` / `hal.fpRestore(state)`:** On every switch from one user-mode session to another, **save** the outgoing session's `f0..f31` + `fcsr` (RISC-V, inside `.option arch, +d`, skipping save only if `sstatus.FS != Dirty`) or `FXSAVE` (x86-64), and **always load** the incoming session's saved FP/SSE state (or load the clean zero/initial state if the incoming session has not used FP yet) so one session can never observe another session's floating-point register values. Switches between a user session and kernel-only processes remain zero-cost because the kernel is compiled without FP/SSE.
 
 ---
 
-## 5. Phased Implementation Plan (Zero Churn to Phase 1)
+## 5. Phased Implementation Plan (Deferred Until Commands & Local Disks Work)
+
+> **Sequencing decision (John, 2026-12-30):** All steps below — including Step S1 and 8-bit transfers — wait until the external Zig commands and local disks (FAT32) are working. Do not start before then.
 
 1. **Step S1 — `VTerm` & 8-bit passthrough for single session:**
    - Add `ConsoleMode` (`atn_enable`, `raw_8bit`, `ff_translate`), `VTerm` struct, `T-41 CONCTL  ` module, auto-restore in `endProgramCleanup()`, and `SETATTN` Zig utility.
@@ -183,10 +189,10 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
 
 ---
 
-## 6. Decisions / Advice Requested From Review
+## 6. Decisions & Review Status
 
-1. **Module name & ABI:** Is a new local `T-41` module `"CONCTL  "` the right home for `RAW_8BIT` / `ATN_ENABLE` / `SETATTN` (with optional `"CONMDM  "` compatibility later for `EMU86`/`TZ80`), or should we use an `ECALL` number in `ROADMAP.md` §3.3?
-2. **Auto-restore default:** Should a program toggling passthrough always auto-restore on exit/fault (`program_mode`), reserving session-persistent `ATN_ENABLE = false` exclusively for an explicit `SETATTN OFF` flag?
-3. **Binary TX syscall:** Confirm `C-4` (`RCOFCN` Raw Console Output) and `C-2` (in `raw_8bit` mode) as the standard byte-clean TX calls, since `C-6` (`C_RAWIO`) reserves `0xFD..0xFF` for input subfunctions.
-4. **Telnet `RFC 856 BINARY` in `pcsmp`:** Worth also adding `OPT_BINARY` negotiation to `TurboDOS86/tools/tcpip386/telnet.c` separately, or leave `pcsmp` Telnet as-is and focus on `TurboDOS-Zig`?
-5. **Sequencing:** Should **Step S1** (single-session `VTerm` + 8-bit passthrough + `SETATTN`) wait until after Wave 1 commands & Phase 2 local FAT32, or land right after Wave 1?
+1. **Module name & ABI:** Proposed local `T-41` module `"CONCTL  "` (TurboDOS's own extension mechanism, needs no new syscall number in `ROADMAP.md` §3.3; optional `"CONMDM  "` compatibility later for `EMU86`/`TZ80`). *(Pending John's approval when work starts.)*
+2. **Auto-restore default:** Always auto-restore on normal exit, fault, and abort (`program_mode`); only explicit `SETATTN OFF` (`session_mode`) persists across commands. *(Pending John's approval when work starts.)*
+3. **Binary TX syscall:** Use `C-4` (`RCOFCN` Raw Console Output) for 8-bit clean output (`0x00..0xFF`), keeping `C-2` (`C_WRITE`) unchanged so one call never changes meaning with console mode. *(Pending John's approval when work starts.)*
+4. **Telnet `RFC 856 BINARY` in `pcsmp`:** **Decided (John, 2026-12-30):** 8-bit transfers wait until the local disks work; `pcsmp`'s Telnet stays as-is for now.
+5. **Sequencing:** **Decided (John, 2026-12-30):** All sessions & 8-bit passthrough work — Step S1 included — waits until the external commands and local disks are working.
