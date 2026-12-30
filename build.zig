@@ -333,7 +333,80 @@ pub fn build(b: *std.Build) void {
             prog_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
             b.installArtifact(prog_exe);
         }
+
+        // Step 1.7 C user runtime (`libcrv`) + `STRESRV.{R64,R32,X64}` stress test.
+        const base_c_flags = [_][]const u8{
+            "-ffreestanding",
+            "-nostdinc",
+            "-fno-builtin",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+        };
+        const c_flags: []const []const u8 = switch (arch) {
+            .rv64 => &(.{"-mabi=lp64d"} ++ base_c_flags),
+            .rv32 => &(.{"-mabi=ilp32d"} ++ base_c_flags),
+            .x86_64 => &base_c_flags,
+        };
+        const c_mod = b.createModule(.{
+            .target = user_target,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+        });
+        c_mod.addIncludePath(b.path("src/user/libtdos/include"));
+        if (arch == .x86_64) {
+            c_mod.addAssemblyFile(b.path("src/user/x86_64/crt0_c.S"));
+            c_mod.addAssemblyFile(b.path("src/user/libtdos/c/setjmp_x64.S"));
+        } else {
+            c_mod.addIncludePath(b.path("src/arch/riscv"));
+            c_mod.addAssemblyFile(b.path("src/user/crt0_c.S"));
+            c_mod.addAssemblyFile(b.path("src/user/libtdos/c/setjmp.S"));
+        }
+        c_mod.addCSourceFiles(.{
+            .root = b.path("src/user"),
+            .files = &.{
+                "libtdos/c/crt_init.c",
+                "libtdos/c/ctype.c",
+                "libtdos/c/string.c",
+                "libtdos/c/stdlib.c",
+                "libtdos/c/malloc.c",
+                "libtdos/c/io.c",
+                "libtdos/c/stdio.c",
+                "test_progs/stresrv.c",
+            },
+            .flags = c_flags,
+        });
+
+        const stresrv_name = std.fmt.allocPrint(b.allocator, "STRESRV.{s}", .{user_ext}) catch @panic("OOM");
+        const stresrv_exe = b.addExecutable(.{
+            .name = stresrv_name,
+            .root_module = c_mod,
+        });
+        stresrv_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
+        b.installArtifact(stresrv_exe);
     }
+
+    // Step 1.7 post-link `.tdos_par` ELF stamping tool (`zig build par -- <in.elf> <new.par> -o <out.elf>`).
+    const sysgen_par_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/sysgen_par.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const par_tool_mod = b.createModule(.{
+        .root_source_file = b.path("tools/par_tool.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    par_tool_mod.addImport("sysgen_par", sysgen_par_host_mod);
+    const par_tool_exe = b.addExecutable(.{
+        .name = "par_tool",
+        .root_module = par_tool_mod,
+    });
+    const run_par_tool = b.addRunArtifact(par_tool_exe);
+    run_par_tool.addPassthruArgs();
+    const par_step = b.step("par", "Patch .tdos_par section in a built kernel ELF");
+    par_step.dependOn(&run_par_tool.step);
 
     // Host unit tests for `.PAR` parser, `SysConfig` layout, `memmgr`, `link_v3`,
     // `msgfmt`, `netmgr`, `netreq`, `vfs`, and `cmdint`.
@@ -424,6 +497,15 @@ pub fn build(b: *std.Build) void {
     const elf_load_tests = b.addTest(.{
         .root_module = elf_load_test_mod,
     });
+    const par_tool_test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/par_tool.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    par_tool_test_mod.addImport("sysgen_par", sysgen_par_host_mod);
+    const par_tool_tests = b.addTest(.{
+        .root_module = par_tool_test_mod,
+    });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -434,7 +516,8 @@ pub fn build(b: *std.Build) void {
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
     const run_user_mem_tests = b.addRunArtifact(user_mem_tests);
     const run_elf_load_tests = b.addRunArtifact(elf_load_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, and elf_load");
+    const run_par_tool_tests = b.addRunArtifact(par_tool_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, and par_tool");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
@@ -448,4 +531,5 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(user_mem_x64_tests).step);
     }
     test_step.dependOn(&run_elf_load_tests.step);
+    test_step.dependOn(&run_par_tool_tests.step);
 }

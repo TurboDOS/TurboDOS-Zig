@@ -15,10 +15,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/11] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem & elf_load) ==="
+echo "=== [1/12] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load & par_tool) ==="
 (cd "${ROOT}" && "${ZIG}" build test)
 
-echo "=== [2/11] Running negative .GEN / .PAR build checks ==="
+echo "=== [2/12] Running negative .GEN / .PAR build checks ==="
 cat > "${TMP_DIR}/BAD_KEY.GEN" <<'EOF'
 ARCH_RV64
 PLAT_QEMU_VIRT
@@ -85,7 +85,7 @@ grep -qi "planned but not built" "${TMP_DIR}/unbuilt.log" || {
 }
 echo "Negative test PASS: planned-but-unbuilt .GEN module rejected."
 
-echo "=== [3/11] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
+echo "=== [3/12] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
@@ -97,7 +97,7 @@ readelf -S "${RV32_ELF}" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par miss
 ls -l "${RV64_ELF}" "${RV32_ELF}"
 size "${RV64_ELF}" "${RV32_ELF}"
 
-echo "=== [4/11] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
+echo "=== [4/12] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
 python3 - "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import subprocess
@@ -239,7 +239,7 @@ for name, cmd, expected_strings, echo_payload in cases:
         raise
 PYEOF
 
-echo "=== [5/11] Building -Dtest_dspchr=true, -Dtest_link=true & -Dtest_netreq=true RV64 & RV32 kernels ==="
+echo "=== [5/12] Building -Dtest_dspchr=true, -Dtest_link=true & -Dtest_netreq=true RV64 & RV32 kernels ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_dspchr=true)
 cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-dspchr.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_dspchr=true)
@@ -259,7 +259,7 @@ cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-netreq.elf"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
-echo "=== [6/11] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
+echo "=== [6/12] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
 python3 - "${TMP_DIR}/tdos-rv64-dspchr.elf" "${TMP_DIR}/tdos-rv32-dspchr.elf" <<'PYEOF'
 import os
 import subprocess
@@ -309,7 +309,7 @@ for name, cmd in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== [7/11] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
+echo "=== [7/12] Running Step 1.3 legacy VirtIO-MMIO v1 rejection test ==="
 python3 - "${RV64_ELF}" <<'PYEOF'
 import subprocess
 import sys
@@ -330,7 +330,7 @@ if "-global virtio-mmio.force-legacy=false" not in res.stdout:
 print("Legacy VirtIO-MMIO v1 rejection PASS")
 PYEOF
 
-echo "=== [8/11] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
+echo "=== [8/12] Running Step 1.3 live private-tdfsd link test (RV64 & RV32, SOAK_SECONDS=${SOAK_SECONDS:-15}) ==="
 TDFSD_BIN="${TDFSD_BIN:-${ROOT}/../tdfsd/tdfsd}"
 if [[ ! -x "${TDFSD_BIN}" ]]; then
     echo "ERROR: executable tdfsd binary not found at ${TDFSD_BIN}." >&2
@@ -510,7 +510,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             tdfsd_log.close()
 PYEOF
 
-echo "=== [9/11] Running Step 1.4 live private-tdfsd -t netreq/netmgr test & trace verification (RV64 & RV32) ==="
+echo "=== [9/12] Running Step 1.4 live private-tdfsd -t netreq/netmgr test & trace verification (RV64 & RV32) ==="
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${TMP_DIR}/tdos-rv64-netreq.elf" "${TMP_DIR}/tdos-rv32-netreq.elf" <<'PYEOF'
 import os
 import re
@@ -705,7 +705,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             print(f"  {line}")
 PYEOF
 
-echo "=== [10/11] Running Step 1.5 live cmdint shell test (RV64 & RV32) ==="
+echo "=== [10/12] Running Step 1.5 live cmdint shell test (RV64 & RV32) ==="
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import re
@@ -1083,7 +1083,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             tdfsd_log.close()
 PYEOF
 
-echo "=== [11/11] Running Step 1.6 U-mode programs test (RV64 & RV32, SPIN_SECONDS=${SPIN_SECONDS:-10}) ==="
+echo "=== [11/12] Running Step 1.6 U-mode programs test (RV64 & RV32, SPIN_SECONDS=${SPIN_SECONDS:-10}) ==="
 mkdir -p "${TMP_DIR}/progs_rv64" "${TMP_DIR}/progs_rv32"
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 cp "${ROOT}/zig-out/bin/"*.R64 "${TMP_DIR}/progs_rv64/"
@@ -1349,4 +1349,259 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
             tdfsd_log.close()
 PYEOF
 
-echo "=== All Step 1.1..1.6 checks passed ==="
+echo "=== [12/12] Running Step 1.7 C stress test (STRESRV) & post-link par tool test (RV64 & RV32) ==="
+cat > "${TMP_DIR}/patched.par" <<'EOF'
+AUTUSR = 0x82
+COMPAT = 0x80
+SRHDRV = 0xFF
+ATNCHR = 0x13
+DEFDID = (0x0101)
+NMBCKT = 1
+CKTAST = (0x0100),(CKTDRA)
+DSKAST = 0x80,(0x0101)
+         0x81,(0x0101)
+PTRAST = 0x80,(0x0101)
+QUEAST = 0x80,(0x0101)
+TPAMB = 12
+EOF
+
+cat > "${TMP_DIR}/bad_par_key.par" <<'EOF'
+BOGUS_PAR_KEY = 1
+TPAMB = 12
+EOF
+
+cat > "${TMP_DIR}/bad_par_tpamb.par" <<'EOF'
+CKTAST = (0x0100),(CKTDRA)
+TPAMB = 189
+EOF
+
+if (cd "${ROOT}" && "${ZIG}" build par -- "${RV64_ELF}" "${TMP_DIR}/bad_par_key.par" -o "${TMP_DIR}/bad_out.elf" >"${TMP_DIR}/par_bad1.log" 2>&1); then
+    echo "ERROR: Expected zig build par to reject unknown .PAR key, but it succeeded!" >&2
+    exit 1
+fi
+grep -qi "UnknownParKey" "${TMP_DIR}/par_bad1.log" || {
+    echo "ERROR: Unexpected par tool error for unknown key:" >&2
+    cat "${TMP_DIR}/par_bad1.log" >&2
+    exit 1
+}
+
+if (cd "${ROOT}" && "${ZIG}" build par -- "${RV64_ELF}" "${TMP_DIR}/bad_par_tpamb.par" -o "${TMP_DIR}/bad_out.elf" >"${TMP_DIR}/par_bad2.log" 2>&1); then
+    echo "ERROR: Expected zig build par to reject TPAMB=189, but it succeeded!" >&2
+    exit 1
+fi
+grep -qi "InvalidTpamb" "${TMP_DIR}/par_bad2.log" || {
+    echo "ERROR: Unexpected par tool error for TPAMB=189:" >&2
+    cat "${TMP_DIR}/par_bad2.log" >&2
+    exit 1
+}
+echo "Negative test PASS: zig build par rejects invalid .PAR files."
+
+(cd "${ROOT}" && "${ZIG}" build par -- "${RV64_ELF}" "${TMP_DIR}/patched.par" -o "${TMP_DIR}/tdos-rv64-patched.elf")
+(cd "${ROOT}" && "${ZIG}" build par -- "${RV32_ELF}" "${TMP_DIR}/patched.par" -o "${TMP_DIR}/tdos-rv32-patched.elf")
+
+python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${RV64_ELF}" "${RV32_ELF}" "${TMP_DIR}/tdos-rv64-patched.elf" "${TMP_DIR}/tdos-rv32-patched.elf" <<'PYEOF'
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+tmp_dir, tdfsd_bin, rv64_elf, rv32_elf, rv64_patched, rv32_patched = sys.argv[1:7]
+
+def alloc_free_port(kind):
+    with socket.socket(socket.AF_INET, kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+rv32_bios_args = []
+if not os.path.exists("/usr/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin"):
+    deb_fw = "/usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin"
+    if os.path.exists(deb_fw):
+        rv32_bios_args = ["-bios", deb_fw]
+
+def wait_for_since(proc, buf, start_idx, needle, timeout_s, label):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        try:
+            chunk = proc.stdout.read(4096)
+            if chunk:
+                buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        text = buf[start_idx:].decode("utf-8", errors="replace")
+        if "*** KERNEL PANIC ***" in text or "[TRAP]" in text:
+            raise RuntimeError(f"{label}: kernel panic/trap:\n{text}")
+        if needle in text:
+            return text
+        if proc.poll() is not None:
+            raise RuntimeError(f"{label}: QEMU exited prematurely ({proc.returncode}) waiting for {needle!r}:\n{text}")
+        time.sleep(0.01)
+    text = buf[start_idx:].decode("utf-8", errors="replace")
+    raise RuntimeError(f"{label}: timed out waiting for {needle!r}:\n{text}")
+
+def run_cmd(proc, buf, cmd_str, prompt, timeout_s, label):
+    start = len(buf)
+    proc.stdin.write(cmd_str.encode("ascii") + b"\r")
+    proc.stdin.flush()
+    return wait_for_since(proc, buf, start, prompt, timeout_s, f"{label} ({cmd_str})")
+
+def start_tdfsd(work_dir, prog_dir, tcp_port, tdfsd_udp):
+    sys_dir = os.path.join(work_dir, "sys")
+    drv_a = os.path.join(work_dir, "A")
+    os.makedirs(sys_dir, exist_ok=True)
+    os.makedirs(drv_a, exist_ok=True)
+    for fname in os.listdir(prog_dir):
+        shutil.copy2(os.path.join(prog_dir, fname), os.path.join(drv_a, fname))
+    conf_path = os.path.join(work_dir, "tdfsd.conf")
+    log_path = os.path.join(work_dir, "tdfsd.log")
+    with open(conf_path, "w") as f:
+        f.write(
+            f"listen = 127.0.0.1:{tcp_port}\n"
+            f"node = 0x0101\n"
+            f"sysdir = {sys_dir}\n"
+            f"drive A = {drv_a}\n"
+            f"ether = udp:127.0.0.1:{tdfsd_udp}\n"
+            f"mac = 02:00:54:44:46:53\n"
+            f"assign = 0x0120-0x01FE\n"
+            f"nodefile = {os.path.join(work_dir, 'nodes')}\n"
+        )
+    log_f = open(log_path, "wb")
+    p = subprocess.Popen([tdfsd_bin, "-v", "-c", conf_path], stdout=log_f, stderr=subprocess.STDOUT)
+    time.sleep(0.15)
+    if p.poll() is not None:
+        log_f.close()
+        raise RuntimeError(f"private tdfsd exited early ({p.returncode})")
+    return p, log_f, drv_a
+
+# Part A: STRESRV FAULT + STRESRV ALPHA 42 on RV64 & RV32
+stresrv_cases = [
+    ("RV64", "qemu-system-riscv64", [], rv64_elf, os.path.join(tmp_dir, "progs_rv64"), "R64", "52:54:00:00:04:09"),
+    ("RV32", "qemu-system-riscv32", rv32_bios_args, rv32_elf, os.path.join(tmp_dir, "progs_rv32"), "R32", "52:54:00:00:04:0A"),
+]
+
+for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in stresrv_cases:
+    print(f"--- Running Step 1.7 STRESRV.{ext} on {name} ---")
+    work_dir = os.path.join(tmp_dir, f"stresrv_{name.lower()}")
+    tcp_port = alloc_free_port(socket.SOCK_STREAM)
+    tdfsd_udp = alloc_free_port(socket.SOCK_DGRAM)
+    qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+    while qemu_udp == tdfsd_udp:
+        qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+
+    tdfsd_proc, tdfsd_log, drv_a = start_tdfsd(work_dir, prog_dir, tcp_port, tdfsd_udp)
+    qemu_proc = None
+    try:
+        cmd = [
+            qemu_bin, "-machine", "virt", "-m", "128", "-nographic",
+            "-global", "virtio-mmio.force-legacy=false", *extra_args,
+            "-kernel", elf_path,
+            "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={qemu_udp},remote.type=inet,remote.host=127.0.0.1,remote.port={tdfsd_udp}",
+            "-device", f"virtio-net-device,netdev=n0,mac={mac}",
+        ]
+        qemu_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        os.set_blocking(qemu_proc.stdout.fileno(), False)
+        buf = bytearray()
+
+        wait_for_since(qemu_proc, buf, 0, "0A}", 15.0, name)
+
+        out = run_cmd(qemu_proc, buf, "STRESRV FAULT", "0A}", 15.0, name)
+        assert "STRESRV_FAULT_START" in out, f"{name} STRESRV FAULT did not start:\n{out}"
+        assert "STRESRV_FAIL" not in out, f"{name} STRESRV FAULT did not trap:\n{out}"
+        assert "scause=0x" in out and "sepc=0x" in out and "stval=0x0" in out, f"{name} STRESRV FAULT missing fault details:\n{out}"
+        print(f"  [{name}] STRESRV.{ext} FAULT recovery PASS")
+
+        out = run_cmd(qemu_proc, buf, "STRESRV ALPHA 42", "0A}", 25.0, name)
+        assert "STRESRV_FAIL" not in out, f"{name} STRESRV ALPHA 42 failed:\n{out}"
+        for marker in (
+            "STRESRV [1/5] args PASS",
+            "STRESRV [2/5] stdio/dir PASS",
+            "STRESRV [3/5] malloc/calloc/realloc/free PASS",
+            "STRESRV [4/5] setjmp/longjmp (int + double) PASS",
+            "STRESRV [5/5] T-41 FATDIR PASS",
+            "STRESRV_PASS",
+        ):
+            assert marker in out, f"{name} missing {marker!r}:\n{out}"
+        assert not os.path.exists(os.path.join(drv_a, "ST1.DAT")), f"{name} ST1.DAT not deleted"
+        assert not os.path.exists(os.path.join(drv_a, "STDIR")), f"{name} STDIR not deleted"
+        print(f"  [{name}] STRESRV.{ext} ALPHA 42 PASS")
+
+        qemu_proc.stdin.write(b"SHUTDOWN\r")
+        qemu_proc.stdin.flush()
+        os.set_blocking(qemu_proc.stdout.fileno(), True)
+        rest, _ = qemu_proc.communicate(timeout=5.0)
+        if rest:
+            buf.extend(rest)
+        if qemu_proc.returncode != 0:
+            raise RuntimeError(f"{name}: QEMU exited with code {qemu_proc.returncode}")
+    finally:
+        if qemu_proc is not None and qemu_proc.poll() is None:
+            qemu_proc.kill()
+            qemu_proc.wait(timeout=2)
+        if tdfsd_proc.poll() is None:
+            tdfsd_proc.terminate()
+            tdfsd_proc.wait(timeout=3.0)
+        if not tdfsd_log.closed:
+            tdfsd_log.close()
+
+# Part B: Boot par-stamped ELFs without rebuilding and verify TPAMB=12, AUTUSR=0x82, prompt 2A}
+par_cases = [
+    ("RV64-PAR", "qemu-system-riscv64", [], rv64_patched, os.path.join(tmp_dir, "progs_rv64"), "52:54:00:00:04:0B"),
+    ("RV32-PAR", "qemu-system-riscv32", rv32_bios_args, rv32_patched, os.path.join(tmp_dir, "progs_rv32"), "52:54:00:00:04:0C"),
+]
+
+for name, qemu_bin, extra_args, elf_path, prog_dir, mac in par_cases:
+    print(f"--- Booting par-stamped ELF {name} ---")
+    work_dir = os.path.join(tmp_dir, f"par_{name.lower()}")
+    tcp_port = alloc_free_port(socket.SOCK_STREAM)
+    tdfsd_udp = alloc_free_port(socket.SOCK_DGRAM)
+    qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+    while qemu_udp == tdfsd_udp:
+        qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
+
+    tdfsd_proc, tdfsd_log, _ = start_tdfsd(work_dir, prog_dir, tcp_port, tdfsd_udp)
+    qemu_proc = None
+    try:
+        cmd = [
+            qemu_bin, "-machine", "virt", "-m", "128", "-nographic",
+            "-global", "virtio-mmio.force-legacy=false", *extra_args,
+            "-kernel", elf_path,
+            "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={qemu_udp},remote.type=inet,remote.host=127.0.0.1,remote.port={tdfsd_udp}",
+            "-device", f"virtio-net-device,netdev=n0,mac={mac}",
+        ]
+        qemu_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        os.set_blocking(qemu_proc.stdout.fileno(), False)
+        buf = bytearray()
+
+        boot_text = wait_for_since(qemu_proc, buf, 0, "2A}", 15.0, name)
+        expected_par_line = ".tdos_par: magic=TDPR ver=1 DEFDID=0x0101 TPAMB=12 NMBCKT=1 CKTAST[0]=(0x0100, cktvio) AUTUSR=0x82"
+        assert expected_par_line in boot_text, f"{name} missing stamped .tdos_par sign-on:\n{boot_text}"
+
+        user_out = run_cmd(qemu_proc, buf, "USER", "2A}", 8.0, name)
+        assert "Current user: 2" in user_out, f"{name} unexpected USER output:\n{user_out}"
+        run_cmd(qemu_proc, buf, "USER 0", "0A}", 8.0, name)
+
+        out = run_cmd(qemu_proc, buf, "STRESRV ALPHA 42", "0A}", 25.0, name)
+        assert "STRESRV_PASS" in out and "STRESRV_FAIL" not in out, f"{name} STRESRV on patched TPAMB=12 failed:\n{out}"
+
+        qemu_proc.stdin.write(b"SHUTDOWN\r")
+        qemu_proc.stdin.flush()
+        os.set_blocking(qemu_proc.stdout.fileno(), True)
+        rest, _ = qemu_proc.communicate(timeout=5.0)
+        if rest:
+            buf.extend(rest)
+        if qemu_proc.returncode != 0:
+            raise RuntimeError(f"{name}: QEMU exited with code {qemu_proc.returncode}")
+        print(f"  [{name}] stamped ELF (TPAMB=12, AUTUSR=0x82 -> 2A}}, STRESRV_PASS) PASS")
+    finally:
+        if qemu_proc is not None and qemu_proc.poll() is None:
+            qemu_proc.kill()
+            qemu_proc.wait(timeout=2)
+        if tdfsd_proc.poll() is None:
+            tdfsd_proc.terminate()
+            tdfsd_proc.wait(timeout=3.0)
+        if not tdfsd_log.closed:
+            tdfsd_log.close()
+PYEOF
+
+echo "=== All Step 1.1..1.7 checks passed ==="

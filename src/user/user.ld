@@ -28,6 +28,7 @@ SECTIONS
         *(COMMON)
         . = ALIGN(16);
         __bss_end = .;
+        PROVIDE(_end = __bss_end);
     }
 
     /DISCARD/ : {
