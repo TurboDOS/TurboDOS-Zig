@@ -331,6 +331,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "OPENFLT", .src = "src/user/test_progs/openflt.zig" },
             .{ .name = "CMPTEST", .src = "src/user/test_progs/cmptest.zig" },
             .{ .name = "FILDAT", .src = "src/user/test_progs/fildat.zig" },
+            .{ .name = "FATTEST", .src = "src/user/test_progs/fattest.zig" },
         };
 
         for (test_progs) |tp| {
@@ -535,6 +536,14 @@ pub fn build(b: *std.Build) void {
     const vfs_tests = b.addTest(.{
         .root_module = vfs_test_mod,
     });
+    const osntry_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/osntry.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const osntry_tests = b.addTest(.{
+        .root_module = osntry_test_mod,
+    });
     const cmdint_test_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/cmdint.zig"),
         .target = b.graph.host,
@@ -695,6 +704,7 @@ pub fn build(b: *std.Build) void {
     const run_netmgr_tests = b.addRunArtifact(netmgr_tests);
     const run_netreq_tests = b.addRunArtifact(netreq_tests);
     const run_vfs_tests = b.addRunArtifact(vfs_tests);
+    const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
     const run_domgr_tests = b.addRunArtifact(domgr_tests);
     const run_user_mem_tests = b.addRunArtifact(user_mem_tests);
@@ -722,6 +732,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_netmgr_tests.step);
     test_step.dependOn(&run_netreq_tests.step);
     test_step.dependOn(&run_vfs_tests.step);
+    test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
     test_step.dependOn(&run_domgr_tests.step);
     test_step.dependOn(&run_user_mem_tests.step);

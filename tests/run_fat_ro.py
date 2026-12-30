@@ -421,11 +421,11 @@ def run_arch_suite(
     qemu_cmd += [
         "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
         "-device", f"{net_dev},netdev=n0,mac={mac}",
-        "-drive", f"if=none,id=d0,format=raw,file={imgs['fat32']}",
+        "-drive", f"if=none,id=d0,format=raw,file={imgs['fat32']},readonly=on",
         "-device", f"{blk_dev},drive=d0",
-        "-drive", f"if=none,id=d1,format=raw,file={imgs['fat16']}",
+        "-drive", f"if=none,id=d1,format=raw,file={imgs['fat16']},readonly=on",
         "-device", f"{blk_dev},drive=d1",
-        "-drive", f"if=none,id=d2,format=raw,file={imgs['fat12']}",
+        "-drive", f"if=none,id=d2,format=raw,file={imgs['fat12']},readonly=on",
         "-device", f"{blk_dev},drive=d2",
     ]
 
@@ -582,7 +582,7 @@ def run_local_drive_a_rv64(tmp: str) -> None:
         "-kernel", elf,
         "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
         "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:06:09",
-        "-drive", f"if=none,id=d0,format=raw,file={img_a}",
+        "-drive", f"if=none,id=d0,format=raw,file={img_a},readonly=on",
         "-device", "virtio-blk-device,drive=d0",
     ]
 

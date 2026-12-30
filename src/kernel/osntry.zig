@@ -13,6 +13,9 @@ const hal = if (builtin.is_test) struct {
     pub fn shutdown() noreturn {
         @panic("shutdown in test");
     }
+    pub fn ticks50Hz() u64 {
+        return 0;
+    }
 } else @import("hal");
 const dspchr = @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
@@ -20,7 +23,12 @@ const netreq = @import("netreq.zig");
 const vfs = @import("vfs.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 const conmgr = @import("conmgr.zig");
-const domgr = @import("domgr.zig");
+const domgr = if (builtin.is_test) struct {
+    pub fn cancelAll() void {}
+    pub fn activate(_: *const [12]u8) u8 {
+        return 0xFF;
+    }
+} else @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
 
 pub const Error = error{
@@ -103,13 +111,114 @@ pub const ProcessState = struct {
     last_lock_count_m1: u8 = 0,
 };
 
+const LocalClock = struct {
+    valid: bool = false,
+    anchor_days: u16 = 0, // CP/M 1978 epoch (1 = 1978-01-01)
+    anchor_sec_of_day: u32 = 0,
+    anchor_ticks: u64 = 0,
+};
+
+var local_clock: LocalClock = .{};
+
 pub var state: ProcessState = .{};
 
 pub fn init() void {
     state = .{};
+    local_clock = .{};
+    vfs.setClockFn(localDosDateTime);
     vfs.resetRoVector();
     domgr.cancelAll();
     cmdint.clearSavedLines();
+}
+
+pub fn setLocalClockAnchor(t: TdosTime, ticks: u64) void {
+    if (t.hour >= 24 or t.min >= 60 or t.sec >= 60) return;
+    local_clock = .{
+        .valid = true,
+        .anchor_days = t.days,
+        .anchor_sec_of_day = @as(u32, t.hour) * 3600 + @as(u32, t.min) * 60 + @as(u32, t.sec),
+        .anchor_ticks = ticks,
+    };
+}
+
+pub fn syncLocalClockFromMaster() void {
+    var t: TdosTime = .{};
+    const rc = tGet(&t) catch return;
+    if (rc == 0) {
+        setLocalClockAnchor(t, hal.ticks50Hz());
+    }
+}
+
+const Ymd = struct {
+    year: u16,
+    month: u8,
+    day: u8,
+};
+
+fn cpmDaysToYmd(cpm_days: u16) Ymd {
+    const signed_cpm: i64 = if (cpm_days == 0)
+        0
+    else if (cpm_days >= 54579)
+        @as(i64, cpm_days) - 65536
+    else
+        @as(i64, cpm_days);
+    // Unix epoch 1970-01-01 is day 0; 1978-01-01 is Unix day 2922, so unix_days = signed_cpm + 2921.
+    const z: i64 = signed_cpm + 2921 + 719468;
+    const era: i64 = @divFloor(if (z >= 0) z else z - 146096, 146097);
+    const doe: i64 = z - era * 146097;
+    const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    const y: i64 = yoe + era * 400;
+    const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp: i64 = @divFloor(5 * doy + 2, 153);
+    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m: i64 = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
+    const yr: i64 = y + @as(i64, if (m <= 2) 1 else 0);
+    return .{
+        .year = @intCast(yr),
+        .month = @intCast(m),
+        .day = @intCast(d),
+    };
+}
+
+pub fn currentDosDateTimeAt(ticks: u64) vfs.DosDateTime {
+    if (!local_clock.valid) return .{ .date = 0x0021, .time = 0 };
+
+    const elapsed_secs: u64 = (ticks -% local_clock.anchor_ticks) / 50;
+    const total_secs: u64 = @as(u64, local_clock.anchor_sec_of_day) + elapsed_secs;
+    const extra_days: u64 = total_secs / 86400;
+    const sec_of_day: u32 = @intCast(total_secs % 86400);
+
+    const signed_anchor: i64 = if (local_clock.anchor_days == 0)
+        0
+    else if (local_clock.anchor_days >= 54579)
+        @as(i64, local_clock.anchor_days) - 65536
+    else
+        @as(i64, local_clock.anchor_days);
+
+    const cur_days: u16 = if (extra_days >= 65536)
+        54578
+    else blk: {
+        const sum = signed_anchor + @as(i64, @intCast(extra_days));
+        if (sum >= 54579) break :blk 54578;
+        break :blk if (sum < 0) @intCast(sum + 65536) else @intCast(sum);
+    };
+
+    const ymd = cpmDaysToYmd(cur_days);
+    if (ymd.year < 1980) return .{ .date = 0x0021, .time = 0 };
+
+    const clamped_year: u16 = @min(ymd.year, 2107);
+    const hour: u16 = @intCast(sec_of_day / 3600);
+    const min: u16 = @intCast((sec_of_day % 3600) / 60);
+    const sec: u16 = @intCast(sec_of_day % 60);
+
+    return .{
+        .date = ((clamped_year - 1980) << 9) | (@as(u16, ymd.month) << 5) | @as(u16, ymd.day),
+        .time = (hour << 11) | (min << 5) | (sec / 2),
+    };
+}
+
+fn localDosDateTime() vfs.DosDateTime {
+    return currentDosDateTimeAt(hal.ticks50Hz());
 }
 
 pub fn clearPendingCli() void {
@@ -140,6 +249,7 @@ pub fn checkAbort() Error!void {
 /// ignoring errors if no printer) and `T-0` (`netreq.resetSession()`).
 pub fn endProgramCleanup() void {
     vfs.closeProgramHandles();
+    vfs.flushAll();
     var regs: netreq.Regs = .{ .cl = 28 };
     netreq.callTFunction(&regs, null, null, null) catch {};
     netreq.resetSession() catch {};
@@ -276,6 +386,9 @@ pub fn tSet(time: *const TdosTime) Error!u16 {
         .ch = time.sec,
     };
     try netreq.callTFunction(&regs, null, null, null);
+    if (regs.al == 0) {
+        setLocalClockAnchor(time.*, hal.ticks50Hz());
+    }
     return regs.al;
 }
 
@@ -290,6 +403,9 @@ pub fn tGet(out: *TdosTime) Error!u16 {
         .min = regs.dl,
         .sec = regs.ch,
     };
+    if (regs.al == 0) {
+        setLocalClockAnchor(out.*, hal.ticks50Hz());
+    }
     return regs.al;
 }
 
@@ -329,6 +445,7 @@ fn callFcb(fn_num: u8, fcb: *[36]u8, has_dma_in: bool, has_dma_out: bool, ch: u8
         fn_num,
         sess.current_drive,
         sess.user,
+        sess.compat,
         &regs,
         fcb,
         if (has_dma_in) &state.dma_buf else null,
@@ -572,12 +689,13 @@ pub fn tdosRmdir(path: []const u8) Error!u16 {
 pub fn tdosOpenLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
     const sess = try netreq.currentSession();
-    return try vfs.openLen(sess.current_drive, sess.user, fcb);
+    return try vfs.openLen(sess.current_drive, sess.user, sess.compat, fcb);
 }
 
 pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
-    return try vfs.makeLen((try netreq.currentSession()).current_drive, fcb);
+    const sess = try netreq.currentSession();
+    return try vfs.makeLen(sess.current_drive, sess.user, fcb);
 }
 
 pub fn tdosSetLen(fcb: *[36]u8) Error!u16 {
@@ -612,6 +730,7 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 return 0;
             },
             2 => {
+                vfs.flushAll();
                 netreq.resetSession() catch {};
                 hal.shutdown();
             },
@@ -892,4 +1011,81 @@ fn abortWithCleanup() DispatchOutcome {
     domgr.cancelAll();
     cmdint.clearSavedLines();
     return .aborted;
+}
+
+test "local clock anchor, 50Hz tick advance, leap-day rollover, and dosDateToCpmDays round-trip" {
+    init();
+    defer init();
+
+    // Unanchored clock defaults to 1980-01-01 00:00:00
+    try std.testing.expectEqual(vfs.DosDateTime{ .date = 0x0021, .time = 0 }, currentDosDateTimeAt(1234));
+
+    // Invalid HMS is ignored
+    setLocalClockAnchor(.{ .days = 1000, .hour = 24, .min = 0, .sec = 0 }, 10);
+    try std.testing.expect(!local_clock.valid);
+    setLocalClockAnchor(.{ .days = 1000, .hour = 0, .min = 60, .sec = 0 }, 10);
+    try std.testing.expect(!local_clock.valid);
+    setLocalClockAnchor(.{ .days = 1000, .hour = 0, .min = 0, .sec = 60 }, 10);
+    try std.testing.expect(!local_clock.valid);
+
+    // 2024-02-28 => ((44 << 9) | (2 << 5) | 28) = 0x585C
+    const feb28_dos: u16 = ((2024 - 1980) << 9) | (2 << 5) | 28;
+    const feb28_days = dosDateToCpmDays(feb28_dos).?;
+    try std.testing.expectEqual(Ymd{ .year = 2024, .month = 2, .day = 28 }, cpmDaysToYmd(feb28_days));
+
+    // Anchor at 2024-02-28 23:59:50 at tick 5000
+    setLocalClockAnchor(.{ .days = feb28_days, .hour = 23, .min = 59, .sec = 50 }, 5000);
+    const dt0 = currentDosDateTimeAt(5000);
+    try std.testing.expectEqual(feb28_dos, dt0.date);
+    try std.testing.expectEqual(@as(u16, (23 << 11) | (59 << 5) | 25), dt0.time);
+
+    // + 250 ticks (5 seconds) -> 2024-02-28 23:59:55 (packed sec = 55 / 2 = 27)
+    const dt_5s = currentDosDateTimeAt(5250);
+    try std.testing.expectEqual(feb28_dos, dt_5s.date);
+    try std.testing.expectEqual(@as(u16, (23 << 11) | (59 << 5) | 27), dt_5s.time);
+
+    // + 1000 ticks (20 seconds) -> leap-day rollover 2024-02-29 00:00:10
+    const feb29_dos: u16 = ((2024 - 1980) << 9) | (2 << 5) | 29;
+    const dt_leap = currentDosDateTimeAt(6000);
+    try std.testing.expectEqual(feb29_dos, dt_leap.date);
+    try std.testing.expectEqual(@as(u16, (0 << 11) | (0 << 5) | 5), dt_leap.time);
+    try std.testing.expectEqual(@as(?u16, feb28_days + 1), dosDateToCpmDays(dt_leap.date));
+
+    // Multi-day rollover (+ 3 days 1 hour 2 minutes 4 seconds) across tick wraparound
+    const anchor_wrap: u64 = std.math.maxInt(u64) - 49;
+    setLocalClockAnchor(.{ .days = feb28_days, .hour = 0, .min = 0, .sec = 0 }, anchor_wrap);
+    const delta_ticks: u64 = (3 * 86400 + 3600 + 120 + 4) * 50;
+    const dt_multi = currentDosDateTimeAt(anchor_wrap +% delta_ticks);
+    const mar02_dos: u16 = ((2024 - 1980) << 9) | (3 << 5) | 2;
+    try std.testing.expectEqual(mar02_dos, dt_multi.date);
+    try std.testing.expectEqual(@as(u16, (1 << 11) | (2 << 5) | 2), dt_multi.time);
+
+    // dosDateToCpmDays round-trip on boundary & standard dates
+    const roundtrip_dates = [_]Ymd{
+        .{ .year = 1980, .month = 1, .day = 1 },
+        .{ .year = 2000, .month = 2, .day = 29 },
+        .{ .year = 2024, .month = 2, .day = 29 },
+        .{ .year = 2026, .month = 12, .day = 30 },
+        .{ .year = 2099, .month = 12, .day = 31 },
+    };
+    for (roundtrip_dates) |ymd| {
+        const packed_date: u16 = ((ymd.year - 1980) << 9) | (@as(u16, ymd.month) << 5) | ymd.day;
+        const days = dosDateToCpmDays(packed_date).?;
+        try std.testing.expectEqual(ymd, cpmDaysToYmd(days));
+        setLocalClockAnchor(.{ .days = days, .hour = 14, .min = 31, .sec = 8 }, 0);
+        const out = currentDosDateTimeAt(0);
+        try std.testing.expectEqual(packed_date, out.date);
+        try std.testing.expectEqual(@as(u16, (14 << 11) | (31 << 5) | 4), out.time);
+    }
+
+    // Pre-1980 clamps to 1980-01-01 00:00:00
+    setLocalClockAnchor(.{ .days = 1, .hour = 12, .min = 0, .sec = 0 }, 0); // 1978-01-01
+    try std.testing.expectEqual(vfs.DosDateTime{ .date = 0x0021, .time = 0 }, currentDosDateTimeAt(0));
+
+    // Year > 2107 clamps year to 2107
+    const d2099 = dosDateToCpmDays(((2099 - 1980) << 9) | (1 << 5) | 1).?;
+    setLocalClockAnchor(.{ .days = d2099, .hour = 0, .min = 0, .sec = 0 }, 0);
+    const ten_years_ticks: u64 = 10 * 365 * 86400 * 50;
+    const dt_clamped = currentDosDateTimeAt(ten_years_ticks);
+    try std.testing.expectEqual(@as(u16, 2107 - 1980), (dt_clamped.date >> 9) & 0x7F);
 }
