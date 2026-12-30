@@ -1,0 +1,97 @@
+//! Compile-time Hardware Abstraction Layer (HAL) contract.
+//!
+//! Binds architecture and platform implementations selected in `.GEN` without
+//! exposing inline assembly, CSRs, or MMIO addresses to `src/kernel/`.
+
+const build_options = @import("build_options");
+
+pub const InterruptSource = enum {
+    console_rx,
+    timer,
+    link,
+};
+
+pub const InterruptHandler = *const fn () void;
+
+pub const MemRange = struct {
+    start: usize,
+    size: usize,
+};
+
+pub const arch_ext: []const u8 = switch (build_options.arch) {
+    .rv64 => ".R64",
+    .rv32 => ".R32",
+};
+
+pub const arch_name: []const u8 = switch (build_options.arch) {
+    .rv64 => "RV64",
+    .rv32 => "RV32",
+};
+
+pub const platform_name: []const u8 = switch (build_options.platform) {
+    .qemu_riscv_virt => "qemu-riscv-virt",
+};
+
+const impl = switch (build_options.platform) {
+    .qemu_riscv_virt => @import("platform/qemu_riscv_virt/board.zig"),
+};
+
+pub fn init(boot_cpu_id: usize, boot_hw_info: usize) void {
+    impl.init(boot_cpu_id, boot_hw_info);
+}
+
+pub fn consoleWrite(bytes: []const u8) void {
+    impl.consoleWrite(bytes);
+}
+
+pub fn consoleTryRead() ?u8 {
+    return impl.consoleTryRead();
+}
+
+pub fn setInterruptHandler(source: InterruptSource, handler: ?InterruptHandler) void {
+    impl.setInterruptHandler(source, handler);
+}
+
+pub fn disableInterrupts() usize {
+    return impl.disableInterrupts();
+}
+
+pub fn restoreInterrupts(state: usize) void {
+    impl.restoreInterrupts(state);
+}
+
+pub fn ticks50Hz() u64 {
+    return impl.ticks50Hz();
+}
+
+pub fn waitInterrupt() void {
+    impl.waitInterrupt();
+}
+
+pub fn ramStart() usize {
+    return impl.ramStart();
+}
+
+pub fn ramSize() usize {
+    return impl.ramSize();
+}
+
+pub fn dtbRange() MemRange {
+    return impl.dtbRange();
+}
+
+pub fn consoleDeviceAddr() usize {
+    return impl.consoleDeviceAddr();
+}
+
+pub fn timebaseFrequency() u64 {
+    return impl.timebaseFrequency();
+}
+
+pub fn shutdown() noreturn {
+    impl.shutdown();
+}
+
+pub fn panic(msg: []const u8, ret_addr: ?usize) noreturn {
+    impl.panicHalt(msg, ret_addr);
+}

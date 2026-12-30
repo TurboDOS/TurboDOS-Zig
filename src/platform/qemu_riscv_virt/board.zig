@@ -1,0 +1,191 @@
+//! QEMU RISC-V `virt` platform wiring (RV64 and RV32).
+//!
+//! Connects DTB discovery, PLIC, 16550A UART0, and 50 Hz SBI timer.
+
+const std = @import("std");
+const csr = @import("../../arch/riscv/csr.zig");
+const plic = @import("../../arch/riscv/plic.zig");
+const dtb = @import("../../drivers/dtb.zig");
+const uart = @import("../../drivers/uart16550.zig");
+const hal = @import("../../hal.zig");
+
+extern fn trap_entry() callconv(.c) void;
+
+const FALLBACK_VIRT_UART_BASE: usize = 0x1000_0000;
+const TICK_HZ: u64 = 50;
+
+var initialized: bool = false;
+var info: dtb.DtbInfo = .{};
+var tick_interval: u64 = 200_000; // updated from DTB timebase-frequency / 50
+var next_tick_deadline: u64 = 0;
+var tick_counter: u64 = 0;
+
+var console_rx_handler: ?hal.InterruptHandler = null;
+var timer_handler: ?hal.InterruptHandler = null;
+
+pub fn init(hartid: usize, dtb_phys: usize) void {
+    info = dtb.parse(dtb_phys) catch |err| {
+        // Fallback UART output before DTB discovery succeeds.
+        uart.init(FALLBACK_VIRT_UART_BASE);
+        var buf: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "\r\nFATAL: DTB parse failed: {s}\r\n", .{@errorName(err)}) catch
+            "\r\nFATAL: DTB parse failed\r\n";
+        uart.write(msg);
+        csr.sbiShutdown(true);
+    };
+
+    uart.init(info.uart_base);
+
+    if (info.timebase_freq >= TICK_HZ) {
+        tick_interval = info.timebase_freq / TICK_HZ;
+    }
+
+    plic.init(info.plic_base, hartid);
+    if (info.uart_irq != 0) {
+        plic.enableIrq(info.uart_irq, 1);
+    }
+    uart.enableRxInterrupt();
+
+    // Direct trap vector mode (lower 2 bits = 0).
+    csr.writeStvec(@intFromPtr(&trap_entry) & ~@as(usize, 0x3));
+
+    // Schedule first 50 Hz timer tick.
+    const now = csr.readTime();
+    next_tick_deadline = now + tick_interval;
+    csr.sbiSetTimer(next_tick_deadline);
+
+    // Enable supervisor timer & external interrupts, then global SSTATUS.SIE.
+    csr.setSie(csr.SIE_STIE | csr.SIE_SEIE);
+    _ = csr.setSstatus(csr.SSTATUS_SIE);
+
+    initialized = true;
+}
+
+export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
+    const is_irq = (tf.scause & csr.CAUSE_INTERRUPT_BIT) != 0;
+    const code = tf.scause & ~csr.CAUSE_INTERRUPT_BIT;
+
+    if (is_irq) {
+        switch (code) {
+            csr.CAUSE_SUPERVISOR_TIMER => {
+                const tc: *volatile u64 = &tick_counter;
+                tc.* = tc.* + 1;
+                const now = csr.readTime();
+                next_tick_deadline +%= tick_interval;
+                if (next_tick_deadline <= now) {
+                    next_tick_deadline = now + tick_interval;
+                }
+                csr.sbiSetTimer(next_tick_deadline);
+                if (timer_handler) |h| h();
+            },
+            csr.CAUSE_SUPERVISOR_EXTERNAL => {
+                const irq = plic.claim();
+                if (irq != 0) {
+                    if (irq == info.uart_irq) {
+                        uart.handleInterrupt();
+                        if (console_rx_handler) |h| h();
+                    }
+                    plic.complete(irq);
+                }
+            },
+            else => {},
+        }
+        return;
+    }
+
+    var buf: [160]u8 = undefined;
+    const msg = std.fmt.bufPrint(
+        &buf,
+        "\r\n[TRAP] unhandled exception scause=0x{x} sepc=0x{x} stval=0x{x}\r\n",
+        .{ tf.scause, tf.sepc, tf.stval },
+    ) catch "\r\n[TRAP] unhandled exception\r\n";
+    consoleWrite(msg);
+    csr.sbiShutdown(true);
+}
+
+comptime {
+    _ = &trapDispatch;
+}
+
+pub fn consoleWrite(bytes: []const u8) void {
+    if (!initialized) {
+        // Allow early panic output if UART has not been initialized yet.
+        if (info.uart_base == 0) uart.init(FALLBACK_VIRT_UART_BASE);
+    }
+    uart.write(bytes);
+}
+
+pub fn consoleTryRead() ?u8 {
+    return uart.tryRead();
+}
+
+pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptHandler) void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    switch (source) {
+        .console_rx => console_rx_handler = handler,
+        .timer => timer_handler = handler,
+        .link => {},
+    }
+}
+
+pub inline fn disableInterrupts() usize {
+    return csr.disableInterrupts();
+}
+
+pub inline fn restoreInterrupts(state: usize) void {
+    csr.restoreInterrupts(state);
+}
+
+pub fn ticks50Hz() u64 {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    const tc: *const volatile u64 = &tick_counter;
+    return tc.*;
+}
+
+pub inline fn waitInterrupt() void {
+    csr.wfi();
+}
+
+pub fn ramStart() usize {
+    return @intCast(info.ram_base);
+}
+
+pub fn ramSize() usize {
+    const max_usize = std.math.maxInt(usize);
+    if (info.ram_size > max_usize) return max_usize;
+    return @intCast(info.ram_size);
+}
+
+pub fn dtbRange() hal.MemRange {
+    return .{
+        .start = info.dtb_start,
+        .size = info.dtb_size,
+    };
+}
+
+pub fn consoleDeviceAddr() usize {
+    return info.uart_base;
+}
+
+pub fn timebaseFrequency() u64 {
+    return info.timebase_freq;
+}
+
+pub fn shutdown() noreturn {
+    csr.sbiShutdown(false);
+}
+
+pub fn panicHalt(msg: []const u8, ret_addr: ?usize) noreturn {
+    _ = disableInterrupts();
+    consoleWrite("\r\n*** KERNEL PANIC ***\r\n");
+    consoleWrite(msg);
+    if (ret_addr) |ra| {
+        var buf: [48]u8 = undefined;
+        const ra_str = std.fmt.bufPrint(&buf, " (ra=0x{x})", .{ra}) catch "";
+        consoleWrite(ra_str);
+    }
+    consoleWrite("\r\n");
+    csr.sbiShutdown(true);
+}
