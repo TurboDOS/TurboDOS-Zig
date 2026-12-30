@@ -17,6 +17,7 @@ const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
 const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
+const vfs = if (builtin.is_test) struct {} else @import("vfs.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
 const memmgr = if (builtin.is_test) struct {} else @import("memmgr.zig");
 
@@ -147,6 +148,93 @@ pub fn nextToken(rest: *[]const u8) ?[]const u8 {
     return trimmed[0..i];
 }
 
+/// Splits the next command from a `\`-separated (`CLSCHR`) command line.
+/// `/` is the sole path separator, so `\` always separates commands.
+pub fn nextChainedCommand(rest: *[]const u8) ?SplitCmd {
+    while (true) {
+        const trimmed = std.mem.trim(u8, rest.*, " \t\r\n");
+        if (trimmed.len == 0) {
+            rest.* = "";
+            return null;
+        }
+        if (trimmed[0] == '\\') {
+            rest.* = trimmed[1..];
+            continue;
+        }
+
+        if (std.mem.indexOfScalar(u8, trimmed, '\\')) |sep| {
+            const seg = std.mem.trim(u8, trimmed[0..sep], " \t");
+            rest.* = trimmed[sep + 1 ..];
+            if (splitCommandLine(seg)) |s| return s;
+            continue;
+        }
+
+        rest.* = "";
+        return splitCommandLine(trimmed);
+    }
+}
+
+pub const DriveUserSwitch = struct {
+    drive: ?u8 = null,
+    user: ?u8 = null,
+};
+
+pub const DriveUserError = error{
+    InvalidDrive,
+    InvalidUser,
+    NotSwitch,
+};
+
+fn parseDecimalUser(s: []const u8) DriveUserError!u8 {
+    if (s.len == 0) return error.NotSwitch;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return error.NotSwitch;
+    }
+    const val = std.fmt.parseInt(u8, s, 10) catch return error.InvalidUser;
+    if (val > 31) return error.InvalidUser;
+    return val;
+}
+
+/// Parses bare drive/user switches (`B:`, `3:`, `3B:`, `B3:`).
+pub fn parseDriveUserSwitch(tok: []const u8) DriveUserError!DriveUserSwitch {
+    if (tok.len < 2 or tok[tok.len - 1] != ':') return error.NotSwitch;
+    const body = tok[0 .. tok.len - 1];
+    if (body.len == 0) return error.NotSwitch;
+
+    if (body.len == 1 and std.ascii.isAlphabetic(body[0])) {
+        const c = std.ascii.toUpper(body[0]);
+        if (c < 'A' or c > 'P') return error.InvalidDrive;
+        return .{ .drive = c - 'A' };
+    }
+
+    var all_digits = true;
+    for (body) |c| {
+        if (!std.ascii.isDigit(c)) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        return .{ .user = try parseDecimalUser(body) };
+    }
+
+    if (body.len >= 2 and std.ascii.isAlphabetic(body[0])) {
+        const u = try parseDecimalUser(body[1..]);
+        const c = std.ascii.toUpper(body[0]);
+        if (c < 'A' or c > 'P') return error.InvalidDrive;
+        return .{ .drive = c - 'A', .user = u };
+    }
+
+    if (body.len >= 2 and std.ascii.isAlphabetic(body[body.len - 1])) {
+        const u = try parseDecimalUser(body[0 .. body.len - 1]);
+        const c = std.ascii.toUpper(body[body.len - 1]);
+        if (c < 'A' or c > 'P') return error.InvalidDrive;
+        return .{ .drive = c - 'A', .user = u };
+    }
+
+    return error.NotSwitch;
+}
+
 pub const Ymd = struct {
     year: u16,
     month: u8,
@@ -211,9 +299,42 @@ pub fn parseDeleteArgs(args_in: []const u8) error{ MissingArg, InvalidOption }!D
     return .{ .spec = s, .no_confirm = no_confirm };
 }
 
-pub fn formatPrompt(user: u8, drive: u8, out: *[16]u8) []const u8 {
+pub fn formatPromptWithDir(
+    user: u8,
+    drive: u8,
+    is_fat: bool,
+    dir_path: ?[]const u8,
+    out: *[160]u8,
+) []const u8 {
     const drv_ch: u8 = 'A' + @as(u8, @intCast(drive & 0x0F));
+    if (dir_path) |raw_path| {
+        const nul = std.mem.indexOfScalar(u8, raw_path, 0) orelse raw_path.len;
+        const path = raw_path[0..nul];
+        const is_nonroot = path.len > 1 or (path.len == 1 and path[0] != '\\' and path[0] != '/');
+        if (is_nonroot and (is_fat or user == 0)) {
+            var slash_path: [124]u8 = undefined;
+            const n = @min(path.len, slash_path.len);
+            for (0..n) |i| {
+                slash_path[i] = if (path[i] == '\\') '/' else path[i];
+            }
+            if (is_fat) {
+                return std.fmt.bufPrint(out, "{c}{s}}}", .{ drv_ch, slash_path[0..n] }) catch "A}";
+            }
+            return std.fmt.bufPrint(out, "0{c}{s}}}", .{ drv_ch, slash_path[0..n] }) catch "0A}";
+        }
+        if (is_fat) {
+            return std.fmt.bufPrint(out, "{c}}}", .{drv_ch}) catch "A}";
+        }
+    }
     return std.fmt.bufPrint(out, "{d}{c}}}", .{ user, drv_ch }) catch "0A}";
+}
+
+pub fn formatPrompt(user: u8, drive: u8, out: *[16]u8) []const u8 {
+    var big: [160]u8 = undefined;
+    const res = formatPromptWithDir(user, drive, false, null, &big);
+    const n = @min(res.len, out.len);
+    @memcpy(out[0..n], res[0..n]);
+    return out[0..n];
 }
 
 pub fn formatName83Trimmed(name11: *const [11]u8, out: *[12]u8) []const u8 {
@@ -419,8 +540,16 @@ noinline fn writeFmt(comptime fmt: []const u8, args: anytype) void {
 fn printPrompt() void {
     const user = osntry.currentUser() catch 0;
     const drv = osntry.currentDrive() catch 0;
-    var buf: [16]u8 = undefined;
-    conmgr.writeStr(formatPrompt(user, drv, &buf));
+    var path_buf: [124]u8 = @splat(0);
+    var out_drv: u8 = 0;
+    var out: [160]u8 = undefined;
+    if (vfs.getcwdInfo(0, drv, &out_drv, &path_buf)) |info| {
+        if (info.al == 0) {
+            conmgr.writeStr(formatPromptWithDir(user, drv, info.is_fat, &path_buf, &out));
+            return;
+        }
+    } else |_| {}
+    conmgr.writeStr(formatPromptWithDir(user, drv, false, null, &out));
 }
 
 fn formatEntry83(entry: []const u8, out: *[12]u8) void {
@@ -790,6 +919,23 @@ noinline fn cmdRename(args_in: []const u8) !void {
 noinline fn cmdCd(args_in: []const u8) !void {
     var rest = args_in;
     if (nextToken(&rest)) |path| {
+        if (path.len == 2 and path[1] == ':') {
+            const c = std.ascii.toUpper(path[0]);
+            if (c < 'A' or c > 'P') {
+                conmgr.writeStr("Invalid drive\r\n");
+                return;
+            }
+            var cwd: osntry.TdosCwd = .{ .drv = (c - 'A') + 1 };
+            const rc = try osntry.tdosGetcwd(&cwd);
+            if (rc != 0) {
+                conmgr.writeStr("Unable to get current directory\r\n");
+                return;
+            }
+            const path_len = std.mem.indexOfScalar(u8, &cwd.path, 0) orelse cwd.path.len;
+            const drv_ch: u8 = 'A' + @as(u8, @intCast((cwd.drv -| 1) & 0x0F));
+            writeFmt("{c}:{s}\r\n", .{ drv_ch, cwd.path[0..path_len] });
+            return;
+        }
         const rc = try osntry.tdosChdir(path);
         if (rc != 0) {
             conmgr.writeStr("Directory not found\r\n");
@@ -878,16 +1024,20 @@ fn populateBasePage(args: []const u8) !void {
     }
 }
 
-noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
+noinline fn tryRunProgram(cmd: []const u8, args: []const u8, report_not_found: bool) !bool {
     var parsed = parseFcb(cmd) catch {
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Invalid command\r\n");
-        return;
+        if (report_not_found) {
+            conmgr.writeStr(cmd);
+            conmgr.writeStr(" <-- Invalid command\r\n");
+        }
+        return false;
     };
     if (!parsed.has_name or parsed.has_wild) {
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Invalid command\r\n");
-        return;
+        if (report_not_found) {
+            conmgr.writeStr(cmd);
+            conmgr.writeStr(" <-- Invalid command\r\n");
+        }
+        return false;
     }
 
     if (std.mem.eql(u8, parsed.fcb[9..12], "   ")) {
@@ -906,17 +1056,52 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         else
             0;
         const cur_drv = osntry.currentDrive() catch 0;
-        if (srh_1based != 0 and (srh_1based - 1) != cur_drv) {
-            parsed.fcb[0] = srh_1based;
-            parsed.fcb[6] |= 0x80;
-            open_rc = try osntry.fOpen(&parsed.fcb);
+        if (srh_1based != 0) {
+            if ((srh_1based - 1) != cur_drv) {
+                parsed.fcb[0] = srh_1based;
+                parsed.fcb[6] |= 0x80;
+                open_rc = try osntry.fOpen(&parsed.fcb);
+            }
+            if (open_rc != 0) {
+                var saved_cwd: [124]u8 = @splat(0);
+                var out_drv: u8 = 0;
+                if (vfs.getcwdInfo(srh_1based, cur_drv, &out_drv, &saved_cwd)) |info| {
+                    const nul = std.mem.indexOfScalar(u8, &saved_cwd, 0) orelse saved_cwd.len;
+                    const cwd_slice = saved_cwd[0..nul];
+                    const is_nonroot = cwd_slice.len > 1 or (cwd_slice.len == 1 and cwd_slice[0] != '\\' and cwd_slice[0] != '/');
+                    if (info.al == 0 and is_nonroot) {
+                        const srh_drv: u8 = srh_1based - 1;
+                        var root_cmd: [3]u8 = .{ 'A' + srh_drv, ':', '\\' };
+                        var restore_buf: [128]u8 = undefined;
+                        restore_buf[0] = 'A' + srh_drv;
+                        restore_buf[1] = ':';
+                        const copy_len = @min(cwd_slice.len, restore_buf.len - 2);
+                        @memcpy(restore_buf[2 .. 2 + copy_len], cwd_slice[0..copy_len]);
+                        const restore_path = restore_buf[0 .. 2 + copy_len];
+
+                        if (vfs.chdir(cur_drv, &root_cmd)) |ch_rc| {
+                            if (ch_rc == 0) {
+                                parsed.fcb[0] = srh_1based;
+                                parsed.fcb[6] |= 0x80;
+                                open_rc = osntry.fOpen(&parsed.fcb) catch |err| {
+                                    _ = vfs.chdir(cur_drv, restore_path) catch {};
+                                    return err;
+                                };
+                                _ = vfs.chdir(cur_drv, restore_path) catch {};
+                            }
+                        } else |_| {}
+                    }
+                } else |_| {}
+            }
         }
     }
 
     if (open_rc != 0) {
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Command not found\r\n");
-        return;
+        if (report_not_found) {
+            conmgr.writeStr(cmd);
+            conmgr.writeStr(" <-- Command not found\r\n");
+        }
+        return false;
     }
 
     // Save current user (USRSAV in CMDINT.A) and restore on every exit path,
@@ -932,7 +1117,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         netreq.callCFunction(&close_regs, &parsed.fcb, null, null) catch {};
         osntry.endProgramCleanup();
         writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
-        return;
+        return true;
     };
     defer hal.mmuDestroyUser();
     defer osntry.endProgramCleanup();
@@ -940,8 +1125,11 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const entry = elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size) catch |err| {
         if (err == error.Aborted) return error.Aborted;
         writeFmt("Program load unsuccessful ({s})\r\n", .{@errorName(err)});
-        return;
+        return true;
     };
+
+    // Reset loader session so the loaded program starts with FCD_FIRST (0x29).
+    netreq.resetSession() catch {};
 
     try populateBasePage(args);
 
@@ -967,25 +1155,54 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         },
         .aborted => {
             conmgr.writeStr("\r\n^C\r\n");
+            osntry.clearPendingCli();
             conmgr.clearAbort();
         },
     }
+    return true;
 }
 
-fn executeCommand(line: []const u8) !void {
-    const split = splitCommandLine(line) orelse return;
+fn isExternalFirstBuiltin(cmd: []const u8) bool {
+    const cmds = [_][]const u8{
+        "VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE",
+    };
+    for (cmds) |name| {
+        if (std.ascii.eqlIgnoreCase(cmd, name)) return true;
+    }
+    return false;
+}
+
+fn executeSingleCommand(split: SplitCmd) !void {
     const cmd = split.cmd;
 
-    // Bare drive switch: A: .. P:
-    if (cmd.len == 2 and cmd[1] == ':' and split.args.len == 0) {
-        const c = std.ascii.toUpper(cmd[0]);
-        if (c >= 'A' and c <= 'P') {
-            const rc = try osntry.drvSet(c - 'A');
-            if (rc != 0) {
-                conmgr.writeStr("Invalid drive\r\n");
+    if (split.args.len == 0) {
+        if (parseDriveUserSwitch(cmd)) |sw| {
+            if (sw.drive) |d| {
+                const rc = try osntry.drvSet(d);
+                if (rc != 0) {
+                    conmgr.writeStr("Invalid drive\r\n");
+                    return;
+                }
+            }
+            if (sw.user) |u| {
+                _ = try osntry.fUserNum(u);
             }
             return;
+        } else |err| switch (err) {
+            error.InvalidDrive => {
+                conmgr.writeStr("Invalid drive\r\n");
+                return;
+            },
+            error.InvalidUser => {
+                conmgr.writeStr("Invalid user number (0..31)\r\n");
+                return;
+            },
+            error.NotSwitch => {},
         }
+    }
+
+    if (isExternalFirstBuiltin(cmd)) {
+        if (try tryRunProgram(cmd, split.args, false)) return;
     }
 
     if (std.ascii.eqlIgnoreCase(cmd, "DIR")) {
@@ -1019,7 +1236,14 @@ fn executeCommand(line: []const u8) !void {
     } else if (std.ascii.eqlIgnoreCase(cmd, "SHUTDOWN")) {
         doShutdown();
     } else {
-        try tryRunProgram(cmd, split.args);
+        _ = try tryRunProgram(cmd, split.args, true);
+    }
+}
+
+fn executeCommand(line: []const u8) !void {
+    var rest = line;
+    while (nextChainedCommand(&rest)) |split| {
+        try executeSingleCommand(split);
     }
 }
 
@@ -1037,24 +1261,31 @@ pub fn shellProc(_: usize) callconv(.c) void {
     });
 
     var line_buf: [160]u8 = undefined;
+    var pending_buf: [160]u8 = undefined;
     while (true) {
         conmgr.clearAbort();
-        printPrompt();
-
-        const len = conmgr.readLine(&line_buf) catch |err| {
-            switch (err) {
-                error.Aborted => {
-                    conmgr.clearAbort();
-                    continue;
-                },
-                error.EndOfInput => continue,
-            }
+        const line: []const u8 = if (osntry.takePendingCli(&pending_buf)) |cli|
+            cli
+        else blk: {
+            printPrompt();
+            const len = conmgr.readLine(&line_buf) catch |err| {
+                switch (err) {
+                    error.Aborted => {
+                        osntry.clearPendingCli();
+                        conmgr.clearAbort();
+                        continue;
+                    },
+                    error.EndOfInput => continue,
+                }
+            };
+            break :blk line_buf[0..len];
         };
 
-        executeCommand(line_buf[0..len]) catch |err| {
+        executeCommand(line) catch |err| {
             switch (err) {
                 error.Aborted, error.ServerAbort => {
                     conmgr.writeStr("\r\n^C\r\n");
+                    osntry.clearPendingCli();
                     osntry.endProgramCleanup();
                     conmgr.clearAbort();
                 },
@@ -1123,6 +1354,80 @@ test "splitCommandLine and nextToken split commands and arguments" {
     const s3 = splitCommandLine("CD \\").?;
     try std.testing.expectEqualStrings("CD", s3.cmd);
     try std.testing.expectEqualStrings("\\", s3.args);
+}
+
+test "formatPromptWithDir translates \\ to / for CP/M, FAT (DH=0xFA), and tdfsd prompts" {
+    var out: [160]u8 = undefined;
+
+    // CP/M (no dir_path)
+    try std.testing.expectEqualStrings("0A}", formatPromptWithDir(0, 0, false, null, &out));
+    try std.testing.expectEqualStrings("3B}", formatPromptWithDir(3, 1, false, null, &out));
+
+    // FAT (is_fat = true, omits user)
+    try std.testing.expectEqualStrings("A}", formatPromptWithDir(0, 0, true, "\\", &out));
+    try std.testing.expectEqualStrings("A/SUB}", formatPromptWithDir(0, 0, true, "\\SUB", &out));
+    try std.testing.expectEqualStrings("C/SUB/FOO}", formatPromptWithDir(5, 2, true, "\\SUB\\FOO\x00extra", &out));
+
+    // tdfsd (is_fat = false, user 0 shows dir, user > 0 hides dir)
+    try std.testing.expectEqualStrings("0A}", formatPromptWithDir(0, 0, false, "\\", &out));
+    try std.testing.expectEqualStrings("0A/SUB}", formatPromptWithDir(0, 0, false, "\\SUB", &out));
+    try std.testing.expectEqualStrings("1A}", formatPromptWithDir(1, 0, false, "\\SUB", &out));
+}
+
+test "parseDriveUserSwitch parses B:, 3:, 3B:, B3: and rejects invalid" {
+    const s1 = try parseDriveUserSwitch("b:");
+    try std.testing.expectEqual(@as(?u8, 1), s1.drive);
+    try std.testing.expectEqual(@as(?u8, null), s1.user);
+
+    const s2 = try parseDriveUserSwitch("3:");
+    try std.testing.expectEqual(@as(?u8, null), s2.drive);
+    try std.testing.expectEqual(@as(?u8, 3), s2.user);
+
+    const s3 = try parseDriveUserSwitch("3B:");
+    try std.testing.expectEqual(@as(?u8, 1), s3.drive);
+    try std.testing.expectEqual(@as(?u8, 3), s3.user);
+
+    const s4 = try parseDriveUserSwitch("b31:");
+    try std.testing.expectEqual(@as(?u8, 1), s4.drive);
+    try std.testing.expectEqual(@as(?u8, 31), s4.user);
+
+    try std.testing.expectError(error.InvalidDrive, parseDriveUserSwitch("Q:"));
+    try std.testing.expectError(error.InvalidUser, parseDriveUserSwitch("32:"));
+    try std.testing.expectError(error.InvalidUser, parseDriveUserSwitch("A32:"));
+    try std.testing.expectError(error.NotSwitch, parseDriveUserSwitch("DIR"));
+    try std.testing.expectError(error.NotSwitch, parseDriveUserSwitch(":"));
+}
+
+test "nextChainedCommand always splits on \\ (no FIXPTH) and keeps / in paths" {
+    var rest: []const u8 = "1:\\USER\\DRIVE";
+    const c1 = nextChainedCommand(&rest).?;
+    try std.testing.expectEqualStrings("1:", c1.cmd);
+    try std.testing.expectEqualStrings("", c1.args);
+    const c2 = nextChainedCommand(&rest).?;
+    try std.testing.expectEqualStrings("USER", c2.cmd);
+    try std.testing.expectEqualStrings("", c2.args);
+    const c3 = nextChainedCommand(&rest).?;
+    try std.testing.expectEqualStrings("DRIVE", c3.cmd);
+    try std.testing.expectEqualStrings("", c3.args);
+    try std.testing.expect(nextChainedCommand(&rest) == null);
+
+    var path_rest: []const u8 = "CD SUB\\DIR\\CD /";
+    const p1 = nextChainedCommand(&path_rest).?;
+    try std.testing.expectEqualStrings("CD", p1.cmd);
+    try std.testing.expectEqualStrings("SUB", p1.args);
+    const p2 = nextChainedCommand(&path_rest).?;
+    try std.testing.expectEqualStrings("DIR", p2.cmd);
+    try std.testing.expectEqualStrings("", p2.args);
+    const p3 = nextChainedCommand(&path_rest).?;
+    try std.testing.expectEqualStrings("CD", p3.cmd);
+    try std.testing.expectEqualStrings("/", p3.args);
+    try std.testing.expect(nextChainedCommand(&path_rest) == null);
+
+    var slash_rest: []const u8 = "MKDIR A:/SUB1/SUB2";
+    const mk = nextChainedCommand(&slash_rest).?;
+    try std.testing.expectEqualStrings("MKDIR", mk.cmd);
+    try std.testing.expectEqualStrings("A:/SUB1/SUB2", mk.args);
+    try std.testing.expect(nextChainedCommand(&slash_rest) == null);
 }
 
 test "cpmDaysToYmd converts CP/M 1978 epoch days accurately" {

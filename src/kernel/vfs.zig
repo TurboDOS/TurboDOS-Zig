@@ -33,6 +33,7 @@ pub const Error = error{
 } || tdfsd_fs.Error;
 
 pub const AllocInfo = tdfsd_fs.AllocInfo;
+pub const GetcwdInfo = tdfsd_fs.GetcwdInfo;
 
 var drive_table: [16]DriveKind = @splat(.unassigned);
 
@@ -153,7 +154,7 @@ pub fn chdir(current_drive: u8, path: []const u8) Error!u8 {
     return try tdfsd_fs.fatdirPathOp(resolved.drv, 0, resolved.rel_path);
 }
 
-pub fn getcwd(drv_one_based: u8, current_drive: u8, out_drv_one_based: *u8, out_path: *[124]u8) Error!u8 {
+pub fn getcwdInfo(drv_one_based: u8, current_drive: u8, out_drv_one_based: *u8, out_path: *[124]u8) Error!GetcwdInfo {
     const drv_idx: u8 = if (drv_one_based == 0)
         (current_drive & 0x0F)
     else if (drv_one_based <= 16)
@@ -163,7 +164,16 @@ pub fn getcwd(drv_one_based: u8, current_drive: u8, out_drv_one_based: *u8, out_
 
     const drv = try resolveDriveIndex(drv_idx);
     out_drv_one_based.* = drv + 1;
-    return try tdfsd_fs.fatdirGetcwd(drv, out_path);
+    return try tdfsd_fs.fatdirGetcwdInfo(drv, out_path);
+}
+
+pub fn getcwd(drv_one_based: u8, current_drive: u8, out_drv_one_based: *u8, out_path: *[124]u8) Error!u8 {
+    return (try getcwdInfo(drv_one_based, current_drive, out_drv_one_based, out_path)).al;
+}
+
+pub fn fatdirFind(drv_idx: u8, rec: *[128]u8) Error!u8 {
+    const drv = try resolveDriveIndex(drv_idx);
+    return try tdfsd_fs.fatdirFind(drv, rec);
 }
 
 pub fn mkdir(current_drive: u8, path: []const u8) Error!u8 {

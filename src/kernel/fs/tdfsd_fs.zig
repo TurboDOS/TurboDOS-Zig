@@ -19,6 +19,11 @@ pub const AllocInfo = struct {
     free_blks: u16,
 };
 
+pub const GetcwdInfo = struct {
+    al: u8,
+    is_fat: bool,
+};
+
 var fatdir_base_cache: [16]u8 = @splat(0);
 
 pub fn resetCache() void {
@@ -142,8 +147,9 @@ pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) Error!u8 {
     return regs.al;
 }
 
-/// `T-41 FATDIR` subfunction `1` (`GETCWD`): retrieves NUL-terminated path into `out_path`.
-pub fn fatdirGetcwd(drv: u8, out_path: *[124]u8) Error!u8 {
+/// `T-41 FATDIR` subfunction `1` (`GETCWD`): retrieves NUL-terminated path into `out_path`
+/// and reports whether the drive is FAT (`DH == 0xFA` on `AL == 0`).
+pub fn fatdirGetcwdInfo(drv: u8, out_path: *[124]u8) Error!GetcwdInfo {
     const idx = drv & 0x0F;
     const base = try lookupFatdir(idx);
 
@@ -164,6 +170,32 @@ pub fn fatdirGetcwd(drv: u8, out_path: *[124]u8) Error!u8 {
         const end = std.mem.indexOfScalar(u8, dma_out[0..123], 0) orelse 123;
         @memcpy(out_path[0..end], dma_out[0..end]);
     }
+    return .{
+        .al = regs.al,
+        .is_fat = (regs.al == 0 and regs.dh == 0xFA),
+    };
+}
+
+/// `T-41 FATDIR` subfunction `1` (`GETCWD`): retrieves NUL-terminated path into `out_path`.
+pub fn fatdirGetcwd(drv: u8, out_path: *[124]u8) Error!u8 {
+    return (try fatdirGetcwdInfo(drv, out_path)).al;
+}
+
+/// `T-41 FATDIR` subfunction `5` (`DOFIND`): stateless directory search passing `rec` in and out.
+pub fn fatdirFind(drv: u8, rec: *[128]u8) Error!u8 {
+    const idx = drv & 0x0F;
+    const base = try lookupFatdir(idx);
+
+    var regs: netreq.Regs = .{
+        .cl = 41,
+        .ch = 0x10 | idx,
+        .bl = base +% 5,
+        .dl = idx,
+    };
+    netreq.callTFunction(&regs, null, rec, rec) catch |err| {
+        if (err == error.PeerRestarted) fatdir_base_cache[idx] = 0;
+        return err;
+    };
     return regs.al;
 }
 

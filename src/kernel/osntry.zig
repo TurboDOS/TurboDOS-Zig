@@ -8,6 +8,12 @@
 //! Step 1.6 U-mode `ECALL` callers.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const hal = if (builtin.is_test) struct {
+    pub fn shutdown() noreturn {
+        @panic("shutdown in test");
+    }
+} else @import("hal");
 const dspchr = @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
@@ -93,12 +99,26 @@ pub const ProcessState = struct {
     return_code: u16 = 0,
     string_delim: u8 = '$',
     last_lock_count_m1: u8 = 0,
+    pending_cli_buf: [160]u8 = @splat(0),
+    pending_cli_len: usize = 0,
 };
 
 pub var state: ProcessState = .{};
 
 pub fn init() void {
     state = .{};
+}
+
+pub fn clearPendingCli() void {
+    state.pending_cli_len = 0;
+}
+
+pub fn takePendingCli(out: *[160]u8) ?[]const u8 {
+    if (state.pending_cli_len == 0) return null;
+    const n = @min(state.pending_cli_len, out.len);
+    @memcpy(out[0..n], state.pending_cli_buf[0..n]);
+    state.pending_cli_len = 0;
+    return out[0..n];
 }
 
 pub fn currentDrive() Error!u8 {
@@ -364,6 +384,106 @@ pub fn fLock(fcb: *[36]u8, count_m1: u8) Error!u8 {
     return try callFcb(42, fcb, false, false, count_m1);
 }
 
+fn toBcd(val: u8) u8 {
+    return ((val / 10) << 4) | (val % 10);
+}
+
+fn isLeapYear(year: u16) bool {
+    return (year % 4 == 0) and (year % 100 != 0 or year % 400 == 0);
+}
+
+fn dosDateToCpmDays(fdate: u16) ?u16 {
+    const month: u8 = @intCast((fdate >> 5) & 0x0F);
+    const day: u8 = @intCast(fdate & 0x1F);
+    const year_off: u16 = (fdate >> 9) & 0x7F;
+    const year: u16 = 1980 + year_off;
+    if (month < 1 or month > 12 or day < 1) return null;
+
+    const mdays = [_]u8{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    const max_day: u8 = if (month == 2 and isLeapYear(year)) 29 else mdays[month - 1];
+    if (day > max_day) return null;
+
+    // 1978-01-01 = day 1; 1978 and 1979 are non-leap (730 days) so 1980-01-01 = day 731.
+    var days: u32 = 730;
+    var y: u16 = 1980;
+    while (y < year) : (y += 1) {
+        days += if (isLeapYear(y)) 366 else 365;
+    }
+    var m: u8 = 1;
+    while (m < month) : (m += 1) {
+        days += if (m == 2 and isLeapYear(year)) 29 else mdays[m - 1];
+    }
+    days += day;
+    if (days > 0xFFFF) return null;
+    return @intCast(days);
+}
+
+/// `C-102` (`F_TIMEDATE` Read File Date Stamps), matching `TurboDOS86/pcsmp/FILDAT.A`.
+pub fn fTimeDate(fcb: *[36]u8) Error!u8 {
+    try checkAbort();
+
+    var clean_pat: [11]u8 = undefined;
+    for (0..11) |i| {
+        const ch = fcb[1 + i] & 0x7F;
+        if (ch == '?') return 0xFF;
+        clean_pat[i] = std.ascii.toUpper(ch);
+    }
+
+    fcb[12] = 0;
+    @memset(fcb[24..32], 0);
+
+    const cur_drv = try currentDrive();
+    const raw_drv = fcb[0] & 0x7F;
+    const drv: u8 = if (raw_drv == 0)
+        (cur_drv & 0x0F)
+    else if (raw_drv <= 16)
+        raw_drv - 1
+    else
+        return 0xFF;
+
+    const user = try currentUser();
+    if (user == 0) {
+        var rec: [128]u8 = @splat(0);
+        rec[0] = 0;
+        rec[1] = 0;
+        rec[2] = 0x07; // normal + hidden + system (exclude dir/vol)
+        @memcpy(rec[3..14], &clean_pat);
+        rec[22] = 0xFF;
+        rec[23] = 0xFF;
+
+        if (vfs.fatdirFind(drv, &rec)) |al| {
+            if (al == 0) {
+                if ((rec[13] & 0x18) != 0) return 0xFF;
+                const ftime = @as(u16, rec[14]) | (@as(u16, rec[15]) << 8);
+                const fdate = @as(u16, rec[16]) | (@as(u16, rec[17]) << 8);
+                const hour: u8 = @intCast((ftime >> 11) & 0x1F);
+                const min: u8 = @intCast((ftime >> 5) & 0x3F);
+                if (dosDateToCpmDays(fdate)) |days| {
+                    if (hour < 24 and min < 60) {
+                        fcb[28] = @truncate(days);
+                        fcb[29] = @truncate(days >> 8);
+                        fcb[30] = toBcd(hour);
+                        fcb[31] = toBcd(min);
+                    }
+                }
+                return 0;
+            }
+            if (al == 0xFF) return 0xFF;
+        } else |err| {
+            if (isAbortError(err)) return err;
+        }
+    }
+
+    var tmp_fcb: [36]u8 = @splat(0);
+    tmp_fcb[0] = fcb[0];
+    @memcpy(tmp_fcb[1..12], &clean_pat);
+    const rc = fSearchFirst(&tmp_fcb) catch |err| {
+        if (isAbortError(err)) return err;
+        return 0xFF;
+    };
+    return if (rc <= 3) 0 else 0xFF;
+}
+
 pub fn fUnlock(fcb: *[36]u8, count_m1: u8) Error!u8 {
     return try callFcb(43, fcb, false, false, count_m1);
 }
@@ -451,6 +571,35 @@ pub fn tdosGetLen(fcb: *[36]u8) Error!u16 {
 
 pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
     try checkAbort();
+    if (req.route_ch == 0x00) {
+        req.bx_out = 0;
+        req.cx_out = 0;
+        req.dx_out = 0;
+        if (req.func_bl == 0) {
+            if (buf) |b| {
+                if (std.mem.eql(u8, b[0..8], "PCPOWER ")) {
+                    req.ax_out = 1;
+                    return 1;
+                }
+            }
+            req.ax_out = 0;
+            return 0;
+        }
+        switch (req.func_bl) {
+            1 => {
+                req.ax_out = 0;
+                return 0;
+            },
+            2 => {
+                netreq.resetSession() catch {};
+                hal.shutdown();
+            },
+            else => {
+                req.ax_out = 0xFF;
+                return 0xFF;
+            },
+        }
+    }
     const res = try tdfsd_fs.userFunc(
         req.route_ch,
         req.func_bl,
@@ -494,178 +643,204 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         return .terminated;
     }
 
-    conmgr.checkAttention() catch return .aborted;
+    conmgr.checkAttention() catch {
+        clearPendingCli();
+        return .aborted;
+    };
 
-    switch (func) {
-        1 => {
-            const ch = cRead() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            return .{ .ok = ch };
+    const outcome: DispatchOutcome = switch (func) {
+        1 => .{ .ok = cRead() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF } },
+        2 => blk: {
+            cWrite(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+            break :blk .{ .ok = 0 };
         },
-        2 => {
-            cWrite(@truncate(a0)) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            return .{ .ok = 0 };
-        },
-        6 => {
-            const res = cRawIo(@truncate(a0)) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            return .{ .ok = res };
-        },
-        9 => {
+        5 => .{ .ok = 0 },
+        6 => .{ .ok = cRawIo(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF } },
+        9 => blk: {
             var off: usize = 0;
             while (true) : (off += 1) {
-                const addr = std.math.add(usize, a0, off) catch return .{ .ok = 0xFFFF };
+                const addr = std.math.add(usize, a0, off) catch break :blk .{ .ok = 0xFFFF };
                 var b: [1]u8 = undefined;
-                if (!mem.copyFromUser(&b, addr)) return .{ .ok = 0xFFFF };
+                if (!mem.copyFromUser(&b, addr)) break :blk .{ .ok = 0xFFFF };
                 if (b[0] == state.string_delim) break;
-                conmgr.checkAttention() catch return .aborted;
+                conmgr.checkAttention() catch return abortWithCleanup();
                 conmgr.writeByte(b[0]);
             }
-            return .{ .ok = 0 };
+            break :blk .{ .ok = 0 };
         },
-        10 => {
+        10 => blk: {
             var hdr: [2]u8 = undefined;
-            if (!mem.copyFromUser(&hdr, a0)) return .{ .ok = 0xFFFF };
-            const addr_len = std.math.add(usize, a0, 1) catch return .{ .ok = 0xFFFF };
-            const addr_buf = std.math.add(usize, a0, 2) catch return .{ .ok = 0xFFFF };
+            if (!mem.copyFromUser(&hdr, a0)) break :blk .{ .ok = 0xFFFF };
+            const addr_len = std.math.add(usize, a0, 1) catch break :blk .{ .ok = 0xFFFF };
+            const addr_buf = std.math.add(usize, a0, 2) catch break :blk .{ .ok = 0xFFFF };
             const maxlen: usize = @min(@as(usize, hdr[0]), 254);
             var line: [254]u8 = undefined;
             const n = cReadStr(line[0..maxlen]) catch |err| {
-                return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             };
             const len_byte: [1]u8 = .{@intCast(n)};
-            if (!mem.copyToUser(addr_len, &len_byte)) return .{ .ok = 0xFFFF };
-            if (n > 0 and !mem.copyToUser(addr_buf, line[0..n])) return .{ .ok = 0xFFFF };
-            return .{ .ok = 0 };
+            if (!mem.copyToUser(addr_len, &len_byte)) break :blk .{ .ok = 0xFFFF };
+            if (n > 0 and !mem.copyToUser(addr_buf, line[0..n])) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = 0 };
         },
-        11 => {
-            const s = cStat() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            return .{ .ok = s };
-        },
-        12 => return .{ .ok = @intCast(sBdosVer() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        13 => return .{ .ok = @intCast(drvAllReset() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        14 => return .{ .ok = @intCast(drvSet(@truncate(a0)) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        15, 16, 17, 18, 19, 20, 21, 22, 23, 30, 33, 34, 35, 36, 40, 42, 43 => {
+        11 => .{ .ok = cStat() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF } },
+        12 => .{ .ok = @intCast(sBdosVer() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        13 => .{ .ok = @intCast(drvAllReset() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        14 => .{ .ok = @intCast(drvSet(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 30, 33, 34, 35, 36, 40, 42, 43 => blk: {
             const fn_num: u8 = @intCast(func);
             var fcb: [36]u8 = undefined;
-            if (!mem.copyFromUser(&fcb, a0)) return .{ .ok = 0xFFFF };
+            if (!mem.copyFromUser(&fcb, a0)) break :blk .{ .ok = 0xFFFF };
 
             const needs_dma_in = (fn_num == 21 or fn_num == 34 or fn_num == 40);
             const sends_dma_out = (fn_num == 17 or fn_num == 18 or fn_num == 20 or fn_num == 33);
 
             if (needs_dma_in) {
-                if (!mem.copyFromUser(&state.dma_buf, state.user_dma_addr)) return .{ .ok = 0xFFFF };
+                if (!mem.copyFromUser(&state.dma_buf, state.user_dma_addr)) break :blk .{ .ok = 0xFFFF };
             }
 
             const ch: u8 = if (fn_num == 42 or fn_num == 43) state.last_lock_count_m1 else 0;
             const al = callFcb(fn_num, &fcb, needs_dma_in, sends_dma_out, ch) catch |err| {
-                return if (isAbortError(err)) .aborted else .{ .ok = 0xFF };
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
             };
 
-            if (!mem.copyToUser(a0, &fcb)) return .{ .ok = 0xFFFF };
+            if (!mem.copyToUser(a0, &fcb)) break :blk .{ .ok = 0xFFFF };
             const should_copy_dma_out = switch (fn_num) {
                 17, 18 => al != 0xFF,
                 20, 33 => al == 0,
                 else => false,
             };
             if (should_copy_dma_out) {
-                if (!mem.copyToUser(state.user_dma_addr, &state.dma_buf)) return .{ .ok = 0xFFFF };
+                if (!mem.copyToUser(state.user_dma_addr, &state.dma_buf)) break :blk .{ .ok = 0xFFFF };
             }
-            return .{ .ok = al };
+            break :blk .{ .ok = al };
         },
-        24 => return .{ .ok = @intCast(drvLoginVec() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        25 => return .{ .ok = @intCast(drvGet() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        26 => {
-            if (!mem.isValidUserRange(a0, 128)) return .{ .ok = 0xFFFF };
+        24 => .{ .ok = @intCast(drvLoginVec() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        25 => .{ .ok = @intCast(drvGet() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        26 => blk: {
+            if (!mem.isValidUserRange(a0, 128)) break :blk .{ .ok = 0xFFFF };
             state.user_dma_addr = a0;
-            return .{ .ok = 0 };
+            break :blk .{ .ok = 0 };
         },
-        32 => return .{ .ok = @intCast(fUserNum(@truncate(a0)) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        46 => {
+        32 => .{ .ok = @intCast(fUserNum(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        46 => blk: {
             _ = drvSpace(@truncate(a0)) catch |err| {
-                return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             };
-            if (!mem.copyToUser(state.user_dma_addr, state.dma_buf[0..3])) return .{ .ok = 0xFFFF };
-            return .{ .ok = 0 };
+            if (!mem.copyToUser(state.user_dma_addr, state.dma_buf[0..3])) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = 0 };
         },
-        104 => {
+        102 => blk: {
+            var fcb: [36]u8 = undefined;
+            if (!mem.copyFromUser(&fcb, a0)) break :blk .{ .ok = 0xFFFF };
+            const al = fTimeDate(&fcb) catch |err| {
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            };
+            if (!mem.copyToUser(a0, &fcb)) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = al };
+        },
+        104 => blk: {
             var t: TdosTime = undefined;
-            if (!mem.copyFromUser(std.mem.asBytes(&t), a0)) return .{ .ok = 0xFFFF };
-            const res = tSet(&t) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            return .{ .ok = @intCast(res) };
+            if (!mem.copyFromUser(std.mem.asBytes(&t), a0)) break :blk .{ .ok = 0xFFFF };
+            const res = tSet(&t) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        105 => {
+        105 => blk: {
             var t: TdosTime = .{};
-            const res = tGet(&t) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            if (!mem.copyToUser(a0, std.mem.asBytes(&t))) return .{ .ok = 0xFFFF };
-            return .{ .ok = @intCast(res) };
+            const res = tGet(&t) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+            if (!mem.copyToUser(a0, std.mem.asBytes(&t))) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        108 => return .{ .ok = @intCast(pCode(@truncate(a0)) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        110 => {
-            if (a0 == 0xFFFF) return .{ .ok = state.string_delim };
+        108 => .{ .ok = @intCast(pCode(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        110 => blk: {
+            if (a0 == 0xFFFF) break :blk .{ .ok = state.string_delim };
             state.string_delim = @truncate(a0);
-            return .{ .ok = 0 };
+            break :blk .{ .ok = 0 };
         },
-        141 => return .{ .ok = @intCast(pDelay(@truncate(a0)) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        142 => return .{ .ok = @intCast(pDispatch() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        163 => return .{ .ok = @intCast(sOsVer() catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF }) },
-        230 => {
+        141 => .{ .ok = @intCast(pDelay(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        142 => .{ .ok = @intCast(pDispatch() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        150 => blk: {
+            if (a0 == 0) {
+                clearPendingCli();
+                break :blk .{ .ok = 0 };
+            }
+            var buf: [160]u8 = undefined;
+            if (!readUserCString(a0, &buf, mem)) break :blk .{ .ok = 0xFFFF };
+            const len = std.mem.indexOfScalar(u8, &buf, 0) orelse break :blk .{ .ok = 0xFFFF };
+            if (len == 0) {
+                clearPendingCli();
+            } else {
+                @memcpy(state.pending_cli_buf[0..len], buf[0..len]);
+                state.pending_cli_len = len;
+            }
+            break :blk .{ .ok = 0 };
+        },
+        163 => .{ .ok = @intCast(sOsVer() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        230 => blk: {
             var ni: TdosNodeInfo = .{};
-            const res = tdosNodeInfo(&ni) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            if (!mem.copyToUser(a0, std.mem.asBytes(&ni))) return .{ .ok = 0xFFFF };
-            return .{ .ok = @intCast(res) };
+            const res = tdosNodeInfo(&ni) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+            if (!mem.copyToUser(a0, std.mem.asBytes(&ni))) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        231 => {
+        231 => blk: {
             var ai: TdosAllocInfo = .{};
-            if (!mem.copyFromUser(std.mem.asBytes(&ai), a0)) return .{ .ok = 0xFFFF };
-            const res = tdosAllocInfo(&ai) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
-            if (!mem.copyToUser(a0, std.mem.asBytes(&ai))) return .{ .ok = 0xFFFF };
-            return .{ .ok = @intCast(res) };
+            if (!mem.copyFromUser(std.mem.asBytes(&ai), a0)) break :blk .{ .ok = 0xFFFF };
+            const res = tdosAllocInfo(&ai) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+            if (!mem.copyToUser(a0, std.mem.asBytes(&ai))) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        232, 234, 235 => {
+        232, 234, 235 => blk: {
             var path_buf: [128]u8 = undefined;
-            if (!readUserCString(a0, &path_buf, mem)) return .{ .ok = 0xFFFF };
+            if (!readUserCString(a0, &path_buf, mem)) break :blk .{ .ok = 0xFFFF };
             const path_len = std.mem.indexOfScalar(u8, &path_buf, 0) orelse path_buf.len;
             const path = path_buf[0..path_len];
             const res = switch (func) {
                 232 => tdosChdir(path),
                 234 => tdosMkdir(path),
                 else => tdosRmdir(path),
-            } catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFF };
-            return .{ .ok = @intCast(res) };
+            } catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        233 => {
+        233 => blk: {
             var cwd: TdosCwd = .{};
-            if (!mem.copyFromUser(std.mem.asBytes(&cwd)[0..1], a0)) return .{ .ok = 0xFFFF };
-            const res = tdosGetcwd(&cwd) catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFF };
-            if (!mem.copyToUser(a0, std.mem.asBytes(&cwd))) return .{ .ok = 0xFFFF };
-            return .{ .ok = @intCast(res) };
+            if (!mem.copyFromUser(std.mem.asBytes(&cwd)[0..1], a0)) break :blk .{ .ok = 0xFFFF };
+            const res = tdosGetcwd(&cwd) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            if (!mem.copyToUser(a0, std.mem.asBytes(&cwd))) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        236, 237, 238, 239 => {
+        236, 237, 238, 239 => blk: {
             var fcb: [36]u8 = undefined;
-            if (!mem.copyFromUser(&fcb, a0)) return .{ .ok = 0xFFFF };
+            if (!mem.copyFromUser(&fcb, a0)) break :blk .{ .ok = 0xFFFF };
             const res = switch (func) {
                 236 => tdosOpenLen(&fcb),
                 237 => tdosMakeLen(&fcb),
                 238 => tdosSetLen(&fcb),
                 else => tdosGetLen(&fcb),
-            } catch |err| return if (isAbortError(err)) .aborted else .{ .ok = 0xFF };
-            if (!mem.copyToUser(a0, &fcb)) return .{ .ok = 0xFFFF };
-            return .{ .ok = @intCast(res) };
+            } catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            if (!mem.copyToUser(a0, &fcb)) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        241 => {
+        241 => blk: {
             var req: TdosUserFunc = undefined;
-            if (!mem.copyFromUser(std.mem.asBytes(&req), a0)) return .{ .ok = 0xFFFF };
+            if (!mem.copyFromUser(std.mem.asBytes(&req), a0)) break :blk .{ .ok = 0xFFFF };
             var buf: [128]u8 = @splat(0);
             const has_buf = (req.buf_ptr != 0);
-            if (has_buf and !mem.copyFromUser(&buf, req.buf_ptr)) return .{ .ok = 0xFFFF };
+            if (has_buf and !mem.copyFromUser(&buf, req.buf_ptr)) break :blk .{ .ok = 0xFFFF };
             const res = tdosUserFunc(&req, if (has_buf) &buf else null) catch |err| {
-                return if (isAbortError(err)) .aborted else .{ .ok = 0xFFFF };
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             };
-            if (has_buf and !mem.copyToUser(req.buf_ptr, &buf)) return .{ .ok = 0xFFFF };
-            if (!mem.copyToUser(a0, std.mem.asBytes(&req))) return .{ .ok = 0xFFFF };
-            return .{ .ok = @intCast(res) };
+            if (has_buf and !mem.copyToUser(req.buf_ptr, &buf)) break :blk .{ .ok = 0xFFFF };
+            if (!mem.copyToUser(a0, std.mem.asBytes(&req))) break :blk .{ .ok = 0xFFFF };
+            break :blk .{ .ok = @intCast(res) };
         },
-        242...248, 250...255 => return .{ .ok = 0xFFFF },
-        256...261 => return .{ .ok = vfs.vfsNotSupported() },
-        else => return .{ .ok = 0xFFFF },
-    }
+        242...248, 250...255 => .{ .ok = 0xFFFF },
+        256...261 => .{ .ok = vfs.vfsNotSupported() },
+        else => .{ .ok = 0xFFFF },
+    };
+    return outcome;
+}
+
+fn abortWithCleanup() DispatchOutcome {
+    clearPendingCli();
+    return .aborted;
 }

@@ -1,0 +1,9 @@
+//! Umbrella module for the pure-Zig TurboDOS user library (`libtdos`).
+
+pub const sys = @import("sys.zig");
+pub const tdos = @import("tdos.zig");
+pub const fs_cap = @import("fs_cap.zig");
+pub const path = @import("path.zig");
+pub const args = @import("args.zig");
+pub const date = @import("date.zig");
+pub const io = @import("io.zig");
