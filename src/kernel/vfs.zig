@@ -30,7 +30,7 @@ pub const Error = error{
     LocalDriveNotImplemented,
     NotSupported,
     InvalidArgument,
-} || netreq.Error;
+} || tdfsd_fs.Error;
 
 pub const AllocInfo = tdfsd_fs.AllocInfo;
 
@@ -191,4 +191,7 @@ test "vfs drive table population from DSKAST" {
     try std.testing.expectError(error.LocalDriveNotImplemented, resolveDriveIndex(1));
     try std.testing.expectError(error.InvalidDrive, resolveDriveIndex(2));
     try std.testing.expectEqual(@as(i32, -95), vfsNotSupported());
+
+    const long_path: [128]u8 = @splat('A');
+    try std.testing.expectError(error.PathTooLong, tdfsd_fs.fatdirPathOp(0, 0, &long_path));
 }

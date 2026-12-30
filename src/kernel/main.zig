@@ -87,7 +87,7 @@ const user_hal_mem: osntry.UserMem = .{
 fn onUserSyscall(func: usize, a0: usize, a1: usize, a2: usize) hal.SyscallResult {
     switch (osntry.dispatchSyscall(func, a0, a1, a2, user_hal_mem)) {
         .ok => |val| {
-            if (conmgr.isAbortRequested()) return .aborted;
+            conmgr.checkAttention() catch return .aborted;
             return .{ .continue_with_result = @bitCast(val) };
         },
         .terminated => return .{ .exit = osntry.state.return_code },
@@ -96,9 +96,10 @@ fn onUserSyscall(func: usize, a0: usize, a1: usize, a2: usize) hal.SyscallResult
 }
 
 fn onUserTick() bool {
-    if (conmgr.isAbortRequested()) return false;
+    conmgr.checkAttention() catch return false;
     dspchr.delay(0);
-    return !conmgr.isAbortRequested();
+    conmgr.checkAttention() catch return false;
+    return true;
 }
 
 export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
@@ -172,7 +173,6 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         netreq.init();
         vfs.init();
         conmgr.init(cfg.atnchr);
-        osntry.init();
         _ = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
             @panic("failed to create cmdint process");
     } else {

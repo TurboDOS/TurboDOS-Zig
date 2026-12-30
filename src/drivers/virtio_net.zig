@@ -5,8 +5,14 @@
 //! diagnostic directing the user to pass `-global virtio-mmio.force-legacy=false`.
 
 const std = @import("std");
-const csr = @import("../arch/riscv/csr.zig");
 const dtb = @import("dtb.zig");
+
+pub const PlatformOps = struct {
+    fenceIo: *const fn () void,
+    disableInterrupts: *const fn () usize,
+    restoreInterrupts: *const fn (usize) void,
+    enableIrq: *const fn (u32) void,
+};
 
 const VIRTIO_MAGIC: u32 = 0x74726976;
 const VIRTIO_VERSION_MODERN: u32 = 2;
@@ -128,6 +134,7 @@ var dev_base: usize = 0;
 var dev_irq: u32 = 0;
 var dev_mac: [6]u8 = @splat(0);
 var available: bool = false;
+var ops: PlatformOps = undefined;
 pub var last_probe_failure: ProbeFailure = .{};
 
 var rx_last_used: u16 = 0;
@@ -180,7 +187,7 @@ fn setupQueue(base: usize, queue_idx: u32, q: *QueueMem) InitError!void {
     @memset(std.mem.asBytes(q), 0);
     regWrite(base, REG_QUEUE_NUM, QUEUE_SIZE);
     writeQueueAddrs(base, q);
-    csr.fenceIo();
+    ops.fenceIo();
     regWrite(base, REG_QUEUE_READY, 1);
 }
 
@@ -197,13 +204,13 @@ inline fn readVolatileUsedElem(ptr: *const volatile VirtqUsedElem) VirtqUsedElem
 }
 
 /// Probes all DTB `virtio,mmio` slots for a modern VirtIO-MMIO v2 network device.
-/// Returns `true` if initialized (caller must enable `irq()` on PLIC before or
-/// alongside RX activity), or `false` if no `virtio-net` device is attached.
-pub fn init(dtb_info: *const dtb.DtbInfo, enable_irq_fn: *const fn (u32) void) InitError!bool {
+/// Returns `true` if initialized, or `false` if no `virtio-net` device is attached.
+pub fn init(dtb_info: *const dtb.DtbInfo, platform_ops: PlatformOps) InitError!bool {
     available = false;
     dev_base = 0;
     dev_irq = 0;
     dev_mac = @splat(0);
+    ops = platform_ops;
     last_probe_failure = .{};
 
     var found_base: usize = 0;
@@ -232,7 +239,7 @@ pub fn init(dtb_info: *const dtb.DtbInfo, enable_irq_fn: *const fn (u32) void) I
 
     // 1. Reset device.
     regWrite(found_base, REG_STATUS, 0);
-    csr.fenceIo();
+    ops.fenceIo();
 
     // 2. Acknowledge & Driver.
     var status: u32 = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
@@ -260,7 +267,7 @@ pub fn init(dtb_info: *const dtb.DtbInfo, enable_irq_fn: *const fn (u32) void) I
     // 4. FEATURES_OK and verify it remains set.
     status |= STATUS_FEATURES_OK;
     regWrite(found_base, REG_STATUS, status);
-    csr.fenceIo();
+    ops.fenceIo();
     if ((regRead(found_base, REG_STATUS) & STATUS_FEATURES_OK) == 0) {
         regWrite(found_base, REG_STATUS, status | STATUS_FAILED);
         return error.FeaturesRejected;
@@ -305,9 +312,9 @@ pub fn init(dtb_info: *const dtb.DtbInfo, enable_irq_fn: *const fn (u32) void) I
         };
         rx_queue.avail.ring[i] = @intCast(i);
     }
-    csr.fenceIo();
+    ops.fenceIo();
     writeVolatileU16(&rx_queue.avail.idx, QUEUE_SIZE);
-    csr.fenceIo();
+    ops.fenceIo();
 
     dev_base = found_base;
     dev_irq = found_irq;
@@ -315,11 +322,11 @@ pub fn init(dtb_info: *const dtb.DtbInfo, enable_irq_fn: *const fn (u32) void) I
 
     // 7. Enable PLIC IRQ, set DRIVER_OK, and notify RX queue 0.
     if (dev_irq != 0) {
-        enable_irq_fn(dev_irq);
+        ops.enableIrq(dev_irq);
     }
     status |= STATUS_DRIVER_OK;
     regWrite(dev_base, REG_STATUS, status);
-    csr.fenceIo();
+    ops.fenceIo();
     regWrite(dev_base, REG_QUEUE_NOTIFY, RX_QUEUE);
 
     return true;
@@ -342,7 +349,7 @@ pub fn deviceAddr() usize {
 }
 
 fn drainTxLocked() void {
-    csr.fenceIo();
+    ops.fenceIo();
     const used_idx = readVolatileU16(&tx_queue.used.idx);
     while (tx_last_used != used_idx) {
         const slot = tx_last_used % QUEUE_SIZE;
@@ -357,7 +364,7 @@ fn drainTxLocked() void {
 }
 
 fn hasPendingRxLocked() bool {
-    csr.fenceIo();
+    ops.fenceIo();
     const used_idx = readVolatileU16(&rx_queue.used.idx);
     return rx_last_used != used_idx;
 }
@@ -380,8 +387,8 @@ pub fn handleInterrupt() bool {
 pub fn sendFrame(frame: []const u8) bool {
     if (!available or frame.len < 14 or frame.len > MAX_FRAME_SIZE) return false;
 
-    const irq_state = csr.disableInterrupts();
-    defer csr.restoreInterrupts(irq_state);
+    const irq_state = ops.disableInterrupts();
+    defer ops.restoreInterrupts(irq_state);
 
     drainTxLocked();
     if (tx_free_count == 0) return false;
@@ -400,13 +407,13 @@ pub fn sendFrame(frame: []const u8) bool {
         .flags = 0,
         .next = 0,
     };
-    csr.fenceIo();
+    ops.fenceIo();
 
     const avail_idx = readVolatileU16(&tx_queue.avail.idx);
     writeVolatileU16(&tx_queue.avail.ring[avail_idx % QUEUE_SIZE], desc_id);
-    csr.fenceIo();
+    ops.fenceIo();
     writeVolatileU16(&tx_queue.avail.idx, avail_idx +% 1);
-    csr.fenceIo();
+    ops.fenceIo();
 
     regWrite(dev_base, REG_QUEUE_NOTIFY, TX_QUEUE);
     return true;
@@ -417,11 +424,11 @@ pub fn sendFrame(frame: []const u8) bool {
 pub fn tryReceiveFrame(buf: []u8) ?usize {
     if (!available) return null;
 
-    const irq_state = csr.disableInterrupts();
-    defer csr.restoreInterrupts(irq_state);
+    const irq_state = ops.disableInterrupts();
+    defer ops.restoreInterrupts(irq_state);
 
     while (true) {
-        csr.fenceIo();
+        ops.fenceIo();
         const used_idx = readVolatileU16(&rx_queue.used.idx);
         if (rx_last_used == used_idx) return null;
 
@@ -449,12 +456,12 @@ pub fn tryReceiveFrame(buf: []u8) ?usize {
                 .flags = VIRTQ_DESC_F_WRITE,
                 .next = 0,
             };
-            csr.fenceIo();
+            ops.fenceIo();
             const avail_idx = readVolatileU16(&rx_queue.avail.idx);
             writeVolatileU16(&rx_queue.avail.ring[avail_idx % QUEUE_SIZE], desc_id);
-            csr.fenceIo();
+            ops.fenceIo();
             writeVolatileU16(&rx_queue.avail.idx, avail_idx +% 1);
-            csr.fenceIo();
+            ops.fenceIo();
             regWrite(dev_base, REG_QUEUE_NOTIFY, RX_QUEUE);
         }
 

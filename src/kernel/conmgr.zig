@@ -3,9 +3,12 @@
 //! Strictly CPU- and board-independent: uses only `hal`, `dspchr`, and `netreq`.
 //! - Interrupt-driven console RX via `hal.setInterruptHandler(.console_rx, ...)`
 //!   and `dspchr.Semaphore` (zero polling loops).
-//! - TurboDOS Attention (`ATNCHR`, default `0x13` Ctrl-S) + `Ctrl-C` (`0x03`)
-//!   handling: sets `abort_requested`, flushes type-ahead, and wakes any blocked
-//!   console reader immediately.
+//! - TurboDOS Attention (`ATNCHR`, default `0x13` Ctrl-S) handling (`ATTEND`):
+//!   when `ATNCHR` arrives, records `atn_pending = true` without dropping keys
+//!   in the ISR; `checkAttention()` rings bell (`0x07`) and suspends until
+//!   `Ctrl-Q`/`Ctrl-P`/`Ctrl-L` (resume) or `Ctrl-C` (flush type-ahead & abort).
+//! - Back-pressure: stops draining hardware RX when `conmgr`'s ring is full so
+//!   `uart16550` masks `ERBFI` and QEMU holds back pasted input without loss.
 //! - `INPLN` line editor (`BS`/`DEL`, `Ctrl-U`/`Ctrl-X`, `CR`/`LF`, echo).
 //! - Registers console disk-error prompt (`Retry, Ignore, Abort?`) with `netreq`.
 
@@ -24,6 +27,7 @@ const RX_MASK: usize = RX_CAP - 1;
 
 var atn_char: u8 = 0x13; // default Ctrl-S
 var atn_pending: bool = false;
+var attending: bool = false;
 var abort_requested: bool = false;
 var last_was_cr: bool = false;
 var col_cnt: u8 = 0;
@@ -32,16 +36,17 @@ var rx_buf: [RX_CAP]u8 = @splat(0);
 var rx_head: usize = 0;
 var rx_tail: usize = 0;
 var rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
+var atn_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
 
-fn pushRxLocked(ch: u8) void {
+fn pushRxLocked(ch: u8) bool {
     const next = (rx_head + 1) & RX_MASK;
     if (next == rx_tail) {
-        // Buffer full: drop oldest byte or newest; keep semaphore count exact.
-        return;
+        return false;
     }
     rx_buf[rx_head] = ch;
     rx_head = next;
     rx_sem.signal();
+    return true;
 }
 
 fn popRxLocked() ?u8 {
@@ -63,34 +68,44 @@ fn triggerAbortLocked() void {
     rx_sem.count = 0;
 }
 
-/// Drains available hardware RX bytes into `conmgr`'s ring buffer while
-/// intercepting `ATNCHR` + `Ctrl-C`. Caller MUST hold interrupts disabled.
-fn drainHardwareRxLocked() void {
-    while (hal.consoleTryRead()) |ch| {
-        if (atn_pending) {
-            if (ch == 0x03) {
-                triggerAbortLocked();
-                continue;
-            } else if (ch == atn_char) {
-                // Keep atn_pending armed (Ctrl-S Ctrl-S Ctrl-C aborts).
-                continue;
-            } else if (ch == 0x11) {
-                // Ctrl-Q (XON / RESCHR): consume attention and resume.
-                atn_pending = false;
-                continue;
-            } else {
-                atn_pending = false;
-                pushRxLocked(ch);
-                continue;
-            }
-        }
+fn signalAttentionWakeupLocked() void {
+    if (attending) {
+        atn_sem.signal();
+    } else if (rx_sem.count <= 0) {
+        rx_sem.signal();
+    }
+}
 
+/// Drains available hardware RX bytes into `conmgr`'s ring buffer, stopping as
+/// soon as `rx_buf` is full so `uart16550` applies RX back-pressure without
+/// dropping bytes. Recognizes `ATNCHR` without swallowing subsequent keys in
+/// the ISR (`checkAttention()` / `attend()` handles them in process context).
+/// Caller MUST hold interrupts disabled.
+fn drainHardwareRxLocked() void {
+    while (true) {
+        if (hal.takeAttentionFlag()) {
+            atn_pending = true;
+            signalAttentionWakeupLocked();
+            break;
+        }
+        if (atn_pending) {
+            if (attending) {
+                atn_sem.signal();
+            }
+            break;
+        }
+        const next = (rx_head + 1) & RX_MASK;
+        if (next == rx_tail) {
+            // Buffer full: stop draining so uart16550 masks ERBFI for back-pressure.
+            break;
+        }
+        const ch = hal.consoleTryRead() orelse break;
         if (ch == atn_char) {
             atn_pending = true;
-            continue;
+            signalAttentionWakeupLocked();
+            break;
         }
-
-        pushRxLocked(ch);
+        _ = pushRxLocked(ch);
     }
 }
 
@@ -102,17 +117,84 @@ pub fn init(atnchr: u8) void {
     const irq = hal.disableInterrupts();
     atn_char = atnchr;
     atn_pending = false;
+    attending = false;
     abort_requested = false;
     last_was_cr = false;
     col_cnt = 0;
     rx_head = 0;
     rx_tail = 0;
     rx_sem = dspchr.Semaphore.init(0);
+    atn_sem = dspchr.Semaphore.init(0);
+    hal.setAttentionChar(atnchr);
     hal.setInterruptHandler(.console_rx, onConsoleRx);
     drainHardwareRxLocked();
     hal.restoreInterrupts(irq);
 
     netreq.setDiskErrorHandler(diskErrorPrompt);
+}
+
+fn readAttendKey() u8 {
+    while (true) {
+        const irq = hal.disableInterrupts();
+        _ = hal.takeAttentionFlag();
+        if (hal.consoleTryRead()) |ch| {
+            hal.restoreInterrupts(irq);
+            return ch;
+        }
+        atn_sem.count = 0;
+        hal.restoreInterrupts(irq);
+        atn_sem.wait();
+    }
+}
+
+/// TurboDOS `ATTEND`: checks for `abort_requested` or pending `ATNCHR`.
+/// When `atn_pending` is set, rings the bell (`0x07`) and suspends the calling
+/// process waiting on raw console input until `Ctrl-Q`/`Ctrl-P`/`Ctrl-L`
+/// resumes or `Ctrl-C` flushes type-ahead and aborts.
+pub fn checkAttention() Error!void {
+    while (true) {
+        const irq = hal.disableInterrupts();
+        drainHardwareRxLocked();
+        if (abort_requested) {
+            hal.restoreInterrupts(irq);
+            return error.Aborted;
+        }
+        if (!atn_pending) {
+            hal.restoreInterrupts(irq);
+            return;
+        }
+        attending = true;
+        hal.restoreInterrupts(irq);
+
+        writeByte(0x07);
+
+        while (true) {
+            const ch = readAttendKey();
+            switch (ch) {
+                0x11, 0x10, 0x0C => {
+                    // Ctrl-Q (resume), Ctrl-P / Ctrl-L (printer toggle stubs)
+                    const irq2 = hal.disableInterrupts();
+                    atn_pending = false;
+                    attending = false;
+                    drainHardwareRxLocked();
+                    hal.restoreInterrupts(irq2);
+                    return;
+                },
+                0x03 => {
+                    // Ctrl-C: clear attention, flush type-ahead, abort
+                    const irq2 = hal.disableInterrupts();
+                    attending = false;
+                    triggerAbortLocked();
+                    while (hal.consoleTryRead() != null) {}
+                    hal.restoreInterrupts(irq2);
+                    return error.Aborted;
+                },
+                else => {
+                    writeByte(0x07);
+                },
+            }
+        }
+    }
 }
 
 pub fn isAbortRequested() bool {
@@ -127,11 +209,14 @@ pub fn clearAbort() void {
     defer hal.restoreInterrupts(irq);
     abort_requested = false;
     atn_pending = false;
+    attending = false;
+    _ = hal.takeAttentionFlag();
 }
 
 pub fn setAbortRequested() void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
+    attending = false;
     triggerAbortLocked();
 }
 
@@ -139,6 +224,7 @@ pub fn hasInput() bool {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked();
+    if (abort_requested or atn_pending) return false;
     return rx_tail != rx_head;
 }
 
@@ -146,11 +232,12 @@ pub fn tryReadChar() ?u8 {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked();
-    if (abort_requested) return null;
+    if (abort_requested or atn_pending) return null;
     if (popRxLocked()) |ch| {
         if (rx_sem.count > 0) {
             rx_sem.count -= 1;
         }
+        drainHardwareRxLocked();
         return ch;
     }
     return null;
@@ -158,22 +245,32 @@ pub fn tryReadChar() ?u8 {
 
 pub fn readChar() Error!u8 {
     while (true) {
+        try checkAttention();
+
         {
             const irq = hal.disableInterrupts();
-            defer hal.restoreInterrupts(irq);
             drainHardwareRxLocked();
-            if (abort_requested) return error.Aborted;
+            if (abort_requested) {
+                hal.restoreInterrupts(irq);
+                return error.Aborted;
+            }
+            if (atn_pending) {
+                hal.restoreInterrupts(irq);
+                continue;
+            }
+            if (popRxLocked()) |ch| {
+                if (rx_sem.count > 0) {
+                    rx_sem.count -= 1;
+                }
+                drainHardwareRxLocked();
+                hal.restoreInterrupts(irq);
+                return ch;
+            }
+            rx_sem.count = 0;
+            hal.restoreInterrupts(irq);
         }
 
         rx_sem.wait();
-
-        const irq = hal.disableInterrupts();
-        defer hal.restoreInterrupts(irq);
-        drainHardwareRxLocked();
-        if (abort_requested) return error.Aborted;
-        if (popRxLocked()) |ch| {
-            return ch;
-        }
     }
 }
 

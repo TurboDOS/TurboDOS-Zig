@@ -39,6 +39,8 @@ pub const DtbInfo = struct {
     virtio_mmio_count: usize = 0,
     reserved_ranges: [MAX_RESERVED_RANGES]ReservedRange = @splat(.{}),
     reserved_count: usize = 0,
+    rng_seed: [32]u8 = @splat(0),
+    rng_seed_len: usize = 0,
     has_ram: bool = false,
     has_uart: bool = false,
     has_plic: bool = false,
@@ -125,6 +127,7 @@ const NodeAccum = struct {
     is_virtio_mmio: bool = false,
     is_reserved_root: bool = false,
     is_reserved_child: bool = false,
+    is_chosen: bool = false,
     has_reg: bool = false,
     reg_base: u64 = 0,
     reg_size: u64 = 0,
@@ -212,11 +215,13 @@ pub fn parse(dtb_phys: usize) DtbError!DtbInfo {
                 const is_resv_root = (depth == 1) and
                     (std.mem.eql(u8, name, "reserved-memory") or std.mem.startsWith(u8, name, "reserved-memory@"));
                 const is_resv_child = (depth == 2) and nodes[1].is_reserved_root;
+                const is_chosen = (depth == 1) and std.mem.eql(u8, name, "chosen");
                 nodes[depth] = .{
                     .name = name,
                     .is_memory = std.mem.eql(u8, name, "memory") or std.mem.startsWith(u8, name, "memory@"),
                     .is_reserved_root = is_resv_root,
                     .is_reserved_child = is_resv_child,
+                    .is_chosen = is_chosen,
                 };
                 depth += 1;
             },
@@ -282,6 +287,12 @@ pub fn parse(dtb_phys: usize) DtbError!DtbInfo {
                 } else if (std.mem.eql(u8, prop_name, "interrupts") and len >= 4) {
                     cur.irq = try readBe32(prop_val, 0);
                     cur.has_irq = true;
+                } else if (cur.is_chosen and std.mem.eql(u8, prop_name, "rng-seed")) {
+                    const n = @min(prop_val.len, info.rng_seed.len);
+                    if (n > 0) {
+                        @memcpy(info.rng_seed[0..n], prop_val[0..n]);
+                        info.rng_seed_len = n;
+                    }
                 } else if (std.mem.eql(u8, prop_name, "timebase-frequency") and !info.has_timebase) {
                     if (len == 4) {
                         info.timebase_freq = try readBe32(prop_val, 0);
