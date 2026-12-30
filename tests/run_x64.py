@@ -149,7 +149,10 @@ def _start_tdfsd(work_dir, prog_dir, tcp_port, tdfsd_udp):
     os.makedirs(drv_a, exist_ok=True)
     for fname in os.listdir(prog_dir):
         if fname.endswith(".X64"):
-            shutil.copy2(os.path.join(prog_dir, fname), os.path.join(drv_a, fname))
+            dst = os.path.join(drv_a, fname)
+            shutil.copy2(os.path.join(prog_dir, fname), dst)
+            if fname == "USER.X64":
+                os.setxattr(dst, "user.turbodos.attr", b"\x10")
     conf_path = os.path.join(work_dir, "tdfsd.conf")
     log_path = os.path.join(work_dir, "tdfsd.log")
     with open(conf_path, "w") as f:

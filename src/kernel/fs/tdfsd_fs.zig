@@ -100,6 +100,17 @@ pub fn allocInfo(drv: u8) netreq.Error!AllocInfo {
     };
 }
 
+/// `T-21` (`DH = 0xFF` query): queries drive ready (`BL != 0`) and read-only (`BH != 0`) flags.
+pub fn driveStatus(drv: u8) netreq.Error!netreq.Regs {
+    var regs: netreq.Regs = .{
+        .cl = 21,
+        .dl = drv & 0x0F,
+        .dh = 0xFF,
+    };
+    try netreq.callTFunction(&regs, null, null, null);
+    return regs;
+}
+
 /// Probes `"FATDIR  "` on remote drive `drv` via `T-41 BL=0` (caching base fn).
 pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
     const idx = drv & 0x0F;

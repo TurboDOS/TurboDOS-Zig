@@ -790,19 +790,32 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
     work_dir = os.path.join(tmp_dir, f"cmdint_{name.lower()}")
     sys_dir = os.path.join(work_dir, "sys")
     drv_a = os.path.join(work_dir, "A")
+    drv_b = os.path.join(work_dir, "B")
     os.makedirs(sys_dir, exist_ok=True)
     os.makedirs(drv_a, exist_ok=True)
+    os.makedirs(drv_b, exist_ok=True)
 
-    for cmd_name in ("VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE"):
+    for cmd_name in ("VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE", "DIR", "TYPE", "DELETE", "RENAME"):
         shutil.copy2(os.path.join(prog_dir, f"{cmd_name}.{ext}"), os.path.join(drv_a, f"{cmd_name}.{ext}"))
+    for global_cmd in ("VER", "USER"):
+        os.setxattr(os.path.join(drv_a, f"{global_cmd}.{ext}"), "user.turbodos.attr", b"\x10")
+
+    with open(os.path.join(drv_b, "BFILE.TXT"), "wb") as f:
+        f.write(b"Read-only drive B file.\r\n")
 
     with open(os.path.join(drv_a, "HELLO.TXT"), "wb") as f:
         f.write(b"Hello from TurboDOS-Zig Step 1.5!\r\nSecond line of HELLO.TXT.\r\n")
     with open(os.path.join(drv_a, "TEMP.TXT"), "wb") as f:
         f.write(b"Temporary file for rename and delete.\r\n")
+    with open(os.path.join(drv_a, "RO.TXT"), "wb") as f:
+        f.write(b"Read-only test file.\r\n")
+    os.chmod(os.path.join(drv_a, "RO.TXT"), 0o444)
     for wname in ("W1.TMP", "W2.TMP", "W3.TMP"):
         with open(os.path.join(drv_a, wname), "wb") as f:
             f.write(b"wildcard test\r\n")
+    for rname in ("R1.TMP", "R2.TMP"):
+        with open(os.path.join(drv_a, rname), "wb") as f:
+            f.write(b"rename wildcard\r\n")
     with open(os.path.join(drv_a, "BIG.TXT"), "wb") as f:
         for i in range(1000):
             f.write(f"LINE {i:04d}: TurboDOS-Zig Step 1.5 interruptible output stream test\r\n".encode("ascii"))
@@ -823,6 +836,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
             f"node = 0x0101\n"
             f"sysdir = {sys_dir}\n"
             f"drive A = {drv_a}\n"
+            f"drive B = {drv_b} ro\n"
             f"ether = udp:127.0.0.1:{tdfsd_udp}\n"
             f"mac = 02:00:54:44:46:53\n"
             f"assign = 0x0120-0x01FE\n"
@@ -865,16 +879,22 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         # 1. Boot to 0A}
         wait_for_since(qemu_proc, buf, 0, "0A}", 15.0, name)
 
-        # 1b. External VER
+        # 1b. External VER + Zero built-ins proof (remove VER.<ext> -> Command not found)
         out = run_cmd(qemu_proc, buf, "VER", "0A}", 12.0, name)
         assert f"TurboDOS-Zig 0.1 ({name}," in out and "BDOS=0x0022" in out, f"{name} external VER output mismatch:\n{out}"
+        os.rename(os.path.join(drv_a, f"VER.{ext}"), os.path.join(drv_a, "VER.BAK"))
+        out = run_cmd(qemu_proc, buf, "VER", "0A}", 8.0, name)
+        assert "Command not found" in out, f"{name} VER should not be built into cmdint:\n{out}"
+        os.rename(os.path.join(drv_a, "VER.BAK"), os.path.join(drv_a, f"VER.{ext}"))
+        out = run_cmd(qemu_proc, buf, "VER", "0A}", 12.0, name)
+        assert f"TurboDOS-Zig 0.1 ({name}," in out, f"{name} restored external VER failed:\n{out}"
 
-        # 2. DIR
-        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 8.0, name)
+        # 2. External DIR
+        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 12.0, name)
         assert "HELLO   .TXT" in out and "BIG     .TXT" in out and f"VER     .{ext}" in out, f"{name} DIR output missing files:\n{out}"
 
-        # 3. TYPE HELLO.TXT
-        out = run_cmd(qemu_proc, buf, "TYPE HELLO.TXT", "0A}", 8.0, name)
+        # 3. External TYPE HELLO.TXT
+        out = run_cmd(qemu_proc, buf, "TYPE HELLO.TXT", "0A}", 12.0, name)
         assert "Hello from TurboDOS-Zig Step 1.5!" in out and "Second line of HELLO.TXT." in out, f"{name} TYPE output mismatch:\n{out}"
 
         # 4. External DATE (UG5 2-line dd mmm yy + hh:mm:ss) & interactive DATE SET (C-104 T-9 verified in trace)
@@ -909,35 +929,117 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         run_cmd(qemu_proc, buf, "USER 31", "31A}", 12.0, name)
         run_cmd(qemu_proc, buf, "USER 0", "0A}", 8.0, name)
 
+        # 5b. Strict UG2 Global check: VER (Global) works in USER 3; DRIVE (non-Global) fails; 0: returns to user 0
+        run_cmd(qemu_proc, buf, "USER 3", "3A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "VER", "3A}", 12.0, name)
+        assert f"TurboDOS-Zig 0.1 ({name}," in out, f"{name} Global VER failed under USER 3:\n{out}"
+        out = run_cmd(qemu_proc, buf, "DRIVE", "3A}", 8.0, name)
+        assert "Command not found" in out, f"{name} non-Global DRIVE must fail under USER 3:\n{out}"
+        run_cmd(qemu_proc, buf, "0:", "0A}", 8.0, name)
+
         # 6. External DRIVE (UG5 format display with dir blocks/entries & FS type; ;L print; no drive switch)
         out = run_cmd(qemu_proc, buf, "DRIVE", "0A}", 12.0, name)
         assert "Drive A:" in out and "dir blocks" in out and "entries)" in out and "tdfsd)" in out, f"{name} DRIVE output mismatch:\n{out}"
         run_cmd(qemu_proc, buf, "DRIVE A: ;L", "0A}", 12.0, name)
 
-        # 7. External MKDIR SUB, CD SUB \VER (chaining without FIXPTH), CD with / prompt, CD errors, RMDIR SUB
+        # 7. External MKDIR SUB, DIR/TYPE with / paths, CD with / prompt, \ chaining without FIXPTH, CD errors
         run_cmd(qemu_proc, buf, "MKDIR SUB", "0A}", 12.0, name)
         assert os.path.isdir(os.path.join(drv_a, "SUB")), f"{name} SUB directory not created on host"
+        with open(os.path.join(drv_a, "SUB", "SUBHI.TXT"), "wb") as f:
+            f.write(b"Hello inside SUB!\r\n")
+        with open(os.path.join(drv_a, "SUB", "X.TXT"), "wb") as f:
+            f.write(b"Cross-dir move test.\r\n")
+        for sname in ("SD1.TMP", "SD2.TMP"):
+            with open(os.path.join(drv_a, "SUB", sname), "wb") as f:
+                f.write(b"sub temp\r\n")
+
         out = run_cmd(qemu_proc, buf, "CD SUB \\VER", "0A/SUB}", 12.0, name)
         assert f"TurboDOS-Zig 0.1 ({name}," in out, f"{name} CD SUB \\VER did not execute VER:\n{out}"
-        out = run_cmd(qemu_proc, buf, "CD A:", "0A/SUB}", 12.0, name)
-        assert "A:/SUB" in out, f"{name} CD A: did not print A:/SUB:\n{out}"
         out = run_cmd(qemu_proc, buf, "CD NOPE", "0A/SUB}", 12.0, name)
         assert "Invalid directory." in out, f"{name} CD NOPE error mismatch:\n{out}"
         run_cmd(qemu_proc, buf, "CD /", "0A}", 12.0, name)
+
+        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 12.0, name)
+        assert "<DIR>" in out, f"{name} DIR missing <DIR> for SUB:\n{out}"
+        os.makedirs(os.path.join(drv_a, "SUB.OLD"), exist_ok=True)
+        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 12.0, name)
+        assert "SUB.OLD  <DIR>" in out, f"{name} wide DIR truncated SUB.OLD:\n{out}"
+        out = run_cmd(qemu_proc, buf, "DIR ;D", "0A}", 12.0, name)
+        assert "SUB.OLD       <DIR>" in out, f"{name} detailed DIR ;D truncated SUB.OLD:\n{out}"
+        os.rmdir(os.path.join(drv_a, "SUB.OLD"))
+        out = run_cmd(qemu_proc, buf, "DIR SUB", "0A}", 12.0, name)
+        assert "Directory of A:/SUB" in out and "SUBHI   .TXT" in out, f"{name} DIR SUB output mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "DIR A:/SUB/*.TXT ;D", "0A}", 12.0, name)
+        assert "Directory of A:/SUB" in out and "SUBHI   .TXT" in out and re.search(r"20\d\d-\d\d-\d\d\s+\d\d:\d\d", out), f"{name} DIR A:/SUB/*.TXT ;D mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "TYPE SUB/SUBHI.TXT", "0A}", 12.0, name)
+        assert "Hello inside SUB!" in out, f"{name} TYPE SUB/SUBHI.TXT mismatch:\n{out}"
+
+        # \ command chaining without FIXPTH: CD SUB\DIR\CD /
+        out = run_cmd(qemu_proc, buf, "CD SUB\\DIR\\CD /", "0A}", 12.0, name)
+        assert "Directory of A:/SUB" in out and "SUBHI   .TXT" in out, f"{name} CD SUB\\DIR\\CD / chaining mismatch:\n{out}"
+
+        run_cmd(qemu_proc, buf, "CD SUB", "0A/SUB}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "CD A:", "0A/SUB}", 12.0, name)
+        assert "A:/SUB" in out, f"{name} CD A: did not print A:/SUB:\n{out}"
+        run_cmd(qemu_proc, buf, "CD /", "0A}", 12.0, name)
         out = run_cmd(qemu_proc, buf, "CD", "0A}", 12.0, name)
         assert "A:/" in out and "/SUB" not in out, f"{name} CD / did not return to root:\n{out}"
-        run_cmd(qemu_proc, buf, "RMDIR SUB", "0A}", 12.0, name)
-        assert not os.path.exists(os.path.join(drv_a, "SUB")), f"{name} SUB directory not removed on host"
 
-        # 8. RENAME, DELETE (single + DEL rejected + wildcard Y/N + ;N)
+        # 8. External RENAME (UG5 only, NO new=old, wildcard, cross-dir) & DELETE (R/O, / path, Y/N, ;N)
         out = run_cmd(qemu_proc, buf, "DEL TEMP.TXT", "0A}", 8.0, name)
         assert "Command not found" in out and os.path.exists(os.path.join(drv_a, "TEMP.TXT")), f"{name} DEL alias should be removed:\n{out}"
-        run_cmd(qemu_proc, buf, "RENAME TEMP.TXT RENAMED.TXT", "0A}", 8.0, name)
+        out = run_cmd(qemu_proc, buf, "RENAME TEMP.TXT RENAMED.TXT", "0A}", 12.0, name)
+        assert " 0A:TEMP.TXT renamed 0A:RENAMED.TXT" in out, f"{name} RENAME UG5 output mismatch:\n{out}"
         assert not os.path.exists(os.path.join(drv_a, "TEMP.TXT")) and os.path.exists(os.path.join(drv_a, "RENAMED.TXT")), f"{name} RENAME (old new) failed on host"
-        run_cmd(qemu_proc, buf, "RENAME BACK.TXT=RENAMED.TXT", "0A}", 8.0, name)
-        assert not os.path.exists(os.path.join(drv_a, "RENAMED.TXT")) and os.path.exists(os.path.join(drv_a, "BACK.TXT")), f"{name} RENAME (new=old) failed on host"
-        out = run_cmd(qemu_proc, buf, "DELETE BACK.TXT", "0A}", 8.0, name)
-        assert "BACK.TXT" in out and not os.path.exists(os.path.join(drv_a, "BACK.TXT")), f"{name} DELETE failed on host"
+        out = run_cmd(qemu_proc, buf, "RENAME RENAMED.TXT RENAMED.TXT", "0A}", 12.0, name)
+        assert "RENAMED.TXT rename to same filename" in out and " renamed " not in out, f"{name} RENAME same-name error mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "RENAME RO.TXT RO2.TXT", "0A}", 12.0, name)
+        assert "RO.TXT read only" in out and os.path.exists(os.path.join(drv_a, "RO.TXT")) and not os.path.exists(os.path.join(drv_a, "RO2.TXT")), f"{name} RENAME read-only error mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "RENAME RENAMED.TXT HELLO.TXT", "0A}", 12.0, name)
+        assert "HELLO.TXT already exists" in out and os.path.exists(os.path.join(drv_a, "RENAMED.TXT")), f"{name} RENAME existing-target error mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "RENAME NOFILE.TXT X.TXT", "0A}", 12.0, name)
+        assert "File not found" in out, f"{name} RENAME missing-file error mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "RENAME B:BFILE.TXT BNEW.TXT", "0A}", 12.0, name)
+        assert "Destination drive read only" in out, f"{name} RENAME R/O drive error mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "RENAME BACK.TXT=RENAMED.TXT", "0A}", 12.0, name)
+        assert os.path.exists(os.path.join(drv_a, "RENAMED.TXT")) and not os.path.exists(os.path.join(drv_a, "BACK.TXT")), f"{name} CP/M new=old syntax must be rejected:\n{out}"
+        out = run_cmd(qemu_proc, buf, "DELETE RENAMED.TXT", "0A}", 12.0, name)
+        assert "RENAMED.TXT" in out and not os.path.exists(os.path.join(drv_a, "RENAMED.TXT")), f"{name} DELETE failed on host"
+
+        # 8a. 600-file wildcard RENAME (>512 files, verifying zero cap and zero leftovers)
+        ren600_dir = os.path.join(drv_a, "REN600")
+        os.makedirs(ren600_dir, exist_ok=True)
+        for i in range(600):
+            with open(os.path.join(ren600_dir, f"F{i:03d}.TMP"), "wb") as f:
+                f.write(b"r\r\n")
+        out = run_cmd(qemu_proc, buf, "RENAME REN600/*.TMP REN600/*.REN ;N", "0A}", 45.0, name)
+        rem_tmp = [f for f in os.listdir(ren600_dir) if f.endswith(".TMP")]
+        ren_cnt = len([f for f in os.listdir(ren600_dir) if f.endswith(".REN")])
+        assert len(rem_tmp) == 0 and ren_cnt == 600, f"{name} 600-file RENAME failed: tmp={len(rem_tmp)} ren={ren_cnt}\n{out[-1000:]}"
+        run_cmd(qemu_proc, buf, "DELETE REN600/*.REN ;N", "0A}", 45.0, name)
+        run_cmd(qemu_proc, buf, "RMDIR REN600", "0A}", 12.0, name)
+        assert not os.path.exists(ren600_dir), f"{name} REN600 directory not removed"
+
+        # Cross-dir RENAME and wildcard RENAME
+        run_cmd(qemu_proc, buf, "RENAME SUB/X.TXT Y.TXT", "0A}", 12.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "SUB", "X.TXT")) and os.path.exists(os.path.join(drv_a, "Y.TXT")), f"{name} cross-dir RENAME failed"
+        run_cmd(qemu_proc, buf, "DELETE Y.TXT", "0A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "RENAME R*.TMP R*.BAK ;N", "0A}", 12.0, name)
+        assert os.path.exists(os.path.join(drv_a, "R1.BAK")) and os.path.exists(os.path.join(drv_a, "R2.BAK")) and not os.path.exists(os.path.join(drv_a, "R1.TMP")), f"{name} wildcard RENAME failed"
+        run_cmd(qemu_proc, buf, "DELETE R*.BAK ;N", "0A}", 12.0, name)
+
+        # Read-only DELETE message
+        out = run_cmd(qemu_proc, buf, "DELETE RO.TXT", "0A}", 12.0, name)
+        assert "RO.TXT read-only, not deleted" in out and os.path.exists(os.path.join(drv_a, "RO.TXT")), f"{name} read-only DELETE message mismatch:\n{out}"
+        os.chmod(os.path.join(drv_a, "RO.TXT"), 0o644)
+        run_cmd(qemu_proc, buf, "DELETE RO.TXT", "0A}", 12.0, name)
+
+        # DELETE with / path prefix and clean up SUB
+        run_cmd(qemu_proc, buf, "DELETE SUB/*.TMP ;N", "0A}", 12.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "SUB", "SD1.TMP")) and not os.path.exists(os.path.join(drv_a, "SUB", "SD2.TMP")), f"{name} DELETE SUB/*.TMP ;N failed"
+        run_cmd(qemu_proc, buf, "DELETE SUB/SUBHI.TXT", "0A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "RMDIR SUB", "0A}", 12.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "SUB")), f"{name} SUB directory not removed on host"
 
         # Wildcard DELETE with individual Y/N confirmation: delete 1, keep 2, then ;N deletes rest.
         w_start = len(buf)
@@ -948,14 +1050,14 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         qemu_proc.stdin.write(b"y")
         qemu_proc.stdin.flush()
         for k in range(3):
-            wait_for_since(qemu_proc, buf, p_idx, "(y/n)? ", 8.0, name)
+            wait_for_since(qemu_proc, buf, p_idx, "Ok to delete (y/n)? ", 8.0, name)
             p_idx = len(buf)
             qemu_proc.stdin.write(b"y" if k == 0 else b"n")
             qemu_proc.stdin.flush()
         wait_for_since(qemu_proc, buf, p_idx, "0A}", 8.0, name)
         remaining_tmp = [f for f in ("W1.TMP", "W2.TMP", "W3.TMP") if os.path.exists(os.path.join(drv_a, f))]
         assert len(remaining_tmp) == 2, f"{name} expected 2 remaining .TMP files, got {remaining_tmp}"
-        out = run_cmd(qemu_proc, buf, "DELETE W?.TMP;N", "0A}", 8.0, name)
+        out = run_cmd(qemu_proc, buf, "DELETE W?.TMP;N", "0A}", 12.0, name)
         remaining_tmp = [f for f in ("W1.TMP", "W2.TMP", "W3.TMP") if os.path.exists(os.path.join(drv_a, f))]
         assert len(remaining_tmp) == 0, f"{name} DELETE W?.TMP;N left files behind: {remaining_tmp}\n{out}"
 
@@ -963,7 +1065,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         for i in range(300):
             with open(os.path.join(drv_a, f"E{i}.TMP"), "wb") as f:
                 f.write(b"x\r\n")
-        out = run_cmd(qemu_proc, buf, "DELETE E*.TMP ;N", "0A}", 20.0, name)
+        out = run_cmd(qemu_proc, buf, "DELETE E*.TMP ;N", "0A}", 25.0, name)
         remaining_e = [f for f in os.listdir(drv_a) if f.startswith("E") and f.endswith(".TMP")]
         assert len(remaining_e) == 0, f"{name} DELETE E*.TMP ;N left {len(remaining_e)} files behind: {remaining_e[:10]}\n{out}"
 
@@ -978,7 +1080,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         qemu_proc.stdin.write(b"y")
         qemu_proc.stdin.flush()
 
-        prompt_re = re.compile(rb"Delete (C\d+\.TMP) \(y/n\)\? ")
+        prompt_re = re.compile(rb"(C\d+\.TMP) Ok to delete \(y/n\)\? ")
         decline_indices = {10, 50, 100, 150, 200}
         prompted_files = []
         declined_files = set()
@@ -1223,7 +1325,10 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
     os.makedirs(drv_a, exist_ok=True)
 
     for fname in os.listdir(prog_dir):
-        shutil.copy2(os.path.join(prog_dir, fname), os.path.join(drv_a, fname))
+        dst = os.path.join(drv_a, fname)
+        shutil.copy2(os.path.join(prog_dir, fname), dst)
+        if fname.startswith("USER."):
+            os.setxattr(dst, "user.turbodos.attr", b"\x10")
     with open(os.path.join(drv_a, "LOCKME.TXT"), "wb") as f:
         f.write(b"Record 0 data for OPENFILE lock cleanup test.\r\n")
     with open(os.path.join(drv_a, "ONE.TXT"), "wb") as f:
@@ -1529,7 +1634,10 @@ def start_tdfsd(work_dir, prog_dir, tcp_port, tdfsd_udp):
     os.makedirs(sys_dir, exist_ok=True)
     os.makedirs(drv_a, exist_ok=True)
     for fname in os.listdir(prog_dir):
-        shutil.copy2(os.path.join(prog_dir, fname), os.path.join(drv_a, fname))
+        dst = os.path.join(drv_a, fname)
+        shutil.copy2(os.path.join(prog_dir, fname), dst)
+        if fname.startswith("USER."):
+            os.setxattr(dst, "user.turbodos.attr", b"\x10")
     conf_path = os.path.join(work_dir, "tdfsd.conf")
     log_path = os.path.join(work_dir, "tdfsd.log")
     with open(conf_path, "w") as f:

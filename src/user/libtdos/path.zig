@@ -5,11 +5,18 @@ const std = @import("std");
 pub const PathError = error{
     InvalidDrive,
     InvalidFilename,
+    InvalidPath,
 };
 
 pub const DriveSplit = struct {
     drive: ?u8,
     rest: []const u8,
+};
+
+pub const SplitDirLeaf = struct {
+    drive: ?u8,
+    dir_path: []const u8,
+    leaf: []const u8,
 };
 
 pub const ParsedFcb = struct {
@@ -130,6 +137,48 @@ pub fn trimNul(buf: []const u8) []const u8 {
     return buf[0..end];
 }
 
+/// Splits `[d:][dir/]leaf` using `/` as the sole path separator (rejecting `\`).
+pub fn splitDirAndLeaf(raw_spec: []const u8) PathError!SplitDirLeaf {
+    const spec = std.mem.trim(u8, raw_spec, " \t\r\n");
+    if (spec.len == 0) return error.InvalidFilename;
+    const ds = try splitDrive(spec);
+    if (std.mem.indexOfScalar(u8, ds.rest, '\\') != null) {
+        return error.InvalidPath;
+    }
+    if (std.mem.lastIndexOfScalar(u8, ds.rest, '/')) |slash| {
+        const dir_path = if (slash == 0) "/" else ds.rest[0..slash];
+        return .{
+            .drive = ds.drive,
+            .dir_path = dir_path,
+            .leaf = ds.rest[slash + 1 ..],
+        };
+    }
+    return .{
+        .drive = ds.drive,
+        .dir_path = "",
+        .leaf = ds.rest,
+    };
+}
+
+/// Joins an optional directory path and leaf with `/` without doubling slashes.
+pub fn joinDirLeaf(dir_path: []const u8, leaf: []const u8, out: *[128]u8) ?[]const u8 {
+    if (dir_path.len == 0) {
+        if (leaf.len > out.len) return null;
+        @memcpy(out[0..leaf.len], leaf);
+        return out[0..leaf.len];
+    }
+    if (std.mem.eql(u8, dir_path, "/")) {
+        if (1 + leaf.len > out.len) return null;
+        out[0] = '/';
+        @memcpy(out[1 .. 1 + leaf.len], leaf);
+        return out[0 .. 1 + leaf.len];
+    }
+    if (dir_path.len + 1 + leaf.len > out.len) return null;
+    @memcpy(out[0..dir_path.len], dir_path);
+    out[dir_path.len] = '/';
+    @memcpy(out[dir_path.len + 1 .. dir_path.len + 1 + leaf.len], leaf);
+    return out[0 .. dir_path.len + 1 + leaf.len];
+}
 pub fn translateSlashes(src: []const u8, out: []u8) []const u8 {
     const n = @min(src.len, out.len);
     for (0..n) |i| {
@@ -138,6 +187,32 @@ pub fn translateSlashes(src: []const u8, out: []u8) []const u8 {
     return out[0..n];
 }
 
+pub fn matchName11(name11: *const [11]u8, pat11: *const [11]u8) bool {
+    for (0..11) |i| {
+        if (pat11[i] == '?') continue;
+        const c = std.ascii.toUpper(name11[i] & 0x7F);
+        if (c != std.ascii.toUpper(pat11[i])) return false;
+    }
+    return true;
+}
+
+/// Expands `?` wildcards in `pat11` from the corresponding characters of `src11`.
+pub fn expandWildTarget(src11: *const [11]u8, pat11: *const [11]u8) [11]u8 {
+    var out: [11]u8 = undefined;
+    for (0..11) |i| {
+        out[i] = if (pat11[i] == '?')
+            std.ascii.toUpper(src11[i] & 0x7F)
+        else
+            std.ascii.toUpper(pat11[i]);
+    }
+    return out;
+}
+
+pub fn formatName12Padded(name11: *const [11]u8, is_ro: bool, out: *[12]u8) void {
+    for (0..8) |i| out[i] = name11[i] & 0x7F;
+    out[8] = if (is_ro) ':' else '.';
+    for (0..3) |i| out[9 + i] = name11[8 + i] & 0x7F;
+}
 test "splitDrive extracts A..P and rejects invalid drives" {
     const s1 = try splitDrive("b:\\SUB\\FOO");
     try std.testing.expectEqual(@as(?u8, 1), s1.drive);
@@ -173,4 +248,54 @@ test "formatName83Trimmed strips padding and attribute bits" {
     raw[8] |= 0x80;
     try std.testing.expectEqualStrings("HELLO.TXT", formatName83Trimmed(&raw, &out));
     try std.testing.expectEqualStrings("README", formatName83Trimmed("README     ", &out));
+}
+
+test "splitDirAndLeaf splits / paths and rejects backslashes" {
+    const p1 = try splitDirAndLeaf("A:/SUB/FOO.TXT");
+    try std.testing.expectEqual(@as(?u8, 0), p1.drive);
+    try std.testing.expectEqualStrings("/SUB", p1.dir_path);
+    try std.testing.expectEqualStrings("FOO.TXT", p1.leaf);
+
+    const p2 = try splitDirAndLeaf("/FOO.TXT");
+    try std.testing.expectEqual(@as(?u8, null), p2.drive);
+    try std.testing.expectEqualStrings("/", p2.dir_path);
+    try std.testing.expectEqualStrings("FOO.TXT", p2.leaf);
+
+    const p3 = try splitDirAndLeaf("SUB/CHILD/*.TMP");
+    try std.testing.expectEqual(@as(?u8, null), p3.drive);
+    try std.testing.expectEqualStrings("SUB/CHILD", p3.dir_path);
+    try std.testing.expectEqualStrings("*.TMP", p3.leaf);
+
+    const p4 = try splitDirAndLeaf("B:/");
+    try std.testing.expectEqual(@as(?u8, 1), p4.drive);
+    try std.testing.expectEqualStrings("/", p4.dir_path);
+    try std.testing.expectEqualStrings("", p4.leaf);
+
+    const p5 = try splitDirAndLeaf("FOO.TXT");
+    try std.testing.expectEqual(@as(?u8, null), p5.drive);
+    try std.testing.expectEqualStrings("", p5.dir_path);
+    try std.testing.expectEqualStrings("FOO.TXT", p5.leaf);
+
+    try std.testing.expectError(error.InvalidPath, splitDirAndLeaf("A:\\SUB\\FOO.TXT"));
+    try std.testing.expectError(error.InvalidPath, splitDirAndLeaf("SUB\\FOO"));
+}
+
+test "matchName11, expandWildTarget, joinDirLeaf, and translateSlashes" {
+    try std.testing.expect(matchName11("HELLO   TXT", "HELLO   TXT"));
+    try std.testing.expect(matchName11("TEST1   TMP", "????????TMP"));
+    try std.testing.expect(!matchName11("TEST1   BAK", "????????TMP"));
+
+    const expanded = expandWildTarget("TEST1   TMP", "????????BAK");
+    try std.testing.expectEqualSlices(u8, "TEST1   BAK", &expanded);
+
+    const expanded2 = expandWildTarget("AB12    TXT", "CD??????   ");
+    try std.testing.expectEqualSlices(u8, "CD12       ", &expanded2);
+
+    var jbuf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("FOO.TXT", joinDirLeaf("", "FOO.TXT", &jbuf).?);
+    try std.testing.expectEqualStrings("/FOO.TXT", joinDirLeaf("/", "FOO.TXT", &jbuf).?);
+    try std.testing.expectEqualStrings("SUB/FOO.TXT", joinDirLeaf("SUB", "FOO.TXT", &jbuf).?);
+
+    var sbuf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("/SUB/DEEP", translateSlashes("\\SUB\\DEEP", &sbuf));
 }

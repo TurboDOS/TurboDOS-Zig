@@ -7,3 +7,4 @@ pub const path = @import("path.zig");
 pub const args = @import("args.zig");
 pub const date = @import("date.zig");
 pub const io = @import("io.zig");
+pub const prompt = @import("prompt.zig");

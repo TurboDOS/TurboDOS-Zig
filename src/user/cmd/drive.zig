@@ -3,53 +3,30 @@ const tdos = @import("libtdos");
 
 export fn main() callconv(.c) usize {
     var tail_buf: [127]u8 = undefined;
-    var rest = tdos.args.readTail(&tail_buf);
+    const tail = tdos.args.readTail(&tail_buf);
+
+    const parsed = tdos.prompt.parseArgs(tail, 1, .{ .l = true }) catch |err| {
+        switch (err) {
+            error.TooManyArgs => tdos.io.writeLine("Usage: DRIVE [d:] [;L]"),
+            error.InvalidOption, error.ConflictingOptions => tdos.io.writeLine("Invalid option"),
+        }
+        return 1;
+    };
 
     var drv = tdos.sys.drvGet();
-    var have_drv = false;
-    var to_list = false;
-
-    while (tdos.args.nextToken(&rest)) |tok| {
-        const sp = tdos.args.splitOption(tok);
-        if (sp.opt) |opt_str| {
-            if (opt_str.len == 0) {
-                tdos.io.writeLine("Invalid option");
-                return 1;
-            }
-            var parts = std.mem.splitScalar(u8, opt_str, ';');
-            while (parts.next()) |part| {
-                if (part.len == 0) {
-                    tdos.io.writeLine("Invalid option");
-                    return 1;
-                }
-                for (part) |raw_c| {
-                    if (std.ascii.toUpper(raw_c) == 'L') {
-                        to_list = true;
-                    } else {
-                        tdos.io.writeLine("Invalid option");
-                        return 1;
-                    }
-                }
-            }
+    if (parsed.count == 1) {
+        const tok = parsed.positional[0];
+        const clean = if (tok.len == 2 and tok[1] == ':') tok[0..1] else tok;
+        if (clean.len != 1) {
+            tdos.io.writeLine("Invalid drive");
+            return 1;
         }
-        if (sp.main.len > 0) {
-            if (have_drv) {
-                tdos.io.writeLine("Usage: DRIVE [d:] [;L]");
-                return 1;
-            }
-            const clean = if (sp.main.len == 2 and sp.main[1] == ':') sp.main[0..1] else sp.main;
-            if (clean.len != 1) {
-                tdos.io.writeLine("Invalid drive");
-                return 1;
-            }
-            const c = std.ascii.toUpper(clean[0]);
-            if (c < 'A' or c > 'P') {
-                tdos.io.writeLine("Invalid drive");
-                return 1;
-            }
-            drv = c - 'A';
-            have_drv = true;
+        const c = std.ascii.toUpper(clean[0]);
+        if (c < 'A' or c > 'P') {
+            tdos.io.writeLine("Invalid drive");
+            return 1;
         }
+        drv = c - 'A';
     }
 
     const drv_ch: u8 = 'A' + @as(u8, @intCast(drv & 0x0F));
@@ -81,6 +58,7 @@ export fn main() callconv(.c) usize {
         free_kb = space.free_kb;
     }
 
+    const to_list = parsed.flags.opt_l;
     tdos.io.outFmt(
         to_list,
         "Drive {c}: {d}K total, {d}K free, {d}K blocks, {d} dir blocks ({d} entries) ({s})\r\n",

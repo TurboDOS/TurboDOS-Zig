@@ -1,11 +1,13 @@
 //! TurboDOS Command Interpreter (`CMDINT`).
 //!
-//! Runs in the local-user process (`dspchr`):
-//! - Prompt: `<user><DRIVE>}` (e.g., `0A}`, `1B}`), matching `CMDINT.A`.
-//! - Built-in TurboDOS commands (User's Guide Chapter 5): `DIR`, `TYPE`, `DATE`,
-//!   `DRIVE`, `USER`, `DELETE`, `RENAME` (`REN`), `CD`, `MKDIR` (`MD`),
-//!   `RMDIR` (`RD`), `VER`, `SHUTDOWN`.
-//! - Drive switch (`A:`..`P:`) and clean `SHUTDOWN`.
+//! Runs in the local-user process (`dspchr`), matching classic `CMDINT.A`:
+//! - Drive-aware `QRYDRV`/`PRPATH` prompt (`0A}`, `A}`, `A/SUB}`, `0A/SUB}`)
+//! - Bare drive/user switch (`B:`, `3:`, `3B:`, `B3:`)
+//! - `\` (`CLSCHR`) command chaining
+//! - External program lookup & load (`.R64`/`.R32`/`.X64`, `SRHDRV` + root
+//!   fallback, `FCD_FIRST` `T-0` reset after `elf_load`, `USRSAV` restore,
+//!   `T-28` + `T-0` cleanup)
+//! - Pending `BDOS 150` (`P_CLI`) command execution.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,7 +21,6 @@ const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 const vfs = if (builtin.is_test) struct {} else @import("vfs.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
-const memmgr = if (builtin.is_test) struct {} else @import("memmgr.zig");
 
 pub const FcbParseError = error{
     InvalidDrive,
@@ -235,70 +236,6 @@ pub fn parseDriveUserSwitch(tok: []const u8) DriveUserError!DriveUserSwitch {
     return error.NotSwitch;
 }
 
-pub const Ymd = struct {
-    year: u16,
-    month: u8,
-    day: u8,
-};
-
-/// Converts 1-based CP/M days since `1977-12-31` (`1 = 1978-01-01`) to civil `(year, month, day)`.
-pub fn cpmDaysToYmd(cpm_days: u16) Ymd {
-    // Unix epoch 1970-01-01 is day 0; 1978-01-01 is Unix day 2922, so unix_days = cpm_days + 2921.
-    const z: i64 = @as(i64, cpm_days) + 2921 + 719468;
-    const era: i64 = @divFloor(if (z >= 0) z else z - 146096, 146097);
-    const doe: i64 = z - era * 146097;
-    const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const y: i64 = yoe + era * 400;
-    const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp: i64 = @divFloor(5 * doy + 2, 153);
-    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m: i64 = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
-    const yr: i64 = y + @as(i64, if (m <= 2) 1 else 0);
-    return .{
-        .year = @intCast(yr),
-        .month = @intCast(m),
-        .day = @intCast(d),
-    };
-}
-
-pub const DeleteArgs = struct {
-    spec: []const u8,
-    no_confirm: bool,
-};
-
-pub fn parseDeleteArgs(args_in: []const u8) error{ MissingArg, InvalidOption }!DeleteArgs {
-    var rest = args_in;
-    var spec: ?[]const u8 = null;
-    var no_confirm = false;
-
-    while (nextToken(&rest)) |tok| {
-        if (tok[0] == ';') {
-            if (tok.len == 2 and std.ascii.toUpper(tok[1]) == 'N') {
-                no_confirm = true;
-            } else {
-                return error.InvalidOption;
-            }
-            continue;
-        }
-        if (spec != null) return error.InvalidOption;
-        if (std.mem.indexOfScalar(u8, tok, ';')) |semi| {
-            const opt = tok[semi + 1 ..];
-            if (opt.len == 1 and std.ascii.toUpper(opt[0]) == 'N') {
-                no_confirm = true;
-                spec = tok[0..semi];
-            } else {
-                return error.InvalidOption;
-            }
-        } else {
-            spec = tok;
-        }
-    }
-
-    const s = spec orelse return error.MissingArg;
-    if (s.len == 0) return error.MissingArg;
-    return .{ .spec = s, .no_confirm = no_confirm };
-}
-
 pub fn formatPromptWithDir(
     user: u8,
     drive: u8,
@@ -337,200 +274,8 @@ pub fn formatPrompt(user: u8, drive: u8, out: *[16]u8) []const u8 {
     return out[0..n];
 }
 
-pub fn formatName83Trimmed(name11: *const [11]u8, out: *[12]u8) []const u8 {
-    const name = std.mem.trimEnd(u8, name11[0..8], " ");
-    const ext = std.mem.trimEnd(u8, name11[8..11], " ");
-    @memcpy(out[0..name.len], name);
-    if (ext.len > 0) {
-        out[name.len] = '.';
-        @memcpy(out[name.len + 1 .. name.len + 1 + ext.len], ext);
-        return out[0 .. name.len + 1 + ext.len];
-    }
-    return out[0..name.len];
-}
-
-pub const skip_page_size: usize = 4096;
-
-pub const PageAlloc = struct {
-    ctx: *anyopaque,
-    allocPage: *const fn (ctx: *anyopaque) ?[*]align(skip_page_size) u8,
-    freePage: *const fn (ctx: *anyopaque, ptr: [*]align(skip_page_size) u8) void,
-};
-
-const NameChunk = struct {
-    next: ?*NameChunk,
-    len: usize,
-    names: [names_per_chunk][11]u8,
-
-    const header_size = @sizeOf(?*anyopaque) + @sizeOf(usize);
-    const names_per_chunk = (skip_page_size - header_size) / 11;
-};
-
-comptime {
-    if (@sizeOf(NameChunk) > skip_page_size) {
-        @compileError("NameChunk must fit within one 4096-byte page");
-    }
-    if (@alignOf(NameChunk) > skip_page_size) {
-        @compileError("NameChunk alignment exceeds 4096-byte page");
-    }
-}
-
-/// Paged set of 11-byte CP/M filenames backed by 4 KB pages.
-/// Allocates pages lazily on first `add` so normal `;N` deletes allocate 0 pages.
-pub const SkipNameSet = struct {
-    alloc: PageAlloc,
-    head: ?*NameChunk = null,
-
-    pub fn init(alloc: PageAlloc) SkipNameSet {
-        return .{ .alloc = alloc };
-    }
-
-    pub fn deinit(self: *SkipNameSet) void {
-        var cur = self.head;
-        while (cur) |chunk| {
-            const next = chunk.next;
-            const raw: [*]align(skip_page_size) u8 = @ptrCast(@alignCast(chunk));
-            self.alloc.freePage(self.alloc.ctx, raw);
-            cur = next;
-        }
-        self.head = null;
-    }
-
-    pub fn contains(self: *const SkipNameSet, name11: *const [11]u8) bool {
-        var cur = self.head;
-        while (cur) |chunk| {
-            for (chunk.names[0..chunk.len]) |*entry| {
-                if (std.mem.eql(u8, entry, name11)) return true;
-            }
-            cur = chunk.next;
-        }
-        return false;
-    }
-
-    pub fn add(self: *SkipNameSet, name11: *const [11]u8) error{OutOfMemory}!void {
-        if (self.contains(name11)) return;
-        if (self.head) |head| {
-            if (head.len < NameChunk.names_per_chunk) {
-                head.names[head.len] = name11.*;
-                head.len += 1;
-                return;
-            }
-        }
-        const raw = self.alloc.allocPage(self.alloc.ctx) orelse return error.OutOfMemory;
-        const chunk: *NameChunk = @ptrCast(@alignCast(raw));
-        chunk.next = self.head;
-        chunk.len = 1;
-        chunk.names[0] = name11.*;
-        self.head = chunk;
-    }
-};
-
-fn batchContains(entries: []const [11]u8, name11: *const [11]u8) bool {
-    for (entries) |*entry| {
-        if (std.mem.eql(u8, entry, name11)) return true;
-    }
-    return false;
-}
-
-/// Deletes all files matching `parsed_fcb` across batches of `batch.len`,
-/// tracking declined or undeletable filenames in `SkipNameSet` so each file
-/// is offered at most once without assuming search state survives `fDelete`.
-pub fn deleteWildcard(
-    parsed_fcb: *const [36]u8,
-    no_confirm: bool,
-    batch: [][11]u8,
-    page_alloc: PageAlloc,
-    ops: anytype,
-) !void {
-    std.debug.assert(batch.len > 0);
-    var skipped = SkipNameSet.init(page_alloc);
-    defer skipped.deinit();
-
-    var any_found = false;
-    var confirm_each = false;
-
-    while (true) {
-        var srch_fcb = parsed_fcb.*;
-        var count: usize = 0;
-        var hit_full = false;
-
-        var al = try ops.searchFirst(&srch_fcb);
-        const dma = ops.dmaBuf();
-        while (al <= 3) {
-            try ops.checkAbort();
-            const off = @as(usize, al) * 32;
-            const entry = dma[off .. off + 32];
-            if (entry[0] != 0xE5) {
-                var name11: [11]u8 = undefined;
-                for (0..11) |i| {
-                    name11[i] = entry[1 + i] & 0x7F;
-                }
-                if (!skipped.contains(&name11) and !batchContains(batch[0..count], &name11)) {
-                    if (count == batch.len) {
-                        hit_full = true;
-                        break;
-                    }
-                    batch[count] = name11;
-                    count += 1;
-                }
-            }
-            al = try ops.searchNext(&srch_fcb);
-        }
-
-        if (count == 0) {
-            if (!any_found) {
-                ops.writeStr("File not found\r\n");
-            }
-            break;
-        }
-
-        if (!any_found) {
-            any_found = true;
-            if (!no_confirm) {
-                confirm_each = try ops.promptYesNo("Ambiguous filename: confirm individual files (y/n)? ");
-            }
-        }
-
-        for (batch[0..count]) |*name11| {
-            try ops.checkAbort();
-            var name_buf: [12]u8 = undefined;
-            const name_str = formatName83Trimmed(name11, &name_buf);
-            if (confirm_each) {
-                var prompt_buf: [48]u8 = undefined;
-                const p = std.fmt.bufPrint(&prompt_buf, "Delete {s} (y/n)? ", .{name_str}) catch "Delete file (y/n)? ";
-                if (!try ops.promptYesNo(p)) {
-                    skipped.add(name11) catch {
-                        ops.writeStr("Out of memory\r\n");
-                        return;
-                    };
-                    continue;
-                }
-            }
-            var del_fcb: [36]u8 = @splat(0);
-            del_fcb[0] = parsed_fcb[0];
-            @memcpy(del_fcb[1..12], name11);
-            const rc = try ops.fDelete(&del_fcb);
-            if (rc == 0) {
-                ops.writeStr(name_str);
-                ops.writeStr("\r\n");
-            } else {
-                skipped.add(name11) catch {
-                    ops.writeStr("Out of memory\r\n");
-                    return;
-                };
-            }
-        }
-
-        if (!hit_full) break;
-    }
-}
-
 // --- Interactive Shell Runtime ---
 
-var delete_match_buf: [256][11]u8 = undefined;
-
-// Most commands and this are `noinline`: inlined into `shellProc`, they make the
-// kernel 30 to 40 KB larger, or not, after a change anywhere.
 noinline fn writeFmt(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch "<fmt overflow>";
@@ -550,449 +295,6 @@ fn printPrompt() void {
         }
     } else |_| {}
     conmgr.writeStr(formatPromptWithDir(user, drv, false, null, &out));
-}
-
-fn formatEntry83(entry: []const u8, out: *[12]u8) void {
-    for (0..8) |i| {
-        out[i] = entry[1 + i] & 0x7F;
-    }
-    const ro = (entry[9] & 0x80) != 0;
-    out[8] = if (ro) ':' else '.';
-    for (0..3) |i| {
-        out[9 + i] = entry[9 + i] & 0x7F;
-    }
-}
-
-noinline fn cmdDir(args_in: []const u8) !void {
-    var rest = args_in;
-    const spec_opt = nextToken(&rest);
-
-    var fcb: [36]u8 = @splat(0);
-    if (spec_opt) |spec| {
-        const parsed = parseFcb(spec) catch {
-            conmgr.writeStr("Invalid filename\r\n");
-            return;
-        };
-        fcb = parsed.fcb;
-        if (!parsed.has_name) {
-            @memset(fcb[1..12], '?');
-        }
-    } else {
-        @memset(fcb[1..12], '?');
-    }
-
-    var al = try osntry.fSearchFirst(&fcb);
-    if (al == 0xFF) {
-        conmgr.writeStr("No file\r\n");
-        return;
-    }
-
-    var col: usize = 0;
-    var count: usize = 0;
-    const dma = osntry.dmaBuf();
-
-    while (al <= 3) {
-        try osntry.checkAbort();
-        const off = @as(usize, al) * 32;
-        const entry = dma[off .. off + 32];
-        if (entry[0] != 0xE5) {
-            var name_buf: [12]u8 = undefined;
-            formatEntry83(entry, &name_buf);
-            if (col > 0) conmgr.writeStr("  ");
-            conmgr.writeStr(&name_buf);
-            col += 1;
-            count += 1;
-            if (col == 4) {
-                conmgr.writeStr("\r\n");
-                col = 0;
-            }
-        }
-        al = try osntry.fSearchNext(&fcb);
-    }
-
-    if (col > 0) {
-        conmgr.writeStr("\r\n");
-    }
-    if (count == 0) {
-        conmgr.writeStr("No file\r\n");
-    }
-}
-
-noinline fn cmdType(args_in: []const u8) !void {
-    var rest = args_in;
-    const spec = nextToken(&rest) orelse {
-        conmgr.writeStr("Usage: TYPE filename\r\n");
-        return;
-    };
-    var parsed = parseFcb(spec) catch {
-        conmgr.writeStr("Invalid filename\r\n");
-        return;
-    };
-    if (!parsed.has_name or parsed.has_wild) {
-        conmgr.writeStr("Invalid filename\r\n");
-        return;
-    }
-
-    const open_rc = try osntry.fOpen(&parsed.fcb);
-    if (open_rc != 0) {
-        conmgr.writeStr("File not found\r\n");
-        return;
-    }
-    defer {
-        // Close FCB cleanly even on abort (without aborting the close itself).
-        var regs: netreq.Regs = .{ .cl = 16 };
-        netreq.callCFunction(&regs, &parsed.fcb, null, null) catch {};
-    }
-
-    var last_ch: u8 = '\n';
-    const dma = osntry.dmaBuf();
-    while (true) {
-        try osntry.checkAbort();
-        const rd_rc = try osntry.fReadSeq(&parsed.fcb);
-        if (rd_rc != 0) break;
-
-        var hit_eof = false;
-        var print_end: usize = 128;
-        for (dma, 0..) |b, idx| {
-            if (b == 0x1A) {
-                hit_eof = true;
-                print_end = idx;
-                break;
-            }
-        }
-        if (print_end > 0) {
-            for (dma[0..print_end]) |b| {
-                try osntry.checkAbort();
-                conmgr.writeByte(b);
-                last_ch = b;
-            }
-        }
-        if (hit_eof) break;
-    }
-    if (last_ch != '\n') {
-        conmgr.writeStr("\r\n");
-    }
-}
-
-noinline fn cmdDate(args_in: []const u8) !void {
-    var rest = args_in;
-    if (nextToken(&rest) != null) {
-        conmgr.writeStr("DATE: setting date/time not supported yet\r\n");
-        return;
-    }
-    var t: osntry.TdosTime = .{};
-    const rc = try osntry.tGet(&t);
-    if (rc != 0) {
-        conmgr.writeStr("Unable to read date/time\r\n");
-        return;
-    }
-    const ymd = cpmDaysToYmd(t.days);
-    writeFmt("Date: {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}\r\n", .{
-        ymd.year,
-        ymd.month,
-        ymd.day,
-        t.hour,
-        t.min,
-        t.sec,
-    });
-}
-
-noinline fn cmdDrive(args_in: []const u8) !void {
-    var rest = args_in;
-    if (nextToken(&rest)) |tok| {
-        const clean = if (tok.len >= 2 and tok[1] == ':') tok[0..1] else tok;
-        if (clean.len != 1) {
-            conmgr.writeStr("Invalid drive\r\n");
-            return;
-        }
-        const c = std.ascii.toUpper(clean[0]);
-        if (c < 'A' or c > 'P') {
-            conmgr.writeStr("Invalid drive\r\n");
-            return;
-        }
-        const rc = try osntry.drvSet(c - 'A');
-        if (rc != 0) {
-            conmgr.writeStr("Invalid drive\r\n");
-            return;
-        }
-        return;
-    }
-
-    const drv = try osntry.drvGet();
-    const drv_ch: u8 = 'A' + @as(u8, @intCast(drv & 0x0F));
-    var ai: osntry.TdosAllocInfo = .{ .drv = drv };
-    const rc = try osntry.tdosAllocInfo(&ai);
-    if (rc == 0) {
-        const shift: u5 = @intCast(ai.blksiz & 0x07);
-        const rec_per_blk: u32 = @as(u32, 1) << shift;
-        const blk_kb: u32 = rec_per_blk / 8;
-        const total_kb: u32 = @as(u32, ai.total_blks) * blk_kb;
-        const free_kb: u32 = @as(u32, ai.free_blks) * blk_kb;
-        writeFmt("Drive {c}: {d}K total, {d}K free ({d}K blocks)\r\n", .{
-            drv_ch,
-            total_kb,
-            free_kb,
-            blk_kb,
-        });
-    } else {
-        writeFmt("Current drive: {c}:\r\n", .{drv_ch});
-    }
-}
-
-noinline fn cmdUser(args_in: []const u8) !void {
-    var rest = args_in;
-    if (nextToken(&rest)) |tok| {
-        const n = std.fmt.parseInt(u8, tok, 10) catch {
-            conmgr.writeStr("Invalid user number (0..31)\r\n");
-            return;
-        };
-        if (n > 31) {
-            conmgr.writeStr("Invalid user number (0..31)\r\n");
-            return;
-        }
-        _ = try osntry.fUserNum(n);
-    } else {
-        const cur = try osntry.fUserNum(0xFF);
-        writeFmt("Current user: {d}\r\n", .{cur});
-    }
-}
-
-fn promptYesNo(prompt: []const u8) !bool {
-    conmgr.writeStr(prompt);
-    while (true) {
-        try osntry.checkAbort();
-        const ch = try conmgr.readChar();
-        switch (ch) {
-            'Y', 'y' => {
-                conmgr.writeStr("Y\r\n");
-                return true;
-            },
-            'N', 'n' => {
-                conmgr.writeStr("N\r\n");
-                return false;
-            },
-            0x03 => return error.Aborted,
-            '\r', '\n' => {},
-            else => conmgr.writeByte(0x07),
-        }
-    }
-}
-
-var kernel_page_alloc_dummy: u8 = 0;
-
-fn kernelAllocPage(_: *anyopaque) ?[*]align(skip_page_size) u8 {
-    comptime {
-        if (memmgr.PAGE_SIZE != skip_page_size) @compileError("memmgr.PAGE_SIZE mismatch");
-    }
-    return memmgr.allocPages(1);
-}
-
-fn kernelFreePage(_: *anyopaque, ptr: [*]align(skip_page_size) u8) void {
-    memmgr.freePages(ptr, 1);
-}
-
-fn kernelPageAlloc() PageAlloc {
-    return .{
-        .ctx = &kernel_page_alloc_dummy,
-        .allocPage = kernelAllocPage,
-        .freePage = kernelFreePage,
-    };
-}
-
-fn kernelPromptYesNo(prompt: []const u8) !bool {
-    return promptYesNo(prompt);
-}
-
-const KernelDeleteOps = struct {
-    fn checkAbort(_: @This()) !void {
-        return osntry.checkAbort();
-    }
-    fn searchFirst(_: @This(), fcb: *[36]u8) !u8 {
-        return osntry.fSearchFirst(fcb);
-    }
-    fn searchNext(_: @This(), fcb: *[36]u8) !u8 {
-        return osntry.fSearchNext(fcb);
-    }
-    fn dmaBuf(_: @This()) *const [128]u8 {
-        return osntry.dmaBuf();
-    }
-    fn fDelete(_: @This(), fcb: *[36]u8) !u8 {
-        return osntry.fDelete(fcb);
-    }
-    fn promptYesNo(_: @This(), prompt: []const u8) !bool {
-        return kernelPromptYesNo(prompt);
-    }
-    fn writeStr(_: @This(), s: []const u8) void {
-        conmgr.writeStr(s);
-    }
-};
-
-fn cmdDelete(args_in: []const u8) !void {
-    const del_args = parseDeleteArgs(args_in) catch |err| {
-        switch (err) {
-            error.MissingArg => conmgr.writeStr("Usage: DELETE filename[;N]\r\n"),
-            error.InvalidOption => conmgr.writeStr("Invalid option\r\n"),
-        }
-        return;
-    };
-
-    var parsed = parseFcb(del_args.spec) catch {
-        conmgr.writeStr("Invalid filename\r\n");
-        return;
-    };
-    if (!parsed.has_name) {
-        conmgr.writeStr("Invalid filename\r\n");
-        return;
-    }
-
-    if (!parsed.has_wild) {
-        const rc = try osntry.fDelete(&parsed.fcb);
-        if (rc != 0) {
-            conmgr.writeStr("File not found\r\n");
-            return;
-        }
-        var name_buf: [12]u8 = undefined;
-        const name_str = formatName83Trimmed(parsed.fcb[1..12], &name_buf);
-        conmgr.writeStr(name_str);
-        conmgr.writeStr("\r\n");
-        return;
-    }
-
-    try deleteWildcard(
-        &parsed.fcb,
-        del_args.no_confirm,
-        &delete_match_buf,
-        kernelPageAlloc(),
-        KernelDeleteOps{},
-    );
-}
-
-noinline fn cmdRename(args_in: []const u8) !void {
-    var old_spec: []const u8 = "";
-    var new_spec: []const u8 = "";
-
-    if (std.mem.indexOfScalar(u8, args_in, '=')) |eq_idx| {
-        // CP/M / REN syntax: RENAME new=old
-        new_spec = std.mem.trim(u8, args_in[0..eq_idx], " \t");
-        old_spec = std.mem.trim(u8, args_in[eq_idx + 1 ..], " \t");
-    } else {
-        // TurboDOS User's Guide Ch. 5 syntax: RENAME old new
-        var rest = args_in;
-        old_spec = nextToken(&rest) orelse {
-            conmgr.writeStr("Usage: RENAME oldname newname\r\n");
-            return;
-        };
-        new_spec = nextToken(&rest) orelse {
-            conmgr.writeStr("Usage: RENAME oldname newname\r\n");
-            return;
-        };
-    }
-
-    const old_fcb = parseFcb(old_spec) catch {
-        conmgr.writeStr("Invalid filename 1\r\n");
-        return;
-    };
-    const new_fcb = parseFcb(new_spec) catch {
-        conmgr.writeStr("Invalid filename 2\r\n");
-        return;
-    };
-    if (!old_fcb.has_name or old_fcb.has_wild or !new_fcb.has_name or new_fcb.has_wild) {
-        conmgr.writeStr("Invalid filename\r\n");
-        return;
-    }
-    if (new_fcb.fcb[0] != 0 and old_fcb.fcb[0] != 0 and new_fcb.fcb[0] != old_fcb.fcb[0]) {
-        conmgr.writeStr("Invalid drive letter usage\r\n");
-        return;
-    }
-
-    var ren_fcb: [36]u8 = @splat(0);
-    ren_fcb[0] = if (old_fcb.fcb[0] != 0) old_fcb.fcb[0] else new_fcb.fcb[0];
-    @memcpy(ren_fcb[1..12], old_fcb.fcb[1..12]);
-    @memcpy(ren_fcb[17..28], new_fcb.fcb[1..12]);
-
-    const rc = try osntry.fRename(&ren_fcb);
-    if (rc != 0) {
-        conmgr.writeStr("File not found or rename failed\r\n");
-    }
-}
-
-noinline fn cmdCd(args_in: []const u8) !void {
-    var rest = args_in;
-    if (nextToken(&rest)) |path| {
-        if (path.len == 2 and path[1] == ':') {
-            const c = std.ascii.toUpper(path[0]);
-            if (c < 'A' or c > 'P') {
-                conmgr.writeStr("Invalid drive\r\n");
-                return;
-            }
-            var cwd: osntry.TdosCwd = .{ .drv = (c - 'A') + 1 };
-            const rc = try osntry.tdosGetcwd(&cwd);
-            if (rc != 0) {
-                conmgr.writeStr("Unable to get current directory\r\n");
-                return;
-            }
-            const path_len = std.mem.indexOfScalar(u8, &cwd.path, 0) orelse cwd.path.len;
-            const drv_ch: u8 = 'A' + @as(u8, @intCast((cwd.drv -| 1) & 0x0F));
-            writeFmt("{c}:{s}\r\n", .{ drv_ch, cwd.path[0..path_len] });
-            return;
-        }
-        const rc = try osntry.tdosChdir(path);
-        if (rc != 0) {
-            conmgr.writeStr("Directory not found\r\n");
-        }
-    } else {
-        var cwd: osntry.TdosCwd = .{ .drv = 0 };
-        const rc = try osntry.tdosGetcwd(&cwd);
-        if (rc != 0) {
-            conmgr.writeStr("Unable to get current directory\r\n");
-            return;
-        }
-        const path_len = std.mem.indexOfScalar(u8, &cwd.path, 0) orelse cwd.path.len;
-        const drv_ch: u8 = 'A' + @as(u8, @intCast((cwd.drv -| 1) & 0x0F));
-        writeFmt("{c}:{s}\r\n", .{ drv_ch, cwd.path[0..path_len] });
-    }
-}
-
-noinline fn cmdMkdir(args_in: []const u8) !void {
-    var rest = args_in;
-    const path = nextToken(&rest) orelse {
-        conmgr.writeStr("Usage: MKDIR path\r\n");
-        return;
-    };
-    const rc = try osntry.tdosMkdir(path);
-    if (rc != 0) {
-        conmgr.writeStr("Unable to create directory\r\n");
-    }
-}
-
-noinline fn cmdRmdir(args_in: []const u8) !void {
-    var rest = args_in;
-    const path = nextToken(&rest) orelse {
-        conmgr.writeStr("Usage: RMDIR path\r\n");
-        return;
-    };
-    const rc = try osntry.tdosRmdir(path);
-    if (rc != 0) {
-        conmgr.writeStr("Unable to remove directory\r\n");
-    }
-}
-
-noinline fn cmdVer() !void {
-    var ni: osntry.TdosNodeInfo = .{};
-    _ = try osntry.tdosNodeInfo(&ni);
-    const osver = try osntry.sOsVer();
-    writeFmt("TurboDOS-Zig 0.1 ({s}, OS=0x{x:0>4}, node=0x{x:0>4}, peer=0x{x:0>4})\r\n", .{
-        hal.arch_name,
-        osver,
-        ni.unit,
-        link_v3.peerNode(),
-    });
-}
-
-fn doShutdown() noreturn {
-    conmgr.writeStr("\r\nShutting down.\r\n");
-    netreq.resetSession() catch {};
-    hal.shutdown();
 }
 
 fn populateBasePage(args: []const u8) !void {
@@ -1024,92 +326,87 @@ fn populateBasePage(args: []const u8) !void {
     }
 }
 
-noinline fn tryRunProgram(cmd: []const u8, args: []const u8, report_not_found: bool) !bool {
+fn tryOpenOnDriveWithRootFallback(fcb: *[36]u8, target_drv: u8, cur_drv: u8, try_current_cwd: bool) !u8 {
+    if (try_current_cwd) {
+        fcb[0] = target_drv + 1;
+        fcb[6] |= 0x80;
+        const rc = try osntry.fOpen(fcb);
+        if (rc == 0) return 0;
+    }
+
+    var saved_cwd: [124]u8 = @splat(0);
+    var out_drv: u8 = 0;
+    const info = vfs.getcwdInfo(target_drv + 1, cur_drv, &out_drv, &saved_cwd) catch return 0xFF;
+    const nul = std.mem.indexOfScalar(u8, &saved_cwd, 0) orelse saved_cwd.len;
+    const cwd_slice = saved_cwd[0..nul];
+    const is_nonroot = cwd_slice.len > 1 or (cwd_slice.len == 1 and cwd_slice[0] != '\\' and cwd_slice[0] != '/');
+    if (info.al != 0 or !is_nonroot) return 0xFF;
+
+    var root_cmd: [3]u8 = .{ 'A' + target_drv, ':', '/' };
+    var restore_buf: [128]u8 = undefined;
+    restore_buf[0] = 'A' + target_drv;
+    restore_buf[1] = ':';
+    const copy_len = @min(cwd_slice.len, restore_buf.len - 2);
+    for (0..copy_len) |i| {
+        restore_buf[2 + i] = if (cwd_slice[i] == '\\') '/' else cwd_slice[i];
+    }
+    const restore_path = restore_buf[0 .. 2 + copy_len];
+
+    const ch_rc = vfs.chdir(cur_drv, &root_cmd) catch return 0xFF;
+    if (ch_rc != 0) return 0xFF;
+    defer _ = vfs.chdir(cur_drv, restore_path) catch {};
+
+    fcb[0] = target_drv + 1;
+    fcb[6] |= 0x80;
+    return try osntry.fOpen(fcb);
+}
+
+noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     var parsed = parseFcb(cmd) catch {
-        if (report_not_found) {
-            conmgr.writeStr(cmd);
-            conmgr.writeStr(" <-- Invalid command\r\n");
-        }
-        return false;
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Invalid command\r\n");
+        return;
     };
     if (!parsed.has_name or parsed.has_wild) {
-        if (report_not_found) {
-            conmgr.writeStr(cmd);
-            conmgr.writeStr(" <-- Invalid command\r\n");
-        }
-        return false;
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Invalid command\r\n");
+        return;
     }
 
     if (std.mem.eql(u8, parsed.fcb[9..12], "   ")) {
         @memcpy(parsed.fcb[9..12], hal.arch_ext[1..4]);
     }
 
+    const saved_user = osntry.currentUser() catch 0;
+    const cur_drv = osntry.currentDrive() catch 0;
+    const cfg = sysgen_par.readConfig();
+    const srh_1based: u8 = if (cfg.srhdrv == 0xFF)
+        1
+    else if (cfg.srhdrv <= 16)
+        cfg.srhdrv
+    else
+        0;
+
     // Per OPENCM in TurboDOS86/CMDINT.A, open command file read-only (f6' = bit 7 of byte 6).
     parsed.fcb[6] |= 0x80;
     var open_rc = try osntry.fOpen(&parsed.fcb);
     if (open_rc != 0 and !parsed.has_drive) {
-        const cfg = sysgen_par.readConfig();
-        const srh_1based: u8 = if (cfg.srhdrv == 0xFF)
-            1
-        else if (cfg.srhdrv <= 16)
-            cfg.srhdrv
-        else
-            0;
-        const cur_drv = osntry.currentDrive() catch 0;
         if (srh_1based != 0) {
-            if ((srh_1based - 1) != cur_drv) {
-                parsed.fcb[0] = srh_1based;
-                parsed.fcb[6] |= 0x80;
-                open_rc = try osntry.fOpen(&parsed.fcb);
-            }
-            if (open_rc != 0) {
-                var saved_cwd: [124]u8 = @splat(0);
-                var out_drv: u8 = 0;
-                if (vfs.getcwdInfo(srh_1based, cur_drv, &out_drv, &saved_cwd)) |info| {
-                    const nul = std.mem.indexOfScalar(u8, &saved_cwd, 0) orelse saved_cwd.len;
-                    const cwd_slice = saved_cwd[0..nul];
-                    const is_nonroot = cwd_slice.len > 1 or (cwd_slice.len == 1 and cwd_slice[0] != '\\' and cwd_slice[0] != '/');
-                    if (info.al == 0 and is_nonroot) {
-                        const srh_drv: u8 = srh_1based - 1;
-                        var root_cmd: [3]u8 = .{ 'A' + srh_drv, ':', '\\' };
-                        var restore_buf: [128]u8 = undefined;
-                        restore_buf[0] = 'A' + srh_drv;
-                        restore_buf[1] = ':';
-                        const copy_len = @min(cwd_slice.len, restore_buf.len - 2);
-                        @memcpy(restore_buf[2 .. 2 + copy_len], cwd_slice[0..copy_len]);
-                        const restore_path = restore_buf[0 .. 2 + copy_len];
-
-                        if (vfs.chdir(cur_drv, &root_cmd)) |ch_rc| {
-                            if (ch_rc == 0) {
-                                parsed.fcb[0] = srh_1based;
-                                parsed.fcb[6] |= 0x80;
-                                open_rc = osntry.fOpen(&parsed.fcb) catch |err| {
-                                    _ = vfs.chdir(cur_drv, restore_path) catch {};
-                                    return err;
-                                };
-                                _ = vfs.chdir(cur_drv, restore_path) catch {};
-                            }
-                        } else |_| {}
-                    }
-                } else |_| {}
-            }
+            const srh_drv = srh_1based - 1;
+            open_rc = try tryOpenOnDriveWithRootFallback(&parsed.fcb, srh_drv, cur_drv, srh_drv != cur_drv);
         }
     }
 
     if (open_rc != 0) {
-        if (report_not_found) {
-            conmgr.writeStr(cmd);
-            conmgr.writeStr(" <-- Command not found\r\n");
-        }
-        return false;
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Command not found\r\n");
+        return;
     }
 
     // Save current user (USRSAV in CMDINT.A) and restore on every exit path,
     // while preserving any drive change made via C-14.
-    const saved_user = osntry.currentUser() catch 0;
     defer netreq.setUser(saved_user) catch {};
 
-    const cfg = sysgen_par.readConfig();
     const tpa_size: usize = @as(usize, cfg.tpamb) * 1024 * 1024;
 
     hal.mmuCreateUser(tpa_size) catch |err| {
@@ -1117,7 +414,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8, report_not_found: b
         netreq.callCFunction(&close_regs, &parsed.fcb, null, null) catch {};
         osntry.endProgramCleanup();
         writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
-        return true;
+        return;
     };
     defer hal.mmuDestroyUser();
     defer osntry.endProgramCleanup();
@@ -1125,7 +422,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8, report_not_found: b
     const entry = elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size) catch |err| {
         if (err == error.Aborted) return error.Aborted;
         writeFmt("Program load unsuccessful ({s})\r\n", .{@errorName(err)});
-        return true;
+        return;
     };
 
     // Reset loader session so the loaded program starts with FCD_FIRST (0x29).
@@ -1159,17 +456,6 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8, report_not_found: b
             conmgr.clearAbort();
         },
     }
-    return true;
-}
-
-fn isExternalFirstBuiltin(cmd: []const u8) bool {
-    const cmds = [_][]const u8{
-        "VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE",
-    };
-    for (cmds) |name| {
-        if (std.ascii.eqlIgnoreCase(cmd, name)) return true;
-    }
-    return false;
 }
 
 fn executeSingleCommand(split: SplitCmd) !void {
@@ -1201,43 +487,7 @@ fn executeSingleCommand(split: SplitCmd) !void {
         }
     }
 
-    if (isExternalFirstBuiltin(cmd)) {
-        if (try tryRunProgram(cmd, split.args, false)) return;
-    }
-
-    if (std.ascii.eqlIgnoreCase(cmd, "DIR")) {
-        try cmdDir(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "TYPE")) {
-        try cmdType(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "DATE")) {
-        try cmdDate(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "DRIVE")) {
-        try cmdDrive(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "USER")) {
-        try cmdUser(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "DELETE")) {
-        try cmdDelete(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "RENAME") or
-        std.ascii.eqlIgnoreCase(cmd, "REN"))
-    {
-        try cmdRename(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "CD")) {
-        try cmdCd(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "MKDIR") or
-        std.ascii.eqlIgnoreCase(cmd, "MD"))
-    {
-        try cmdMkdir(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "RMDIR") or
-        std.ascii.eqlIgnoreCase(cmd, "RD"))
-    {
-        try cmdRmdir(split.args);
-    } else if (std.ascii.eqlIgnoreCase(cmd, "VER")) {
-        try cmdVer();
-    } else if (std.ascii.eqlIgnoreCase(cmd, "SHUTDOWN")) {
-        doShutdown();
-    } else {
-        _ = try tryRunProgram(cmd, split.args, true);
-    }
+    try tryRunProgram(cmd, split.args);
 }
 
 fn executeCommand(line: []const u8) !void {
@@ -1351,9 +601,9 @@ test "splitCommandLine and nextToken split commands and arguments" {
     try std.testing.expectEqualStrings("NEW.TXT", nextToken(&rest).?);
     try std.testing.expect(nextToken(&rest) == null);
 
-    const s3 = splitCommandLine("CD \\").?;
+    const s3 = splitCommandLine("CD /").?;
     try std.testing.expectEqualStrings("CD", s3.cmd);
-    try std.testing.expectEqualStrings("\\", s3.args);
+    try std.testing.expectEqualStrings("/", s3.args);
 }
 
 test "formatPromptWithDir translates \\ to / for CP/M, FAT (DH=0xFA), and tdfsd prompts" {
@@ -1430,41 +680,6 @@ test "nextChainedCommand always splits on \\ (no FIXPTH) and keeps / in paths" {
     try std.testing.expect(nextChainedCommand(&slash_rest) == null);
 }
 
-test "cpmDaysToYmd converts CP/M 1978 epoch days accurately" {
-    const d1 = cpmDaysToYmd(1);
-    try std.testing.expectEqual(@as(u16, 1978), d1.year);
-    try std.testing.expectEqual(@as(u8, 1), d1.month);
-    try std.testing.expectEqual(@as(u8, 1), d1.day);
-
-    const d2 = cpmDaysToYmd(365);
-    try std.testing.expectEqual(@as(u16, 1978), d2.year);
-    try std.testing.expectEqual(@as(u8, 12), d2.month);
-    try std.testing.expectEqual(@as(u8, 31), d2.day);
-
-    // 2000-02-29 is leap day: 1978..1999 = 22 years (5 leap years: 80,84,88,92,96) -> 8035 + 31 + 29 = 8095
-    const d3 = cpmDaysToYmd(8095);
-    try std.testing.expectEqual(@as(u16, 2000), d3.year);
-    try std.testing.expectEqual(@as(u8, 2), d3.month);
-    try std.testing.expectEqual(@as(u8, 29), d3.day);
-}
-
-test "parseDeleteArgs handles ;N option and invalid syntax" {
-    const d1 = try parseDeleteArgs("FOO.TXT");
-    try std.testing.expectEqualStrings("FOO.TXT", d1.spec);
-    try std.testing.expect(!d1.no_confirm);
-
-    const d2 = try parseDeleteArgs("*.TXT;N");
-    try std.testing.expectEqualStrings("*.TXT", d2.spec);
-    try std.testing.expect(d2.no_confirm);
-
-    const d3 = try parseDeleteArgs("*.TXT ;n");
-    try std.testing.expectEqualStrings("*.TXT", d3.spec);
-    try std.testing.expect(d3.no_confirm);
-
-    try std.testing.expectError(error.MissingArg, parseDeleteArgs("   "));
-    try std.testing.expectError(error.InvalidOption, parseDeleteArgs("*.TXT;X"));
-}
-
 test "AUTUSR = 0x83 sets both prompt user (3A}) and netreq session user to 3" {
     const saved_cfg = sysgen_par.sys_config;
     defer sysgen_par.sys_config = saved_cfg;
@@ -1482,365 +697,4 @@ test "AUTUSR = 0x83 sets both prompt user (3A}) and netreq session user to 3" {
     var prompt_buf: [16]u8 = undefined;
     const prompt = formatPrompt(sess.user, sess.current_drive, &prompt_buf);
     try std.testing.expectEqualStrings("3A}", prompt);
-}
-
-const TestPageAllocCtx = struct {
-    allocator: std.mem.Allocator,
-    fail_after: ?usize = null,
-    allocs: usize = 0,
-    live_pages: usize = 0,
-
-    fn pageAlloc(self: *@This()) PageAlloc {
-        return .{
-            .ctx = self,
-            .allocPage = allocFn,
-            .freePage = freeFn,
-        };
-    }
-
-    fn allocFn(ctx_raw: *anyopaque) ?[*]align(skip_page_size) u8 {
-        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
-        if (self.fail_after) |limit| {
-            if (self.allocs >= limit) return null;
-        }
-        const slice = self.allocator.alignedAlloc(u8, .fromByteUnits(skip_page_size), skip_page_size) catch return null;
-        self.allocs += 1;
-        self.live_pages += 1;
-        return slice.ptr;
-    }
-
-    fn freeFn(ctx_raw: *anyopaque, ptr: [*]align(skip_page_size) u8) void {
-        const self: *@This() = @ptrCast(@alignCast(ctx_raw));
-        self.live_pages -= 1;
-        self.allocator.free(ptr[0..skip_page_size]);
-    }
-};
-
-const MockFile = struct {
-    name11: [11]u8,
-    deleted: bool = false,
-    fail_delete: bool = false,
-    decline_prompt: bool = false,
-    prompt_count: usize = 0,
-    attr_mask: u8 = 0,
-};
-
-const MockDeleteOps = struct {
-    files: []MockFile,
-    expected_srch_fcb: [36]u8,
-    dma: [128]u8 = @splat(0),
-    search_idx: usize = 0,
-    search_active: bool = false,
-    search_first_calls: usize = 0,
-    ambiguous_prompts: usize = 0,
-    confirm_individual: bool = true,
-    reset_search_on_delete: bool = true,
-    abort_after_prompts: ?usize = null,
-    prompts_seen: usize = 0,
-    out_buf: [16384]u8 = undefined,
-    out_len: usize = 0,
-
-    fn matchesPattern(name11: *const [11]u8, pat11: *const [11]u8) bool {
-        for (0..11) |i| {
-            if (pat11[i] != '?' and name11[i] != pat11[i]) return false;
-        }
-        return true;
-    }
-
-    fn nextMatch(self: *@This(), fcb: *const [36]u8) u8 {
-        while (self.search_idx < self.files.len) {
-            const idx = self.search_idx;
-            self.search_idx += 1;
-            const f = &self.files[idx];
-            if (f.deleted) continue;
-            if (!matchesPattern(&f.name11, fcb[1..12])) continue;
-            @memset(&self.dma, 0);
-            self.dma[0] = 0;
-            for (0..11) |i| {
-                self.dma[1 + i] = f.name11[i] | (if (i >= 8) f.attr_mask else 0);
-            }
-            return 0;
-        }
-        self.search_active = false;
-        return 0xFF;
-    }
-
-    fn checkAbort(self: *@This()) error{Aborted}!void {
-        if (self.abort_after_prompts) |limit| {
-            if (self.prompts_seen >= limit) return error.Aborted;
-        }
-    }
-
-    fn searchFirst(self: *@This(), fcb: *[36]u8) error{Aborted}!u8 {
-        try self.checkAbort();
-        // Verify each batch starts with a fresh copy of parsed.fcb.
-        std.debug.assert(std.mem.eql(u8, fcb[0..12], self.expected_srch_fcb[0..12]));
-        self.search_first_calls += 1;
-        self.search_active = true;
-        self.search_idx = 0;
-        return self.nextMatch(fcb);
-    }
-
-    fn searchNext(self: *@This(), fcb: *[36]u8) error{ Aborted, SearchCursorLost }!u8 {
-        try self.checkAbort();
-        if (!self.search_active) return error.SearchCursorLost;
-        return self.nextMatch(fcb);
-    }
-
-    fn dmaBuf(self: *@This()) *const [128]u8 {
-        return &self.dma;
-    }
-
-    fn fDelete(self: *@This(), fcb: *[36]u8) error{Aborted}!u8 {
-        try self.checkAbort();
-        if (self.reset_search_on_delete) {
-            // Simulate a server that clobbers directory search state on C-19.
-            self.search_active = false;
-        }
-        for (self.files) |*f| {
-            if (!f.deleted and std.mem.eql(u8, &f.name11, fcb[1..12])) {
-                if (f.fail_delete) return 0xFF;
-                f.deleted = true;
-                return 0;
-            }
-        }
-        return 0xFF;
-    }
-
-    fn promptYesNo(self: *@This(), prompt: []const u8) error{Aborted}!bool {
-        try self.checkAbort();
-        if (std.mem.eql(u8, prompt, "Ambiguous filename: confirm individual files (y/n)? ")) {
-            self.ambiguous_prompts += 1;
-            return self.confirm_individual;
-        }
-        self.prompts_seen += 1;
-        for (self.files) |*f| {
-            var name_buf: [12]u8 = undefined;
-            const s = formatName83Trimmed(&f.name11, &name_buf);
-            var expected: [48]u8 = undefined;
-            const exp_p = std.fmt.bufPrint(&expected, "Delete {s} (y/n)? ", .{s}) catch unreachable;
-            if (std.mem.eql(u8, prompt, exp_p)) {
-                f.prompt_count += 1;
-                return !f.decline_prompt;
-            }
-        }
-        @panic("unexpected prompt in MockDeleteOps");
-    }
-
-    fn writeStr(self: *@This(), s: []const u8) void {
-        if (self.out_len + s.len <= self.out_buf.len) {
-            @memcpy(self.out_buf[self.out_len .. self.out_len + s.len], s);
-            self.out_len += s.len;
-        }
-    }
-
-    fn output(self: *const @This()) []const u8 {
-        return self.out_buf[0..self.out_len];
-    }
-};
-
-fn makeTmpName11(prefix: u8, idx: usize) [11]u8 {
-    var raw: [16]u8 = undefined;
-    const spec = std.fmt.bufPrint(&raw, "{c}{d}.TMP", .{ prefix, idx }) catch unreachable;
-    const p = parseFcb(spec) catch unreachable;
-    return p.fcb[1..12].*;
-}
-
-test "deleteWildcard deletes 300 and 600 files with ;N across multiple batches and 0 pages allocated" {
-    for ([_]usize{ 300, 600 }) |total| {
-        const files = try std.testing.allocator.alloc(MockFile, total);
-        defer std.testing.allocator.free(files);
-        for (files, 0..) |*f, i| {
-            f.* = .{
-                .name11 = makeTmpName11('E', i),
-                // Also verify bit 7 attributes are stripped cleanly.
-                .attr_mask = if (i % 7 == 0) 0x80 else 0,
-            };
-        }
-
-        const parsed = try parseFcb("E*.TMP");
-        var batch: [256][11]u8 = undefined;
-        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
-        var ops: MockDeleteOps = .{
-            .files = files,
-            .expected_srch_fcb = parsed.fcb,
-            .reset_search_on_delete = true,
-        };
-
-        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
-        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
-        try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
-        try std.testing.expectEqual(@as(usize, 0), ops.ambiguous_prompts);
-        try std.testing.expectEqual(@as(usize, (total + 255) / 256), ops.search_first_calls);
-        for (files) |f| {
-            try std.testing.expect(f.deleted);
-        }
-    }
-}
-
-test "deleteWildcard interactive confirmation across 300 files prompts once per file and preserves declined" {
-    const files = try std.testing.allocator.alloc(MockFile, 300);
-    defer std.testing.allocator.free(files);
-    for (files, 0..) |*f, i| {
-        // Decline files in both batch 1 (<256) and batch 2 (>=256).
-        const decline = (i == 5 or i == 100 or i == 255 or i == 260 or i == 299);
-        f.* = .{
-            .name11 = makeTmpName11('C', i),
-            .decline_prompt = decline,
-        };
-    }
-
-    const parsed = try parseFcb("C*.TMP");
-    var batch: [256][11]u8 = undefined;
-    var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
-    var ops: MockDeleteOps = .{
-        .files = files,
-        .expected_srch_fcb = parsed.fcb,
-        .confirm_individual = true,
-        .reset_search_on_delete = true,
-    };
-
-    try deleteWildcard(&parsed.fcb, false, &batch, page_ctx.pageAlloc(), &ops);
-    try std.testing.expectEqual(@as(usize, 1), ops.ambiguous_prompts);
-    try std.testing.expectEqual(@as(usize, 1), page_ctx.allocs);
-    try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
-    for (files) |f| {
-        try std.testing.expectEqual(@as(usize, 1), f.prompt_count);
-        try std.testing.expectEqual(!f.decline_prompt, f.deleted);
-    }
-}
-
-test "deleteWildcard terminates without infinite loop when all 400 files fail fDelete" {
-    const files = try std.testing.allocator.alloc(MockFile, 400);
-    defer std.testing.allocator.free(files);
-    for (files, 0..) |*f, i| {
-        f.* = .{
-            .name11 = makeTmpName11('F', i),
-            .fail_delete = true,
-        };
-    }
-
-    const parsed = try parseFcb("F*.TMP");
-    var batch: [256][11]u8 = undefined;
-    var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
-    var ops: MockDeleteOps = .{
-        .files = files,
-        .expected_srch_fcb = parsed.fcb,
-    };
-
-    try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
-    try std.testing.expectEqual(@as(usize, 2), ops.search_first_calls);
-    // 400 entries > 370 entries per 4 KB page -> 2 pages allocated and freed.
-    try std.testing.expectEqual(@as(usize, 2), page_ctx.allocs);
-    try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
-    for (files) |f| {
-        try std.testing.expect(!f.deleted);
-    }
-}
-
-test "deleteWildcard boundary cases: 0 files, 256 files (1 pass), and 257 files (2 passes)" {
-    // 0 files
-    {
-        var files = [_]MockFile{};
-        const parsed = try parseFcb("Z*.TMP");
-        var batch: [256][11]u8 = undefined;
-        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
-        var ops: MockDeleteOps = .{
-            .files = &files,
-            .expected_srch_fcb = parsed.fcb,
-        };
-        try deleteWildcard(&parsed.fcb, false, &batch, page_ctx.pageAlloc(), &ops);
-        try std.testing.expectEqualStrings("File not found\r\n", ops.output());
-        try std.testing.expectEqual(@as(usize, 0), ops.ambiguous_prompts);
-        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
-    }
-
-    // Exactly 256 files -> only 1 search pass needed!
-    {
-        const files = try std.testing.allocator.alloc(MockFile, 256);
-        defer std.testing.allocator.free(files);
-        for (files, 0..) |*f, i| f.* = .{ .name11 = makeTmpName11('B', i) };
-
-        const parsed = try parseFcb("B*.TMP");
-        var batch: [256][11]u8 = undefined;
-        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
-        var ops: MockDeleteOps = .{
-            .files = files,
-            .expected_srch_fcb = parsed.fcb,
-        };
-        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
-        try std.testing.expectEqual(@as(usize, 1), ops.search_first_calls);
-        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
-        for (files) |f| try std.testing.expect(f.deleted);
-    }
-
-    // 257 files -> 2 batches
-    {
-        const files = try std.testing.allocator.alloc(MockFile, 257);
-        defer std.testing.allocator.free(files);
-        for (files, 0..) |*f, i| f.* = .{ .name11 = makeTmpName11('B', i) };
-
-        const parsed = try parseFcb("B*.TMP");
-        var batch: [256][11]u8 = undefined;
-        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
-        var ops: MockDeleteOps = .{
-            .files = files,
-            .expected_srch_fcb = parsed.fcb,
-        };
-        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
-        try std.testing.expectEqual(@as(usize, 2), ops.search_first_calls);
-        try std.testing.expectEqual(@as(usize, 0), page_ctx.allocs);
-        for (files) |f| try std.testing.expect(f.deleted);
-    }
-}
-
-test "deleteWildcard mid-batch Aborted frees SkipNameSet pages and OOM stops cleanly" {
-    // Mid-batch Aborted after declining some files
-    {
-        const files = try std.testing.allocator.alloc(MockFile, 300);
-        defer std.testing.allocator.free(files);
-        for (files, 0..) |*f, i| {
-            f.* = .{
-                .name11 = makeTmpName11('A', i),
-                .decline_prompt = (i < 5),
-            };
-        }
-
-        const parsed = try parseFcb("A*.TMP");
-        var batch: [256][11]u8 = undefined;
-        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator };
-        var ops: MockDeleteOps = .{
-            .files = files,
-            .expected_srch_fcb = parsed.fcb,
-            .abort_after_prompts = 10,
-        };
-
-        try std.testing.expectError(error.Aborted, deleteWildcard(&parsed.fcb, false, &batch, page_ctx.pageAlloc(), &ops));
-        try std.testing.expectEqual(@as(usize, 1), page_ctx.allocs);
-        try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
-    }
-
-    // OOM on SkipNameSet stops gracefully without infinite loop
-    {
-        const files = try std.testing.allocator.alloc(MockFile, 10);
-        defer std.testing.allocator.free(files);
-        for (files, 0..) |*f, i| {
-            f.* = .{
-                .name11 = makeTmpName11('O', i),
-                .fail_delete = true,
-            };
-        }
-
-        const parsed = try parseFcb("O*.TMP");
-        var batch: [256][11]u8 = undefined;
-        var page_ctx: TestPageAllocCtx = .{ .allocator = std.testing.allocator, .fail_after = 0 };
-        var ops: MockDeleteOps = .{
-            .files = files,
-            .expected_srch_fcb = parsed.fcb,
-        };
-
-        try deleteWildcard(&parsed.fcb, true, &batch, page_ctx.pageAlloc(), &ops);
-        try std.testing.expect(std.mem.endsWith(u8, ops.output(), "Out of memory\r\n"));
-        try std.testing.expectEqual(@as(usize, 0), page_ctx.live_pages);
-    }
 }

@@ -78,6 +78,22 @@ pub fn loggedDriveMask() u16 {
     return mask;
 }
 
+pub fn roDriveMask() Error!u16 {
+    var mask: u16 = 0;
+    for (0..16) |i| {
+        if (drive_table[i] == .remote) {
+            const regs = tdfsd_fs.driveStatus(@intCast(i)) catch |err| {
+                if (err == error.ServerAbort) return err;
+                continue;
+            };
+            if (regs.al == 0 and regs.bh != 0) {
+                mask |= @as(u16, 1) << @intCast(i);
+            }
+        }
+    }
+    return mask;
+}
+
 pub fn resolveDriveIndex(drv_idx: u8) Error!u8 {
     if (drv_idx >= 16) return error.InvalidDrive;
     return switch (drive_table[drv_idx]) {
