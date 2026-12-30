@@ -50,17 +50,17 @@ pub const RegOps = struct {
 
 var reg_ops: RegOps = .{};
 
-inline fn regRead(offset: usize) u8 {
+noinline fn regRead(offset: usize) u8 {
     if (reg_ops.read) |f| return f(uart_base, offset);
     return @as(*volatile u8, @ptrFromInt(uart_base + offset)).*;
 }
 
-inline fn regWrite(offset: usize, val: u8) void {
+noinline fn regWrite(offset: usize, val: u8) void {
     if (reg_ops.write) |f| return f(uart_base, offset, val);
     @as(*volatile u8, @ptrFromInt(uart_base + offset)).* = val;
 }
 
-inline fn updateIer() void {
+fn updateIer() void {
     if (uart_base == 0) return;
     var ier: u8 = 0;
     if (rx_irq_enabled and !rx_paused) {
