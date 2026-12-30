@@ -1,0 +1,319 @@
+//! TurboDOS Console Manager (`CONMGR`) & Input Line Editor (`INPLN`).
+//!
+//! Strictly CPU- and board-independent: uses only `hal`, `dspchr`, and `netreq`.
+//! - Interrupt-driven console RX via `hal.setInterruptHandler(.console_rx, ...)`
+//!   and `dspchr.Semaphore` (zero polling loops).
+//! - TurboDOS Attention (`ATNCHR`, default `0x13` Ctrl-S) + `Ctrl-C` (`0x03`)
+//!   handling: sets `abort_requested`, flushes type-ahead, and wakes any blocked
+//!   console reader immediately.
+//! - `INPLN` line editor (`BS`/`DEL`, `Ctrl-U`/`Ctrl-X`, `CR`/`LF`, echo).
+//! - Registers console disk-error prompt (`Retry, Ignore, Abort?`) with `netreq`.
+
+const std = @import("std");
+const hal = @import("hal");
+const dspchr = @import("dspchr.zig");
+const netreq = @import("netreq.zig");
+
+pub const Error = error{
+    Aborted,
+    EndOfInput,
+};
+
+const RX_CAP: usize = 256;
+const RX_MASK: usize = RX_CAP - 1;
+
+var atn_char: u8 = 0x13; // default Ctrl-S
+var atn_pending: bool = false;
+var abort_requested: bool = false;
+var last_was_cr: bool = false;
+var col_cnt: u8 = 0;
+
+var rx_buf: [RX_CAP]u8 = @splat(0);
+var rx_head: usize = 0;
+var rx_tail: usize = 0;
+var rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
+
+fn pushRxLocked(ch: u8) void {
+    const next = (rx_head + 1) & RX_MASK;
+    if (next == rx_tail) {
+        // Buffer full: drop oldest byte or newest; keep semaphore count exact.
+        return;
+    }
+    rx_buf[rx_head] = ch;
+    rx_head = next;
+    rx_sem.signal();
+}
+
+fn popRxLocked() ?u8 {
+    if (rx_tail == rx_head) return null;
+    const ch = rx_buf[rx_tail];
+    rx_tail = (rx_tail + 1) & RX_MASK;
+    return ch;
+}
+
+fn triggerAbortLocked() void {
+    abort_requested = true;
+    atn_pending = false;
+    rx_head = 0;
+    rx_tail = 0;
+    // Wake any blocked console reader immediately, then reset semaphore count.
+    while (rx_sem.count < 0) {
+        rx_sem.signal();
+    }
+    rx_sem.count = 0;
+}
+
+/// Drains available hardware RX bytes into `conmgr`'s ring buffer while
+/// intercepting `ATNCHR` + `Ctrl-C`. Caller MUST hold interrupts disabled.
+fn drainHardwareRxLocked() void {
+    while (hal.consoleTryRead()) |ch| {
+        if (atn_pending) {
+            if (ch == 0x03) {
+                triggerAbortLocked();
+                continue;
+            } else if (ch == atn_char) {
+                // Keep atn_pending armed (Ctrl-S Ctrl-S Ctrl-C aborts).
+                continue;
+            } else if (ch == 0x11) {
+                // Ctrl-Q (XON / RESCHR): consume attention and resume.
+                atn_pending = false;
+                continue;
+            } else {
+                atn_pending = false;
+                pushRxLocked(ch);
+                continue;
+            }
+        }
+
+        if (ch == atn_char) {
+            atn_pending = true;
+            continue;
+        }
+
+        pushRxLocked(ch);
+    }
+}
+
+fn onConsoleRx() void {
+    drainHardwareRxLocked();
+}
+
+pub fn init(atnchr: u8) void {
+    const irq = hal.disableInterrupts();
+    atn_char = atnchr;
+    atn_pending = false;
+    abort_requested = false;
+    last_was_cr = false;
+    col_cnt = 0;
+    rx_head = 0;
+    rx_tail = 0;
+    rx_sem = dspchr.Semaphore.init(0);
+    hal.setInterruptHandler(.console_rx, onConsoleRx);
+    drainHardwareRxLocked();
+    hal.restoreInterrupts(irq);
+
+    netreq.setDiskErrorHandler(diskErrorPrompt);
+}
+
+pub fn isAbortRequested() bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    drainHardwareRxLocked();
+    return abort_requested;
+}
+
+pub fn clearAbort() void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    abort_requested = false;
+    atn_pending = false;
+}
+
+pub fn setAbortRequested() void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    triggerAbortLocked();
+}
+
+pub fn hasInput() bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    drainHardwareRxLocked();
+    return rx_tail != rx_head;
+}
+
+pub fn tryReadChar() ?u8 {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    drainHardwareRxLocked();
+    if (abort_requested) return null;
+    if (popRxLocked()) |ch| {
+        if (rx_sem.count > 0) {
+            rx_sem.count -= 1;
+        }
+        return ch;
+    }
+    return null;
+}
+
+pub fn readChar() Error!u8 {
+    while (true) {
+        {
+            const irq = hal.disableInterrupts();
+            defer hal.restoreInterrupts(irq);
+            drainHardwareRxLocked();
+            if (abort_requested) return error.Aborted;
+        }
+
+        rx_sem.wait();
+
+        const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+        drainHardwareRxLocked();
+        if (abort_requested) return error.Aborted;
+        if (popRxLocked()) |ch| {
+            return ch;
+        }
+    }
+}
+
+pub fn writeByte(ch: u8) void {
+    if (ch == '\r') {
+        col_cnt = 0;
+    } else if (ch == 0x08) {
+        if (col_cnt > 0) col_cnt -= 1;
+    } else if (ch >= 0x20 and ch != 0x7F) {
+        col_cnt +%= 1;
+    }
+    hal.consoleWrite(&.{ch});
+}
+
+pub fn writeStr(s: []const u8) void {
+    for (s) |ch| {
+        if (ch == '\r') {
+            col_cnt = 0;
+        } else if (ch == 0x08) {
+            if (col_cnt > 0) col_cnt -= 1;
+        } else if (ch >= 0x20 and ch != 0x7F) {
+            col_cnt +%= 1;
+        }
+    }
+    hal.consoleWrite(s);
+}
+
+fn eraseOne(buf: []const u8, count: *usize) void {
+    if (count.* == 0) return;
+    count.* -= 1;
+    const prev = buf[count.*];
+    writeStr("\x08 \x08");
+    if (prev < 0x20) {
+        writeStr("\x08 \x08");
+    }
+}
+
+/// `INPLN` line editor.
+/// If `eof_on_empty_ctrl_d` is true, `Ctrl-D` (`0x04`) at column 0 returns `error.EndOfInput`.
+pub fn readLineOpts(buf: []u8, eof_on_empty_ctrl_d: bool) Error!usize {
+    var count: usize = 0;
+
+    while (true) {
+        const ch = readChar() catch |err| {
+            if (err == error.Aborted) {
+                writeStr("^C\r\n");
+            }
+            return err;
+        };
+
+        // Handle CRLF sequence cleanly so LF following CR does not submit an empty line.
+        if (ch == '\n' and last_was_cr) {
+            last_was_cr = false;
+            continue;
+        }
+        last_was_cr = (ch == '\r');
+
+        switch (ch) {
+            '\r', '\n' => {
+                writeStr("\r\n");
+                return count;
+            },
+            0x03 => {
+                // Bare Ctrl-C cancels the line being edited.
+                writeStr("^C\r\n");
+                return error.Aborted;
+            },
+            0x04 => {
+                if (eof_on_empty_ctrl_d and count == 0) {
+                    return error.EndOfInput;
+                }
+                if (count < buf.len) {
+                    buf[count] = ch;
+                    count += 1;
+                    writeStr("^D");
+                } else {
+                    writeByte(0x07);
+                }
+            },
+            0x08, 0x7F => {
+                eraseOne(buf, &count);
+            },
+            0x15, 0x18 => {
+                // Ctrl-U / Ctrl-X: erase entire line.
+                while (count > 0) {
+                    eraseOne(buf, &count);
+                }
+            },
+            else => {
+                if (count >= buf.len) {
+                    writeByte(0x07); // BEL
+                    continue;
+                }
+                buf[count] = ch;
+                count += 1;
+                if (ch < 0x20) {
+                    writeByte('^');
+                    writeByte(ch + 0x40);
+                } else {
+                    writeByte(ch);
+                }
+            },
+        }
+    }
+}
+
+pub fn readLine(buf: []u8) Error!usize {
+    return readLineOpts(buf, false);
+}
+
+/// Operator prompt callback registered with `netreq.setDiskErrorHandler`.
+pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
+    var msg_buf: [144]u8 = undefined;
+    const drv_ch: u8 = 'A' + @as(u8, @intCast(info.drive & 0x0F));
+    const msg = std.fmt.bufPrint(
+        &msg_buf,
+        "\r\nDisk error {d} on {c}: (node 0x{x:0>4}, trk {d}, sec {d})\r\nRetry, Ignore, Abort? ",
+        .{ info.err_type, drv_ch, server_node, info.track, info.sector },
+    ) catch "\r\nDisk error. Retry, Ignore, Abort? ";
+    writeStr(msg);
+
+    while (true) {
+        const ch = readChar() catch {
+            writeStr("A\r\n");
+            return 'A';
+        };
+        switch (ch) {
+            'R', 'r' => {
+                writeStr("R\r\n");
+                return 'R';
+            },
+            'I', 'i' => {
+                writeStr("I\r\n");
+                return 'I';
+            },
+            'A', 'a', 0x03 => {
+                writeStr("A\r\n");
+                return 'A';
+            },
+            else => {},
+        }
+    }
+}

@@ -221,7 +221,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     // Host unit tests for `.PAR` parser, `SysConfig` layout, `memmgr`, `link_v3`,
-    // `msgfmt`, `netmgr`, and `netreq`.
+    // `msgfmt`, `netmgr`, `netreq`, `vfs`, and `cmdint`.
     const par_test_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/sysgen_par.zig"),
         .target = b.graph.host,
@@ -270,17 +270,37 @@ pub fn build(b: *std.Build) void {
     const netreq_tests = b.addTest(.{
         .root_module = netreq_test_mod,
     });
+    const vfs_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/vfs.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const vfs_tests = b.addTest(.{
+        .root_module = vfs_test_mod,
+    });
+    const cmdint_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/cmdint.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const cmdint_tests = b.addTest(.{
+        .root_module = cmdint_test_mod,
+    });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
     const run_msgfmt_tests = b.addRunArtifact(msgfmt_tests);
     const run_netmgr_tests = b.addRunArtifact(netmgr_tests);
     const run_netreq_tests = b.addRunArtifact(netreq_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, and netreq");
+    const run_vfs_tests = b.addRunArtifact(vfs_tests);
+    const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, and cmdint");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
     test_step.dependOn(&run_msgfmt_tests.step);
     test_step.dependOn(&run_netmgr_tests.step);
     test_step.dependOn(&run_netreq_tests.step);
+    test_step.dependOn(&run_vfs_tests.step);
+    test_step.dependOn(&run_cmdint_tests.step);
 }

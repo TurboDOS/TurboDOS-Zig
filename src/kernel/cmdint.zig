@@ -1,0 +1,688 @@
+//! TurboDOS Command Interpreter (`CMDINT`).
+//!
+//! Runs in the local-user process (`dspchr`):
+//! - Prompt: `<user><DRIVE>}` (e.g., `0A}`, `1B}`), matching `CMDINT.A`.
+//! - Built-in TurboDOS commands (User's Guide Chapter 5): `DIR`, `TYPE`, `DATE`,
+//!   `DRIVE`, `USER`, `DELETE` (`DEL`/`ERA`), `RENAME` (`REN`), `CD`, `MKDIR` (`MD`),
+//!   `RMDIR` (`RD`), `VER`, `SHUTDOWN`.
+//! - Drive switch (`A:`..`P:`) and clean `Ctrl-D` shutdown.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const hal = if (builtin.is_test) struct {} else @import("hal");
+const dspchr = if (builtin.is_test) struct {} else @import("dspchr.zig");
+const link_v3 = if (builtin.is_test) struct {} else @import("link_v3.zig");
+const netreq = if (builtin.is_test) struct {} else @import("netreq.zig");
+const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
+const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
+
+pub const FcbParseError = error{
+    InvalidDrive,
+    InvalidFilename,
+};
+
+pub const ParsedFcb = struct {
+    fcb: [36]u8 = @splat(0),
+    has_drive: bool = false,
+    has_name: bool = false,
+    has_wild: bool = false,
+};
+
+fn isValidFcbChar(c: u8) bool {
+    if (c <= ' ' or c >= 0x7F) return false;
+    return switch (c) {
+        '.', ':', ';', ',', '=', '<', '>', '[', ']', '|', '/', '\\', '"' => false,
+        else => true,
+    };
+}
+
+/// Parses `[D:]NAME[.EXT]` into a 36-byte CP/M/TurboDOS FCB:
+/// - `fcb[0]`: `0` = default drive, `1..16` = `A:`..`P:`
+/// - `fcb[1..9]`: 8-byte space-padded uppercase name (`*` expands to `?`)
+/// - `fcb[9..12]`: 3-byte space-padded uppercase extension (`*` expands to `?`)
+pub fn parseFcb(raw_spec: []const u8) FcbParseError!ParsedFcb {
+    const spec = std.mem.trim(u8, raw_spec, " \t\r\n");
+    if (spec.len == 0) return error.InvalidFilename;
+
+    var out: ParsedFcb = .{};
+    @memset(out.fcb[1..12], ' ');
+
+    var rest = spec;
+    if (rest.len >= 2 and rest[1] == ':') {
+        const drv_c = std.ascii.toUpper(rest[0]);
+        if (drv_c < 'A' or drv_c > 'P') return error.InvalidDrive;
+        out.fcb[0] = (drv_c - 'A') + 1;
+        out.has_drive = true;
+        rest = rest[2..];
+        if (rest.len == 0) {
+            return out;
+        }
+    } else if (std.mem.indexOfScalar(u8, rest, ':') != null) {
+        return error.InvalidDrive;
+    }
+
+    const dot_idx = std.mem.indexOfScalar(u8, rest, '.');
+    const name_part = if (dot_idx) |idx| rest[0..idx] else rest;
+    if (name_part.len == 0) return error.InvalidFilename;
+
+    var ni: usize = 0;
+    var saw_star = false;
+    for (name_part) |raw_c| {
+        if (raw_c == '*') {
+            while (ni < 8) : (ni += 1) {
+                out.fcb[1 + ni] = '?';
+            }
+            out.has_wild = true;
+            saw_star = true;
+            continue;
+        }
+        if (saw_star or ni >= 8 or !isValidFcbChar(raw_c)) {
+            return error.InvalidFilename;
+        }
+        const c = std.ascii.toUpper(raw_c);
+        if (c == '?') out.has_wild = true;
+        out.fcb[1 + ni] = c;
+        ni += 1;
+    }
+    out.has_name = true;
+
+    if (dot_idx) |idx| {
+        const ext_part = rest[idx + 1 ..];
+        if (std.mem.indexOfScalar(u8, ext_part, '.') != null) {
+            return error.InvalidFilename;
+        }
+        var ei: usize = 0;
+        var ext_star = false;
+        for (ext_part) |raw_c| {
+            if (raw_c == '*') {
+                while (ei < 3) : (ei += 1) {
+                    out.fcb[9 + ei] = '?';
+                }
+                out.has_wild = true;
+                ext_star = true;
+                continue;
+            }
+            if (ext_star or ei >= 3 or !isValidFcbChar(raw_c)) {
+                return error.InvalidFilename;
+            }
+            const c = std.ascii.toUpper(raw_c);
+            if (c == '?') out.has_wild = true;
+            out.fcb[9 + ei] = c;
+            ei += 1;
+        }
+    }
+
+    return out;
+}
+
+pub const SplitCmd = struct {
+    cmd: []const u8,
+    args: []const u8,
+};
+
+/// Splits a command line into its leading command token and trimmed argument tail.
+pub fn splitCommandLine(line: []const u8) ?SplitCmd {
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    var i: usize = 0;
+    while (i < trimmed.len and trimmed[i] != ' ' and trimmed[i] != '\t') : (i += 1) {}
+    const cmd = trimmed[0..i];
+    const args = std.mem.trim(u8, trimmed[i..], " \t");
+    return .{ .cmd = cmd, .args = args };
+}
+
+pub fn nextToken(rest: *[]const u8) ?[]const u8 {
+    const trimmed = std.mem.trimStart(u8, rest.*, " \t");
+    if (trimmed.len == 0) {
+        rest.* = "";
+        return null;
+    }
+    var i: usize = 0;
+    while (i < trimmed.len and trimmed[i] != ' ' and trimmed[i] != '\t') : (i += 1) {}
+    rest.* = std.mem.trimStart(u8, trimmed[i..], " \t");
+    return trimmed[0..i];
+}
+
+pub const Ymd = struct {
+    year: u16,
+    month: u8,
+    day: u8,
+};
+
+/// Converts 1-based CP/M days since `1977-12-31` (`1 = 1978-01-01`) to civil `(year, month, day)`.
+pub fn cpmDaysToYmd(cpm_days: u16) Ymd {
+    // Unix epoch 1970-01-01 is day 0; 1978-01-01 is Unix day 2922, so unix_days = cpm_days + 2921.
+    const z: i64 = @as(i64, cpm_days) + 2921 + 719468;
+    const era: i64 = @divFloor(if (z >= 0) z else z - 146096, 146097);
+    const doe: i64 = z - era * 146097;
+    const yoe: i64 = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    const y: i64 = yoe + era * 400;
+    const doy: i64 = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp: i64 = @divFloor(5 * doy + 2, 153);
+    const d: i64 = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m: i64 = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
+    const yr: i64 = y + @as(i64, if (m <= 2) 1 else 0);
+    return .{
+        .year = @intCast(yr),
+        .month = @intCast(m),
+        .day = @intCast(d),
+    };
+}
+
+// --- Interactive Shell Runtime ---
+
+fn writeFmt(comptime fmt: []const u8, args: anytype) void {
+    var buf: [256]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, fmt, args) catch "<fmt overflow>";
+    conmgr.writeStr(s);
+}
+
+fn printPrompt() void {
+    const user = osntry.state.current_user;
+    const drv_ch: u8 = 'A' + @as(u8, @intCast(osntry.state.current_drive & 0x0F));
+    writeFmt("{d}{c}}}", .{ user, drv_ch });
+}
+
+fn formatEntry83(entry: []const u8, out: *[12]u8) void {
+    for (0..8) |i| {
+        out[i] = entry[1 + i] & 0x7F;
+    }
+    const ro = (entry[9] & 0x80) != 0;
+    out[8] = if (ro) ':' else '.';
+    for (0..3) |i| {
+        out[9 + i] = entry[9 + i] & 0x7F;
+    }
+}
+
+fn cmdDir(args_in: []const u8) !void {
+    var rest = args_in;
+    const spec_opt = nextToken(&rest);
+
+    var fcb: [36]u8 = @splat(0);
+    if (spec_opt) |spec| {
+        const parsed = parseFcb(spec) catch {
+            conmgr.writeStr("Invalid filename\r\n");
+            return;
+        };
+        fcb = parsed.fcb;
+        if (!parsed.has_name) {
+            @memset(fcb[1..12], '?');
+        }
+    } else {
+        @memset(fcb[1..12], '?');
+    }
+
+    var al = try osntry.fSearchFirst(&fcb);
+    if (al == 0xFF) {
+        conmgr.writeStr("No file\r\n");
+        return;
+    }
+
+    var col: usize = 0;
+    var count: usize = 0;
+    const dma = osntry.dmaBuf();
+
+    while (al <= 3) {
+        try osntry.checkAbort();
+        const off = @as(usize, al) * 32;
+        const entry = dma[off .. off + 32];
+        if (entry[0] != 0xE5) {
+            var name_buf: [12]u8 = undefined;
+            formatEntry83(entry, &name_buf);
+            if (col > 0) conmgr.writeStr("  ");
+            conmgr.writeStr(&name_buf);
+            col += 1;
+            count += 1;
+            if (col == 4) {
+                conmgr.writeStr("\r\n");
+                col = 0;
+            }
+        }
+        al = try osntry.fSearchNext(&fcb);
+    }
+
+    if (col > 0) {
+        conmgr.writeStr("\r\n");
+    }
+    if (count == 0) {
+        conmgr.writeStr("No file\r\n");
+    }
+}
+
+fn cmdType(args_in: []const u8) !void {
+    var rest = args_in;
+    const spec = nextToken(&rest) orelse {
+        conmgr.writeStr("Usage: TYPE filename\r\n");
+        return;
+    };
+    var parsed = parseFcb(spec) catch {
+        conmgr.writeStr("Invalid filename\r\n");
+        return;
+    };
+    if (!parsed.has_name or parsed.has_wild) {
+        conmgr.writeStr("Invalid filename\r\n");
+        return;
+    }
+
+    const open_rc = try osntry.fOpen(&parsed.fcb);
+    if (open_rc != 0) {
+        conmgr.writeStr("File not found\r\n");
+        return;
+    }
+    defer {
+        // Close FCB cleanly even on abort (without aborting the close itself).
+        var regs: netreq.Regs = .{ .cl = 16 };
+        netreq.callCFunction(&regs, &parsed.fcb, null, null) catch {};
+    }
+
+    var last_ch: u8 = '\n';
+    const dma = osntry.dmaBuf();
+    while (true) {
+        try osntry.checkAbort();
+        const rd_rc = try osntry.fReadSeq(&parsed.fcb);
+        if (rd_rc != 0) break;
+
+        var hit_eof = false;
+        var print_end: usize = 128;
+        for (dma, 0..) |b, idx| {
+            if (b == 0x1A) {
+                hit_eof = true;
+                print_end = idx;
+                break;
+            }
+        }
+        if (print_end > 0) {
+            for (dma[0..print_end]) |b| {
+                if (conmgr.isAbortRequested()) return error.Aborted;
+                conmgr.writeByte(b);
+                last_ch = b;
+            }
+        }
+        if (hit_eof) break;
+    }
+    if (last_ch != '\n') {
+        conmgr.writeStr("\r\n");
+    }
+}
+
+fn cmdDate() !void {
+    var t: osntry.TdosTime = .{};
+    const rc = try osntry.tGet(&t);
+    if (rc != 0) {
+        conmgr.writeStr("Unable to read date/time\r\n");
+        return;
+    }
+    const ymd = cpmDaysToYmd(t.days);
+    writeFmt("Date: {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}\r\n", .{
+        ymd.year,
+        ymd.month,
+        ymd.day,
+        t.hour,
+        t.min,
+        t.sec,
+    });
+}
+
+fn cmdDrive(args_in: []const u8) !void {
+    var rest = args_in;
+    if (nextToken(&rest)) |tok| {
+        const clean = if (tok.len >= 2 and tok[1] == ':') tok[0..1] else tok;
+        if (clean.len != 1) {
+            conmgr.writeStr("Invalid drive\r\n");
+            return;
+        }
+        const c = std.ascii.toUpper(clean[0]);
+        if (c < 'A' or c > 'P') {
+            conmgr.writeStr("Invalid drive\r\n");
+            return;
+        }
+        const rc = try osntry.drvSet(c - 'A');
+        if (rc != 0) {
+            conmgr.writeStr("Invalid drive\r\n");
+            return;
+        }
+        return;
+    }
+
+    const drv = try osntry.drvGet();
+    const drv_ch: u8 = 'A' + @as(u8, @intCast(drv & 0x0F));
+    var ai: osntry.TdosAllocInfo = .{ .drv = drv };
+    const rc = try osntry.tdosAllocInfo(&ai);
+    if (rc == 0) {
+        const shift: u5 = @intCast(ai.blksiz & 0x07);
+        const rec_per_blk: u32 = @as(u32, 1) << shift;
+        const blk_kb: u32 = rec_per_blk / 8;
+        const total_kb: u32 = @as(u32, ai.total_blks) * blk_kb;
+        const free_kb: u32 = @as(u32, ai.free_blks) * blk_kb;
+        writeFmt("Drive {c}: {d}K total, {d}K free ({d}K blocks)\r\n", .{
+            drv_ch,
+            total_kb,
+            free_kb,
+            blk_kb,
+        });
+    } else {
+        writeFmt("Current drive: {c}:\r\n", .{drv_ch});
+    }
+}
+
+fn cmdUser(args_in: []const u8) !void {
+    var rest = args_in;
+    if (nextToken(&rest)) |tok| {
+        const n = std.fmt.parseInt(u8, tok, 10) catch {
+            conmgr.writeStr("Invalid user number (0..15)\r\n");
+            return;
+        };
+        if (n > 15) {
+            conmgr.writeStr("Invalid user number (0..15)\r\n");
+            return;
+        }
+        _ = try osntry.fUserNum(n);
+    } else {
+        const cur = try osntry.fUserNum(0xFF);
+        writeFmt("Current user: {d}\r\n", .{cur});
+    }
+}
+
+fn cmdDelete(args_in: []const u8) !void {
+    var rest = args_in;
+    const spec = nextToken(&rest) orelse {
+        conmgr.writeStr("Usage: DELETE filename\r\n");
+        return;
+    };
+    var parsed = parseFcb(spec) catch {
+        conmgr.writeStr("Invalid filename\r\n");
+        return;
+    };
+    if (!parsed.has_name) {
+        conmgr.writeStr("Invalid filename\r\n");
+        return;
+    }
+    const rc = try osntry.fDelete(&parsed.fcb);
+    if (rc != 0) {
+        conmgr.writeStr("File not found\r\n");
+    }
+}
+
+fn cmdRename(args_in: []const u8) !void {
+    var old_spec: []const u8 = "";
+    var new_spec: []const u8 = "";
+
+    if (std.mem.indexOfScalar(u8, args_in, '=')) |eq_idx| {
+        // CP/M / REN syntax: RENAME new=old
+        new_spec = std.mem.trim(u8, args_in[0..eq_idx], " \t");
+        old_spec = std.mem.trim(u8, args_in[eq_idx + 1 ..], " \t");
+    } else {
+        // TurboDOS User's Guide Ch. 5 syntax: RENAME old new
+        var rest = args_in;
+        old_spec = nextToken(&rest) orelse {
+            conmgr.writeStr("Usage: RENAME oldname newname\r\n");
+            return;
+        };
+        new_spec = nextToken(&rest) orelse {
+            conmgr.writeStr("Usage: RENAME oldname newname\r\n");
+            return;
+        };
+    }
+
+    const old_fcb = parseFcb(old_spec) catch {
+        conmgr.writeStr("Invalid filename 1\r\n");
+        return;
+    };
+    const new_fcb = parseFcb(new_spec) catch {
+        conmgr.writeStr("Invalid filename 2\r\n");
+        return;
+    };
+    if (!old_fcb.has_name or old_fcb.has_wild or !new_fcb.has_name or new_fcb.has_wild) {
+        conmgr.writeStr("Invalid filename\r\n");
+        return;
+    }
+    if (new_fcb.fcb[0] != 0 and old_fcb.fcb[0] != 0 and new_fcb.fcb[0] != old_fcb.fcb[0]) {
+        conmgr.writeStr("Invalid drive letter usage\r\n");
+        return;
+    }
+
+    var ren_fcb: [36]u8 = @splat(0);
+    ren_fcb[0] = if (old_fcb.fcb[0] != 0) old_fcb.fcb[0] else new_fcb.fcb[0];
+    @memcpy(ren_fcb[1..12], old_fcb.fcb[1..12]);
+    @memcpy(ren_fcb[17..28], new_fcb.fcb[1..12]);
+
+    const rc = try osntry.fRename(&ren_fcb);
+    if (rc != 0) {
+        conmgr.writeStr("File not found or rename failed\r\n");
+    }
+}
+
+fn cmdCd(args_in: []const u8) !void {
+    var rest = args_in;
+    if (nextToken(&rest)) |path| {
+        const rc = try osntry.tdosChdir(path);
+        if (rc != 0) {
+            conmgr.writeStr("Directory not found\r\n");
+        }
+    } else {
+        var cwd: osntry.TdosCwd = .{ .drv = 0 };
+        const rc = try osntry.tdosGetcwd(&cwd);
+        if (rc != 0) {
+            conmgr.writeStr("Unable to get current directory\r\n");
+            return;
+        }
+        const path_len = std.mem.indexOfScalar(u8, &cwd.path, 0) orelse cwd.path.len;
+        const drv_ch: u8 = 'A' + @as(u8, @intCast((cwd.drv -| 1) & 0x0F));
+        writeFmt("{c}:{s}\r\n", .{ drv_ch, cwd.path[0..path_len] });
+    }
+}
+
+fn cmdMkdir(args_in: []const u8) !void {
+    var rest = args_in;
+    const path = nextToken(&rest) orelse {
+        conmgr.writeStr("Usage: MKDIR path\r\n");
+        return;
+    };
+    const rc = try osntry.tdosMkdir(path);
+    if (rc != 0) {
+        conmgr.writeStr("Unable to create directory\r\n");
+    }
+}
+
+fn cmdRmdir(args_in: []const u8) !void {
+    var rest = args_in;
+    const path = nextToken(&rest) orelse {
+        conmgr.writeStr("Usage: RMDIR path\r\n");
+        return;
+    };
+    const rc = try osntry.tdosRmdir(path);
+    if (rc != 0) {
+        conmgr.writeStr("Unable to remove directory\r\n");
+    }
+}
+
+fn cmdVer() !void {
+    var ni: osntry.TdosNodeInfo = .{};
+    _ = try osntry.tdosNodeInfo(&ni);
+    const osver = try osntry.sOsVer();
+    writeFmt("TurboDOS-Zig 0.1 ({s}, OS=0x{x:0>4}, node=0x{x:0>4}, peer=0x{x:0>4})\r\n", .{
+        hal.arch_name,
+        osver,
+        ni.unit,
+        link_v3.peerNode(),
+    });
+}
+
+fn doShutdown() noreturn {
+    conmgr.writeStr("\r\nShutting down.\r\n");
+    netreq.resetSession() catch {};
+    hal.shutdown();
+}
+
+fn executeCommand(line: []const u8) !void {
+    const split = splitCommandLine(line) orelse return;
+    const cmd = split.cmd;
+
+    // Bare drive switch: A: .. P:
+    if (cmd.len == 2 and cmd[1] == ':' and split.args.len == 0) {
+        const c = std.ascii.toUpper(cmd[0]);
+        if (c >= 'A' and c <= 'P') {
+            const rc = try osntry.drvSet(c - 'A');
+            if (rc != 0) {
+                conmgr.writeStr("Invalid drive\r\n");
+            }
+            return;
+        }
+    }
+
+    if (std.ascii.eqlIgnoreCase(cmd, "DIR")) {
+        try cmdDir(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "TYPE")) {
+        try cmdType(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "DATE")) {
+        try cmdDate();
+    } else if (std.ascii.eqlIgnoreCase(cmd, "DRIVE")) {
+        try cmdDrive(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "USER")) {
+        try cmdUser(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "DELETE") or
+        std.ascii.eqlIgnoreCase(cmd, "DEL") or
+        std.ascii.eqlIgnoreCase(cmd, "ERA"))
+    {
+        try cmdDelete(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "RENAME") or
+        std.ascii.eqlIgnoreCase(cmd, "REN"))
+    {
+        try cmdRename(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "CD")) {
+        try cmdCd(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "MKDIR") or
+        std.ascii.eqlIgnoreCase(cmd, "MD"))
+    {
+        try cmdMkdir(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "RMDIR") or
+        std.ascii.eqlIgnoreCase(cmd, "RD"))
+    {
+        try cmdRmdir(split.args);
+    } else if (std.ascii.eqlIgnoreCase(cmd, "VER")) {
+        try cmdVer();
+    } else if (std.ascii.eqlIgnoreCase(cmd, "SHUTDOWN")) {
+        doShutdown();
+    } else {
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Command not found\r\n");
+    }
+}
+
+pub fn shellProc(_: usize) callconv(.c) void {
+    while (!link_v3.isUp()) {
+        dspchr.delay(1);
+    }
+
+    writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
+        link_v3.myNode(),
+        link_v3.peerNode(),
+    });
+
+    var line_buf: [160]u8 = undefined;
+    while (true) {
+        conmgr.clearAbort();
+        printPrompt();
+
+        const len = conmgr.readLineOpts(&line_buf, true) catch |err| {
+            switch (err) {
+                error.Aborted => {
+                    conmgr.clearAbort();
+                    continue;
+                },
+                error.EndOfInput => doShutdown(),
+            }
+        };
+
+        executeCommand(line_buf[0..len]) catch |err| {
+            switch (err) {
+                error.Aborted => {
+                    conmgr.writeStr("\r\n^C\r\n");
+                    osntry.endProgramCleanup();
+                    conmgr.clearAbort();
+                },
+                error.LocalDriveNotImplemented => {
+                    conmgr.writeStr("Local drive not implemented\r\n");
+                },
+                error.InvalidDrive => {
+                    conmgr.writeStr("Invalid drive\r\n");
+                },
+                else => {
+                    writeFmt("Error: {s}\r\n", .{@errorName(err)});
+                },
+            }
+        };
+    }
+}
+
+// --- Host unit tests ---
+
+test "parseFcb handles 8.3 names, drives, wildcards, and invalid inputs" {
+    const p1 = try parseFcb("hello.txt");
+    try std.testing.expectEqual(@as(u8, 0), p1.fcb[0]);
+    try std.testing.expect(p1.has_name and !p1.has_wild and !p1.has_drive);
+    try std.testing.expectEqualSlices(u8, "HELLO   TXT", p1.fcb[1..12]);
+
+    const p2 = try parseFcb("b:*.dat");
+    try std.testing.expectEqual(@as(u8, 2), p2.fcb[0]);
+    try std.testing.expect(p2.has_drive and p2.has_name and p2.has_wild);
+    try std.testing.expectEqualSlices(u8, "????????DAT", p2.fcb[1..12]);
+
+    const p3 = try parseFcb("p:*.*");
+    try std.testing.expectEqual(@as(u8, 16), p3.fcb[0]);
+    try std.testing.expect(p3.has_wild);
+    try std.testing.expectEqualSlices(u8, "???????????", p3.fcb[1..12]);
+
+    const p4 = try parseFcb("A:ab*");
+    try std.testing.expectEqual(@as(u8, 1), p4.fcb[0]);
+    try std.testing.expectEqualSlices(u8, "AB??????   ", p4.fcb[1..12]);
+
+    const p5 = try parseFcb("C:");
+    try std.testing.expectEqual(@as(u8, 3), p5.fcb[0]);
+    try std.testing.expect(p5.has_drive and !p5.has_name);
+    try std.testing.expectEqualSlices(u8, "           ", p5.fcb[1..12]);
+
+    try std.testing.expectError(error.InvalidDrive, parseFcb("Q:FOO.TXT"));
+    try std.testing.expectError(error.InvalidFilename, parseFcb(""));
+    try std.testing.expectError(error.InvalidFilename, parseFcb(".TXT"));
+    try std.testing.expectError(error.InvalidFilename, parseFcb("TOOLONGNAME.TXT"));
+    try std.testing.expectError(error.InvalidFilename, parseFcb("FOO.TOOLONG"));
+}
+
+test "splitCommandLine and nextToken split commands and arguments" {
+    try std.testing.expect(splitCommandLine("   \t ") == null);
+
+    const s1 = splitCommandLine("  DIR   B:*.TXT  ").?;
+    try std.testing.expectEqualStrings("DIR", s1.cmd);
+    try std.testing.expectEqualStrings("B:*.TXT", s1.args);
+
+    const s2 = splitCommandLine("RENAME OLD.TXT NEW.TXT").?;
+    try std.testing.expectEqualStrings("RENAME", s2.cmd);
+    var rest = s2.args;
+    try std.testing.expectEqualStrings("OLD.TXT", nextToken(&rest).?);
+    try std.testing.expectEqualStrings("NEW.TXT", nextToken(&rest).?);
+    try std.testing.expect(nextToken(&rest) == null);
+
+    const s3 = splitCommandLine("CD \\").?;
+    try std.testing.expectEqualStrings("CD", s3.cmd);
+    try std.testing.expectEqualStrings("\\", s3.args);
+}
+
+test "cpmDaysToYmd converts CP/M 1978 epoch days accurately" {
+    const d1 = cpmDaysToYmd(1);
+    try std.testing.expectEqual(@as(u16, 1978), d1.year);
+    try std.testing.expectEqual(@as(u8, 1), d1.month);
+    try std.testing.expectEqual(@as(u8, 1), d1.day);
+
+    const d2 = cpmDaysToYmd(365);
+    try std.testing.expectEqual(@as(u16, 1978), d2.year);
+    try std.testing.expectEqual(@as(u8, 12), d2.month);
+    try std.testing.expectEqual(@as(u8, 31), d2.day);
+
+    // 2000-02-29 is leap day: 1978..1999 = 22 years (5 leap years: 80,84,88,92,96) -> 8035 + 31 + 29 = 8095
+    const d3 = cpmDaysToYmd(8095);
+    try std.testing.expectEqual(@as(u16, 2000), d3.year);
+    try std.testing.expectEqual(@as(u8, 2), d3.month);
+    try std.testing.expectEqual(@as(u8, 29), d3.day);
+}

@@ -11,6 +11,10 @@ const dspchr = @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const netmgr = @import("netmgr.zig");
 const netreq = @import("netreq.zig");
+const vfs = @import("vfs.zig");
+const conmgr = @import("conmgr.zig");
+const osntry = @import("osntry.zig");
+const cmdint = @import("cmdint.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -131,17 +135,21 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         const netreq_test = @import("netreq_test.zig");
         _ = dspchr.createProcess("netreq_test", netreq_test.runnerProc, 0) catch
             @panic("failed to create netreq_test process");
+    } else if (build_options.has_cktvio and hal.linkAvailable()) {
+        link_v3.init(.{
+            .par_node = cfg.cktast[0].addr,
+            .default_peer_node = cfg.defdid,
+        });
+        link_v3.start();
+        netmgr.init();
+        netmgr.start();
+        netreq.init();
+        vfs.init();
+        conmgr.init(cfg.atnchr);
+        osntry.init();
+        _ = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
+            @panic("failed to create cmdint process");
     } else {
-        if (build_options.has_cktvio and hal.linkAvailable()) {
-            link_v3.init(.{
-                .par_node = cfg.cktast[0].addr,
-                .default_peer_node = cfg.defdid,
-            });
-            link_v3.start();
-            netmgr.init();
-            netmgr.start();
-            netreq.init();
-        }
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");
     }
