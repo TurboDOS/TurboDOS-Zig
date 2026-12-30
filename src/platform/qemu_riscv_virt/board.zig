@@ -29,8 +29,13 @@ var next_tick_deadline: u64 = 0;
 var tick_counter: u64 = 0;
 
 var console_rx_handler: ?hal.InterruptHandler = null;
+var console_tx_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
+var tx_wait_handler: ?hal.TxWaitHandler = null;
+
+var reserved_buf: [dtb.MAX_RESERVED_RANGES]hal.PhysRange = @splat(.{ .start = 0, .size = 0 });
+var reserved_len: usize = 0;
 
 fn enablePlicIrq(irq: u32) void {
     plic.enableIrq(irq, 1);
@@ -48,6 +53,14 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
     };
 
     uart.init(info.uart_base);
+
+    reserved_len = info.reserved_count;
+    for (0..reserved_len) |i| {
+        reserved_buf[i] = .{
+            .start = info.reserved_ranges[i].start,
+            .size = info.reserved_ranges[i].size,
+        };
+    }
 
     if (info.timebase_freq >= TICK_HZ) {
         tick_interval = info.timebase_freq / TICK_HZ;
@@ -103,11 +116,10 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
         switch (code) {
             csr.CAUSE_SUPERVISOR_TIMER => {
                 const tc: *volatile u64 = &tick_counter;
-                tc.* = tc.* + 1;
                 const now = csr.readTime();
-                next_tick_deadline +%= tick_interval;
-                if (next_tick_deadline <= now) {
-                    next_tick_deadline = now + tick_interval;
+                while (next_tick_deadline <= now) {
+                    tc.* = tc.* + 1;
+                    next_tick_deadline +%= tick_interval;
                 }
                 csr.sbiSetTimer(next_tick_deadline);
                 if (timer_handler) |h| h();
@@ -116,8 +128,13 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
                 const irq = plic.claim();
                 if (irq != 0) {
                     if (irq == info.uart_irq) {
-                        uart.handleInterrupt();
-                        if (console_rx_handler) |h| h();
+                        const ev = uart.handleInterrupt();
+                        if (ev.rx_ready) {
+                            if (console_rx_handler) |h| h();
+                        }
+                        if (ev.tx_drained) {
+                            if (console_tx_handler) |h| h();
+                        }
                     } else if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
                         if (virtio_net.handleInterrupt()) {
                             if (link_handler) |h| h();
@@ -137,7 +154,7 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
         "\r\n[TRAP] unhandled exception scause=0x{x} sepc=0x{x} stval=0x{x}\r\n",
         .{ tf.scause, tf.sepc, tf.stval },
     ) catch "\r\n[TRAP] unhandled exception\r\n";
-    consoleWrite(msg);
+    consoleWritePolled(msg);
     csr.sbiShutdown(true);
 }
 
@@ -145,7 +162,7 @@ comptime {
     _ = &trapDispatch;
 }
 
-pub fn consoleWrite(bytes: []const u8) void {
+fn consoleWritePolled(bytes: []const u8) void {
     if (!initialized) {
         // Allow early panic output if UART has not been initialized yet.
         if (info.uart_base == 0) uart.init(FALLBACK_VIRT_UART_BASE);
@@ -153,8 +170,43 @@ pub fn consoleWrite(bytes: []const u8) void {
     uart.write(bytes);
 }
 
+pub fn consoleWrite(bytes: []const u8) void {
+    const interrupts_on = (csr.readSstatus() & csr.SSTATUS_SIE) != 0;
+    const waiter = if (initialized and interrupts_on) tx_wait_handler else null;
+    if (waiter == null) {
+        consoleWritePolled(bytes);
+        return;
+    }
+    const wait_fn = waiter.?;
+    for (bytes) |ch| {
+        while (!consoleTryWrite(ch)) {
+            wait_fn();
+        }
+    }
+}
+
 pub fn consoleTryRead() ?u8 {
-    return uart.tryRead();
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.tryReadLocked();
+}
+
+pub fn consoleTryWrite(ch: u8) bool {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.tryWriteByteLocked(ch);
+}
+
+pub fn consoleTxReady() bool {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.hasTxSpaceLocked();
+}
+
+pub fn setTxWaitHandler(handler: ?hal.TxWaitHandler) void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    tx_wait_handler = handler;
 }
 
 pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptHandler) void {
@@ -162,9 +214,14 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
     defer restoreInterrupts(prev);
     switch (source) {
         .console_rx => console_rx_handler = handler,
+        .console_tx => console_tx_handler = handler,
         .timer => timer_handler = handler,
         .link => link_handler = handler,
     }
+}
+
+pub inline fn enableInterrupts() void {
+    _ = csr.setSstatus(csr.SSTATUS_SIE);
 }
 
 pub inline fn disableInterrupts() usize {
@@ -210,6 +267,10 @@ pub fn kernelRange() hal.MemRange {
         .start = start,
         .size = end - start,
     };
+}
+
+pub fn reservedRanges() []const hal.PhysRange {
+    return reserved_buf[0..reserved_len];
 }
 
 pub fn contextInit(ctx: *Context, stack_top: usize, entry: ProcessEntry, arg: usize) void {
@@ -263,18 +324,20 @@ pub fn bootEntropy() u32 {
 }
 
 pub fn shutdown() noreturn {
+    _ = disableInterrupts();
+    uart.flushPolled();
     csr.sbiShutdown(false);
 }
 
 pub fn panicHalt(msg: []const u8, ret_addr: ?usize) noreturn {
     _ = disableInterrupts();
-    consoleWrite("\r\n*** KERNEL PANIC ***\r\n");
-    consoleWrite(msg);
+    consoleWritePolled("\r\n*** KERNEL PANIC ***\r\n");
+    consoleWritePolled(msg);
     if (ret_addr) |ra| {
         var buf: [48]u8 = undefined;
         const ra_str = std.fmt.bufPrint(&buf, " (ra=0x{x})", .{ra}) catch "";
-        consoleWrite(ra_str);
+        consoleWritePolled(ra_str);
     }
-    consoleWrite("\r\n");
+    consoleWritePolled("\r\n");
     csr.sbiShutdown(true);
 }

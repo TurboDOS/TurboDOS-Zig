@@ -1,4 +1,4 @@
-//! 16550A UART driver with interrupt-driven RX ring buffer and polled TX.
+//! 16550A UART driver with interrupt-driven RX & TX ring buffers and polled fallback.
 
 const REG_RBR: usize = 0; // Receive Buffer Register (read)
 const REG_THR: usize = 0; // Transmitter Holding Register (write)
@@ -9,6 +9,7 @@ const REG_MCR: usize = 4; // Modem Control Register
 const REG_LSR: usize = 5; // Line Status Register
 
 const IER_ERBFI: u8 = 0x01; // Enable Received Data Available Interrupt
+const IER_ETBEI: u8 = 0x02; // Enable Transmitter Holding Register Empty Interrupt
 const FCR_ENABLE_CLEAR: u8 = 0x07; // Enable FIFOs, reset RX & TX FIFOs
 const LCR_8N1: u8 = 0x03; // 8 data bits, no parity, 1 stop bit
 const MCR_DTR_RTS: u8 = 0x03;
@@ -17,20 +18,51 @@ const LSR_THRE: u8 = 0x20; // Transmitter Holding Register Empty
 
 const RX_BUF_SIZE: usize = 256;
 const RX_BUF_MASK: usize = RX_BUF_SIZE - 1;
+pub const TX_BUF_SIZE: usize = 512;
+const TX_BUF_MASK: usize = TX_BUF_SIZE - 1;
+
+pub const IrqEvents = struct {
+    rx_ready: bool = false,
+    tx_drained: bool = false,
+};
 
 var uart_base: usize = 0;
 var rx_buf: [RX_BUF_SIZE]u8 = @splat(0);
 var rx_head: usize = 0;
 var rx_tail: usize = 0;
+var rx_irq_enabled: bool = false;
+var rx_paused: bool = false;
+
+var tx_buf: [TX_BUF_SIZE]u8 = @splat(0);
+var tx_head: usize = 0;
+var tx_tail: usize = 0;
+var tx_active: bool = false;
 
 inline fn regPtr(offset: usize) *volatile u8 {
     return @ptrFromInt(uart_base + offset);
+}
+
+inline fn updateIer() void {
+    if (uart_base == 0) return;
+    var ier: u8 = 0;
+    if (rx_irq_enabled and !rx_paused) {
+        ier |= IER_ERBFI;
+    }
+    if (tx_active) {
+        ier |= IER_ETBEI;
+    }
+    regPtr(REG_IER).* = ier;
 }
 
 pub fn init(base_addr: usize) void {
     uart_base = base_addr;
     rx_head = 0;
     rx_tail = 0;
+    rx_irq_enabled = false;
+    rx_paused = false;
+    tx_head = 0;
+    tx_tail = 0;
+    tx_active = false;
 
     // Mask UART interrupts while configuring FIFO and line format.
     regPtr(REG_IER).* = 0x00;
@@ -46,36 +78,130 @@ pub fn init(base_addr: usize) void {
 
 pub fn enableRxInterrupt() void {
     if (uart_base == 0) return;
-    regPtr(REG_IER).* = IER_ERBFI;
+    rx_irq_enabled = true;
+    rx_paused = false;
+    updateIer();
 }
 
 /// Called from the external interrupt handler (PLIC IRQ).
-pub fn handleInterrupt() void {
-    if (uart_base == 0) return;
+/// When the RX ring is full, masks ERBFI without reading RBR so hardware/QEMU
+/// applies back-pressure instead of dropping input bytes.
+/// When TX is active, drains up to 16 bytes into the 16550A FIFO and clears ETBEI
+/// once the software TX ring is empty, preserving ERBFI via `updateIer()`.
+pub fn handleInterrupt() IrqEvents {
+    if (uart_base == 0) return .{};
+    var events: IrqEvents = .{};
+
     while ((regPtr(REG_LSR).* & LSR_DR) != 0) {
-        const ch = regPtr(REG_RBR).*;
         const head = @atomicLoad(usize, &rx_head, .monotonic);
         const tail = @atomicLoad(usize, &rx_tail, .acquire);
         const next = (head + 1) & RX_BUF_MASK;
-        if (next != tail) {
-            rx_buf[head] = ch;
-            @atomicStore(usize, &rx_head, next, .release);
+        if (next == tail) {
+            rx_paused = true;
+            updateIer();
+            break;
+        }
+        rx_buf[head] = regPtr(REG_RBR).*;
+        @atomicStore(usize, &rx_head, next, .release);
+        events.rx_ready = true;
+    }
+
+    if (tx_active) {
+        var drained: usize = 0;
+        while ((regPtr(REG_LSR).* & LSR_THRE) != 0) {
+            const tail = @atomicLoad(usize, &tx_tail, .monotonic);
+            const head = @atomicLoad(usize, &tx_head, .acquire);
+            if (tail == head) {
+                tx_active = false;
+                updateIer();
+                break;
+            }
+            regPtr(REG_THR).* = tx_buf[tail];
+            @atomicStore(usize, &tx_tail, (tail + 1) & TX_BUF_MASK, .release);
+            drained += 1;
+            events.tx_drained = true;
+            if (drained >= 16) break;
+        }
+        const tail = @atomicLoad(usize, &tx_tail, .monotonic);
+        const head = @atomicLoad(usize, &tx_head, .acquire);
+        if (tail == head and tx_active) {
+            tx_active = false;
+            updateIer();
         }
     }
+
+    return events;
 }
 
 /// Non-blocking read from the interrupt-filled RX ring buffer.
-pub fn tryRead() ?u8 {
+/// Caller must hold interrupts disabled so re-enabling ERBFI cannot race with the ISR.
+pub fn tryReadLocked() ?u8 {
     const tail = @atomicLoad(usize, &rx_tail, .monotonic);
     const head = @atomicLoad(usize, &rx_head, .acquire);
-    if (tail == head) return null;
+    if (tail == head) {
+        if (rx_paused and uart_base != 0) {
+            rx_paused = false;
+            updateIer();
+        }
+        return null;
+    }
     const ch = rx_buf[tail];
     @atomicStore(usize, &rx_tail, (tail + 1) & RX_BUF_MASK, .release);
+    if (rx_paused and uart_base != 0) {
+        rx_paused = false;
+        updateIer();
+    }
     return ch;
+}
+
+/// Returns true if the software TX ring can accept at least one more byte.
+/// Caller must hold interrupts disabled.
+pub fn hasTxSpaceLocked() bool {
+    const head = @atomicLoad(usize, &tx_head, .monotonic);
+    const tail = @atomicLoad(usize, &tx_tail, .acquire);
+    return ((head + 1) & TX_BUF_MASK) != tail;
+}
+
+/// Non-blocking write into the interrupt-driven TX ring buffer.
+/// Never busy-waits on LSR_THRE. Caller must hold interrupts disabled.
+pub fn tryWriteByteLocked(ch: u8) bool {
+    if (uart_base == 0) return true;
+    const head = @atomicLoad(usize, &tx_head, .monotonic);
+    const tail = @atomicLoad(usize, &tx_tail, .acquire);
+    const next = (head + 1) & TX_BUF_MASK;
+    if (next == tail) {
+        return false;
+    }
+    tx_buf[head] = ch;
+    @atomicStore(usize, &tx_head, next, .release);
+    if (!tx_active) {
+        tx_active = true;
+        updateIer();
+    }
+    return true;
+}
+
+/// Drains any remaining bytes in the software TX ring using polled LSR_THRE.
+/// Intended for panic and shutdown paths with interrupts masked.
+pub fn flushPolled() void {
+    if (uart_base == 0) return;
+    while (true) {
+        const tail = @atomicLoad(usize, &tx_tail, .monotonic);
+        const head = @atomicLoad(usize, &tx_head, .acquire);
+        if (tail == head) break;
+        while ((regPtr(REG_LSR).* & LSR_THRE) == 0) {}
+        regPtr(REG_THR).* = tx_buf[tail];
+        @atomicStore(usize, &tx_tail, (tail + 1) & TX_BUF_MASK, .release);
+    }
+    tx_active = false;
+    updateIer();
 }
 
 pub fn writeByte(ch: u8) void {
     if (uart_base == 0) return;
+    if (@atomicLoad(usize, &tx_tail, .monotonic) != @atomicLoad(usize, &tx_head, .acquire)) {
+        flushPolled();
+    }
     while ((regPtr(REG_LSR).* & LSR_THRE) == 0) {}
     regPtr(REG_THR).* = ch;
 }

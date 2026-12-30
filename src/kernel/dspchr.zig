@@ -13,6 +13,7 @@ const memmgr = @import("memmgr.zig");
 pub const Error = error{
     OutOfMemory,
     OutOfPollSlots,
+    NoFreeProcessId,
 };
 
 pub const ProcessState = enum {
@@ -163,14 +164,17 @@ pub const Dispatcher = struct {
         }
     }
 
-    fn runPolls(self: *Dispatcher) void {
-        if (@atomicLoad(usize, &self.active_polls, .acquire) == 0) return;
+    /// Runs registered poll routines with interrupts enabled so slow polls never
+    /// delay UART or 50 Hz timer ticks. Caller MUST hold interrupts disabled on
+    /// entry; interrupts are disabled again before returning.
+    fn runPollsLocked(self: *Dispatcher) void {
+        if (self.active_polls == 0) return;
         for (0..MAX_POLLS) |i| {
-            const irq = hal.disableInterrupts();
             const slot = self.polls[i];
-            hal.restoreInterrupts(irq);
             if (slot.func) |f| {
+                hal.enableInterrupts();
                 f(slot.ctx);
+                _ = hal.disableInterrupts();
             }
         }
     }
@@ -179,7 +183,7 @@ pub const Dispatcher = struct {
     /// Caller MUST hold interrupts disabled and have already placed `current`
     /// onto its target queue (or left `idle_proc` off `ready_queue`).
     fn dispatchLocked(self: *Dispatcher) void {
-        self.runPolls();
+        self.runPollsLocked();
 
         const curr = self.current.?;
         const next = self.ready_queue.popFront() orelse self.idle_proc.?;
@@ -187,6 +191,10 @@ pub const Dispatcher = struct {
         if (next == curr) {
             curr.state = .running;
             return;
+        }
+
+        if (curr.stack_base != 0 and !memmgr.checkStackCanary(curr.stack_base)) {
+            @panic("dspchr: stack canary corrupted before context switch");
         }
 
         next.state = .running;
@@ -284,24 +292,45 @@ pub const MessageNode = struct {
     }
 };
 
-fn allocProcessStruct(name: []const u8, entry: hal.ProcessEntry, arg: usize, is_idle: bool) Error!*Process {
+fn isPidInUseLocked(pid: u8) bool {
+    var cur = disp.all_head;
+    while (cur) |p| {
+        if (p.id == pid) return true;
+        cur = p.all_next;
+    }
+    return false;
+}
+
+fn allocPidLocked() Error!u8 {
+    var candidate = disp.next_pid;
+    if (candidate == 0) candidate = 1;
+    var attempts: usize = 0;
+    while (attempts < 255) : (attempts += 1) {
+        if (!isPidInUseLocked(candidate)) {
+            var next = candidate +% 1;
+            if (next == 0) next = 1;
+            disp.next_pid = next;
+            return candidate;
+        }
+        candidate +%= 1;
+        if (candidate == 0) candidate = 1;
+    }
+    return error.NoFreeProcessId;
+}
+
+fn spawnProcess(name: []const u8, entry: hal.ProcessEntry, arg: usize, is_idle: bool, queue_ready: bool) Error!*Process {
     const proc = disp.proc_pool.alloc() orelse return error.OutOfMemory;
     errdefer disp.proc_pool.free(proc);
 
     const stack = memmgr.allocStack() orelse return error.OutOfMemory;
+    errdefer memmgr.freeStack(stack.base);
 
     var name_buf: [16]u8 = @splat(0);
     const copy_len: usize = @min(name.len, name_buf.len);
     @memcpy(name_buf[0..copy_len], name[0..copy_len]);
 
-    const irq = hal.disableInterrupts();
-    const pid = disp.next_pid;
-    disp.next_pid +%= 1;
-    if (disp.next_pid == 0) disp.next_pid = 1;
-    hal.restoreInterrupts(irq);
-
     proc.* = .{
-        .id = pid,
+        .id = 0,
         .name = name_buf,
         .name_len = @intCast(copy_len),
         .state = .ready,
@@ -309,6 +338,17 @@ fn allocProcessStruct(name: []const u8, entry: hal.ProcessEntry, arg: usize, is_
         .stack_base = stack.base,
     };
     hal.contextInit(&proc.ctx, stack.top, entry, arg);
+
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    const pid = try allocPidLocked();
+    proc.id = pid;
+    disp.reapExitedLocked();
+    disp.linkAllProcsLocked(proc);
+    if (queue_ready) {
+        disp.ready_queue.pushBack(proc);
+    }
     return proc;
 }
 
@@ -321,35 +361,28 @@ pub fn init() void {
 
 /// `CRPROC#`: creates a process with a canary-guarded stack and queues it on `ready_queue`.
 pub fn createProcess(name: []const u8, entry: hal.ProcessEntry, arg: usize) Error!*Process {
-    const proc = try allocProcessStruct(name, entry, arg, false);
-
-    const irq = hal.disableInterrupts();
-    defer hal.restoreInterrupts(irq);
-
-    disp.reapExitedLocked();
-    disp.linkAllProcsLocked(proc);
-    disp.ready_queue.pushBack(proc);
-    return proc;
+    return spawnProcess(name, entry, arg, false, true);
 }
 
 fn idleLoop(_: usize) callconv(.c) void {
     while (true) {
-        {
-            const irq = hal.disableInterrupts();
-            disp.reapExitedLocked();
-            hal.restoreInterrupts(irq);
-        }
-
-        disp.runPolls();
-
         const irq = hal.disableInterrupts();
+        disp.reapExitedLocked();
         if (!disp.ready_queue.isEmpty()) {
             disp.dispatchLocked();
             hal.restoreInterrupts(irq);
             continue;
         }
-        disp.idle_wfi_count += 1;
-        hal.waitInterrupt();
+        disp.runPollsLocked();
+        if (!disp.ready_queue.isEmpty()) {
+            disp.dispatchLocked();
+            hal.restoreInterrupts(irq);
+            continue;
+        }
+        if (disp.active_polls == 0) {
+            disp.idle_wfi_count += 1;
+            hal.waitInterrupt();
+        }
         hal.restoreInterrupts(irq);
     }
 }
@@ -377,11 +410,10 @@ pub fn onTick() void {
 /// Starts the dispatcher, creating the idle process, hooking the 50 Hz timer,
 /// and switching into the first runnable process. Never returns.
 pub fn start() noreturn {
-    const idle = allocProcessStruct("idle", idleLoop, 0, true) catch
+    const idle = spawnProcess("idle", idleLoop, 0, true, false) catch
         @panic("dspchr: failed to allocate idle process");
 
     const irq = hal.disableInterrupts();
-    disp.linkAllProcsLocked(idle);
     disp.idle_proc = idle;
     disp.started = true;
     hal.setInterruptHandler(.timer, onTick);

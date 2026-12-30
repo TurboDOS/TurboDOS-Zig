@@ -19,6 +19,13 @@ pub const VirtioMmioDevice = struct {
     irq: u32 = 0,
 };
 
+pub const MAX_RESERVED_RANGES: usize = 8;
+
+pub const ReservedRange = struct {
+    start: u64 = 0,
+    size: u64 = 0,
+};
+
 pub const DtbInfo = struct {
     dtb_start: usize = 0,
     dtb_size: usize = 0,
@@ -30,6 +37,8 @@ pub const DtbInfo = struct {
     timebase_freq: u64 = 0,
     virtio_mmio: [MAX_VIRTIO_MMIO]VirtioMmioDevice = @splat(.{}),
     virtio_mmio_count: usize = 0,
+    reserved_ranges: [MAX_RESERVED_RANGES]ReservedRange = @splat(.{}),
+    reserved_count: usize = 0,
     has_ram: bool = false,
     has_uart: bool = false,
     has_plic: bool = false,
@@ -114,6 +123,8 @@ const NodeAccum = struct {
     is_uart: bool = false,
     is_plic: bool = false,
     is_virtio_mmio: bool = false,
+    is_reserved_root: bool = false,
+    is_reserved_child: bool = false,
     has_reg: bool = false,
     reg_base: u64 = 0,
     reg_size: u64 = 0,
@@ -198,9 +209,14 @@ pub fn parse(dtb_phys: usize) DtbError!DtbInfo {
 
                 addr_cells[depth] = 2;
                 size_cells[depth] = 1;
+                const is_resv_root = (depth == 1) and
+                    (std.mem.eql(u8, name, "reserved-memory") or std.mem.startsWith(u8, name, "reserved-memory@"));
+                const is_resv_child = (depth == 2) and nodes[1].is_reserved_root;
                 nodes[depth] = .{
                     .name = name,
                     .is_memory = std.mem.eql(u8, name, "memory") or std.mem.startsWith(u8, name, "memory@"),
+                    .is_reserved_root = is_resv_root,
+                    .is_reserved_child = is_resv_child,
                 };
                 depth += 1;
             },
@@ -244,10 +260,24 @@ pub fn parse(dtb_phys: usize) DtbError!DtbInfo {
                     const ac = addr_cells[depth - 2];
                     const sc = size_cells[depth - 2];
                     const need_bytes = (@as(usize, ac) + @as(usize, sc)) * 4;
-                    if (len >= need_bytes and ac <= 2 and sc <= 2) {
+                    if (need_bytes > 0 and len >= need_bytes and ac <= 2 and sc <= 2) {
                         cur.reg_base = try readCells(prop_val, 0, ac);
                         cur.reg_size = try readCells(prop_val, @as(usize, ac) * 4, sc);
                         cur.has_reg = true;
+                        if (cur.is_reserved_child) {
+                            var pos: usize = 0;
+                            while (pos + need_bytes <= len and info.reserved_count < MAX_RESERVED_RANGES) : (pos += need_bytes) {
+                                const r_base = try readCells(prop_val, pos, ac);
+                                const r_size = try readCells(prop_val, pos + @as(usize, ac) * 4, sc);
+                                if (r_size > 0) {
+                                    info.reserved_ranges[info.reserved_count] = .{
+                                        .start = r_base,
+                                        .size = r_size,
+                                    };
+                                    info.reserved_count += 1;
+                                }
+                            }
+                        }
                     }
                 } else if (std.mem.eql(u8, prop_name, "interrupts") and len >= 4) {
                     cur.irq = try readBe32(prop_val, 0);
