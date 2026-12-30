@@ -22,6 +22,7 @@ const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 const vfs = if (builtin.is_test) struct {} else @import("vfs.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
 const domgr = if (builtin.is_test) struct {} else @import("domgr.zig");
+const session = if (builtin.is_test) struct {} else @import("session.zig");
 
 pub const MAX_SAVED_LINES: usize = 16;
 pub const MAX_LINE_LEN: usize = 160;
@@ -567,14 +568,18 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
 
     const tpa_size: usize = @as(usize, cfg.tpamb) * 1024 * 1024;
 
-    hal.mmuCreateUser(tpa_size) catch |err| {
+    var ummu = hal.mmuCreateUser(tpa_size) catch |err| {
         _ = osntry.fClose(&parsed.fcb) catch {};
         osntry.endProgramCleanup();
         writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
         cancelDoAndLines();
         return;
     };
-    defer hal.mmuDestroyUser();
+    dspchr.setCurrentUserMmu(ummu);
+    defer {
+        dspchr.setCurrentUserMmu(null);
+        hal.mmuDestroyUser(&ummu);
+    }
     defer osntry.endProgramCleanup();
 
     const entry = elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size) catch |err| {
@@ -593,7 +598,11 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     conmgr.clearAbort();
 
     const user_sp = elf_load.TPA_BASE + tpa_size;
+    const fp_ptr = session.currentFpState();
+    if (fp_ptr) |fp| fp.initialized = false;
+    dspchr.setCurrentUserMode(true, fp_ptr);
     const exit = hal.enterUser(entry, user_sp);
+    dspchr.setCurrentUserMode(false, null);
     switch (exit) {
         .exited => |code| {
             osntry.setReturnCode(code);
@@ -608,7 +617,9 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
             cancelDoAndLines();
         },
         .aborted => {
-            conmgr.writeStr("\r\n^C\r\n");
+            if (!session.isCurrentExiting()) {
+                conmgr.writeStr("\r\n^C\r\n");
+            }
             cancelDoAndLines();
             conmgr.clearAbort();
         },
@@ -659,22 +670,31 @@ pub fn shellProc(_: usize) callconv(.c) void {
     _ = netreq.currentSession() catch {};
     osntry.syncLocalClockFromMaster();
 
-    writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
-        link_v3.myNode(),
-        link_v3.peerNode(),
-    });
+    const sid = session.currentId();
+    if (sid <= 1) {
+        writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
+            link_v3.myNode(),
+            link_v3.peerNode(),
+        });
+    } else {
+        writeFmt("Session {d} ready\r\n", .{sid});
+    }
 
     var line_buf: [MAX_LINE_LEN]u8 = undefined;
     while (true) {
+        if (session.isCurrentExiting()) break;
         conmgr.clearAbort();
         if (activeLineState().nextPendingCommand()) |split| {
             executeSingleCommand(split) catch |err| {
                 switch (err) {
                     error.Aborted, error.ServerAbort => {
-                        conmgr.writeStr("\r\n^C\r\n");
+                        if (!session.isCurrentExiting()) {
+                            conmgr.writeStr("\r\n^C\r\n");
+                        }
                         cancelDoAndLines();
                         osntry.endProgramCleanup();
                         conmgr.clearAbort();
+                        if (session.isCurrentExiting()) break;
                     },
                     error.LocalDriveNotImplemented => {
                         conmgr.writeStr("Local drive not implemented\r\n");
@@ -690,6 +710,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
                     },
                 }
             };
+            if (session.isCurrentExiting()) break;
             continue;
         }
 
@@ -702,6 +723,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
         const len = conmgr.readLine(&line_buf) catch |err| {
             switch (err) {
                 error.Aborted => {
+                    if (session.isCurrentExiting()) break;
                     cancelDoAndLines();
                     conmgr.clearAbort();
                     continue;
@@ -709,7 +731,12 @@ pub fn shellProc(_: usize) callconv(.c) void {
                 error.EndOfInput => continue,
             }
         };
+        if (session.isCurrentExiting()) break;
         activeLineState().setLine(line_buf[0..len]);
+    }
+
+    if (session.current()) |sess| {
+        session.destroy(sess);
     }
 }
 

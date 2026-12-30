@@ -7,12 +7,19 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const hal = if (builtin.is_test) struct {} else @import("hal");
 const dspchr = if (builtin.is_test) struct {
+    pub const Process = struct {
+        id: u8 = 0,
+        in_user_mode: bool = false,
+    };
     pub fn currentSessionCtx() ?*anyopaque {
         return null;
     }
     pub fn setCurrentSessionCtx(_: ?*anyopaque) void {}
+    pub fn setProcessSessionCtx(_: *Process, _: ?*anyopaque) void {}
 } else @import("dspchr.zig");
+const sysgen_par = @import("sysgen_par.zig");
 const osntry = @import("osntry.zig");
 const cmdint = @import("cmdint.zig");
 const domgr = @import("domgr.zig");
@@ -28,13 +35,55 @@ pub const Error = error{
     SessionTableFull,
 };
 
+pub const FLAG_CURRENT: u8 = 0x01;
+pub const FLAG_UART_FOCUS: u8 = 0x02;
+pub const FLAG_IN_USER_MODE: u8 = 0x04;
+pub const FLAG_EXITING: u8 = 0x08;
+pub const FLAG_RAW_8BIT: u8 = 0x10;
+
+pub const SessionEntryInfo = extern struct {
+    id: u16 align(1) = 0,
+    pid: u8 = 0,
+    user: u8 = 0,
+    drive: u8 = 0,
+    flags: u8 = 0,
+    transport_kind: u8 = 0,
+    atn_char: u8 = 0x13,
+    rsvd: [8]u8 = @splat(0),
+};
+
+pub const SesCtlList = extern struct {
+    count: u8 = 0,
+    max_sessions: u8 = MAX_SESSIONS,
+    current_id: u16 align(1) = 0,
+    uart_id: u16 align(1) = 0,
+    rsvd: u16 align(1) = 0,
+    entries: [MAX_SESSIONS]SessionEntryInfo = @splat(.{}),
+    pad: [128 - 8 - MAX_SESSIONS * @sizeOf(SessionEntryInfo)]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(SessionEntryInfo) != 16) @compileError("SessionEntryInfo must be 16 bytes");
+    if (@sizeOf(SesCtlList) != 128) @compileError("SesCtlList must be 128 bytes");
+}
+
+pub const EndResult = enum {
+    ok,
+    not_found,
+    last_session,
+};
+
 pub const ConsoleState = if (builtin.is_test) struct {
     vterm: vterm.VTerm = .{},
 } else conmgr.ConsoleState;
 
+const UserFpState = if (builtin.is_test) struct { initialized: bool = false } else hal.UserFpState;
+
 pub const SessionCtx = struct {
     in_use: bool = false,
     id: SessionId = 0,
+    proc: ?*dspchr.Process = null,
+    exiting: bool = false,
     owner_user_id: [16]u8 = @splat(0),
     owner_user_len: u8 = 0,
     os_state: osntry.ProcessState = .{},
@@ -43,6 +92,7 @@ pub const SessionCtx = struct {
     console: ConsoleState = .{},
     fs_state: vfs.SessionFsState = .{},
     net_session: netreq.Session = .{},
+    fp_state: UserFpState = .{},
 };
 
 var sessions: [MAX_SESSIONS]SessionCtx = undefined;
@@ -52,12 +102,16 @@ var test_current: ?*SessionCtx = null;
 
 fn zeroSessionSlot(s: *SessionCtx) void {
     @memset(std.mem.asBytes(s), 0);
+    s.proc = null;
+    s.exiting = false;
 }
 
 fn initSessionSlot(s: *SessionCtx, id: SessionId) void {
     zeroSessionSlot(s);
     s.in_use = true;
     s.id = id;
+    s.proc = null;
+    s.exiting = false;
     s.os_state = .{};
     s.do_mgr.ops = domgr.kernelOps();
     s.console.vterm = .{ .session_id = id };
@@ -159,6 +213,11 @@ pub fn destroy(sess: *SessionCtx) void {
         test_current = sess;
         defer test_current = if (self_destroy) null else prev;
 
+        if (sess.console.vterm.transport_kind == .uart) {
+            if (findAlternateActiveNonExiting(sess)) |alt| {
+                alt.console.vterm.transport_kind = .uart;
+            }
+        }
         sess.do_mgr.cancelAll();
         vfs.closeSessionHandles(sess.id);
         if (sess.net_session.in_use and sess.net_session.server_count > 0) {
@@ -176,7 +235,13 @@ pub fn destroy(sess: *SessionCtx) void {
     }
     defer dspchr.setCurrentSessionCtx(if (self_destroy) null else prev_ctx);
 
-    conmgr.detachUart(&sess.console);
+    if (conmgr.isUartAttached(&sess.console)) {
+        if (findAlternateActiveNonExiting(sess)) |alt| {
+            conmgr.switchUart(&alt.console);
+        } else {
+            conmgr.detachUart(&sess.console);
+        }
+    }
     sess.do_mgr.cancelAll();
     vfs.closeSessionHandles(sess.id);
     if (sess.net_session.in_use and sess.net_session.server_count > 0) {
@@ -186,12 +251,220 @@ pub fn destroy(sess: *SessionCtx) void {
     zeroSessionSlot(sess);
 }
 
+pub fn attachProcess(sess: *SessionCtx, proc: *dspchr.Process) void {
+    sess.proc = proc;
+    dspchr.setProcessSessionCtx(proc, sess);
+}
+
+pub fn setTestCurrent(sess: ?*SessionCtx) void {
+    if (comptime builtin.is_test) {
+        test_current = sess;
+    }
+}
+
+pub fn findById(id: SessionId) ?*SessionCtx {
+    for (&sessions) |*s| {
+        if (s.in_use and s.id == id) return s;
+    }
+    return null;
+}
+
+pub fn isCurrentExiting() bool {
+    return if (current()) |s| s.exiting else false;
+}
+
+pub fn currentId() SessionId {
+    return if (current()) |s| s.id else 0;
+}
+
+pub fn activeNonExitingCount() usize {
+    var count: usize = 0;
+    for (&sessions) |*s| {
+        if (s.in_use and !s.exiting) count += 1;
+    }
+    return count;
+}
+
+fn findAlternateActiveNonExiting(exclude: *const SessionCtx) ?*SessionCtx {
+    if (current()) |cur| {
+        if (cur != exclude and cur.in_use and !cur.exiting) {
+            return cur;
+        }
+    }
+    for (&sessions) |*s| {
+        if (s != exclude and s.in_use and !s.exiting) {
+            return s;
+        }
+    }
+    return null;
+}
+
+pub fn fillList(out: *SesCtlList) void {
+    out.* = .{};
+    const cur = current();
+    out.current_id = if (cur) |c| c.id else 0;
+    var idx: usize = 0;
+    for (&sessions) |*s| {
+        if (!s.in_use) continue;
+        const is_cur = (cur == s);
+        const st = if (comptime builtin.is_test)
+            s.console.vterm.fillStatus()
+        else
+            conmgr.getStatusFor(&s.console);
+        const has_uart = if (comptime builtin.is_test)
+            (s.console.vterm.transport_kind == .uart)
+        else
+            conmgr.isUartAttached(&s.console);
+        if (has_uart) {
+            out.uart_id = s.id;
+        }
+        const in_user = if (s.proc) |p| p.in_user_mode else false;
+        var flags: u8 = 0;
+        if (is_cur) flags |= FLAG_CURRENT;
+        if (has_uart) flags |= FLAG_UART_FOCUS;
+        if (in_user) flags |= FLAG_IN_USER_MODE;
+        if (s.exiting) flags |= FLAG_EXITING;
+        if ((st.effective_mode & 0x02) != 0) flags |= FLAG_RAW_8BIT;
+
+        out.entries[idx] = .{
+            .id = s.id,
+            .pid = if (s.proc) |p| p.id else s.net_session.pid,
+            .user = s.net_session.user,
+            .drive = s.net_session.current_drive,
+            .flags = flags,
+            .transport_kind = st.transport_kind,
+            .atn_char = st.atn_char,
+        };
+        idx += 1;
+    }
+    out.count = @intCast(idx);
+}
+
+pub fn spawn(make_foreground: bool) (Error || error{OutOfMemory})!*SessionCtx {
+    if (comptime builtin.is_test) {
+        const s = try create();
+        if (make_foreground) {
+            for (&sessions) |*other| {
+                if (other.in_use and other != s) {
+                    other.console.vterm.transport_kind = .pty;
+                }
+            }
+            s.console.vterm.transport_kind = .uart;
+        } else {
+            s.console.vterm.transport_kind = .pty;
+        }
+        return s;
+    }
+
+    const cfg = sysgen_par.readConfig();
+    const s = try create();
+    conmgr.initPty(&s.console, cfg.atnchr);
+    if (make_foreground) {
+        conmgr.switchUart(&s.console);
+    }
+    var name_buf: [16]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "cmdint{d}", .{s.id}) catch "cmdint";
+    const proc = dspchr.createProcess(name, cmdint.shellProc, 0) catch {
+        destroy(s);
+        return error.OutOfMemory;
+    };
+    attachProcess(s, proc);
+    return s;
+}
+
+pub fn switchFocus(id: SessionId) bool {
+    const s = findById(id) orelse return false;
+    if (s.exiting) return false;
+    if (comptime builtin.is_test) {
+        for (&sessions) |*other| {
+            if (other.in_use and other != s) {
+                other.console.vterm.transport_kind = .pty;
+            }
+        }
+        s.console.vterm.transport_kind = .uart;
+        return true;
+    }
+    conmgr.switchUart(&s.console);
+    return true;
+}
+
+pub fn requestEnd(id: SessionId) EndResult {
+    const target = if (id == 0)
+        (current() orelse return .not_found)
+    else
+        (findById(id) orelse return .not_found);
+
+    if (target.exiting) return .ok;
+    if (activeNonExitingCount() <= 1) return .last_session;
+
+    const target_id = target.id;
+    target.exiting = true;
+    if (comptime builtin.is_test) {
+        destroy(target);
+        return .ok;
+    }
+
+    if (conmgr.isUartAttached(&target.console)) {
+        if (findAlternateActiveNonExiting(target)) |alt| {
+            conmgr.switchUart(&alt.console);
+        }
+    }
+    conmgr.setAbortFor(&target.console);
+    if (target.proc) |p| {
+        dspchr.wakeDelayed(p);
+    }
+    if (target != current()) {
+        var waited: usize = 0;
+        while (target.in_use and target.id == target_id and waited < 250) : (waited += 1) {
+            dspchr.delay(1);
+        }
+    }
+    return .ok;
+}
+
+pub fn ptyFeedRx(id: SessionId, bytes: []const u8) ?usize {
+    const s = findById(id) orelse return null;
+    if (comptime builtin.is_test) return 0;
+    return conmgr.ptyFeedRx(&s.console, bytes);
+}
+
+pub fn ptyReadTx(id: SessionId, out: []u8) ?usize {
+    const s = findById(id) orelse return null;
+    if (comptime builtin.is_test) return 0;
+    return conmgr.ptyReadTx(&s.console, out);
+}
+
+pub fn shutdownAll() void {
+    const cur = current();
+    for (&sessions) |*s| {
+        if (!s.in_use or s == cur) continue;
+        vfs.closeSessionHandles(s.id);
+        if (s.net_session.in_use and s.net_session.server_count > 0) {
+            netreq.resetSessionFor(&s.net_session) catch {};
+        }
+    }
+    if (cur) |s| {
+        if (s.in_use) {
+            vfs.closeSessionHandles(s.id);
+            if (s.net_session.in_use and s.net_session.server_count > 0) {
+                netreq.resetSessionFor(&s.net_session) catch {};
+            }
+        }
+    }
+    vfs.flushAll();
+}
+
 pub fn current() ?*SessionCtx {
     if (comptime builtin.is_test) {
         return test_current;
     }
     const ptr = dspchr.currentSessionCtx() orelse return null;
     return @ptrCast(@alignCast(ptr));
+}
+
+pub fn currentFpState() ?*UserFpState {
+    const s = current() orelse return null;
+    return &s.fp_state;
 }
 
 pub fn activeCount() usize {
@@ -300,7 +573,6 @@ test "SessionCtx isolation across os_state, line_state, vterm, fs_state, net_ses
 }
 
 test "session.destroy(s2) called from s1 closes s2's do-files and sends T-0 with s2's PID without touching s1" {
-    const sysgen_par = @import("sysgen_par.zig");
     const msgfmt = @import("msgfmt.zig");
 
     init();

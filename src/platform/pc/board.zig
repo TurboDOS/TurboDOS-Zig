@@ -18,11 +18,27 @@ const hal = @import("../../hal.zig");
 const pvh = @import("pvh.zig");
 
 extern fn enter_user_asm(entry: usize, user_sp: usize, rsp0_ptr: usize) callconv(.c) void;
+extern fn save_user_fp(state: *UserFpState) callconv(.c) void;
+extern fn restore_user_fp(state: *const UserFpState) callconv(.c) void;
+extern fn clear_user_fp() callconv(.c) void;
 extern const __kernel_start: u8;
 extern const __kernel_end: u8;
 
 pub const Context = ctx_mod.Context;
 pub const ProcessEntry = ctx_mod.ProcessEntry;
+pub const UserMmu = mmu.UserMmu;
+
+pub const UserFpState = extern struct {
+    fx: [512]u8 align(16) = @splat(0),
+    initialized: bool = false,
+    _pad: [15]u8 = @splat(0),
+};
+
+comptime {
+    if (@offsetOf(UserFpState, "fx") != 0 or @alignOf(UserFpState) < 16) {
+        @compileError("UserFpState layout mismatch with trap.S");
+    }
+}
 pub const hw_info_name = "PVH";
 pub const fault_names = [3][]const u8{ "vector", "rip", "cr2" };
 
@@ -512,12 +528,41 @@ pub fn mmuSetPageAllocator(alloc: hal.PageAllocFn, free: hal.PageFreeFn) void {
     mmu.setPageAllocator(alloc, free);
 }
 
-pub fn mmuCreateUser(tpa_size: usize) !void {
-    try mmu.createUser(tpa_size);
+pub fn mmuCreateUser(tpa_size: usize) !UserMmu {
+    return try mmu.createUser(tpa_size);
 }
 
-pub fn mmuDestroyUser() void {
-    mmu.destroyUser();
+pub fn mmuSwitchUser(mmu_ctx: ?UserMmu) void {
+    mmu.switchUser(mmu_ctx);
+}
+
+pub fn mmuDestroyUser(mmu_ctx: *UserMmu) void {
+    mmu.destroyUser(mmu_ctx);
+}
+
+pub fn fpSave(state: *UserFpState) void {
+    save_user_fp(state);
+    state.initialized = true;
+}
+
+pub fn fpRestore(state: *const UserFpState) void {
+    if (state.initialized) {
+        restore_user_fp(state);
+    } else {
+        clear_user_fp();
+    }
+}
+
+pub fn fpClear() void {
+    clear_user_fp();
+}
+
+pub fn getKernelRsp0() usize {
+    return cpu.getRsp0();
+}
+
+pub fn setKernelRsp0(val: usize) void {
+    cpu.setRsp0(val);
 }
 
 /// Nothing to do: x86 keeps the instruction cache coherent, and `iretq` into

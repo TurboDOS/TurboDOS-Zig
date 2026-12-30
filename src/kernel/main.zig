@@ -188,7 +188,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         conmgr.attachUart(&s1.console, cfg.atnchr);
         const proc = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
             @panic("failed to create cmdint process");
-        dspchr.setProcessSessionCtx(proc, s1);
+        session.attachProcess(s1, proc);
     } else {
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");

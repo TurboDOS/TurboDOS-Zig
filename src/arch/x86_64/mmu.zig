@@ -30,10 +30,14 @@ pub const PageFreeFn = *const fn (ptr: [*]align(PAGE_SIZE) u8, count: usize) voi
 
 extern var kernel_pml4: Table;
 
+pub const UserMmu = struct {
+    root: usize = 0,
+    tpa_size: usize = 0,
+};
+
 var page_alloc: ?PageAllocFn = null;
 var page_free: ?PageFreeFn = null;
-var active_root: ?*align(PAGE_SIZE) Table = null;
-var active_tpa_size: usize = 0;
+var active_mmu: UserMmu = .{};
 
 pub fn setPageAllocator(alloc_fn: PageAllocFn, free_fn: PageFreeFn) void {
     page_alloc = alloc_fn;
@@ -41,7 +45,22 @@ pub fn setPageAllocator(alloc_fn: PageAllocFn, free_fn: PageFreeFn) void {
 }
 
 pub fn activeTpaSize() usize {
-    return active_tpa_size;
+    return active_mmu.tpa_size;
+}
+
+pub fn switchUser(target: ?UserMmu) void {
+    const next = target orelse UserMmu{};
+    if (next.root == active_mmu.root) {
+        active_mmu.tpa_size = next.tpa_size;
+        return;
+    }
+
+    active_mmu = next;
+    if (next.root == 0) {
+        cpu.writeCr3(virtToPhys(@intFromPtr(&kernel_pml4)));
+    } else {
+        cpu.writeCr3(virtToPhys(next.root));
+    }
 }
 
 pub fn virtToPhys(virt: usize) usize {
@@ -89,8 +108,7 @@ fn freeRoot(root: *align(PAGE_SIZE) Table) void {
     freeTree(root, 4);
 }
 
-pub fn createUser(tpa_size: usize) !void {
-    if (active_root != null) destroyUser();
+pub fn createUser(tpa_size: usize) !UserMmu {
     if (page_alloc == null or page_free == null) return error.NoPageAllocator;
     if (tpa_size == 0 or (tpa_size & (PAGE_SIZE - 1)) != 0) return error.InvalidTpaSize;
 
@@ -104,16 +122,20 @@ pub fn createUser(tpa_size: usize) !void {
         try mapNewPage(root, user_mem.TPA_START + off, 0);
     }
 
-    active_root = root;
-    active_tpa_size = tpa_size;
-    cpu.writeCr3(virtToPhys(@intFromPtr(root)));
+    const ummu: UserMmu = .{ .root = @intFromPtr(root), .tpa_size = tpa_size };
+    switchUser(ummu);
+    return ummu;
 }
 
-pub fn destroyUser() void {
-    const root = active_root orelse return;
-    active_root = null;
-    active_tpa_size = 0;
+pub fn destroyUser(ummu: *UserMmu) void {
+    if (ummu.root == 0) return;
+
+    const root_addr = ummu.root;
+    ummu.* = .{};
+
     // Leave the address space before its pages are given back.
-    cpu.writeCr3(virtToPhys(@intFromPtr(&kernel_pml4)));
-    freeRoot(root);
+    if (active_mmu.root == root_addr) {
+        switchUser(null);
+    }
+    freeRoot(@ptrFromInt(root_addr));
 }

@@ -34,6 +34,10 @@ pub const Process = struct {
     stack_base: usize = 0,
     wake_tick: u64 = 0,
     session_ctx: ?*anyopaque = null,
+    user_mmu: ?hal.UserMmu = null,
+    fp_state: ?*hal.UserFpState = null,
+    in_user_mode: bool = false,
+    user_rsp0: usize = 0,
     q_next: ?*Process = null,
     q_prev: ?*Process = null,
     all_next: ?*Process = null,
@@ -203,12 +207,33 @@ pub const Dispatcher = struct {
         next.state = .running;
         self.current = next;
         self.switch_count += 1;
+        switchUserContextLocked(curr, next);
         hal.contextSwitch(&curr.ctx, &next.ctx);
 
         // Resumed back in `curr`.
         self.reapExitedLocked();
     }
 };
+
+fn switchUserContextLocked(curr: *Process, next: *Process) void {
+    if (curr.in_user_mode) {
+        curr.user_rsp0 = hal.getKernelRsp0();
+        if (curr.fp_state) |fp| {
+            hal.fpSave(fp);
+        }
+    }
+    hal.mmuSwitchUser(next.user_mmu);
+    if (next.in_user_mode) {
+        if (next.user_rsp0 != 0) {
+            hal.setKernelRsp0(next.user_rsp0);
+        }
+        if (next.fp_state) |fp| {
+            hal.fpRestore(fp);
+        } else {
+            hal.fpClear();
+        }
+    }
+}
 
 /// Phase 1 single-CPU dispatcher instance (becomes per-CPU in Phase 2 SMP).
 pub var disp: Dispatcher = .{};
@@ -555,6 +580,37 @@ pub fn setProcessSessionCtx(proc: *Process, ctx: ?*anyopaque) void {
     proc.session_ctx = ctx;
 }
 
+pub fn setCurrentUserMmu(ummu: ?hal.UserMmu) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (disp.current) |curr| {
+        curr.user_mmu = ummu;
+    }
+    hal.mmuSwitchUser(ummu);
+}
+
+pub fn setCurrentUserMode(in_user: bool, fp_state: ?*hal.UserFpState) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (disp.current) |curr| {
+        curr.in_user_mode = in_user;
+        curr.fp_state = fp_state;
+        if (!in_user) {
+            curr.user_rsp0 = 0;
+        }
+    }
+}
+
+pub fn wakeDelayed(proc: *Process) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (proc.state == .delayed) {
+        disp.delay_queue.remove(proc);
+        proc.state = .ready;
+        disp.ready_queue.pushBack(proc);
+    }
+}
+
 export fn dspchr_process_exit() callconv(.c) noreturn {
     _ = hal.disableInterrupts();
     const curr = disp.current orelse @panic("dspchr_process_exit with no current process");
@@ -577,6 +633,7 @@ export fn dspchr_process_exit() callconv(.c) noreturn {
     disp.current = next;
     disp.switch_count += 1;
 
+    switchUserContextLocked(curr, next);
     hal.contextSwitch(&curr.ctx, &next.ctx);
     unreachable;
 }

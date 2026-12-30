@@ -22,6 +22,21 @@ else
     @import("build_options").has_vfs_fat32;
 
 pub const fat_fs = if (has_vfs_fat32) @import("fs/fat_fs.zig") else struct {};
+const use_fat_mutex = !builtin.is_test and has_vfs_fat32;
+const dspchr = if (use_fat_mutex) @import("dspchr.zig") else struct {};
+var fat_fs_mutex = if (use_fat_mutex) dspchr.Semaphore.init(1) else struct {}{};
+
+fn lockFatFs() void {
+    if (comptime use_fat_mutex) {
+        fat_fs_mutex.wait();
+    }
+}
+
+fn unlockFatFs() void {
+    if (comptime use_fat_mutex) {
+        fat_fs_mutex.signal();
+    }
+}
 comptime {
     if (builtin.is_test) {
         _ = tdfsd_fs;
@@ -78,6 +93,8 @@ pub fn setSessionFsIter(it: ?SessionFsIter) void {
 
 pub fn closeSessionHandles(session_id: u16) void {
     if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
         fat_fs.closeSessionOpenFiles(session_id);
     }
 }
@@ -119,12 +136,16 @@ pub fn vfsNotSupported() i32 {
 
 pub fn closeProgramHandles() void {
     if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
         fat_fs.closeProgramOpenFiles();
     }
 }
 
 pub fn flushAll() void {
     if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
         fat_fs.flushAll();
     }
 }
@@ -200,6 +221,8 @@ pub fn roDriveMask() Error!u16 {
             },
             .local => {
                 if (comptime has_vfs_fat32) {
+                    lockFatFs();
+                    defer unlockFatFs();
                     const regs = fat_fs.driveStatus(@intCast(i));
                     if (regs.al == 0 and regs.bh != 0) {
                         mask |= @as(u16, 1) << @intCast(i);
@@ -270,6 +293,8 @@ pub fn fcbOp(
     }
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             try fat_fs.fcbCall(drv, current_user, compat, fn_num, regs, fcb, dma_in, dma_out);
             return;
         }
@@ -282,6 +307,8 @@ pub fn openLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Er
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.openLen(drv, current_user, compat, fcb);
         }
         return error.LocalDriveNotImplemented;
@@ -294,6 +321,8 @@ pub fn makeLen(current_drive: u8, current_user: u8, fcb: *[36]u8) Error!u8 {
     if (isDriveRo(drv)) return 0xFF;
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.makeLen(drv, current_user, fcb);
         }
         return error.LocalDriveNotImplemented;
@@ -306,6 +335,8 @@ pub fn setLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
     if (isDriveRo(drv)) return 0xFF;
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.setLen(drv, fcb);
         }
         return error.LocalDriveNotImplemented;
@@ -317,6 +348,8 @@ pub fn getLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.getLen(drv, fcb);
         }
         return error.LocalDriveNotImplemented;
@@ -328,6 +361,8 @@ pub fn allocInfo(drv_idx: u8) Error!AllocInfo {
     const drv = try resolveDriveIndex(drv_idx);
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.allocInfo(drv);
         }
         return error.LocalDriveNotImplemented;
@@ -339,6 +374,8 @@ pub fn chdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
     if (drive_table[resolved.drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.chdir(resolved.drv, resolved.rel_path);
         }
         return error.LocalDriveNotImplemented;
@@ -358,6 +395,8 @@ pub fn getcwdInfo(drv_one_based: u8, current_drive: u8, out_drv_one_based: *u8, 
     out_drv_one_based.* = drv + 1;
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.getcwdInfo(drv, out_path);
         }
         return error.LocalDriveNotImplemented;
@@ -373,6 +412,8 @@ pub fn fatdirFind(drv_idx: u8, rec: *[128]u8) Error!u8 {
     const drv = try resolveDriveIndex(drv_idx);
     if (drive_table[drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.fatdirFind(drv, rec);
         }
         return error.LocalDriveNotImplemented;
@@ -385,6 +426,8 @@ pub fn mkdir(current_drive: u8, path: []const u8) Error!u8 {
     if (isDriveRo(resolved.drv)) return 5;
     if (drive_table[resolved.drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.fatdirMkdir(resolved.drv, resolved.rel_path);
         }
         return error.LocalDriveNotImplemented;
@@ -397,6 +440,8 @@ pub fn rmdir(current_drive: u8, path: []const u8) Error!u8 {
     if (isDriveRo(resolved.drv)) return 5;
     if (drive_table[resolved.drv] == .local) {
         if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
             return try fat_fs.fatdirRmdir(resolved.drv, resolved.rel_path);
         }
         return error.LocalDriveNotImplemented;
@@ -415,6 +460,9 @@ pub fn localUserFunc(
     const drv = try resolveDriveIndex(drv_idx);
     if (drive_table[drv] != .local) return error.InvalidDrive;
     if (comptime !has_vfs_fat32) return error.LocalDriveNotImplemented;
+
+    lockFatFs();
+    defer unlockFatFs();
 
     var regs: netreq.Regs = .{
         .al = 0xFF,

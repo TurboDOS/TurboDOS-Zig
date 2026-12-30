@@ -3,7 +3,7 @@
 **Repository:** `TurboDOS/TurboDOS-Zig`  
 **Related Plans:** `TurboDOS86/docs/plans/PLAN_TURBODOS_ZIG.md`, `TurboDOS86/docs/plans/PLAN_MULTITASKING_TCPIP.md`, `docs/TURBODOS_ZIG_COMMANDS.md`  
 **References Studied:** `TurboDOS86/docs/manuals/8086-implementors-guide/` (IIG1 "Process Level", IIG4 "Console Driver", IIG5 "User-Defined Functions" / `T-41`), `TurboDOS86/tools/tcpip386/telnet.c`, `TurboDOS86/pcsmp/CONVC.A`, `TurboDOS86/CONMGR.A`, `MJW-TDOS-Sources/src/{CONMDMPL.MAC,SETATTN.MAC,XM.MAC}`, `MJW-TDOS-Sources/16Bit/CONDRV.A`, QNX Neutrino, OpenVMS (`TTDRIVER`/`VTAn:`), LiberNT/NT  
-**Status:** Steps S1 and S2 (8-bit passthrough and per-process `SessionCtx` refactor) implemented; Steps S3–S4 queued next (one PR per step).
+**Status:** Steps S1, S2, and S3 (8-bit passthrough, per-process `SessionCtx`, and concurrent multi-session execution with per-process MMU/FP/RSP0 switching, PTY/UART focus switching, `T-41 SESCTL`, and `SESSION`) implemented; Step S4 (Telnet/SSH integration) queued next.
 
 ---
 
@@ -147,7 +147,7 @@ pub const ConsoleMode = packed struct(u32) {
      1. **Transport disconnect / hangup** (TCP close, SSH EOF, or serial carrier drop) notifies the `VTerm` out-of-band, restores `atn_enable = true`, and aborts the hung program (or detaches if configured).
      2. **Cross-session control** (from another local VC, serial console, or privileged session via `RESET` / session kill) can abort or reset the hung session directly.
      3. **Optional inactivity/watchdog timeout** on `program_mode` (when requested by the caller or configured on a remote session) automatically restores `atn_enable = true` if no I/O progresses.
-     - *Open for Step S2/S3:* On a single serial console (Step S1) there is no out-of-band escape yet if a program hangs while `atn_enable == false`; only a restart recovers until Step S2/S3 adds cross-session control or an inactivity watchdog.
+     - *Resolved in Step S3:* Another session can abort and terminate a hung raw-mode program via `SESSION END <id>` (or `T-41 "SESCTL  "` subfunction `35`), which sets `abort_requested` (checked before `effectiveAttentionChar() == null` in `conmgr.checkAttention()` and `readRawByte()`), wakes blocked console/delay waiters, restores UART focus if needed, and runs full `endProgramCleanup()` + `session.destroy()`.
    - A manual `SETATTN OFF` / `SETATTN ON` command (matching MJW's utility) uses `scope = session` so a user can run legacy 8-bit/16-bit tools that don't know about `T-41`.
 
 ### 3.4 Programmatic Interface (`T-41` Local Module `"CONCTL  "`)
@@ -181,9 +181,11 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
 2. **Step S2 — Refactor globals into `SessionCtx` (Implemented):**
    - Move `osntry.state`, `conmgr` state, `cmdint.LineState`, `domgr.DoManager`, `fat_fs.SessionFsState` (+ `OpenHandle.owner_session`), and `netreq` session into `SessionCtx` attached to `dspchr.Process`.
    - Keep single-session UART behavior 100% identical on RV64, RV32, and x86-64.
-3. **Step S3 — Multi-session MMU/FP switching + PTY transport:**
-   - Per-session `hal.UserMmu` + lazy FP/SSE save/restore on `dspchr` switch.
-   - In-kernel PTY transport + `SESSION` / `SWITCH` / `WHO` utilities (and multi-VC / multi-UART test in QEMU running two shells concurrently with independent `cwd`, `user`, open files, and `STRESRV`!).
+3. **Step S3 — Multi-session MMU/FP switching + PTY transport (Implemented):**
+   - Per-process `hal.UserMmu`, RISC-V/x86-64 `hal.UserFpState`, and x86-64 `TSS.rsp0` switching inside `dspchr.dispatchLocked()` / `dspchr_process_exit()`.
+   - Per-session 512-byte circular PTY TX ring + runtime UART focus switching (`conmgr.switchUart`, `ptyFeedRx`, `ptyReadTx`, `setAbortFor`), session lifecycle (`session.spawn`, `switchFocus`, `requestEnd`, `shutdownAll`), local `T-41 "SESCTL  "` module (`route_ch = 0x00`, base `32`, subfunctions `32..36`), and pure-Zig `SESSION` utility (`LIST`, `NEW [SWITCH | ;S]`, `SWITCH <id>`, `END <id>`).
+   - Cooperative `vfs.zig` FAT concurrency mutex + local FAT32 `C-42`/`C-43` per-handle/per-session record locking (conflict returns `8`, auto-released when a handle closes or a session ends without touching other sessions' locks).
+   - Verified across RV64, RV32, and x86-64 (`tests/run_sessions.py` + `SESTST`): concurrent U-mode MMU + FP/SSE isolation, interactive UART focus switching with independent user/drive/FAT32 CWD/`SETATTN`, remote `tdfsd` (`A:`) & local FAT32 (`B:`) open-file and `C-42` lock survival across `SESSION END` and U-mode fault, hung raw-mode recovery via `SESSION END`, and clean `fsck.fat -n -v`.
 4. **Step S4 — Telnet (`RFC 856 BINARY`) & SSH integration:**
    - Wire PTY sessions into the future TCP/IP stack (and/or `pcsmp` Telnet binary-option support) with VMS-style detach/reconnect and clean 8-bit XMODEM/ZMODEM over both SSH and Telnet.
 

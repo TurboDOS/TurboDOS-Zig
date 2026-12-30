@@ -18,6 +18,8 @@ pub const TxWaitHandler = *const fn () void;
 pub const DiskWaitHandler = *const fn (dev_idx: usize) void;
 pub const Context = impl.Context;
 pub const ProcessEntry = impl.ProcessEntry;
+pub const UserMmu = impl.UserMmu;
+pub const UserFpState = impl.UserFpState;
 
 pub const DiskInfo = struct {
     sector_count: u64 = 0,
@@ -269,12 +271,36 @@ pub fn mmuSetPageAllocator(alloc: PageAllocFn, free: PageFreeFn) void {
     impl.mmuSetPageAllocator(alloc, free);
 }
 
-pub fn mmuCreateUser(tpa_size: usize) !void {
-    try impl.mmuCreateUser(tpa_size);
+pub fn mmuCreateUser(tpa_size: usize) !UserMmu {
+    return try impl.mmuCreateUser(tpa_size);
 }
 
-pub fn mmuDestroyUser() void {
-    impl.mmuDestroyUser();
+pub fn mmuSwitchUser(mmu_ctx: ?UserMmu) void {
+    impl.mmuSwitchUser(mmu_ctx);
+}
+
+pub fn mmuDestroyUser(mmu_ctx: *UserMmu) void {
+    impl.mmuDestroyUser(mmu_ctx);
+}
+
+pub fn fpSave(state: *UserFpState) void {
+    impl.fpSave(state);
+}
+
+pub fn fpRestore(state: *const UserFpState) void {
+    impl.fpRestore(state);
+}
+
+pub fn fpClear() void {
+    impl.fpClear();
+}
+
+pub fn getKernelRsp0() usize {
+    return impl.getKernelRsp0();
+}
+
+pub fn setKernelRsp0(val: usize) void {
+    impl.setKernelRsp0(val);
 }
 
 pub fn fenceI() void {

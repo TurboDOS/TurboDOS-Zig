@@ -77,10 +77,14 @@ comptime {
     }
 }
 
+pub const UserMmu = struct {
+    root: usize = 0,
+    tpa_size: usize = 0,
+};
+
 var page_alloc: ?PageAllocFn = null;
 var page_free: ?PageFreeFn = null;
-var active_root: usize = 0;
-var active_tpa_size: usize = 0;
+var active_mmu: UserMmu = .{};
 
 pub fn setPageAllocator(alloc_fn: PageAllocFn, free_fn: PageFreeFn) void {
     page_alloc = alloc_fn;
@@ -88,7 +92,24 @@ pub fn setPageAllocator(alloc_fn: PageAllocFn, free_fn: PageFreeFn) void {
 }
 
 pub fn activeTpaSize() usize {
-    return active_tpa_size;
+    return active_mmu.tpa_size;
+}
+
+pub fn switchUser(target: ?UserMmu) void {
+    const next = target orelse UserMmu{};
+    if (next.root == active_mmu.root) {
+        active_mmu.tpa_size = next.tpa_size;
+        return;
+    }
+
+    active_mmu = next;
+    if (next.root == 0) {
+        csr.writeSatp(0);
+    } else {
+        const satp_val: usize = @intCast(SATP_MODE_SV32 | (@as(u32, next.root) >> 12));
+        csr.writeSatp(satp_val);
+    }
+    csr.sfenceVma();
 }
 
 fn allocTablePage(alloc_fn: PageAllocFn) ?[*]align(PAGE_SIZE) Pte {
@@ -132,9 +153,7 @@ pub fn createUser(
     ram_size: usize,
     uart_base: usize,
     plic_base: usize,
-) !void {
-    if (active_root != 0) destroyUser();
-
+) !UserMmu {
     const alloc_fn = page_alloc orelse return error.NoPageAllocator;
     const free_fn = page_free orelse return error.NoPageAllocator;
 
@@ -204,24 +223,21 @@ pub fn createUser(
         }
     }
 
-    active_root = root_phys;
-    active_tpa_size = tpa_size;
-
-    const satp_val: usize = @intCast(SATP_MODE_SV32 | (@as(u32, root_phys) >> 12));
-    csr.writeSatp(satp_val);
-    csr.sfenceVma();
+    const ummu: UserMmu = .{ .root = root_phys, .tpa_size = tpa_size };
+    switchUser(ummu);
+    return ummu;
 }
 
-pub fn destroyUser() void {
-    if (active_root == 0) return;
+pub fn destroyUser(ummu: *UserMmu) void {
+    if (ummu.root == 0) return;
 
-    const root_phys = active_root;
-    active_root = 0;
-    active_tpa_size = 0;
+    const root_phys = ummu.root;
+    ummu.* = .{};
 
     // Exact teardown sequence: unmap user area -> sfence.vma -> free physical pages.
-    csr.writeSatp(0);
-    csr.sfenceVma();
+    if (active_mmu.root == root_phys) {
+        switchUser(null);
+    }
 
     if (page_free) |free_fn| {
         teardownTree(root_phys, free_fn);

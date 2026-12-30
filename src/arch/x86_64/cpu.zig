@@ -92,6 +92,14 @@ pub fn rsp0Ptr() usize {
     return @intFromPtr(&tss) + @offsetOf(Tss, "rsp0");
 }
 
+pub fn getRsp0() usize {
+    return @intCast(tss.rsp0);
+}
+
+pub fn setRsp0(val: usize) void {
+    tss.rsp0 = val;
+}
+
 pub fn init() void {
     // A kernel stack overrun must reach the panic message, so double faults
     // get a stack of their own.

@@ -27,6 +27,8 @@ pub const Error = error{
 
 const RX_CAP: usize = 256;
 const RX_MASK: usize = RX_CAP - 1;
+const TX_CAP: usize = 512;
+const TX_MASK: usize = TX_CAP - 1;
 
 pub const ConsoleState = struct {
     vterm: vterm.VTerm = .{},
@@ -38,6 +40,9 @@ pub const ConsoleState = struct {
     rx_buf: [RX_CAP]u8 = @splat(0),
     rx_head: usize = 0,
     rx_tail: usize = 0,
+    tx_buf: [TX_CAP]u8 = @splat(0),
+    tx_head: usize = 0,
+    tx_tail: usize = 0,
     rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
     atn_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
 };
@@ -76,6 +81,36 @@ fn popRxLocked(con: *ConsoleState) ?u8 {
     const ch = con.rx_buf[con.rx_tail];
     con.rx_tail = (con.rx_tail + 1) & RX_MASK;
     return ch;
+}
+
+fn pushTxLocked(con: *ConsoleState, ch: u8) void {
+    const next = (con.tx_head + 1) & TX_MASK;
+    if (next == con.tx_tail) {
+        // Circular drop-oldest so detached/background sessions never deadlock.
+        con.tx_tail = (con.tx_tail + 1) & TX_MASK;
+    }
+    con.tx_buf[con.tx_head] = ch;
+    con.tx_head = next;
+}
+
+fn popTxLocked(con: *ConsoleState) ?u8 {
+    if (con.tx_tail == con.tx_head) return null;
+    const ch = con.tx_buf[con.tx_tail];
+    con.tx_tail = (con.tx_tail + 1) & TX_MASK;
+    return ch;
+}
+
+fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
+    const irq = hal.disableInterrupts();
+    if (isUartConsole(con)) {
+        hal.restoreInterrupts(irq);
+        hal.consoleWrite(bytes);
+        return;
+    }
+    for (bytes) |ch| {
+        pushTxLocked(con, ch);
+    }
+    hal.restoreInterrupts(irq);
 }
 
 fn triggerAbortLocked(con: *ConsoleState) void {
@@ -206,11 +241,104 @@ pub fn detachUart(con: *const ConsoleState) void {
     }
 }
 
-pub fn getStatus() vterm.ConCtlStatus {
-    const con = activeConsole();
+pub fn initPty(con: *ConsoleState, atnchr: u8) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    con.vterm.atn_char = atnchr;
+    con.vterm.transport_kind = .pty;
+}
+
+pub fn switchUart(con: *ConsoleState) void {
+    var tmp: [TX_CAP]u8 = undefined;
+    var n: usize = 0;
+
+    {
+        const irq = hal.disableInterrupts();
+        if (uart_console == con) {
+            hal.restoreInterrupts(irq);
+            return;
+        }
+        if (uart_console) |p| {
+            if (p != &fallback_console) {
+                p.vterm.transport_kind = .pty;
+            }
+        }
+        uart_console = con;
+        con.vterm.transport_kind = .uart;
+        syncHardwareAttentionLocked(con);
+        while (n < tmp.len) {
+            const ch = popTxLocked(con) orelse break;
+            tmp[n] = ch;
+            n += 1;
+        }
+        hal.restoreInterrupts(irq);
+    }
+
+    if (n > 0) {
+        hal.consoleWrite(tmp[0..n]);
+    }
+
+    const irq2 = hal.disableInterrupts();
+    drainHardwareRxLocked(con);
+    hal.restoreInterrupts(irq2);
+}
+
+pub fn isUartAttached(con: *const ConsoleState) bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return isUartConsole(con);
+}
+
+pub fn setAbortFor(con: *ConsoleState) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    con.attending = false;
+    triggerAbortLocked(con);
+    while (con.atn_sem.count < 0) {
+        con.atn_sem.signal();
+    }
+    con.atn_sem.count = 0;
+}
+
+pub fn ptyFeedRx(con: *ConsoleState, bytes: []const u8) usize {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    const eff_atn = con.vterm.effectiveAttentionChar();
+    var accepted: usize = 0;
+    for (bytes) |ch| {
+        if (eff_atn != null and eff_atn.? == ch) {
+            con.atn_pending = true;
+            signalAttentionWakeupLocked(con);
+            accepted += 1;
+        } else if (pushRxLocked(con, ch)) {
+            accepted += 1;
+        } else {
+            break;
+        }
+    }
+    return accepted;
+}
+
+pub fn ptyReadTx(con: *ConsoleState, out: []u8) usize {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    var n: usize = 0;
+    while (n < out.len) {
+        const ch = popTxLocked(con) orelse break;
+        out[n] = ch;
+        n += 1;
+    }
+    return n;
+}
+
+pub fn getStatusFor(con: *const ConsoleState) vterm.ConCtlStatus {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     return con.vterm.fillStatus();
+}
+
+pub fn getStatus() vterm.ConCtlStatus {
+    return getStatusFor(activeConsole());
 }
 
 pub fn setProgramMode(mode: vterm.ConsoleMode) void {
@@ -248,6 +376,10 @@ pub fn setAttentionChar(ch: u8) void {
 fn readAttendKey(con: *ConsoleState) u8 {
     while (true) {
         const irq = hal.disableInterrupts();
+        if (con.abort_requested) {
+            hal.restoreInterrupts(irq);
+            return 0x03;
+        }
         if (isUartConsole(con)) {
             _ = hal.takeAttentionFlag();
             if (hal.consoleTryRead()) |ch| {
@@ -464,7 +596,8 @@ pub fn readRawByte() Error!u8 {
 }
 
 pub fn writeRawByte(ch: u8) void {
-    hal.consoleWrite(&.{ch});
+    const con = activeConsole();
+    writeConsoleBytes(con, &.{ch});
 }
 
 pub fn writeByte(ch: u8) void {
@@ -476,7 +609,7 @@ pub fn writeByte(ch: u8) void {
     } else if (ch >= 0x20 and ch != 0x7F) {
         con.col_cnt +%= 1;
     }
-    hal.consoleWrite(&.{ch});
+    writeConsoleBytes(con, &.{ch});
 }
 
 pub fn writeStr(s: []const u8) void {
@@ -490,7 +623,7 @@ pub fn writeStr(s: []const u8) void {
             con.col_cnt +%= 1;
         }
     }
-    hal.consoleWrite(s);
+    writeConsoleBytes(con, s);
 }
 
 fn eraseOne(buf: []const u8, count: *usize) void {
@@ -584,6 +717,10 @@ fn readConsoleChar(con: *ConsoleState) u8 {
         {
             const irq = hal.disableInterrupts();
             drainHardwareRxLocked(con);
+            if (con.abort_requested) {
+                hal.restoreInterrupts(irq);
+                return 'A';
+            }
             if (popRxLocked(con)) |ch| {
                 if (con.rx_sem.count > 0) {
                     con.rx_sem.count -= 1;

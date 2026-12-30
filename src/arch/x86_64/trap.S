@@ -120,6 +120,27 @@ user_exit_return:
     ret
 .size user_exit_return, . - user_exit_return
 
+.global save_user_fp
+.type save_user_fp, @function
+save_user_fp:
+    fxsave64 (%rdi)
+    ret
+.size save_user_fp, . - save_user_fp
+
+.global restore_user_fp
+.type restore_user_fp, @function
+restore_user_fp:
+    fxrstor64 (%rdi)
+    ret
+.size restore_user_fp, . - restore_user_fp
+
+.global clear_user_fp
+.type clear_user_fp, @function
+clear_user_fp:
+    fxrstor64 initial_fp_state(%rip)
+    ret
+.size clear_user_fp, . - clear_user_fp
+
 .section .rodata
 .balign 16
 initial_fp_state:

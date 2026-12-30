@@ -38,28 +38,39 @@ export fn main() callconv(.c) usize {
     };
 
     if (tdos.args.nextToken(&rest) != null) {
-        tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW]");
+        tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
         return 1;
     }
 
-    var mode = tdos.tdos.ConsoleMode.fromFlags(st.session_mode);
-    if (std.ascii.eqlIgnoreCase(tok, "ON")) {
-        mode.atn_enable = true;
-        mode.raw_8bit = false;
-    } else if (std.ascii.eqlIgnoreCase(tok, "OFF")) {
-        mode.atn_enable = false;
-        mode.raw_8bit = false;
-    } else if (std.ascii.eqlIgnoreCase(tok, "RAW")) {
-        mode.atn_enable = false;
-        mode.raw_8bit = true;
+    if (tok.len >= 3 and (std.mem.startsWith(u8, tok, "0x") or std.mem.startsWith(u8, tok, "0X"))) {
+        const ch = std.fmt.parseInt(u8, tok[2..], 16) catch {
+            tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
+            return 1;
+        };
+        if (tdos.tdos.conctlSetAttentionChar(ch) != 0) {
+            tdos.io.writeLine("Failed to update attention character");
+            return 1;
+        }
     } else {
-        tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW]");
-        return 1;
-    }
+        var mode = tdos.tdos.ConsoleMode.fromFlags(st.session_mode);
+        if (std.ascii.eqlIgnoreCase(tok, "ON")) {
+            mode.atn_enable = true;
+            mode.raw_8bit = false;
+        } else if (std.ascii.eqlIgnoreCase(tok, "OFF")) {
+            mode.atn_enable = false;
+            mode.raw_8bit = false;
+        } else if (std.ascii.eqlIgnoreCase(tok, "RAW")) {
+            mode.atn_enable = false;
+            mode.raw_8bit = true;
+        } else {
+            tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
+            return 1;
+        }
 
-    if (tdos.tdos.conctlSetSessionMode(mode) != 0) {
-        tdos.io.writeLine("Failed to update session console mode");
-        return 1;
+        if (tdos.tdos.conctlSetSessionMode(mode) != 0) {
+            tdos.io.writeLine("Failed to update session console mode");
+            return 1;
+        }
     }
 
     if (tdos.tdos.conctlGetStatus(&st) != 0) {

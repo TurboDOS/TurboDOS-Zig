@@ -23,6 +23,7 @@ const tdfsd_fs = @import("tdfsd_fs.zig");
 
 pub const MAX_DRIVES: usize = 16;
 pub const MAX_OPEN_FILES: usize = 32;
+pub const MAX_RECORD_LOCKS: usize = 32;
 pub const MAX_DIR_IDS: usize = 32;
 pub const CACHE_SLOTS: usize = 8;
 
@@ -621,6 +622,15 @@ const OpenHandle = struct {
     seen_chain_gen: u16 = 0,
 };
 
+const RecordLock = struct {
+    used: bool = false,
+    handle_idx: u8 = 0,
+    shared_idx: u8 = 0,
+    owner_session: u16 = 0,
+    start: u32 = 0,
+    len: u32 = 0,
+};
+
 pub const SessionFsProvider = *const fn () ?*SessionFsState;
 pub const SessionFsVisitor = *const fn (ctx: *anyopaque, state: *SessionFsState) bool;
 pub const SessionFsIter = *const fn (ctx: *anyopaque, visit: SessionFsVisitor) void;
@@ -630,6 +640,7 @@ var clock_fn: ?ClockFn = null;
 var drives: [MAX_DRIVES]DriveState = @splat(.{});
 var shared_files: [MAX_OPEN_FILES]SharedFile = @splat(.{});
 var open_handles: [MAX_OPEN_FILES]OpenHandle = @splat(.{});
+var record_locks: [MAX_RECORD_LOCKS]RecordLock = @splat(.{});
 var default_fs_state: SessionFsState = .{};
 var session_fs_provider: ?SessionFsProvider = null;
 var session_fs_iter: ?SessionFsIter = null;
@@ -718,7 +729,17 @@ pub fn configureDrive(drv_idx: u8, dev_idx: u8, part_sel: u16) void {
     resetDriveCwdAllSessions(drv_idx);
 }
 
+fn releaseHandleLocks(handle_idx: u8) void {
+    for (&record_locks) |*l| {
+        if (l.used and l.handle_idx == handle_idx) {
+            l.* = .{};
+        }
+    }
+}
+
 fn releaseHandle(handle: *OpenHandle) void {
+    const handle_idx: u8 = @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
+    releaseHandleLocks(handle_idx);
     const sf = &shared_files[handle.shared_idx];
     if (sf.ref_count > 0) {
         sf.ref_count -= 1;
@@ -785,6 +806,7 @@ pub fn unmountAll() void {
         d.mount = .unprobed;
     }
     closeAllOpenFiles();
+    record_locks = @splat(.{});
     resetAllSessionsFs();
     dir_ids = @splat(.{});
     dir_id_rr = 0;
@@ -793,6 +815,7 @@ pub fn unmountAll() void {
 
 pub fn reset() void {
     drives = @splat(.{});
+    record_locks = @splat(.{});
     next_gen = 1;
     unmountAll();
 }
@@ -1945,10 +1968,11 @@ fn flushAllOpenFilesOnDrive(drv: u8) Error!void {
 }
 
 fn invalidateOpenFilesForEntry(drv: u8, dir_cluster: u32, dir_idx: u32) void {
-    for (&open_handles) |*handle| {
+    for (&open_handles, 0..) |*handle, idx| {
         if (handle.used) {
             const sf = &shared_files[handle.shared_idx];
             if (sf.drv == drv and sf.dir_cluster == dir_cluster and sf.dir_idx == dir_idx) {
+                releaseHandleLocks(@intCast(idx));
                 handle.* = .{};
             }
         }
@@ -3067,6 +3091,81 @@ pub fn driveStatus(drv: u8) netreq.Regs {
     return .{ .al = 0, .bl = 1, .bh = if (vol.read_only) 1 else 0 };
 }
 
+pub fn fLock(drv: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
+    const handle_idx: u8 = @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
+
+    const rec: u32 = @as(u32, fcb[33]) | (@as(u32, fcb[34]) << 8) | (@as(u32, fcb[35]) << 16);
+    const all_inclusive = (rec == 0xFF_FFFF);
+    const a: u64 = if (all_inclusive) 0 else rec;
+    const b: u64 = if (all_inclusive) 0x1_0000_0000 else @as(u64, rec) + @as(u64, count_m1) + 1;
+    const lock_len: u32 = if (all_inclusive) 0xFFFF_FFFF else @intCast(@min(b - a, 0xFFFF_FFFF));
+
+    if (unlock) {
+        for (&record_locks) |*l| {
+            if (!l.used or l.handle_idx != handle_idx) continue;
+            const ls: u64 = l.start;
+            const le: u64 = if (l.len == 0xFFFF_FFFF) 0x1_0000_0000 else ls + l.len;
+            if (ls >= b or le <= a) continue;
+
+            if (a <= ls and b >= le) {
+                l.* = .{};
+            } else if (a > ls and b < le) {
+                l.len = @intCast(a - ls);
+                if (b < 0x1_0000_0000) {
+                    for (&record_locks) |*slot| {
+                        if (!slot.used) {
+                            slot.* = .{
+                                .used = true,
+                                .handle_idx = handle_idx,
+                                .shared_idx = handle.shared_idx,
+                                .owner_session = handle.owner_session,
+                                .start = @intCast(b),
+                                .len = @intCast(@min(le - b, 0xFFFF_FFFF)),
+                            };
+                            break;
+                        }
+                    }
+                }
+            } else if (a <= ls) {
+                l.start = @intCast(b);
+                l.len = @intCast(@min(le - b, 0xFFFF_FFFF));
+            } else {
+                l.len = @intCast(a - ls);
+            }
+        }
+        return 0;
+    }
+
+    for (&record_locks) |l| {
+        if (!l.used or l.shared_idx != handle.shared_idx or l.owner_session == handle.owner_session) continue;
+        const ls: u64 = l.start;
+        const le: u64 = if (l.len == 0xFFFF_FFFF) 0x1_0000_0000 else ls + l.len;
+        if (ls < b and le > a) return 8;
+    }
+
+    const start32: u32 = @intCast(a);
+    for (&record_locks) |l| {
+        if (l.used and l.handle_idx == handle_idx and l.start == start32 and l.len == lock_len) {
+            return 0;
+        }
+    }
+    for (&record_locks) |*slot| {
+        if (!slot.used) {
+            slot.* = .{
+                .used = true,
+                .handle_idx = handle_idx,
+                .shared_idx = handle.shared_idx,
+                .owner_session = handle.owner_session,
+                .start = start32,
+                .len = lock_len,
+            };
+            return 0;
+        }
+    }
+    return 0xFF;
+}
+
 pub fn fcbCall(
     drv: u8,
     current_user: u8,
@@ -3110,7 +3209,8 @@ pub fn fcbCall(
         },
         35 => try fSize(drv, current_user, compat, fcb),
         36 => fRandRec(fcb),
-        42, 43 => 0,
+        42 => fLock(drv, fcb, regs.ch, false),
+        43 => fLock(drv, fcb, regs.ch, true),
         else => 0xFF,
     };
 }
@@ -5095,4 +5195,151 @@ test "multi-session fat_fs isolation: CWDs, last_search, cross-session RMDIR/REN
     try std.testing.expectEqual(@as(u8, 0), try fWriteRand(1, &fcb_s1, &w3));
     try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb_s1));
     try std.testing.expectEqual(@as(usize, 0), openFileCount());
+}
+
+test "fat_fs C-42/C-43 multi-session record locking, conflict code 8, unlock split, and session close" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    img[512 + 0] = 0xF8;
+    img[512 + 1] = 0xFF;
+    img[512 + 2] = 0xFF;
+    @memcpy(img[3 * 512 ..][0..512], img[512..1024]);
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+
+    const LockEnv = struct {
+        var s1: SessionFsState = .{ .session_id = 1 };
+        var s2: SessionFsState = .{ .session_id = 2 };
+        var s3: SessionFsState = .{ .session_id = 3 };
+        var cur: ?*SessionFsState = null;
+
+        fn provide() ?*SessionFsState {
+            return cur;
+        }
+
+        fn iter(ctx: *anyopaque, visit: SessionFsVisitor) void {
+            if (visit(ctx, &s1)) return;
+            if (visit(ctx, &s2)) return;
+            _ = visit(ctx, &s3);
+        }
+    };
+    LockEnv.s1 = .{ .session_id = 1 };
+    LockEnv.s2 = .{ .session_id = 2 };
+    LockEnv.s3 = .{ .session_id = 3 };
+    LockEnv.cur = &LockEnv.s1;
+
+    reset();
+    setBlockOps(.{
+        .readSectors = mockReadSectors,
+        .writeSectors = mockWriteSectors,
+        .flush = mockFlush,
+        .sectorCount = mockSectorCount,
+        .sectorSize = mockSectorSize,
+        .isReadOnly = mockIsReadOnly,
+    });
+    setSessionFsProvider(LockEnv.provide);
+    setSessionFsIter(LockEnv.iter);
+    defer {
+        setSessionFsProvider(null);
+        setSessionFsIter(null);
+        resetBlockOps();
+    }
+
+    configureDrive(1, 0, 0); // B:
+
+    var f1 = makeFcb(2, "LOCK    DAT");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, &f1));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &f1));
+
+    // Session 1 opens LOCK.DAT and locks record 0 (C-42 -> 0).
+    f1 = makeFcb(2, "LOCK    DAT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &f1));
+    f1[33] = 0;
+    f1[34] = 0;
+    f1[35] = 0;
+    var regs: netreq.Regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f1, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+
+    // Session 2 opens LOCK.DAT, tries C-42 on record 0 -> gets 8, locks record 1 -> gets 0.
+    LockEnv.cur = &LockEnv.s2;
+    var f2 = makeFcb(2, "LOCK    DAT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &f2));
+    f2[33] = 0;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f2, null, null);
+    try std.testing.expectEqual(@as(u8, 8), regs.al);
+
+    f2[33] = 1;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f2, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+
+    // closeSessionOpenFiles(2) releases Session 2's lock on record 1 while Session 1's handle & lock stay active.
+    closeSessionOpenFiles(2);
+
+    LockEnv.cur = &LockEnv.s3;
+    var f3 = makeFcb(2, "LOCK    DAT");
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &f3));
+    f3[33] = 0;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f3, null, null);
+    try std.testing.expectEqual(@as(u8, 8), regs.al);
+
+    f3[33] = 1;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f3, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 43, &regs, &f3, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+
+    // Session 1 unlocks record 0 (also test range split: lock 10..12, unlock 11).
+    LockEnv.cur = &LockEnv.s1;
+    f1[33] = 0;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 43, &regs, &f1, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+
+    f1[33] = 10;
+    regs = .{ .ch = 2 }; // records 10, 11, 12
+    try fcbCall(1, 0, 0x80, 42, &regs, &f1, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+    f1[33] = 11;
+    regs = .{ .ch = 0 }; // unlock middle record 11 -> leaves 10 and 12 locked
+    try fcbCall(1, 0, 0x80, 43, &regs, &f1, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+
+    // Session 3 now gets 0 on record 0 and record 11, and 8 on record 10 and record 12.
+    LockEnv.cur = &LockEnv.s3;
+    f3[33] = 0;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f3, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+
+    f3[33] = 11;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f3, null, null);
+    try std.testing.expectEqual(@as(u8, 0), regs.al);
+
+    f3[33] = 10;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f3, null, null);
+    try std.testing.expectEqual(@as(u8, 8), regs.al);
+
+    f3[33] = 12;
+    regs = .{ .ch = 0 };
+    try fcbCall(1, 0, 0x80, 42, &regs, &f3, null, null);
+    try std.testing.expectEqual(@as(u8, 8), regs.al);
+
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &f3));
+    LockEnv.cur = &LockEnv.s1;
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &f1));
 }

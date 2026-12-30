@@ -1,0 +1,175 @@
+const std = @import("std");
+const tdos = @import("libtdos");
+
+fn printUsage() void {
+    tdos.io.writeLine("Usage:");
+    tdos.io.writeLine("  SESSION [LIST]");
+    tdos.io.writeLine("  SESSION NEW [SWITCH | ;S]");
+    tdos.io.writeLine("  SESSION SWITCH <id>");
+    tdos.io.writeLine("  SESSION END <id>");
+}
+
+fn parseSessionId(tok: []const u8) ?u16 {
+    const id = std.fmt.parseInt(u16, tok, 10) catch return null;
+    if (id == 0) return null;
+    return id;
+}
+
+fn listSessions() usize {
+    var list: tdos.tdos.SesCtlList = .{};
+    if (tdos.tdos.sesctlList(&list) != 0) {
+        tdos.io.writeLine("SESCTL module unavailable");
+        return 1;
+    }
+
+    tdos.io.writeLine("  ID  PID  USR  DRV  FOCUS  MODE    STATE");
+    const count: usize = @min(@as(usize, list.count), list.entries.len);
+    for (list.entries[0..count]) |e| {
+        const cur_mark: u8 = if ((e.flags & tdos.tdos.SES_FLAG_CURRENT) != 0) '*' else ' ';
+        const drv_ch: u8 = 'A' + @as(u8, @intCast(e.drive & 0x0F));
+        const focus: []const u8 = if ((e.flags & tdos.tdos.SES_FLAG_UART_FOCUS) != 0)
+            "UART "
+        else if (e.transport_kind == 1)
+            "PTY  "
+        else
+            "DET  ";
+        const mode: []const u8 = if ((e.flags & tdos.tdos.SES_FLAG_RAW_8BIT) != 0)
+            "RAW8  "
+        else
+            "COOKED";
+        const state: []const u8 = if ((e.flags & tdos.tdos.SES_FLAG_EXITING) != 0)
+            "EXIT"
+        else if ((e.flags & tdos.tdos.SES_FLAG_IN_USER_MODE) != 0)
+            "USER"
+        else
+            "CMD";
+
+        tdos.io.writeFmt("{c} {d:>2}  {d:>3}  {d:>3}   {c}:  {s}  {s}  {s}\r\n", .{
+            cur_mark,
+            e.id,
+            e.pid,
+            e.user,
+            drv_ch,
+            focus,
+            mode,
+            state,
+        });
+    }
+    return 0;
+}
+
+export fn main() callconv(.c) usize {
+    var tail_buf: [127]u8 = undefined;
+    var rest = tdos.args.readTail(&tail_buf);
+
+    if (tdos.tdos.sesctlLookup() == null) {
+        tdos.io.writeLine("SESCTL module unavailable");
+        return 1;
+    }
+
+    const tok1 = tdos.args.nextToken(&rest) orelse return listSessions();
+    const sp1 = tdos.args.splitOption(tok1);
+
+    if (std.mem.eql(u8, tok1, "/?") or std.ascii.eqlIgnoreCase(tok1, "HELP")) {
+        if (tdos.args.nextToken(&rest) != null) {
+            printUsage();
+            return 1;
+        }
+        printUsage();
+        return 0;
+    }
+
+    if (std.ascii.eqlIgnoreCase(tok1, "LIST")) {
+        if (tdos.args.nextToken(&rest) != null) {
+            printUsage();
+            return 1;
+        }
+        return listSessions();
+    }
+
+    if (std.ascii.eqlIgnoreCase(sp1.main, "NEW")) {
+        var make_fg = false;
+        if (sp1.opt) |opt| {
+            if (std.ascii.eqlIgnoreCase(opt, "S")) {
+                make_fg = true;
+            } else {
+                printUsage();
+                return 1;
+            }
+            if (tdos.args.nextToken(&rest) != null) {
+                printUsage();
+                return 1;
+            }
+        } else if (tdos.args.nextToken(&rest)) |tok2| {
+            if (std.ascii.eqlIgnoreCase(tok2, "SWITCH") or std.ascii.eqlIgnoreCase(tok2, ";S")) {
+                make_fg = true;
+            } else {
+                printUsage();
+                return 1;
+            }
+            if (tdos.args.nextToken(&rest) != null) {
+                printUsage();
+                return 1;
+            }
+        }
+
+        const new_id = tdos.tdos.sesctlSpawn(make_fg) orelse {
+            tdos.io.writeLine("Failed to start session");
+            return 1;
+        };
+        tdos.io.writeFmt("Session {d} started\r\n", .{new_id});
+        return 0;
+    }
+
+    if (std.ascii.eqlIgnoreCase(tok1, "SWITCH")) {
+        const id_tok = tdos.args.nextToken(&rest) orelse {
+            printUsage();
+            return 1;
+        };
+        if (tdos.args.nextToken(&rest) != null) {
+            printUsage();
+            return 1;
+        }
+        const id = parseSessionId(id_tok) orelse {
+            tdos.io.writeLine("Invalid session ID");
+            return 1;
+        };
+        if (tdos.tdos.sesctlSwitch(id) != 0) {
+            tdos.io.writeFmt("Session {d} not found or exiting\r\n", .{id});
+            return 1;
+        }
+        return 0;
+    }
+
+    if (std.ascii.eqlIgnoreCase(tok1, "END")) {
+        const id_tok = tdos.args.nextToken(&rest) orelse {
+            printUsage();
+            return 1;
+        };
+        if (tdos.args.nextToken(&rest) != null) {
+            printUsage();
+            return 1;
+        }
+        const id = parseSessionId(id_tok) orelse {
+            tdos.io.writeLine("Invalid session ID");
+            return 1;
+        };
+        switch (tdos.tdos.sesctlEnd(id)) {
+            0 => {
+                tdos.io.writeFmt("Session {d} ended\r\n", .{id});
+                return 0;
+            },
+            1 => {
+                tdos.io.writeLine("Cannot end the last active session");
+                return 1;
+            },
+            else => {
+                tdos.io.writeFmt("Session {d} not found\r\n", .{id});
+                return 1;
+            },
+        }
+    }
+
+    printUsage();
+    return 1;
+}
