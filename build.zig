@@ -129,6 +129,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
 pub fn build(b: *std.Build) void {
     const gen_path = b.option([]const u8, "gen", "Path to TurboDOS .GEN file (default: sys/RV64SLV.GEN)") orelse
         "sys/RV64SLV.GEN";
+    const test_dspchr = b.option(bool, "test_dspchr", "Build Step 1.2 dispatcher self-test kernel") orelse false;
 
     const gen_src = readBuildInputFile(b, gen_path);
     const gen_cfg = parseGen(gen_src, gen_path);
@@ -174,6 +175,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
+    opts.addOption(bool, "test_dspchr", test_dspchr);
 
     const opts_mod = opts.createModule();
 
@@ -196,6 +198,7 @@ pub fn build(b: *std.Build) void {
     kernel_mod.addIncludePath(b.path("src/arch/riscv"));
     kernel_mod.addAssemblyFile(b.path("src/arch/riscv/boot.S"));
     kernel_mod.addAssemblyFile(b.path("src/arch/riscv/trap.S"));
+    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/switch.S"));
 
     const exe_name = switch (arch) {
         .rv64 => "tdos-rv64.elf",
@@ -213,16 +216,26 @@ pub fn build(b: *std.Build) void {
     exe.setLinkerScript(linker_script);
     b.installArtifact(exe);
 
-    // Host unit tests for `.PAR` parser and `SysConfig` layout.
-    const test_mod = b.createModule(.{
+    // Host unit tests for `.PAR` parser, `SysConfig` layout, and `memmgr`.
+    const par_test_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/sysgen_par.zig"),
         .target = b.graph.host,
         .optimize = .Debug,
     });
     const par_tests = b.addTest(.{
-        .root_module = test_mod,
+        .root_module = par_test_mod,
+    });
+    const mem_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/memmgr.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const mem_tests = b.addTest(.{
+        .root_module = mem_test_mod,
     });
     const run_par_tests = b.addRunArtifact(par_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par");
+    const run_mem_tests = b.addRunArtifact(mem_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par and memmgr");
     test_step.dependOn(&run_par_tests.step);
+    test_step.dependOn(&run_mem_tests.step);
 }

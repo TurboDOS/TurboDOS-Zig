@@ -15,10 +15,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/5] Running host unit tests (sysgen_par) ==="
+echo "=== [1/6] Running host unit tests (sysgen_par & memmgr) ==="
 (cd "${ROOT}" && "${ZIG}" build test)
 
-echo "=== [2/5] Running negative .GEN / .PAR build checks ==="
+echo "=== [2/6] Running negative .GEN / .PAR build checks ==="
 cat > "${TMP_DIR}/BAD_KEY.GEN" <<'EOF'
 ARCH_RV64
 PLAT_QEMU_VIRT
@@ -85,20 +85,19 @@ grep -qi "planned but not built" "${TMP_DIR}/unbuilt.log" || {
 }
 echo "Negative test PASS: planned-but-unbuilt .GEN module rejected."
 
-echo "=== [3/5] Building RV64 and RV32 kernels ==="
+echo "=== [3/6] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
 RV64_ELF="${ROOT}/zig-out/bin/tdos-rv64.elf"
 RV32_ELF="${ROOT}/zig-out/bin/tdos-rv32.elf"
 
-echo "=== [4/5] Verifying .tdos_par section & printing binary sizes ==="
 readelf -S "${RV64_ELF}" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par missing in RV64 ELF" >&2; exit 1; }
 readelf -S "${RV32_ELF}" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par missing in RV32 ELF" >&2; exit 1; }
 ls -l "${RV64_ELF}" "${RV32_ELF}"
 size "${RV64_ELF}" "${RV32_ELF}"
 
-echo "=== [5/5] Booting RV64 and RV32 kernels in QEMU ==="
+echo "=== [4/6] Running Step 1.1 QEMU boot + UART IRQ echo test (RV64 & RV32) ==="
 python3 - "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import subprocess
@@ -160,7 +159,7 @@ cases = [
 ]
 
 for name, cmd, expected_strings, echo_payload in cases:
-    print(f"--- Booting {name} ---")
+    print(f"--- Booting {name} (Step 1.1 interactive) ---")
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
@@ -170,7 +169,6 @@ for name, cmd, expected_strings, echo_payload in cases:
     try:
         t0 = time.monotonic()
         buf = bytearray()
-        # Read until prompt appears (ensures boot + 10-tick 50 Hz wait completed)
         os.set_blocking(proc.stdout.fileno(), False)
         prompt_seen = False
         timer_line_time = None
@@ -195,7 +193,6 @@ for name, cmd, expected_strings, echo_payload in cases:
             text = buf.decode("utf-8", errors="replace")
             raise RuntimeError(f"{name}: timed out waiting for console prompt.\nOutput:\n{text}")
 
-        # Verify 10 ticks at 50 Hz didn't complete instantaneously (should be ~0.2s + OpenSBI boot)
         if timer_line_time is not None and timer_line_time < 0.15:
             raise RuntimeError(f"{name}: 10 ticks elapsed too fast ({timer_line_time:.3f}s)")
 
@@ -235,11 +232,71 @@ for name, cmd, expected_strings, echo_payload in cases:
         if expected_str not in full_text:
             raise RuntimeError(f"{name}: echoed payload ({len(echo_payload)} bytes) incomplete or corrupted!\nFull output:\n{full_text}")
 
-        print(f"{name} PASS (boot+10ticks={timer_line_time:.3f}s, echoed={len(echo_payload)}B, exit=0)")
+        print(f"{name} Step 1.1 PASS (boot+10ticks={timer_line_time:.3f}s, echoed={len(echo_payload)}B, exit=0)")
     except Exception:
         proc.kill()
         proc.wait(timeout=2)
         raise
 PYEOF
 
-echo "=== All Step 1.1 checks passed ==="
+echo "=== [5/6] Building -Dtest_dspchr=true RV64 and RV32 kernels ==="
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN -Dtest_dspchr=true)
+cp "${RV64_ELF}" "${TMP_DIR}/tdos-rv64-dspchr.elf"
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN -Dtest_dspchr=true)
+cp "${RV32_ELF}" "${TMP_DIR}/tdos-rv32-dspchr.elf"
+
+# Restore normal kernels in zig-out/bin/
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
+
+echo "=== [6/6] Running Step 1.2 dispatcher self-test in QEMU (RV64 & RV32) ==="
+python3 - "${TMP_DIR}/tdos-rv64-dspchr.elf" "${TMP_DIR}/tdos-rv32-dspchr.elf" <<'PYEOF'
+import os
+import subprocess
+import sys
+import time
+
+rv64_elf, rv32_elf = sys.argv[1], sys.argv[2]
+
+rv32_bios_args = []
+if not os.path.exists("/usr/share/qemu/opensbi-riscv32-generic-fw_dynamic.bin"):
+    deb_fw = "/usr/lib/riscv32-linux-gnu/opensbi/generic/fw_dynamic.bin"
+    if os.path.exists(deb_fw):
+        rv32_bios_args = ["-bios", deb_fw]
+
+expected = [
+    "[1/8] Semaphore FIFO (A->B->C) & counting: PASS",
+    "[2/8] Delay accuracy",
+    "[3/8] MessageNode FIFO send/receive (5x256B): PASS",
+    "[4/8] linkPoll/unlinkPoll single-shot dispatch: PASS",
+    "[5/8] Idle WFI sleep",
+    "[6/8] 100k switches",
+    "stack canaries intact: PASS",
+    "[7/8] Poll while idle",
+    "[8/8] Unique PID allocation",
+    "DSPCHR_TEST_PASS",
+]
+
+cases = [
+    ("RV64", ["qemu-system-riscv64", "-machine", "virt", "-m", "128", "-nographic", "-kernel", rv64_elf]),
+    ("RV32", ["qemu-system-riscv32", "-machine", "virt", "-m", "128", "-nographic", *rv32_bios_args, "-kernel", rv32_elf]),
+    ("RV32-2G", ["qemu-system-riscv32", "-machine", "virt", "-m", "2048", "-nographic", *rv32_bios_args, "-kernel", rv32_elf]),
+]
+
+for name, cmd in cases:
+    print(f"--- Running Step 1.2 dispatcher test on {name} ---")
+    t0 = time.monotonic()
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15.0)
+    elapsed = time.monotonic() - t0
+    if res.returncode != 0:
+        raise RuntimeError(f"{name}: QEMU exited with code {res.returncode}\n{res.stdout}\n{res.stderr}")
+    for needle in expected:
+        if needle not in res.stdout:
+            raise RuntimeError(f"{name}: missing {needle!r} in output:\n{res.stdout}")
+    print(f"{name} Step 1.2 PASS ({elapsed:.3f}s, exit=0)")
+    for line in res.stdout.splitlines():
+        if line.startswith(("MEMMGR:", "[", "DSPCHR_TEST_PASS")):
+            print(f"  {line}")
+PYEOF
+
+echo "=== All Step 1.1 & Step 1.2 checks passed ==="
