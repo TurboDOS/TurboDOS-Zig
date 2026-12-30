@@ -8,6 +8,10 @@ pub const PathError = error{
     InvalidPath,
 };
 
+pub const UserPathError = error{
+    InvalidUser,
+} || PathError;
+
 pub const DriveSplit = struct {
     drive: ?u8,
     rest: []const u8,
@@ -15,6 +19,13 @@ pub const DriveSplit = struct {
 
 pub const SplitDirLeaf = struct {
     drive: ?u8,
+    dir_path: []const u8,
+    leaf: []const u8,
+};
+
+pub const SplitUserDriveDirLeaf = struct {
+    drive: ?u8,
+    user: ?u8,
     dir_path: []const u8,
     leaf: []const u8,
 };
@@ -160,6 +171,94 @@ pub fn splitDirAndLeaf(raw_spec: []const u8) PathError!SplitDirLeaf {
     };
 }
 
+fn parseDecimalUser(s: []const u8) UserPathError!u8 {
+    if (s.len == 0) return error.InvalidDrive;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidDrive;
+    }
+    const val = std.fmt.parseInt(u8, s, 10) catch return error.InvalidUser;
+    if (val > 31) return error.InvalidUser;
+    return val;
+}
+
+fn parseUserDrivePrefix(body: []const u8) UserPathError!struct { drive: ?u8, user: ?u8 } {
+    if (body.len == 0) return error.InvalidDrive;
+
+    if (body.len == 1 and std.ascii.isAlphabetic(body[0])) {
+        const c = std.ascii.toUpper(body[0]);
+        if (c < 'A' or c > 'P') return error.InvalidDrive;
+        return .{ .drive = c - 'A', .user = null };
+    }
+
+    var all_digits = true;
+    for (body) |c| {
+        if (!std.ascii.isDigit(c)) {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        return .{ .drive = null, .user = try parseDecimalUser(body) };
+    }
+
+    if (body.len >= 2 and std.ascii.isAlphabetic(body[0])) {
+        const c = std.ascii.toUpper(body[0]);
+        if (c < 'A' or c > 'P') return error.InvalidDrive;
+        const u = try parseDecimalUser(body[1..]);
+        return .{ .drive = c - 'A', .user = u };
+    }
+
+    if (body.len >= 2 and std.ascii.isAlphabetic(body[body.len - 1])) {
+        const c = std.ascii.toUpper(body[body.len - 1]);
+        if (c < 'A' or c > 'P') return error.InvalidDrive;
+        const u = try parseDecimalUser(body[0 .. body.len - 1]);
+        return .{ .drive = c - 'A', .user = u };
+    }
+
+    return error.InvalidDrive;
+}
+
+/// Splits `[user][drive:][dir/]leaf` or `[drive][user:][dir/]leaf` using `/` as sole path separator.
+pub fn splitUserDriveDirAndLeaf(raw_spec: []const u8) UserPathError!SplitUserDriveDirLeaf {
+    const spec = std.mem.trim(u8, raw_spec, " \t\r\n");
+    if (spec.len == 0) return error.InvalidFilename;
+    if (std.mem.indexOfScalar(u8, spec, '\\') != null) return error.InvalidPath;
+
+    var drive: ?u8 = null;
+    var user: ?u8 = null;
+    var rest = spec;
+
+    const first_slash = std.mem.indexOfScalar(u8, spec, '/');
+    if (std.mem.indexOfScalar(u8, spec, ':')) |colon| {
+        if (first_slash == null or colon < first_slash.?) {
+            const p = try parseUserDrivePrefix(spec[0..colon]);
+            drive = p.drive;
+            user = p.user;
+            rest = spec[colon + 1 ..];
+            if (std.mem.indexOfScalar(u8, rest, ':') != null) {
+                return error.InvalidDrive;
+            }
+        }
+    }
+
+    if (std.mem.lastIndexOfScalar(u8, rest, '/')) |slash| {
+        const dir_path = if (slash == 0) "/" else rest[0..slash];
+        return .{
+            .drive = drive,
+            .user = user,
+            .dir_path = dir_path,
+            .leaf = rest[slash + 1 ..],
+        };
+    }
+
+    return .{
+        .drive = drive,
+        .user = user,
+        .dir_path = "",
+        .leaf = rest,
+    };
+}
+
 /// Joins an optional directory path and leaf with `/` without doubling slashes.
 pub fn joinDirLeaf(dir_path: []const u8, leaf: []const u8, out: *[128]u8) ?[]const u8 {
     if (dir_path.len == 0) {
@@ -298,4 +397,35 @@ test "matchName11, expandWildTarget, joinDirLeaf, and translateSlashes" {
 
     var sbuf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("/SUB/DEEP", translateSlashes("\\SUB\\DEEP", &sbuf));
+}
+
+test "splitUserDriveDirAndLeaf parses [user][drive:] and [drive][user:] prefixes" {
+    const ud1 = try splitUserDriveDirAndLeaf("0A:ONE.TXT");
+    try std.testing.expectEqual(@as(?u8, 0), ud1.drive);
+    try std.testing.expectEqual(@as(?u8, 0), ud1.user);
+    try std.testing.expectEqualStrings("", ud1.dir_path);
+    try std.testing.expectEqualStrings("ONE.TXT", ud1.leaf);
+
+    const ud2 = try splitUserDriveDirAndLeaf("7B:");
+    try std.testing.expectEqual(@as(?u8, 1), ud2.drive);
+    try std.testing.expectEqual(@as(?u8, 7), ud2.user);
+    try std.testing.expectEqualStrings("", ud2.leaf);
+
+    const ud3 = try splitUserDriveDirAndLeaf("B7:/SUB/*.DAT");
+    try std.testing.expectEqual(@as(?u8, 1), ud3.drive);
+    try std.testing.expectEqual(@as(?u8, 7), ud3.user);
+    try std.testing.expectEqualStrings("/SUB", ud3.dir_path);
+    try std.testing.expectEqualStrings("*.DAT", ud3.leaf);
+
+    const ud4 = try splitUserDriveDirAndLeaf("3:");
+    try std.testing.expectEqual(@as(?u8, null), ud4.drive);
+    try std.testing.expectEqual(@as(?u8, 3), ud4.user);
+    try std.testing.expectEqualStrings("", ud4.leaf);
+
+    try std.testing.expectError(error.InvalidUser, splitUserDriveDirAndLeaf("32B:FOO"));
+    try std.testing.expectError(error.InvalidUser, splitUserDriveDirAndLeaf("A32:"));
+    try std.testing.expectError(error.InvalidDrive, splitUserDriveDirAndLeaf("0Q:FOO"));
+    try std.testing.expectError(error.InvalidDrive, splitUserDriveDirAndLeaf(":FOO"));
+    try std.testing.expectError(error.InvalidDrive, splitUserDriveDirAndLeaf("A:B:FOO"));
+    try std.testing.expectError(error.InvalidPath, splitUserDriveDirAndLeaf("0A:\\SUB\\FOO"));
 }

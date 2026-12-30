@@ -36,6 +36,28 @@ pub const AllocInfo = tdfsd_fs.AllocInfo;
 pub const GetcwdInfo = tdfsd_fs.GetcwdInfo;
 
 var drive_table: [16]DriveKind = @splat(.unassigned);
+var ro_vector: u16 = 0;
+
+pub fn resetRoVector() void {
+    ro_vector = 0;
+}
+
+pub fn getRoVector() u16 {
+    return ro_vector;
+}
+
+pub fn isDriveRo(drv_idx: u8) bool {
+    return drv_idx < 16 and (ro_vector & (@as(u16, 1) << @intCast(drv_idx))) != 0;
+}
+
+pub fn setDriveRo(drv_idx: u8) Error!void {
+    const idx = try resolveDriveIndex(drv_idx);
+    ro_vector |= @as(u16, 1) << @intCast(idx);
+}
+
+pub fn clearRoMask(mask: u16) void {
+    ro_vector &= ~mask;
+}
 
 /// Returns `-ENOTSUP` (`-95`) for Phase 2 `VFS_*` (`256..261`) on `tdfsd` drives.
 pub fn vfsNotSupported() i32 {
@@ -79,7 +101,7 @@ pub fn loggedDriveMask() u16 {
 }
 
 pub fn roDriveMask() Error!u16 {
-    var mask: u16 = 0;
+    var mask: u16 = ro_vector;
     for (0..16) |i| {
         if (drive_table[i] == .remote) {
             const regs = tdfsd_fs.driveStatus(@intCast(i)) catch |err| {
@@ -135,8 +157,19 @@ pub fn fcbOp(
     dma_out: ?*[128]u8,
 ) Error!void {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
-    // For wildcard C-17/C-18 with drive '?' keep '?' in fcb[0], ensuring current_drive is set.
-    _ = drv;
+    if (isDriveRo(drv)) {
+        switch (fn_num) {
+            19, 22, 23, 30 => {
+                regs.al = 0xFF;
+                return;
+            },
+            21, 34, 40 => {
+                regs.al = 0x02;
+                return;
+            },
+            else => {},
+        }
+    }
     try tdfsd_fs.fcbCall(fn_num, regs, fcb, dma_in, dma_out);
 }
 
@@ -146,12 +179,14 @@ pub fn openLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
 }
 
 pub fn makeLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
-    _ = try resolveFcbDrive(fcb[0], current_drive);
+    const drv = try resolveFcbDrive(fcb[0], current_drive);
+    if (isDriveRo(drv)) return 0xFF;
     return try tdfsd_fs.makeLen(fcb);
 }
 
 pub fn setLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
-    _ = try resolveFcbDrive(fcb[0], current_drive);
+    const drv = try resolveFcbDrive(fcb[0], current_drive);
+    if (isDriveRo(drv)) return 0xFF;
     return try tdfsd_fs.setLen(fcb);
 }
 
@@ -194,11 +229,13 @@ pub fn fatdirFind(drv_idx: u8, rec: *[128]u8) Error!u8 {
 
 pub fn mkdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
+    if (isDriveRo(resolved.drv)) return 0xFF;
     return try tdfsd_fs.fatdirPathOp(resolved.drv, 3, resolved.rel_path);
 }
 
 pub fn rmdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
+    if (isDriveRo(resolved.drv)) return 0xFF;
     return try tdfsd_fs.fatdirPathOp(resolved.drv, 4, resolved.rel_path);
 }
 
@@ -220,4 +257,13 @@ test "vfs drive table population from DSKAST" {
 
     const long_path: [128]u8 = @splat('A');
     try std.testing.expectError(error.PathTooLong, tdfsd_fs.fatdirPathOp(0, 0, &long_path));
+
+    resetRoVector();
+    try std.testing.expectEqual(@as(u16, 0), getRoVector());
+    try setDriveRo(0);
+    try std.testing.expect(isDriveRo(0));
+    try std.testing.expectEqual(@as(u16, 1), getRoVector());
+    try std.testing.expectError(error.InvalidDrive, setDriveRo(2));
+    clearRoMask(1);
+    try std.testing.expect(!isDriveRo(0));
 }

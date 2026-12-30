@@ -107,6 +107,7 @@ pub var state: ProcessState = .{};
 
 pub fn init() void {
     state = .{};
+    vfs.resetRoVector();
 }
 
 pub fn clearPendingCli() void {
@@ -206,8 +207,10 @@ pub fn sBdosVer() Error!u16 {
 
 pub fn drvAllReset() Error!u16 {
     try checkAbort();
-    try netreq.setCurrentDrive(0);
-    vfs.init();
+    // Per TurboDOS IPG4 C-13 (FILCOM.A RDSFCN): resets DMA address to default
+    // (Base Page + 0x80 = 0x1080) without altering current drive or R/O vector.
+    // Only C-37 (drvReset) clears write-protected drives set via C-28.
+    state.user_dma_addr = 0x1080;
     return 0;
 }
 
@@ -232,6 +235,19 @@ pub fn drvRoVec() Error!u16 {
 pub fn drvGet() Error!u8 {
     try checkAbort();
     return (try netreq.currentSession()).current_drive;
+}
+
+pub fn drvWriteProtect() Error!u16 {
+    try checkAbort();
+    const drv = (try netreq.currentSession()).current_drive;
+    try vfs.setDriveRo(drv);
+    return 0;
+}
+
+pub fn drvReset(mask: u16) Error!u16 {
+    try checkAbort();
+    vfs.clearRoMask(mask);
+    return 0;
 }
 
 pub fn fUserNum(val: u8) Error!u8 {
@@ -727,8 +743,10 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             state.user_dma_addr = a0;
             break :blk .{ .ok = 0 };
         },
+        28 => .{ .ok = @intCast(drvWriteProtect() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF }) },
         29 => .{ .ok = @intCast(drvRoVec() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         32 => .{ .ok = @intCast(fUserNum(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        37 => .{ .ok = @intCast(drvReset(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF }) },
         46 => blk: {
             _ = drvSpace(@truncate(a0)) catch |err| {
                 return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };

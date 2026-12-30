@@ -2,7 +2,9 @@
 //! and `C-102` (`F_TIMEDATE`) helpers matching `src/kernel/osntry.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys.zig");
+const path_mod = @import("path.zig");
 
 pub const TdosTime = sys.TdosTime;
 pub const TdosNodeInfo = sys.TdosNodeInfo;
@@ -234,4 +236,62 @@ pub fn pCli(cmd: ?[*:0]const u8) usize {
 
 pub fn fTimeDate(fcb: *[36]u8) u8 {
     return sys.fTimeDate(fcb);
+}
+
+/// Saves and restores a drive's `FATDIR` current working directory across temporary `chdir` calls.
+pub const SavedCwd = struct {
+    drv: u8 = 0,
+    changed: bool = false,
+    slash_buf: [124]u8 = @splat(0),
+    len: usize = 0,
+
+    pub fn capture(drv: u8, out_abs: *[124]u8) []const u8 {
+        var raw_buf: [124]u8 = @splat(0);
+        const info = fatdirGetcwd(drv, &raw_buf);
+        if (info.al == 0) {
+            const raw = path_mod.trimNul(&raw_buf);
+            return path_mod.translateSlashes(raw, out_abs);
+        }
+        out_abs[0] = '/';
+        return out_abs[0..1];
+    }
+
+    pub fn enter(self: *SavedCwd, drv: u8, dir_path: []const u8) bool {
+        if (dir_path.len == 0) return true;
+        self.drv = drv;
+        self.len = capture(drv, &self.slash_buf).len;
+        if (fatdirChdir(drv, dir_path) != 0) return false;
+        self.changed = true;
+        return true;
+    }
+
+    pub fn restore(self: *SavedCwd) void {
+        if (self.changed) {
+            _ = fatdirChdir(self.drv, self.slash_buf[0..self.len]);
+            self.changed = false;
+        }
+    }
+};
+
+/// Returns the free TPA heap slice from `__bss_end` to `sp - 64 KiB` on freestanding user targets.
+pub fn tpaHeapSlice() []u8 {
+    if (builtin.is_test or builtin.os.tag != .freestanding) return &.{};
+    const Linker = struct {
+        extern var __bss_end: u8;
+    };
+    const stack_guard: usize = 64 * 1024;
+    const start = std.mem.alignForward(usize, @intFromPtr(&Linker.__bss_end), 16);
+    const sp = switch (builtin.cpu.arch) {
+        .x86_64 => asm volatile ("mov %%rsp, %[sp]"
+            : [sp] "=r" (-> usize),
+        ),
+        .riscv32, .riscv64 => asm volatile ("mv %[sp], sp"
+            : [sp] "=r" (-> usize),
+        ),
+        else => @compileError("unsupported architecture"),
+    };
+    if (sp <= stack_guard) return &.{};
+    const limit = std.mem.alignBackward(usize, sp - stack_guard, 16);
+    if (limit <= start) return &.{};
+    return @as([*]u8, @ptrFromInt(start))[0 .. limit - start];
 }

@@ -791,20 +791,31 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
     sys_dir = os.path.join(work_dir, "sys")
     drv_a = os.path.join(work_dir, "A")
     drv_b = os.path.join(work_dir, "B")
+    drv_c = os.path.join(work_dir, "C")
     os.makedirs(sys_dir, exist_ok=True)
     os.makedirs(drv_a, exist_ok=True)
     os.makedirs(drv_b, exist_ok=True)
+    os.makedirs(drv_c, exist_ok=True)
 
-    for cmd_name in ("VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE", "DIR", "TYPE", "DELETE", "RENAME"):
+    for cmd_name in (
+        "VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE", "DIR", "TYPE", "DELETE", "RENAME",
+        "COPY", "SET", "SHOW", "DUMP", "LABEL",
+    ):
         shutil.copy2(os.path.join(prog_dir, f"{cmd_name}.{ext}"), os.path.join(drv_a, f"{cmd_name}.{ext}"))
     for global_cmd in ("VER", "USER"):
         os.setxattr(os.path.join(drv_a, f"{global_cmd}.{ext}"), "user.turbodos.attr", b"\x10")
 
-    with open(os.path.join(drv_b, "BFILE.TXT"), "wb") as f:
-        f.write(b"Read-only drive B file.\r\n")
+    with open(os.path.join(drv_c, "CFILE.TXT"), "wb") as f:
+        f.write(b"Read-only drive C file.\r\n")
 
     with open(os.path.join(drv_a, "HELLO.TXT"), "wb") as f:
         f.write(b"Hello from TurboDOS-Zig Step 1.5!\r\nSecond line of HELLO.TXT.\r\n")
+    exact_bytes = bytes(range(128)) + b"\x1A\x00XYZ"  # 133 bytes with embedded ^Z and NUL
+    with open(os.path.join(drv_a, "EXACT.BIN"), "wb") as f:
+        f.write(exact_bytes)
+    for cname in ("WCP1.DAT", "WCP2.DAT"):
+        with open(os.path.join(drv_a, cname), "wb") as f:
+            f.write(f"copy test {cname}\r\n".encode("ascii"))
     with open(os.path.join(drv_a, "TEMP.TXT"), "wb") as f:
         f.write(b"Temporary file for rename and delete.\r\n")
     with open(os.path.join(drv_a, "RO.TXT"), "wb") as f:
@@ -836,7 +847,8 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
             f"node = 0x0101\n"
             f"sysdir = {sys_dir}\n"
             f"drive A = {drv_a}\n"
-            f"drive B = {drv_b} ro\n"
+            f"drive B = {drv_b}\n"
+            f"drive C = {drv_c} ro\n"
             f"ether = udp:127.0.0.1:{tdfsd_udp}\n"
             f"mac = 02:00:54:44:46:53\n"
             f"assign = 0x0120-0x01FE\n"
@@ -999,7 +1011,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         assert "HELLO.TXT already exists" in out and os.path.exists(os.path.join(drv_a, "RENAMED.TXT")), f"{name} RENAME existing-target error mismatch:\n{out}"
         out = run_cmd(qemu_proc, buf, "RENAME NOFILE.TXT X.TXT", "0A}", 12.0, name)
         assert "File not found" in out, f"{name} RENAME missing-file error mismatch:\n{out}"
-        out = run_cmd(qemu_proc, buf, "RENAME B:BFILE.TXT BNEW.TXT", "0A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "RENAME C:CFILE.TXT CNEW.TXT", "0A}", 12.0, name)
         assert "Destination drive read only" in out, f"{name} RENAME R/O drive error mismatch:\n{out}"
         out = run_cmd(qemu_proc, buf, "RENAME BACK.TXT=RENAMED.TXT", "0A}", 12.0, name)
         assert os.path.exists(os.path.join(drv_a, "RENAMED.TXT")) and not os.path.exists(os.path.join(drv_a, "BACK.TXT")), f"{name} CP/M new=old syntax must be rejected:\n{out}"
@@ -1215,6 +1227,128 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
             time.sleep(0.02)
         else:
             raise RuntimeError(f"{name}: lost pasted commands during TYPE BIG.TXT!\nTail:\n{buf[end_pos:].decode('utf-8', errors='replace')}")
+
+        # 10b. Wave 2 external utilities: COPY, SET, SHOW, DUMP, LABEL
+        out = run_cmd(qemu_proc, buf, "COPY EXACT.BIN EXACT2.BIN", "0A}", 12.0, name)
+        assert "copied to" in out, f"{name} COPY output mismatch:\n{out}"
+        with open(os.path.join(drv_a, "EXACT2.BIN"), "rb") as f:
+            assert f.read() == exact_bytes, f"{name} COPY exact length + 0x1A content mismatch"
+
+        for bad_opt in ("B", "C"):
+            out = run_cmd(qemu_proc, buf, f"COPY EXACT.BIN EXACT2.BIN ;{bad_opt}", "0A}", 12.0, name)
+            assert "Invalid option" in out, f"{name} COPY ;{bad_opt} must be rejected:\n{out}"
+
+        out = run_cmd(qemu_proc, buf, "COPY EXACT.BIN EXACT.BIN", "0A}", 12.0, name)
+        assert "copy to same filename" in out, f"{name} COPY self-copy refusal missing:\n{out}"
+
+        run_cmd(qemu_proc, buf, "COPY HELLO.TXT EXACT2.BIN ;X", "0A}", 12.0, name)
+        with open(os.path.join(drv_a, "EXACT2.BIN"), "rb") as f:
+            assert f.read() == exact_bytes, f"{name} COPY ;X overwrote existing file"
+
+        run_cmd(qemu_proc, buf, "COPY HELLO.TXT EXACT2.BIN ;R", "0A}", 12.0, name)
+        with open(os.path.join(drv_a, "EXACT2.BIN"), "rb") as f:
+            assert f.read() == open(os.path.join(drv_a, "HELLO.TXT"), "rb").read(), f"{name} COPY ;R failed to replace"
+
+        run_cmd(qemu_proc, buf, "COPY HELLO.TXT NOPE.TXT ;R", "0A}", 12.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "NOPE.TXT")), f"{name} COPY ;R created non-existent file"
+
+        run_cmd(qemu_proc, buf, "MKDIR SUB", "0A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "COPY WCP*.DAT SUB/ ;N", "0A}", 12.0, name)
+        assert os.path.exists(os.path.join(drv_a, "SUB", "WCP1.DAT")) and os.path.exists(os.path.join(drv_a, "SUB", "WCP2.DAT")), f"{name} COPY wildcard to SUB/ failed"
+
+        out = run_cmd(qemu_proc, buf, "COPY WCP1.DAT WCP1MV.DAT ;E", "0A}", 12.0, name)
+        assert "deleted" in out and not os.path.exists(os.path.join(drv_a, "WCP1.DAT")) and os.path.exists(os.path.join(drv_a, "WCP1MV.DAT")), f"{name} COPY ;E failed:\n{out}"
+
+        run_cmd(qemu_proc, buf, "COPY WCP2.DAT WCP2AR.DAT ;A", "0A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "SHOW WCP2.DAT", "0A}", 12.0, name)
+        assert "Archive" in out, f"{name} COPY ;A / SHOW Archive mismatch:\n{out}"
+
+        # User-prefixed COPY specs (0A:ONE.TXT -> B:, BIN.DAT -> 7B:, 0A:HELLO.TXT -> 3B:)
+        out = run_cmd(qemu_proc, buf, "COPY 0A:HELLO.TXT B:", "0A}", 12.0, name)
+        assert "0A:HELLO.TXT copied to 0B:HELLO.TXT" in out, f"{name} COPY 0A:HELLO.TXT B: output mismatch:\n{out}"
+        with open(os.path.join(drv_b, "HELLO.TXT"), "rb") as f:
+            assert f.read() == open(os.path.join(drv_a, "HELLO.TXT"), "rb").read(), f"{name} B:HELLO.TXT content mismatch"
+
+        out = run_cmd(qemu_proc, buf, "COPY EXACT.BIN 7B:", "0A}", 12.0, name)
+        assert "0A:EXACT.BIN copied to 7B:EXACT.BIN" in out, f"{name} COPY EXACT.BIN 7B: output mismatch:\n{out}"
+        with open(os.path.join(drv_b, "7", "EXACT.BIN"), "rb") as f:
+            assert f.read() == exact_bytes, f"{name} 7B:EXACT.BIN (with 0x1A) content mismatch"
+
+        out = run_cmd(qemu_proc, buf, "COPY 0A:HELLO.TXT 3B:", "0A}", 12.0, name)
+        assert "0A:HELLO.TXT copied to 3B:HELLO.TXT" in out, f"{name} COPY 0A:HELLO.TXT 3B: output mismatch:\n{out}"
+        with open(os.path.join(drv_b, "3", "HELLO.TXT"), "rb") as f:
+            assert f.read() == open(os.path.join(drv_a, "HELLO.TXT"), "rb").read(), f"{name} 3B:HELLO.TXT content mismatch"
+
+        user_out = run_cmd(qemu_proc, buf, "USER", "0A}", 8.0, name)
+        assert "Current user: 0" in user_out, f"{name} COPY leaked user number:\n{user_out}"
+
+        # >512 wildcard COPY, SET, and SHOW (600 files, zero 512-file cap)
+        cp600_dir = os.path.join(drv_a, "CP600")
+        os.makedirs(cp600_dir, exist_ok=True)
+        for i in range(600):
+            with open(os.path.join(cp600_dir, f"F{i:03d}.TMP"), "wb") as f:
+                f.write(b"x\r\n")
+        run_cmd(qemu_proc, buf, "COPY CP600/*.TMP B: ;N", "0A}", 60.0, name)
+        copied600 = [f for f in os.listdir(drv_b) if f.endswith(".TMP")]
+        assert len(copied600) == 600, f"{name} 600-file COPY failed: copied={len(copied600)}"
+
+        run_cmd(qemu_proc, buf, "SET CP600/*.TMP ;+R ;N", "0A}", 60.0, name)
+        out = run_cmd(qemu_proc, buf, "SHOW CP600/*.TMP ;N", "0A}", 60.0, name)
+        ro_lines = sum(1 for line in out.splitlines() if "has attributes:" in line and "R/O" in line)
+        assert ro_lines == 600, f"{name} 600-file SET/SHOW failed: ro_lines={ro_lines}\n{out[-800:]}"
+        run_cmd(qemu_proc, buf, "SHOW CP600/*.TMP ;L ;N", "0A}", 30.0, name)
+        run_cmd(qemu_proc, buf, "SET CP600/*.TMP ;-R ;N", "0A}", 60.0, name)
+        run_cmd(qemu_proc, buf, "DELETE CP600/*.TMP ;N", "0A}", 45.0, name)
+        run_cmd(qemu_proc, buf, "RMDIR CP600", "0A}", 12.0, name)
+        assert not os.path.exists(cp600_dir), f"{name} CP600 directory not removed"
+        run_cmd(qemu_proc, buf, "DELETE B:*.TMP ;N", "0A}", 45.0, name)
+        assert len([f for f in os.listdir(drv_b) if f.endswith(".TMP")]) == 0, f"{name} B:*.TMP cleanup failed"
+
+        # SET (;+G, ;+D, ;-D, ;+R, ;-R) & SHOW (including ;L) + DELETE refusal
+        out = run_cmd(qemu_proc, buf, "SET EXACT2.BIN ;+G ;+D ;+R", "0A}", 12.0, name)
+        assert "set to" in out and "D" in out and "G" in out and "R" in out, f"{name} SET ;+G;+D;+R mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "SHOW EXACT2.BIN", "0A}", 12.0, name)
+        assert "R/O" in out and "Dir" in out and "Global" in out, f"{name} SHOW D/G/R mismatch:\n{out}"
+        run_cmd(qemu_proc, buf, "SET EXACT2.BIN ;-D ;-G", "0A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "SHOW EXACT2.BIN ;L", "0A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "DELETE EXACT2.BIN", "0A}", 12.0, name)
+        assert "EXACT2.BIN read-only, not deleted" in out and os.path.exists(os.path.join(drv_a, "EXACT2.BIN")), f"{name} DELETE after SET ;+R failed:\n{out}"
+        run_cmd(qemu_proc, buf, "SET EXACT2.BIN ;-R", "0A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "SHOW EXACT2.BIN", "0A}", 12.0, name)
+        assert "R/W" in out, f"{name} SHOW R/W mismatch:\n{out}"
+        run_cmd(qemu_proc, buf, "DELETE EXACT2.BIN", "0A}", 12.0, name)
+        assert not os.path.exists(os.path.join(drv_a, "EXACT2.BIN")), f"{name} DELETE after SET ;-R failed"
+
+        # SET B: ;+R / ;-R and SHOW B:
+        out = run_cmd(qemu_proc, buf, "SET B: ;+R", "0A}", 12.0, name)
+        assert "Drive B set to read-only" in out, f"{name} SET B: ;+R mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "SHOW B:", "0A}", 12.0, name)
+        assert "Drive B is read-only" in out, f"{name} SHOW B: read-only mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "COPY HELLO.TXT B:ROTEST.TXT", "0A}", 12.0, name)
+        assert "Destination drive read-only" in out and not os.path.exists(os.path.join(drv_b, "ROTEST.TXT")), f"{name} COPY succeeded on R/O drive B:\n{out}"
+        out = run_cmd(qemu_proc, buf, "SET B: ;-R", "0A}", 12.0, name)
+        assert "Drive B set to read/write" in out, f"{name} SET B: ;-R mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "SHOW B:", "0A}", 12.0, name)
+        assert "Drive B is read/write" in out, f"{name} SHOW B: read/write mismatch:\n{out}"
+
+        # DUMP HELLO.TXT & DUMP HELLO.TXT ;L
+        out = run_cmd(qemu_proc, buf, "DUMP HELLO.TXT", "0A}", 12.0, name)
+        assert "0000: 48 65 6C 6C" in out and "|Hello from Turbo|" in out, f"{name} DUMP HELLO.TXT mismatch:\n{out}"
+        run_cmd(qemu_proc, buf, "DUMP HELLO.TXT ;L", "0A}", 12.0, name)
+
+        # LABEL (UG5 write-only)
+        out = run_cmd(qemu_proc, buf, "LABEL", "0A}", 12.0, name)
+        assert "Usage: LABEL" in out, f"{name} LABEL usage mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "LABEL B:", "0A}", 12.0, name)
+        assert "Invalid disk label" in out, f"{name} LABEL B: mismatch:\n{out}"
+        out = run_cmd(qemu_proc, buf, "LABEL B:TEST", "0A}", 12.0, name)
+        assert "Unable to label disk" in out, f"{name} LABEL B:TEST mismatch:\n{out}"
+
+        # Clean up Wave 2 test artifacts
+        run_cmd(qemu_proc, buf, "DELETE SUB/*.DAT ;N", "0A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "RMDIR SUB", "0A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "DELETE WCP*.DAT ;N", "0A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "DELETE B:HELLO.TXT", "0A}", 12.0, name)
 
         # 11. Bare Ctrl-D at empty prompt does NOT shut down; SHUTDOWN command shuts down cleanly.
         ctrl_d_start = len(buf)
