@@ -231,7 +231,9 @@ pub fn formatName83Trimmed(name11: *const [11]u8, out: *[12]u8) []const u8 {
 
 var delete_match_buf: [256][11]u8 = undefined;
 
-fn writeFmt(comptime fmt: []const u8, args: anytype) void {
+// Most commands and this are `noinline`: inlined into `shellProc`, they make the
+// kernel 30 to 40 KB larger, or not, after a change anywhere.
+noinline fn writeFmt(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch "<fmt overflow>";
     conmgr.writeStr(s);
@@ -255,7 +257,7 @@ fn formatEntry83(entry: []const u8, out: *[12]u8) void {
     }
 }
 
-fn cmdDir(args_in: []const u8) !void {
+noinline fn cmdDir(args_in: []const u8) !void {
     var rest = args_in;
     const spec_opt = nextToken(&rest);
 
@@ -310,7 +312,7 @@ fn cmdDir(args_in: []const u8) !void {
     }
 }
 
-fn cmdType(args_in: []const u8) !void {
+noinline fn cmdType(args_in: []const u8) !void {
     var rest = args_in;
     const spec = nextToken(&rest) orelse {
         conmgr.writeStr("Usage: TYPE filename\r\n");
@@ -366,7 +368,7 @@ fn cmdType(args_in: []const u8) !void {
     }
 }
 
-fn cmdDate(args_in: []const u8) !void {
+noinline fn cmdDate(args_in: []const u8) !void {
     var rest = args_in;
     if (nextToken(&rest) != null) {
         conmgr.writeStr("DATE: setting date/time not supported yet\r\n");
@@ -389,7 +391,7 @@ fn cmdDate(args_in: []const u8) !void {
     });
 }
 
-fn cmdDrive(args_in: []const u8) !void {
+noinline fn cmdDrive(args_in: []const u8) !void {
     var rest = args_in;
     if (nextToken(&rest)) |tok| {
         const clean = if (tok.len >= 2 and tok[1] == ':') tok[0..1] else tok;
@@ -431,7 +433,7 @@ fn cmdDrive(args_in: []const u8) !void {
     }
 }
 
-fn cmdUser(args_in: []const u8) !void {
+noinline fn cmdUser(args_in: []const u8) !void {
     var rest = args_in;
     if (nextToken(&rest)) |tok| {
         const n = std.fmt.parseInt(u8, tok, 10) catch {
@@ -547,7 +549,7 @@ fn cmdDelete(args_in: []const u8) !void {
     }
 }
 
-fn cmdRename(args_in: []const u8) !void {
+noinline fn cmdRename(args_in: []const u8) !void {
     var old_spec: []const u8 = "";
     var new_spec: []const u8 = "";
 
@@ -596,7 +598,7 @@ fn cmdRename(args_in: []const u8) !void {
     }
 }
 
-fn cmdCd(args_in: []const u8) !void {
+noinline fn cmdCd(args_in: []const u8) !void {
     var rest = args_in;
     if (nextToken(&rest)) |path| {
         const rc = try osntry.tdosChdir(path);
@@ -616,7 +618,7 @@ fn cmdCd(args_in: []const u8) !void {
     }
 }
 
-fn cmdMkdir(args_in: []const u8) !void {
+noinline fn cmdMkdir(args_in: []const u8) !void {
     var rest = args_in;
     const path = nextToken(&rest) orelse {
         conmgr.writeStr("Usage: MKDIR path\r\n");
@@ -628,7 +630,7 @@ fn cmdMkdir(args_in: []const u8) !void {
     }
 }
 
-fn cmdRmdir(args_in: []const u8) !void {
+noinline fn cmdRmdir(args_in: []const u8) !void {
     var rest = args_in;
     const path = nextToken(&rest) orelse {
         conmgr.writeStr("Usage: RMDIR path\r\n");
@@ -640,7 +642,7 @@ fn cmdRmdir(args_in: []const u8) !void {
     }
 }
 
-fn cmdVer() !void {
+noinline fn cmdVer() !void {
     var ni: osntry.TdosNodeInfo = .{};
     _ = try osntry.tdosNodeInfo(&ni);
     const osver = try osntry.sOsVer();
@@ -687,7 +689,7 @@ fn populateBasePage(args: []const u8) !void {
     }
 }
 
-fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
+noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     var parsed = parseFcb(cmd) catch {
         conmgr.writeStr(cmd);
         conmgr.writeStr(" <-- Invalid command\r\n");
@@ -767,7 +769,8 @@ fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
             osntry.state.return_code = code;
         },
         .fault => |f| {
-            writeFmt("\r\nProgram fault: scause=0x{x} sepc=0x{x} stval=0x{x}\r\n", .{
+            const n = hal.fault_names;
+            writeFmt("\r\nProgram fault: " ++ n[0] ++ "=0x{x} " ++ n[1] ++ "=0x{x} " ++ n[2] ++ "=0x{x}\r\n", .{
                 f.scause,
                 f.sepc,
                 f.stval,

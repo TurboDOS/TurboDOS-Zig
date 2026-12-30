@@ -41,11 +41,26 @@ var tx_head: usize = 0;
 var tx_tail: usize = 0;
 var tx_active: bool = false;
 
-inline fn regPtr(offset: usize) *volatile u8 {
-    return @ptrFromInt(uart_base + offset);
+/// Register access, from the platform where the registers are not in memory
+/// (I/O ports on a PC).
+pub const RegOps = struct {
+    read: ?*const fn (base: usize, offset: usize) u8 = null,
+    write: ?*const fn (base: usize, offset: usize, val: u8) void = null,
+};
+
+var reg_ops: RegOps = .{};
+
+noinline fn regRead(offset: usize) u8 {
+    if (reg_ops.read) |f| return f(uart_base, offset);
+    return @as(*volatile u8, @ptrFromInt(uart_base + offset)).*;
 }
 
-inline fn updateIer() void {
+noinline fn regWrite(offset: usize, val: u8) void {
+    if (reg_ops.write) |f| return f(uart_base, offset, val);
+    @as(*volatile u8, @ptrFromInt(uart_base + offset)).* = val;
+}
+
+fn updateIer() void {
     if (uart_base == 0) return;
     var ier: u8 = 0;
     if (rx_irq_enabled and !rx_paused) {
@@ -54,10 +69,11 @@ inline fn updateIer() void {
     if (tx_active) {
         ier |= IER_ETBEI;
     }
-    regPtr(REG_IER).* = ier;
+    regWrite(REG_IER, ier);
 }
 
-pub fn init(base_addr: usize) void {
+pub fn init(base_addr: usize, ops: RegOps) void {
+    reg_ops = ops;
     uart_base = base_addr;
     rx_head = 0;
     rx_tail = 0;
@@ -71,14 +87,14 @@ pub fn init(base_addr: usize) void {
     tx_active = false;
 
     // Mask UART interrupts while configuring FIFO and line format.
-    regPtr(REG_IER).* = 0x00;
-    regPtr(REG_LCR).* = LCR_8N1;
-    regPtr(REG_FCR).* = FCR_ENABLE_CLEAR;
-    regPtr(REG_MCR).* = MCR_DTR_RTS;
+    regWrite(REG_IER, 0x00);
+    regWrite(REG_LCR, LCR_8N1);
+    regWrite(REG_FCR, FCR_ENABLE_CLEAR);
+    regWrite(REG_MCR, MCR_DTR_RTS);
 
     // Drain any stale RX bytes already in the FIFO.
-    while ((regPtr(REG_LSR).* & LSR_DR) != 0) {
-        _ = regPtr(REG_RBR).*;
+    while ((regRead(REG_LSR) & LSR_DR) != 0) {
+        _ = regRead(REG_RBR);
     }
 }
 
@@ -114,7 +130,7 @@ pub fn handleInterrupt() IrqEvents {
     if (uart_base == 0) return .{};
     var events: IrqEvents = .{};
 
-    while ((regPtr(REG_LSR).* & LSR_DR) != 0) {
+    while ((regRead(REG_LSR) & LSR_DR) != 0) {
         const head = @atomicLoad(usize, &rx_head, .monotonic);
         const tail = @atomicLoad(usize, &rx_tail, .acquire);
         const next = (head + 1) & RX_BUF_MASK;
@@ -124,7 +140,7 @@ pub fn handleInterrupt() IrqEvents {
                 updateIer();
                 break;
             }
-            const b = regPtr(REG_RBR).*;
+            const b = regRead(REG_RBR);
             if (atn_char != null and b == atn_char.?) {
                 atn_seen = true;
                 events.rx_ready = true;
@@ -142,7 +158,7 @@ pub fn handleInterrupt() IrqEvents {
             events.rx_ready = true;
             continue;
         }
-        const b = regPtr(REG_RBR).*;
+        const b = regRead(REG_RBR);
         if (atn_char != null and b == atn_char.?) {
             atn_seen = true;
             events.rx_ready = true;
@@ -155,7 +171,7 @@ pub fn handleInterrupt() IrqEvents {
 
     if (tx_active) {
         var drained: usize = 0;
-        while ((regPtr(REG_LSR).* & LSR_THRE) != 0) {
+        while ((regRead(REG_LSR) & LSR_THRE) != 0) {
             const tail = @atomicLoad(usize, &tx_tail, .monotonic);
             const head = @atomicLoad(usize, &tx_head, .acquire);
             if (tail == head) {
@@ -163,7 +179,7 @@ pub fn handleInterrupt() IrqEvents {
                 updateIer();
                 break;
             }
-            regPtr(REG_THR).* = tx_buf[tail];
+            regWrite(REG_THR, tx_buf[tail]);
             @atomicStore(usize, &tx_tail, (tail + 1) & TX_BUF_MASK, .release);
             drained += 1;
             events.tx_drained = true;
@@ -178,6 +194,14 @@ pub fn handleInterrupt() IrqEvents {
     }
 
     return events;
+}
+
+/// Lowers the interrupt line and raises it again if a request is still open.
+/// For controllers that see only edges (8259), at the end of the ISR.
+pub fn rearmInterrupts() void {
+    if (uart_base == 0) return;
+    regWrite(REG_IER, 0);
+    updateIer();
 }
 
 /// Non-blocking read from the interrupt-filled RX ring buffer.
@@ -255,8 +279,8 @@ pub fn flushPolled() void {
         const tail = @atomicLoad(usize, &tx_tail, .monotonic);
         const head = @atomicLoad(usize, &tx_head, .acquire);
         if (tail == head) break;
-        while ((regPtr(REG_LSR).* & LSR_THRE) == 0) {}
-        regPtr(REG_THR).* = tx_buf[tail];
+        while ((regRead(REG_LSR) & LSR_THRE) == 0) {}
+        regWrite(REG_THR, tx_buf[tail]);
         @atomicStore(usize, &tx_tail, (tail + 1) & TX_BUF_MASK, .release);
     }
     tx_active = false;
@@ -268,8 +292,8 @@ pub fn writeByte(ch: u8) void {
     if (@atomicLoad(usize, &tx_tail, .monotonic) != @atomicLoad(usize, &tx_head, .acquire)) {
         flushPolled();
     }
-    while ((regPtr(REG_LSR).* & LSR_THRE) == 0) {}
-    regPtr(REG_THR).* = ch;
+    while ((regRead(REG_LSR) & LSR_THRE) == 0) {}
+    regWrite(REG_THR, ch);
 }
 
 pub fn write(bytes: []const u8) void {

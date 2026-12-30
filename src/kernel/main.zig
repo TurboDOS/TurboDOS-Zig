@@ -111,7 +111,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     }
 
     const dtb = hal.dtbRange();
-    const ram_start: u64 = hal.ramStart();
+    const ram_start: u64 = hal.ramPhysStart();
     const ram_size: u64 = hal.ramSize();
     const ram_end: u64 = ram_start + ram_size;
     const ram_mb: u64 = ram_size / (1024 * 1024);
@@ -122,7 +122,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         hal.arch_ext,
         hal.platform_name,
     });
-    printFmt("DTB: RAM=0x{x}..0x{x} ({d} MiB), DTB=0x{x}+0x{x}, UART=0x{x}, TB={d} Hz\r\n", .{
+    printFmt(hal.hw_info_name ++ ": RAM=0x{x}..0x{x} ({d} MiB), DTB=0x{x}+0x{x}, UART=0x{x}, TB={d} Hz\r\n", .{
         ram_start,
         ram_end,
         ram_mb,

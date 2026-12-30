@@ -18,6 +18,12 @@ pub const BASE_PAGE_ADDR: usize = 0x0000_1000;
 pub const Ehdr = if (@sizeOf(usize) == 8) std.elf.Elf64.Ehdr else std.elf.Elf32.Ehdr;
 pub const Phdr = if (@sizeOf(usize) == 8) std.elf.Elf64.Phdr else std.elf.Elf32.Phdr;
 const EXPECTED_CLASS: std.elf.CLASS = @enumFromInt(if (@sizeOf(usize) == 8) std.elf.ELFCLASS64 else std.elf.ELFCLASS32);
+const EXPECTED_MACHINE: std.elf.EM = switch (builtin.cpu.arch) {
+    .riscv32, .riscv64 => .RISCV,
+    .x86_64 => .X86_64,
+    .aarch64 => .AARCH64,
+    else => @compileError("elf_load: unknown CPU"),
+};
 const EXPECTED_DATA: std.elf.DATA = @enumFromInt(std.elf.ELFDATA2LSB);
 
 pub const LoadError = error{
@@ -51,7 +57,7 @@ pub fn validateHeaderTyped(
     if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return error.InvalidElf;
     if (ehdr.ident.class != expected_class) return error.InvalidElf;
     if (ehdr.ident.data != EXPECTED_DATA or ehdr.ident.version != 1) return error.InvalidElf;
-    if (ehdr.type != std.elf.ET.EXEC or ehdr.machine != std.elf.EM.RISCV or ehdr.version != 1) return error.InvalidElf;
+    if (ehdr.type != std.elf.ET.EXEC or ehdr.machine != EXPECTED_MACHINE or ehdr.version != 1) return error.InvalidElf;
     if (ehdr.phentsize != @sizeOf(PhdrT) or ehdr.phnum == 0) return error.InvalidElf;
 
     const ph_bytes = std.math.mul(u64, ehdr.phnum, @sizeOf(PhdrT)) catch return error.InvalidElf;
@@ -229,7 +235,7 @@ test "validateHeaderTyped validates std.elf ELF64 and ELF32 headers" {
         .abiversion = 0,
     };
     eh64.type = std.elf.ET.EXEC;
-    eh64.machine = std.elf.EM.RISCV;
+    eh64.machine = EXPECTED_MACHINE;
     eh64.version = 1;
     eh64.entry = TPA_BASE;
     eh64.phoff = @sizeOf(std.elf.Elf64.Ehdr);
@@ -283,7 +289,7 @@ test "validateHeaderTyped validates std.elf ELF64 and ELF32 headers" {
         .abiversion = 0,
     };
     eh32.type = std.elf.ET.EXEC;
-    eh32.machine = std.elf.EM.RISCV;
+    eh32.machine = EXPECTED_MACHINE;
     eh32.version = 1;
     eh32.entry = TPA_BASE + 0x100;
     eh32.phoff = @sizeOf(std.elf.Elf32.Ehdr);

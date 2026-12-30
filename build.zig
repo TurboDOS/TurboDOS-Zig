@@ -5,10 +5,12 @@ const sysgen_par = @import("src/kernel/sysgen_par.zig");
 pub const Arch = enum {
     rv64,
     rv32,
+    x86_64,
 };
 
 pub const Platform = enum {
     qemu_riscv_virt,
+    pc,
 };
 
 const GenConfig = struct {
@@ -33,7 +35,6 @@ const planned_unbuilt_modules = [_][]const u8{
     "CKTSER",
     "RTCDRV",
     "DISK_VIRTIO",
-    "ARCH_X86_64",
     "ARCH_AARCH64",
     "PLAT_VF2",
     "PLAT_DUOS",
@@ -102,8 +103,15 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                     std.process.fatal("{s}:{d}: conflicting architecture module '{s}'", .{ gen_path, line_no, tok });
                 }
                 cfg.arch = .rv32;
+            } else if (std.ascii.eqlIgnoreCase(tok, "ARCH_X86_64")) {
+                if (cfg.arch != null and cfg.arch.? != .x86_64) {
+                    std.process.fatal("{s}:{d}: conflicting architecture module '{s}'", .{ gen_path, line_no, tok });
+                }
+                cfg.arch = .x86_64;
             } else if (std.ascii.eqlIgnoreCase(tok, "PLAT_QEMU_VIRT")) {
                 cfg.platform = .qemu_riscv_virt;
+            } else if (std.ascii.eqlIgnoreCase(tok, "PLAT_PC")) {
+                cfg.platform = .pc;
             } else if (std.ascii.eqlIgnoreCase(tok, "STDSLAVE")) {
                 cfg.has_stdslave = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONUART")) {
@@ -119,8 +127,9 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         }
     }
 
-    if (cfg.arch == null) std.process.fatal("{s}: missing ARCH_RV64 or ARCH_RV32", .{gen_path});
-    if (cfg.platform == null) std.process.fatal("{s}: missing PLAT_QEMU_VIRT", .{gen_path});
+    if (cfg.arch == null) std.process.fatal("{s}: missing ARCH_RV64, ARCH_RV32 or ARCH_X86_64", .{gen_path});
+    if (cfg.platform == null) std.process.fatal("{s}: missing PLAT_QEMU_VIRT or PLAT_PC", .{gen_path});
+    if ((cfg.arch.? == .x86_64) != (cfg.platform.? == .pc)) std.process.fatal("{s}: ARCH_X86_64 and PLAT_PC go together", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
     if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
@@ -168,7 +177,23 @@ pub fn build(b: *std.Build) void {
             .cpu_model = .{ .explicit = &std.Target.riscv.cpu.baseline_rv32 },
             .cpu_features_sub = std.Target.riscv.featureSet(&.{ .d, .f }),
         },
+        // No x87, MMX or SSE in the kernel: those registers belong to the program.
+        .x86_64 => .{
+            .cpu_arch = .x86_64,
+            .os_tag = .freestanding,
+            .abi = .none,
+            .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64 },
+            .cpu_features_add = std.Target.x86.featureSet(&.{.soft_float}),
+            .cpu_features_sub = std.Target.x86.featureSet(&.{ .x87, .mmx, .sse, .sse2 }),
+        },
     };
+    const code_model: std.builtin.CodeModel = switch (arch) {
+        .rv64 => .medium,
+        .rv32 => .default,
+        .x86_64 => .kernel,
+    };
+    // An interrupt in the kernel uses the stack right below the stack pointer.
+    const red_zone: ?bool = if (arch == .x86_64) false else null;
     const target = b.resolveTargetQuery(target_query);
     const optimize: std.builtin.OptimizeMode = .ReleaseSafe;
 
@@ -189,7 +214,8 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/hal.zig"),
         .target = target,
         .optimize = optimize,
-        .code_model = if (arch == .rv64) .medium else .default,
+        .code_model = code_model,
+        .red_zone = red_zone,
     });
     hal_mod.addImport("build_options", opts_mod);
 
@@ -197,23 +223,32 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/kernel/main.zig"),
         .target = target,
         .optimize = optimize,
-        .code_model = if (arch == .rv64) .medium else .default,
+        .code_model = code_model,
+        .red_zone = red_zone,
     });
     kernel_mod.addImport("build_options", opts_mod);
     kernel_mod.addImport("hal", hal_mod);
-    kernel_mod.addIncludePath(b.path("src/arch/riscv"));
-    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/boot.S"));
-    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/trap.S"));
-    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/switch.S"));
-    kernel_mod.addAssemblyFile(b.path("src/arch/riscv/user_enter.S"));
+    if (arch == .x86_64) {
+        kernel_mod.addAssemblyFile(b.path("src/arch/x86_64/boot.S"));
+        kernel_mod.addAssemblyFile(b.path("src/arch/x86_64/trap.S"));
+        kernel_mod.addAssemblyFile(b.path("src/arch/x86_64/switch.S"));
+    } else {
+        kernel_mod.addIncludePath(b.path("src/arch/riscv"));
+        kernel_mod.addAssemblyFile(b.path("src/arch/riscv/boot.S"));
+        kernel_mod.addAssemblyFile(b.path("src/arch/riscv/trap.S"));
+        kernel_mod.addAssemblyFile(b.path("src/arch/riscv/switch.S"));
+        kernel_mod.addAssemblyFile(b.path("src/arch/riscv/user_enter.S"));
+    }
 
     const exe_name = switch (arch) {
         .rv64 => "tdos-rv64.elf",
         .rv32 => "tdos-rv32.elf",
+        .x86_64 => "tdos-x64.elf",
     };
     const linker_script = switch (arch) {
         .rv64 => b.path("src/platform/qemu_riscv_virt/kernel_rv64.ld"),
         .rv32 => b.path("src/platform/qemu_riscv_virt/kernel_rv32.ld"),
+        .x86_64 => b.path("src/platform/pc/kernel.ld"),
     };
 
     const exe = b.addExecutable(.{
@@ -238,11 +273,18 @@ pub fn build(b: *std.Build) void {
                 .abi = .none,
                 .cpu_model = .{ .explicit = &std.Target.riscv.cpu.baseline_rv32 },
             },
+            .x86_64 => .{
+                .cpu_arch = .x86_64,
+                .os_tag = .freestanding,
+                .abi = .none,
+                .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64 },
+            },
         };
         const user_target = b.resolveTargetQuery(user_target_query);
         const user_ext = switch (arch) {
             .rv64 => "R64",
             .rv32 => "R32",
+            .x86_64 => "X64",
         };
         const sys_mod = b.createModule(.{
             .root_source_file = b.path("src/user/libtdos/sys.zig"),
@@ -266,6 +308,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "USRCHK", .src = "src/user/test_progs/usrchk.zig" },
             .{ .name = "OPENEXIT", .src = "src/user/test_progs/openexit.zig" },
             .{ .name = "OPENFLT", .src = "src/user/test_progs/openflt.zig" },
+            .{ .name = "CMPTEST", .src = "src/user/test_progs/cmptest.zig" },
         };
 
         for (test_progs) |tp| {
@@ -275,15 +318,19 @@ pub fn build(b: *std.Build) void {
                 .optimize = .ReleaseSafe,
             });
             prog_mod.addImport("sys", sys_mod);
-            prog_mod.addIncludePath(b.path("src/arch/riscv"));
-            prog_mod.addAssemblyFile(b.path("src/user/crt0.S"));
+            if (arch == .x86_64) {
+                prog_mod.addAssemblyFile(b.path("src/user/x86_64/crt0.S"));
+            } else {
+                prog_mod.addIncludePath(b.path("src/arch/riscv"));
+                prog_mod.addAssemblyFile(b.path("src/user/crt0.S"));
+            }
 
             const prog_name = std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ tp.name, user_ext }) catch @panic("OOM");
             const prog_exe = b.addExecutable(.{
                 .name = prog_name,
                 .root_module = prog_mod,
             });
-            prog_exe.setLinkerScript(b.path("src/user/user.ld"));
+            prog_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
             b.installArtifact(prog_exe);
         }
     }
@@ -362,6 +409,13 @@ pub fn build(b: *std.Build) void {
     const user_mem_tests = b.addTest(.{
         .root_module = user_mem_test_mod,
     });
+    const user_mem_x64_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/arch/x86_64/user_mem.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const elf_load_test_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/elf_load.zig"),
         .target = b.graph.host,
@@ -390,5 +444,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_vfs_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
     test_step.dependOn(&run_user_mem_tests.step);
+    if (b.graph.host.result.cpu.arch == .x86_64) {
+        test_step.dependOn(&b.addRunArtifact(user_mem_x64_tests).step);
+    }
     test_step.dependOn(&run_elf_load_tests.step);
 }

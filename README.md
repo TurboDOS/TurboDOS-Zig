@@ -19,3 +19,15 @@ TDFSD_BIN=/path/to/tdfsd ./tests/run_qemu.sh
 ```
 
 `tests/run_qemu.sh` defaults `TDFSD_BIN` to `../tdfsd/tdfsd` (a `tdfsd` checkout beside `TurboDOS-Zig`) and accepts `SOAK_SECONDS` (default `15`) to control the keepalive soak duration.
+
+## x86-64 PC (for comparison)
+
+The same `src/kernel/` also runs on a 64-bit PC in QEMU (`-machine pc` or `q35`), with COM1 as the console and a virtio-net PCI card. Programs are static ELF files named `.X64`; system calls are `INT 0x30` with the function in `RAX` and the arguments in `RDI`, `RSI`, `RDX`.
+
+```sh
+.tools/zig build -Dgen=sys/X64SLV.GEN
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_x64.py          # the checks of run_qemu.sh, on the PC
+TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # against a real 8086 slave (OSSLAVEV.SYS)
+```
+
+It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 1 GB of RAM, and has not been tried on a real PC. It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.

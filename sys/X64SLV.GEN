@@ -1,0 +1,6 @@
+; X64SLV.GEN - TurboDOS-Zig x86-64 PC slave configuration
+ARCH_X86_64
+PLAT_PC
+STDSLAVE
+CONUART
+CKTVIO

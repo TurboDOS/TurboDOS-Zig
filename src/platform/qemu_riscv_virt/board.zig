@@ -15,6 +15,7 @@ const user_mem = @import("../../arch/riscv/user_mem.zig");
 const mmu = switch (build_options.arch) {
     .rv64 => @import("../../arch/riscv/mmu_sv39.zig"),
     .rv32 => @import("../../arch/riscv/mmu_sv32.zig"),
+    else => @compileError("PLAT_QEMU_VIRT needs ARCH_RV64 or ARCH_RV32"),
 };
 
 extern fn trap_entry() callconv(.c) void;
@@ -65,7 +66,7 @@ fn enablePlicIrq(irq: u32) void {
 pub fn init(hartid: usize, dtb_phys: usize) void {
     info = dtb.parse(dtb_phys) catch |err| {
         // Fallback UART output before DTB discovery succeeds.
-        uart.init(FALLBACK_VIRT_UART_BASE);
+        uart.init(FALLBACK_VIRT_UART_BASE, .{});
         var buf: [96]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "\r\nFATAL: DTB parse failed: {s}\r\n", .{@errorName(err)}) catch
             "\r\nFATAL: DTB parse failed\r\n";
@@ -73,7 +74,7 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
         csr.sbiShutdown(true);
     };
 
-    uart.init(info.uart_base);
+    uart.init(info.uart_base, .{});
 
     reserved_len = info.reserved_count;
     for (0..reserved_len) |i| {
@@ -242,7 +243,7 @@ comptime {
 fn consoleWritePolled(bytes: []const u8) void {
     if (!initialized) {
         // Allow early panic output if UART has not been initialized yet.
-        if (info.uart_base == 0) uart.init(FALLBACK_VIRT_UART_BASE);
+        if (info.uart_base == 0) uart.init(FALLBACK_VIRT_UART_BASE, .{});
     }
     uart.write(bytes);
 }

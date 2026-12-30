@@ -1,9 +1,21 @@
-//! Minimal TurboDOS-Zig U-mode syscall helpers (`ECALL`).
+//! Minimal TurboDOS-Zig U-mode syscall helpers (`ECALL`, or `INT 0x30` on x86-64).
+
+const builtin = @import("builtin");
 
 pub const BASE_PAGE_TAIL_LEN: usize = 0x1080;
 pub const BASE_PAGE_TAIL_PTR: usize = 0x1081;
 
 pub inline fn ecall(func: usize, a0: usize, a1: usize, a2: usize) usize {
+    if (builtin.cpu.arch == .x86_64) {
+        return asm volatile ("int $0x30"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (func),
+              [arg0] "{rdi}" (a0),
+              [arg1] "{rsi}" (a1),
+              [arg2] "{rdx}" (a2),
+            : .{ .memory = true }
+        );
+    }
     var ret: usize = undefined;
     asm volatile ("ecall"
         : [ret] "={x10}" (ret),

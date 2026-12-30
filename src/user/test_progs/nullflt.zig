@@ -6,7 +6,7 @@ export fn main() callconv(.c) usize {
     // Perform an actual hardware load from VA 0x0 (bypassing Zig's null safety panic).
     const zero_addr: usize = 0;
     var val: u32 = 0;
-    asm volatile ("lw %[val], 0(%[addr])"
+    asm volatile (if (@import("builtin").cpu.arch == .x86_64) "movl (%[addr]), %[val]" else "lw %[val], 0(%[addr])"
         : [val] "=r" (val),
         : [addr] "r" (zero_addr),
         : .{ .memory = true }
