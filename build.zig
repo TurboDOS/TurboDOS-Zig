@@ -258,7 +258,9 @@ pub fn build(b: *std.Build) void {
     exe.setLinkerScript(linker_script);
     b.installArtifact(exe);
 
-    // Step 1.6 user-mode test programs (.R64 / .R32, hardware FP enabled: lp64d / ilp32d).
+    const cmds_step = b.step("cmds", "Build Wave 1 external pure-Zig commands (.R64/.R32/.X64)");
+
+    // Step 1.6 user-mode test programs and Wave 1 external utilities (.R64 / .R32 / .X64).
     if (!test_dspchr and !test_link and !test_netreq) {
         const user_target_query: std.Target.Query = switch (arch) {
             .rv64 => .{
@@ -291,6 +293,11 @@ pub fn build(b: *std.Build) void {
             .target = user_target,
             .optimize = .ReleaseSafe,
         });
+        const libtdos_mod = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/libtdos.zig"),
+            .target = user_target,
+            .optimize = .ReleaseSmall,
+        });
 
         const TestProg = struct {
             name: []const u8,
@@ -309,6 +316,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "OPENEXIT", .src = "src/user/test_progs/openexit.zig" },
             .{ .name = "OPENFLT", .src = "src/user/test_progs/openflt.zig" },
             .{ .name = "CMPTEST", .src = "src/user/test_progs/cmptest.zig" },
+            .{ .name = "FILDAT", .src = "src/user/test_progs/fildat.zig" },
         };
 
         for (test_progs) |tp| {
@@ -385,6 +393,43 @@ pub fn build(b: *std.Build) void {
         });
         stresrv_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
         b.installArtifact(stresrv_exe);
+
+        const wave1_cmds = [_]TestProg{
+            .{ .name = "VER", .src = "src/user/cmd/ver.zig" },
+            .{ .name = "SHUTDOWN", .src = "src/user/cmd/shutdown.zig" },
+            .{ .name = "USER", .src = "src/user/cmd/user.zig" },
+            .{ .name = "DRIVE", .src = "src/user/cmd/drive.zig" },
+            .{ .name = "CD", .src = "src/user/cmd/cd.zig" },
+            .{ .name = "MKDIR", .src = "src/user/cmd/mkdir.zig" },
+            .{ .name = "RMDIR", .src = "src/user/cmd/rmdir.zig" },
+            .{ .name = "DATE", .src = "src/user/cmd/date.zig" },
+        };
+
+        for (wave1_cmds) |cmd_prog| {
+            const cmd_mod = b.createModule(.{
+                .root_source_file = b.path(cmd_prog.src),
+                .target = user_target,
+                .optimize = .ReleaseSmall,
+                .strip = true,
+            });
+            cmd_mod.addImport("libtdos", libtdos_mod);
+            if (arch == .x86_64) {
+                cmd_mod.addAssemblyFile(b.path("src/user/x86_64/crt0.S"));
+            } else {
+                cmd_mod.addIncludePath(b.path("src/arch/riscv"));
+                cmd_mod.addAssemblyFile(b.path("src/user/crt0.S"));
+            }
+
+            const cmd_name = std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ cmd_prog.name, user_ext }) catch @panic("OOM");
+            const cmd_exe = b.addExecutable(.{
+                .name = cmd_name,
+                .root_module = cmd_mod,
+            });
+            cmd_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
+            const install_cmd = b.addInstallArtifact(cmd_exe, .{});
+            b.getInstallStep().dependOn(&install_cmd.step);
+            cmds_step.dependOn(&install_cmd.step);
+        }
     }
 
     // Step 1.7 post-link `.tdos_par` ELF stamping tool (`zig build par -- <in.elf> <new.par> -o <out.elf>`).
@@ -506,6 +551,27 @@ pub fn build(b: *std.Build) void {
     const par_tool_tests = b.addTest(.{
         .root_module = par_tool_test_mod,
     });
+    const path_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/path.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const args_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/args.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const date_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/date.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -517,7 +583,10 @@ pub fn build(b: *std.Build) void {
     const run_user_mem_tests = b.addRunArtifact(user_mem_tests);
     const run_elf_load_tests = b.addRunArtifact(elf_load_tests);
     const run_par_tool_tests = b.addRunArtifact(par_tool_tests);
-    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, and par_tool");
+    const run_path_tests = b.addRunArtifact(path_tests);
+    const run_args_tests = b.addRunArtifact(args_tests);
+    const run_date_tests = b.addRunArtifact(date_tests);
+    const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem, elf_load, par_tool, and libtdos");
     test_step.dependOn(&run_par_tests.step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
@@ -532,4 +601,7 @@ pub fn build(b: *std.Build) void {
     }
     test_step.dependOn(&run_elf_load_tests.step);
     test_step.dependOn(&run_par_tool_tests.step);
+    test_step.dependOn(&run_path_tests.step);
+    test_step.dependOn(&run_args_tests.step);
+    test_step.dependOn(&run_date_tests.step);
 }

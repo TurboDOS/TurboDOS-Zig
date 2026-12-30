@@ -39,7 +39,7 @@ pub const TdosCwd = extern struct {
     path: [124]u8 = @splat(0),
 };
 
-/// `tdos_usrfn_t` (matches `src/kernel/osntry.zig`).
+/// `tdos_usrfn_t` (`241 TDOS_USER_FUNC`, matches `src/kernel/osntry.zig`).
 pub const TdosUserFunc = extern struct {
     route_ch: u8 = 0,
     func_bl: u8 = 0,
@@ -98,6 +98,10 @@ pub fn cWrite(ch: u8) void {
     _ = ecall(2, ch, 0, 0);
 }
 
+pub fn cListWrite(ch: u8) usize {
+    return ecall(5, ch, 0, 0);
+}
+
 pub fn cRawIo(dl: u8) u8 {
     return @truncate(ecall(6, dl, 0, 0));
 }
@@ -151,6 +155,10 @@ pub fn cWriteStr(str_ptr: [*]const u8) usize {
 
 pub fn cReadStrAddr(addr: usize) usize {
     return ecall(10, addr, 0, 0);
+}
+
+pub fn cReadStr(buf: [*]u8) usize {
+    return cReadStrAddr(@intFromPtr(buf));
 }
 
 pub fn cStat() u8 {
@@ -265,6 +273,10 @@ pub fn fSetAttrib(fcb: *[36]u8) u8 {
     return @truncate(fSetAttribAddr(@intFromPtr(fcb)));
 }
 
+pub fn fAttrib(fcb: *[36]u8) u8 {
+    return fSetAttrib(fcb);
+}
+
 pub fn fUserNum(val: u8) usize {
     return ecall(32, val, 0, 0);
 }
@@ -329,6 +341,10 @@ pub fn drvSpace(drv: u8) u16 {
     return @truncate(ecall(46, drv, 0, 0));
 }
 
+pub fn fTimeDate(fcb: *[36]u8) u8 {
+    return @truncate(ecall(102, @intFromPtr(fcb), 0, 0));
+}
+
 pub fn tSet(time: *const TdosTime) u16 {
     return @truncate(ecall(104, @intFromPtr(time), 0, 0));
 }
@@ -351,6 +367,10 @@ pub fn pDelay(ticks: u16) u16 {
 
 pub fn pDispatch() u16 {
     return @truncate(ecall(142, 0, 0, 0));
+}
+
+pub fn pCli(cmd: ?[*:0]const u8) usize {
+    return ecall(150, if (cmd) |p| @intFromPtr(p) else 0, 0, 0);
 }
 
 pub fn sOsVer() u16 {
@@ -403,4 +423,8 @@ pub fn tdosLockRange(lock_ptr: usize) u16 {
 
 pub fn tdosUserFunc(req: *TdosUserFunc) u16 {
     return @truncate(ecall(241, @intFromPtr(req), 0, 0));
+}
+
+pub fn vfsProbe(drv: u8) isize {
+    return @bitCast(ecall(256, drv, 0, 0));
 }

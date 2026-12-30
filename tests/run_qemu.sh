@@ -706,9 +706,16 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
 PYEOF
 
 echo "=== [10/12] Running Step 1.5 live cmdint shell test (RV64 & RV32) ==="
+mkdir -p "${TMP_DIR}/progs_rv64" "${TMP_DIR}/progs_rv32"
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
+cp "${ROOT}/zig-out/bin/"*.R64 "${TMP_DIR}/progs_rv64/"
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
+cp "${ROOT}/zig-out/bin/"*.R32 "${TMP_DIR}/progs_rv32/"
+
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${RV64_ELF}" "${RV32_ELF}" <<'PYEOF'
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -753,18 +760,41 @@ def run_cmd(proc, buf, cmd_str, prompt="0A}", timeout_s=8.0, label="shell"):
     proc.stdin.flush()
     return wait_for_since(proc, buf, start, prompt, timeout_s, f"{label} ({cmd_str})")
 
+def parse_trace_data_frames(trace_path):
+    with open(trace_path, "r", errors="replace") as f:
+        lines = f.read().splitlines()
+    frames = []
+    i = 0
+    hdr_re = re.compile(r"link\d+\s+([RT])\s+(\S+)\s+seq=(\d+)\s+len=(\d+)")
+    while i < len(lines):
+        m = hdr_re.search(lines[i])
+        i += 1
+        if not m:
+            continue
+        direction, ftype, seq_s, len_s = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        hex_bytes = []
+        while i < len(lines) and lines[i].startswith("    "):
+            hex_bytes.extend(int(tok, 16) for tok in lines[i].strip().split())
+            i += 1
+        if ftype == "DATA":
+            frames.append((direction, seq_s, len_s, bytes(hex_bytes)))
+    return frames
+
 cases = [
-    ("RV64", "qemu-system-riscv64", [], rv64_elf, "52:54:00:00:04:05"),
-    ("RV32", "qemu-system-riscv32", rv32_bios_args, rv32_elf, "52:54:00:00:04:06"),
+    ("RV64", "qemu-system-riscv64", [], rv64_elf, os.path.join(tmp_dir, "progs_rv64"), "R64", "52:54:00:00:04:05"),
+    ("RV32", "qemu-system-riscv32", rv32_bios_args, rv32_elf, os.path.join(tmp_dir, "progs_rv32"), "R32", "52:54:00:00:04:06"),
 ]
 
-for name, qemu_bin, extra_args, elf_path, mac in cases:
+for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
     print(f"--- Running Step 1.5 live cmdint shell test on {name} ---")
     work_dir = os.path.join(tmp_dir, f"cmdint_{name.lower()}")
     sys_dir = os.path.join(work_dir, "sys")
     drv_a = os.path.join(work_dir, "A")
     os.makedirs(sys_dir, exist_ok=True)
     os.makedirs(drv_a, exist_ok=True)
+
+    for cmd_name in ("VER", "SHUTDOWN", "USER", "DRIVE", "CD", "MKDIR", "RMDIR", "DATE"):
+        shutil.copy2(os.path.join(prog_dir, f"{cmd_name}.{ext}"), os.path.join(drv_a, f"{cmd_name}.{ext}"))
 
     with open(os.path.join(drv_a, "HELLO.TXT"), "wb") as f:
         f.write(b"Hello from TurboDOS-Zig Step 1.5!\r\nSecond line of HELLO.TXT.\r\n")
@@ -785,6 +815,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
         qemu_udp = alloc_free_port(socket.SOCK_DGRAM)
 
     conf_path = os.path.join(work_dir, "tdfsd.conf")
+    trace_path = os.path.join(work_dir, "trace.log")
     log_path = os.path.join(work_dir, "tdfsd.log")
     with open(conf_path, "w") as f:
         f.write(
@@ -800,7 +831,7 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
 
     tdfsd_log = open(log_path, "wb")
     tdfsd_proc = subprocess.Popen(
-        [tdfsd_bin, "-v", "-c", conf_path],
+        [tdfsd_bin, "-v", "-t", trace_path, "-c", conf_path],
         stdout=tdfsd_log,
         stderr=subprocess.STDOUT,
     )
@@ -834,39 +865,68 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
         # 1. Boot to 0A}
         wait_for_since(qemu_proc, buf, 0, "0A}", 15.0, name)
 
+        # 1b. External VER
+        out = run_cmd(qemu_proc, buf, "VER", "0A}", 12.0, name)
+        assert f"TurboDOS-Zig 0.1 ({name}," in out and "BDOS=0x0022" in out, f"{name} external VER output mismatch:\n{out}"
+
         # 2. DIR
         out = run_cmd(qemu_proc, buf, "DIR", "0A}", 8.0, name)
-        assert "HELLO   .TXT" in out and "BIG     .TXT" in out, f"{name} DIR output missing files:\n{out}"
+        assert "HELLO   .TXT" in out and "BIG     .TXT" in out and f"VER     .{ext}" in out, f"{name} DIR output missing files:\n{out}"
 
         # 3. TYPE HELLO.TXT
         out = run_cmd(qemu_proc, buf, "TYPE HELLO.TXT", "0A}", 8.0, name)
         assert "Hello from TurboDOS-Zig Step 1.5!" in out and "Second line of HELLO.TXT." in out, f"{name} TYPE output mismatch:\n{out}"
 
-        # 4. DATE (and DATE SET error)
-        out = run_cmd(qemu_proc, buf, "DATE", "0A}", 8.0, name)
-        assert re.search(r"20\d\d-\d\d-\d\d\s+\d\d:\d\d:\d\d", out), f"{name} DATE output invalid:\n{out}"
-        out = run_cmd(qemu_proc, buf, "DATE SET", "0A}", 8.0, name)
-        assert "DATE: setting date/time not supported yet" in out, f"{name} DATE SET message missing:\n{out}"
+        # 4. External DATE (UG5 2-line dd mmm yy + hh:mm:ss) & interactive DATE SET (C-104 T-9 verified in trace)
+        out = run_cmd(qemu_proc, buf, "DATE", "0A}", 12.0, name)
+        assert re.search(
+            r"Date: \d\d (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d\d\r?\nTime: \d\d:\d\d:\d\d",
+            out,
+        ), f"{name} DATE UG5 output invalid:\n{out}"
+        out = run_cmd(qemu_proc, buf, "DATE 2026-12-30 14:30:00", "0A}", 12.0, name)
+        assert "Usage: DATE [SET]" in out, f"{name} non-UG5 direct DATE args must be rejected:\n{out}"
 
-        # 5. USER 1 -> 1A} -> USER 31 -> 31A} -> USER 0 -> 0A}
-        run_cmd(qemu_proc, buf, "USER 1", "1A}", 5.0, name)
-        run_cmd(qemu_proc, buf, "USER 31", "31A}", 5.0, name)
-        run_cmd(qemu_proc, buf, "USER 0", "0A}", 5.0, name)
+        ds_start = len(buf)
+        qemu_proc.stdin.write(b"DATE SET\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, ds_start, "Date: ", 8.0, name)
+        dt_start = len(buf)
+        qemu_proc.stdin.write(b"30 Dec 26\r")
+        qemu_proc.stdin.flush()
+        wait_for_since(qemu_proc, buf, dt_start, "Time: ", 8.0, name)
+        qemu_proc.stdin.write(b"14:30:05\r")
+        qemu_proc.stdin.flush()
+        out = wait_for_since(qemu_proc, buf, ds_start, "0A}", 8.0, name)
+        assert "Invalid" not in out and "Unable" not in out, f"{name} DATE SET failed:\n{out}"
 
-        # 6. DRIVE
-        out = run_cmd(qemu_proc, buf, "DRIVE", "0A}", 8.0, name)
-        assert "Drive A:" in out, f"{name} DRIVE output mismatch:\n{out}"
+        # 5. External USER (BDOS 150 P_CLI), bare user/drive switches, and CLSCHR chaining
+        run_cmd(qemu_proc, buf, "USER 1", "1A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "2:", "2A}", 8.0, name)
+        run_cmd(qemu_proc, buf, "0A:", "0A}", 8.0, name)
+        out = run_cmd(qemu_proc, buf, "1:\\USER", "1A}", 12.0, name)
+        assert "Current user: 1" in out, f"{name} 1:\\USER output mismatch:\n{out}"
+        run_cmd(qemu_proc, buf, "0:", "0A}", 8.0, name)
+        run_cmd(qemu_proc, buf, "USER 31", "31A}", 12.0, name)
+        run_cmd(qemu_proc, buf, "USER 0", "0A}", 8.0, name)
 
-        # 7. MKDIR SUB, CD SUB, CD -> \SUB, CD \, RMDIR SUB
-        run_cmd(qemu_proc, buf, "MKDIR SUB", "0A}", 8.0, name)
+        # 6. External DRIVE (UG5 format display with dir blocks/entries & FS type; ;L print; no drive switch)
+        out = run_cmd(qemu_proc, buf, "DRIVE", "0A}", 12.0, name)
+        assert "Drive A:" in out and "dir blocks" in out and "entries)" in out and "tdfsd)" in out, f"{name} DRIVE output mismatch:\n{out}"
+        run_cmd(qemu_proc, buf, "DRIVE A: ;L", "0A}", 12.0, name)
+
+        # 7. External MKDIR SUB, CD SUB \VER (chaining without FIXPTH), CD with / prompt, CD errors, RMDIR SUB
+        run_cmd(qemu_proc, buf, "MKDIR SUB", "0A}", 12.0, name)
         assert os.path.isdir(os.path.join(drv_a, "SUB")), f"{name} SUB directory not created on host"
-        run_cmd(qemu_proc, buf, "CD SUB", "0A}", 8.0, name)
-        out = run_cmd(qemu_proc, buf, "CD", "0A}", 8.0, name)
-        assert "\\SUB" in out, f"{name} CD did not print \\SUB:\n{out}"
-        run_cmd(qemu_proc, buf, "CD \\", "0A}", 8.0, name)
-        out = run_cmd(qemu_proc, buf, "CD", "0A}", 8.0, name)
-        assert "A:\\" in out and "\\SUB" not in out, f"{name} CD \\ did not return to root:\n{out}"
-        run_cmd(qemu_proc, buf, "RMDIR SUB", "0A}", 8.0, name)
+        out = run_cmd(qemu_proc, buf, "CD SUB \\VER", "0A/SUB}", 12.0, name)
+        assert f"TurboDOS-Zig 0.1 ({name}," in out, f"{name} CD SUB \\VER did not execute VER:\n{out}"
+        out = run_cmd(qemu_proc, buf, "CD A:", "0A/SUB}", 12.0, name)
+        assert "A:/SUB" in out, f"{name} CD A: did not print A:/SUB:\n{out}"
+        out = run_cmd(qemu_proc, buf, "CD NOPE", "0A/SUB}", 12.0, name)
+        assert "Invalid directory." in out, f"{name} CD NOPE error mismatch:\n{out}"
+        run_cmd(qemu_proc, buf, "CD /", "0A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "CD", "0A}", 12.0, name)
+        assert "A:/" in out and "/SUB" not in out, f"{name} CD / did not return to root:\n{out}"
+        run_cmd(qemu_proc, buf, "RMDIR SUB", "0A}", 12.0, name)
         assert not os.path.exists(os.path.join(drv_a, "SUB")), f"{name} SUB directory not removed on host"
 
         # 8. RENAME, DELETE (single + DEL rejected + wildcard Y/N + ;N)
@@ -1081,14 +1141,26 @@ for name, qemu_bin, extra_args, elf_path, mac in cases:
             tdfsd_proc.wait(timeout=3.0)
         if not tdfsd_log.closed:
             tdfsd_log.close()
+
+    # Verify DATE SET actually sent T-9 (CL=9, USR_TFN=0x20) with entered 30 Dec 26 14:30:05 bytes.
+    frames = parse_trace_data_frames(trace_path)
+    rx_msgs = [msg for direction, _, l, msg in frames if direction == "R" and l == len(msg)]
+    t9_msgs = [
+        m for m in rx_msgs
+        if len(m) == 19 and m[0] == 19 and (m[10] & 0x80) == 0 and (m[18] & 0x20) != 0 and m[12] == 9
+    ]
+    assert len(t9_msgs) == 1, f"{name}: expected 1 T-9 message in trace, got {len(t9_msgs)}"
+    t9 = t9_msgs[0]
+    tdos_days = t9[16] | (t9[17] << 8)
+    cpm_days = (tdos_days - 0x2ACE) & 0xFFFF
+    assert cpm_days == 17896, f"{name}: T-9 cpm_days={cpm_days} != 17896 (30 Dec 26)"
+    assert t9[15] == 14 and t9[14] == 30 and t9[13] == 5, (
+        f"{name}: T-9 time mismatch: hour={t9[15]} min={t9[14]} sec={t9[13]}"
+    )
+    print(f"  [{name}] DATE SET T-9 trace verified (cpm_days={cpm_days}, 14:30:05)")
 PYEOF
 
 echo "=== [11/12] Running Step 1.6 U-mode programs test (RV64 & RV32, SPIN_SECONDS=${SPIN_SECONDS:-10}) ==="
-mkdir -p "${TMP_DIR}/progs_rv64" "${TMP_DIR}/progs_rv32"
-(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
-cp "${ROOT}/zig-out/bin/"*.R64 "${TMP_DIR}/progs_rv64/"
-(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
-cp "${ROOT}/zig-out/bin/"*.R32 "${TMP_DIR}/progs_rv32/"
 
 python3 - "${TMP_DIR}" "${TDFSD_BIN}" "${RV64_ELF}" "${RV32_ELF}" "${SPIN_SECONDS:-10}" <<'PYEOF'
 import os
@@ -1319,7 +1391,12 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         assert not os.path.exists(os.path.join(drv_a, "LOCKFL.TXT")), f"{name} LOCKFL.TXT still exists on host!"
         print(f"  [{name}] OPENFLT.{ext} + T-0 lock cleanup PASS")
 
-        # 12. Clean shutdown via SHUTDOWN command
+        # 12. FILDAT (C-102 F_TIMEDATE non-zero stamp on tdfsd user 0, 0xFF on missing/wildcard)
+        out = run_cmd(qemu_proc, buf, "FILDAT", "0A}", 12.0, name)
+        assert "FILDAT_FAIL" not in out and "FILDAT_PASS" in out, f"{name} FILDAT failed:\n{out}"
+        print(f"  [{name}] FILDAT.{ext} (C-102 F_TIMEDATE) PASS")
+
+        # 13. Clean shutdown via SHUTDOWN command
         qemu_proc.stdin.write(b"SHUTDOWN\r")
         qemu_proc.stdin.flush()
         os.set_blocking(qemu_proc.stdout.fileno(), True)
@@ -1337,7 +1414,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         if "timed out" in log_text.lower() or "crashed" in log_text.lower():
             raise RuntimeError(f"{name} tdfsd logged link drop during Step 1.6 test:\n{log_text}")
 
-        print(f"{name} Step 1.6 PASS (all 11 programs + link alive + cleanup, exit=0)")
+        print(f"{name} Step 1.6 PASS (all 12 programs + link alive + cleanup, exit=0)")
     finally:
         if qemu_proc is not None and qemu_proc.poll() is None:
             qemu_proc.kill()
