@@ -167,14 +167,31 @@ pub fn init(atnchr: u8) void {
     netreq.setDiskErrorHandler(diskErrorPrompt);
 }
 
+fn transferPendingRxLocked(src: *ConsoleState, dst: *ConsoleState) void {
+    while (popRxLocked(src)) |ch| {
+        _ = pushRxLocked(dst, ch);
+    }
+    if (src.atn_pending) {
+        dst.atn_pending = true;
+        src.atn_pending = false;
+    }
+    src.rx_sem.count = 0;
+}
+
 pub fn attachUart(con: *ConsoleState, atnchr: u8) void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
+    const prev = uart_console;
     const saved_sid = con.vterm.session_id;
     con.* = .{};
     con.vterm.session_id = saved_sid;
     con.vterm.atn_char = atnchr;
     con.vterm.transport_kind = .uart;
+    if (prev) |p| {
+        if (p != con) {
+            transferPendingRxLocked(p, con);
+        }
+    }
     uart_console = con;
     syncHardwareAttentionLocked(con);
     drainHardwareRxLocked(con);
