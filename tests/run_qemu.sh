@@ -15,7 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/11] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint & user_mem) ==="
+echo "=== [1/11] Running host unit tests (sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, user_mem & elf_load) ==="
 (cd "${ROOT}" && "${ZIG}" build test)
 
 echo "=== [2/11] Running negative .GEN / .PAR build checks ==="
@@ -1085,6 +1085,12 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         shutil.copy2(os.path.join(prog_dir, fname), os.path.join(drv_a, fname))
     with open(os.path.join(drv_a, "LOCKME.TXT"), "wb") as f:
         f.write(b"Record 0 data for OPENFILE lock cleanup test.\r\n")
+    with open(os.path.join(drv_a, "ONE.TXT"), "wb") as f:
+        f.write(b"Single record for EOFCHECK test.\r\n")
+    with open(os.path.join(drv_a, "LOCKEX.TXT"), "wb") as f:
+        f.write(b"Record 0 data for OPENEXIT lock cleanup test.\r\n")
+    with open(os.path.join(drv_a, "LOCKFL.TXT"), "wb") as f:
+        f.write(b"Record 0 data for OPENFLT lock cleanup test.\r\n")
 
     tcp_port = alloc_free_port(socket.SOCK_STREAM)
     tdfsd_udp = alloc_free_port(socket.SOCK_DGRAM)
@@ -1209,7 +1215,42 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         assert "BADPTR_VALID_C9" in out and "BADPTR_PASS" in out, f"{name} BADPTR missing pass marker:\n{out}"
         print(f"  [{name}] BADPTR.{ext} PASS")
 
-        # 8. Clean shutdown via SHUTDOWN command
+        # 8. EOFCHECK (C-20 EOF must NOT overwrite user DMA buffer)
+        out = run_cmd(qemu_proc, buf, "EOFCHECK", "0A}", 12.0, name)
+        assert "EOFCHECK_FAIL" not in out, f"{name} EOFCHECK failed:\n{out}"
+        assert "EOFCHECK_PASS" in out, f"{name} EOFCHECK missing pass marker:\n{out}"
+        print(f"  [{name}] EOFCHECK.{ext} PASS")
+
+        # 9. USRCHK (C-32 user=5 + 5000B C-9 string + USRSAV restores prompt to 0A})
+        out = run_cmd(qemu_proc, buf, "USRCHK", "0A}", 15.0, name)
+        assert "USRCHK_FAIL" not in out, f"{name} USRCHK failed:\n{out}"
+        expected_5000 = "USR5000:" + "".join(chr(ord("A") + (i % 26)) for i in range(8, 4992)) + ":END5000"
+        assert len(expected_5000) == 5000
+        assert expected_5000 in out, f"{name} USRCHK 5000-byte C-9 string truncated or corrupted!\nlen={len(out)}"
+        assert "USRCHK_PASS" in out, f"{name} USRCHK missing pass marker:\n{out}"
+        assert "5A}" not in out, f"{name} USRCHK leaked user=5 to shell prompt!\n{out}"
+        user_out = run_cmd(qemu_proc, buf, "USER", "0A}", 8.0, name)
+        assert "Current user: 0" in user_out, f"{name} USRCHK did not restore session user to 0:\n{user_out}"
+        print(f"  [{name}] USRCHK.{ext} (5000B C-9 + USRSAV -> 0A}}) PASS")
+
+        # 10. OPENEXIT (open & lock LOCKEX.TXT, normal ECALL 0 exit -> DELETE succeeds)
+        out = run_cmd(qemu_proc, buf, "OPENEXIT", "0A}", 12.0, name)
+        assert "OPENEXIT_" not in out and "OPEN_EXIT_OK" in out, f"{name} OPENEXIT failed:\n{out}"
+        del_out = run_cmd(qemu_proc, buf, "DELETE LOCKEX.TXT", "0A}", 8.0, name)
+        assert "File not found" not in del_out, f"{name} DELETE LOCKEX.TXT failed:\n{del_out}"
+        assert not os.path.exists(os.path.join(drv_a, "LOCKEX.TXT")), f"{name} LOCKEX.TXT still exists on host!"
+        print(f"  [{name}] OPENEXIT.{ext} + T-0 lock cleanup PASS")
+
+        # 11. OPENFLT (open & lock LOCKFL.TXT, fault on VA 0 -> DELETE succeeds)
+        out = run_cmd(qemu_proc, buf, "OPENFLT", "0A}", 12.0, name)
+        assert "OPENFLT_OPEN_FAIL" not in out and "OPENFLT_LOCK_FAIL" not in out and "OPENFLT_UNEXPECTED" not in out, f"{name} OPENFLT failed:\n{out}"
+        assert "OPEN_FLT_OK" in out and "scause=0x" in out and "stval=0x0" in out, f"{name} OPENFLT missing marker or fault info:\n{out}"
+        del_out = run_cmd(qemu_proc, buf, "DELETE LOCKFL.TXT", "0A}", 8.0, name)
+        assert "File not found" not in del_out, f"{name} DELETE LOCKFL.TXT failed:\n{del_out}"
+        assert not os.path.exists(os.path.join(drv_a, "LOCKFL.TXT")), f"{name} LOCKFL.TXT still exists on host!"
+        print(f"  [{name}] OPENFLT.{ext} + T-0 lock cleanup PASS")
+
+        # 12. Clean shutdown via SHUTDOWN command
         qemu_proc.stdin.write(b"SHUTDOWN\r")
         qemu_proc.stdin.flush()
         os.set_blocking(qemu_proc.stdout.fileno(), True)
@@ -1227,7 +1268,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         if "timed out" in log_text.lower() or "crashed" in log_text.lower():
             raise RuntimeError(f"{name} tdfsd logged link drop during Step 1.6 test:\n{log_text}")
 
-        print(f"{name} Step 1.6 PASS (all 7 programs + link alive + cleanup, exit=0)")
+        print(f"{name} Step 1.6 PASS (all 11 programs + link alive + cleanup, exit=0)")
     finally:
         if qemu_proc is not None and qemu_proc.poll() is None:
             qemu_proc.kill()

@@ -511,7 +511,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         },
         9 => {
             var off: usize = 0;
-            while (off < 4096) : (off += 1) {
+            while (true) : (off += 1) {
                 const addr = std.math.add(usize, a0, off) catch return .{ .ok = 0xFFFF };
                 var b: [1]u8 = undefined;
                 if (!mem.copyFromUser(&b, addr)) return .{ .ok = 0xFFFF };
@@ -561,7 +561,12 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             };
 
             if (!mem.copyToUser(a0, &fcb)) return .{ .ok = 0xFFFF };
-            if (sends_dma_out and al != 0xFF) {
+            const should_copy_dma_out = switch (fn_num) {
+                17, 18 => al != 0xFF,
+                20, 33 => al == 0,
+                else => false,
+            };
+            if (should_copy_dma_out) {
                 if (!mem.copyToUser(state.user_dma_addr, &state.dma_buf)) return .{ .ok = 0xFFFF };
             }
             return .{ .ok = al };

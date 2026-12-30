@@ -703,6 +703,8 @@ fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         @memcpy(parsed.fcb[9..12], hal.arch_ext[1..4]);
     }
 
+    // Per OPENCM in TurboDOS86/CMDINT.A, open command file read-only (f6' = bit 7 of byte 6).
+    parsed.fcb[6] |= 0x80;
     var open_rc = try osntry.fOpen(&parsed.fcb);
     if (open_rc != 0 and !parsed.has_drive) {
         const cfg = sysgen_par.readConfig();
@@ -715,6 +717,7 @@ fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         const cur_drv = osntry.currentDrive() catch 0;
         if (srh_1based != 0 and (srh_1based - 1) != cur_drv) {
             parsed.fcb[0] = srh_1based;
+            parsed.fcb[6] |= 0x80;
             open_rc = try osntry.fOpen(&parsed.fcb);
         }
     }
@@ -724,6 +727,11 @@ fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         conmgr.writeStr(" <-- Command not found\r\n");
         return;
     }
+
+    // Save current user (USRSAV in CMDINT.A) and restore on every exit path,
+    // while preserving any drive change made via C-14.
+    const saved_user = osntry.currentUser() catch 0;
+    defer netreq.setUser(saved_user) catch {};
 
     const cfg = sysgen_par.readConfig();
     const tpa_size: usize = @as(usize, cfg.tpamb) * 1024 * 1024;

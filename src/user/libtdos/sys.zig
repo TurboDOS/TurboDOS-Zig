@@ -76,8 +76,16 @@ pub fn fOpenAddr(fcb_addr: usize) usize {
     return ecall(15, fcb_addr, 0, 0);
 }
 
+pub fn fReadSeqAddr(fcb_addr: usize) usize {
+    return ecall(20, fcb_addr, 0, 0);
+}
+
 pub fn fDmaOffAddr(dma_addr: usize) usize {
     return ecall(26, dma_addr, 0, 0);
+}
+
+pub fn fUserNum(val: u8) usize {
+    return ecall(32, val, 0, 0);
 }
 
 pub fn fLockAddr(fcb_addr: usize) usize {

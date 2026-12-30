@@ -5,88 +5,20 @@
 //! active U-mode address space solely via `hal.copyToUser` + `hal.fenceI`.
 
 const std = @import("std");
-const hal = @import("hal");
-const memmgr = @import("memmgr.zig");
-const netreq = @import("netreq.zig");
-const osntry = @import("osntry.zig");
+const builtin = @import("builtin");
+
+const hal = if (builtin.is_test) struct {} else @import("hal");
+const memmgr = if (builtin.is_test) struct {} else @import("memmgr.zig");
+const netreq = if (builtin.is_test) struct {} else @import("netreq.zig");
+const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 
 pub const TPA_BASE: usize = 0x0040_0000;
 pub const BASE_PAGE_ADDR: usize = 0x0000_1000;
 
-pub const ELFCLASS32: u8 = 1;
-pub const ELFCLASS64: u8 = 2;
-pub const ELFDATA2LSB: u8 = 1;
-pub const EV_CURRENT: u8 = 1;
-pub const ET_EXEC: u16 = 2;
-pub const EM_RISCV: u16 = 243;
-pub const PT_LOAD: u32 = 1;
-
-pub const Elf32Ehdr = extern struct {
-    e_ident: [16]u8,
-    e_type: u16,
-    e_machine: u16,
-    e_version: u32,
-    e_entry: u32,
-    e_phoff: u32,
-    e_shoff: u32,
-    e_flags: u32,
-    e_ehsize: u16,
-    e_phentsize: u16,
-    e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
-};
-
-pub const Elf64Ehdr = extern struct {
-    e_ident: [16]u8,
-    e_type: u16,
-    e_machine: u16,
-    e_version: u32,
-    e_entry: u64,
-    e_phoff: u64,
-    e_shoff: u64,
-    e_flags: u32,
-    e_ehsize: u16,
-    e_phentsize: u16,
-    e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
-};
-
-pub const Elf32Phdr = extern struct {
-    p_type: u32,
-    p_offset: u32,
-    p_vaddr: u32,
-    p_paddr: u32,
-    p_filesz: u32,
-    p_memsz: u32,
-    p_flags: u32,
-    p_align: u32,
-};
-
-pub const Elf64Phdr = extern struct {
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_paddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
-};
-
-comptime {
-    if (@sizeOf(Elf32Ehdr) != 52) @compileError("Elf32Ehdr must be 52 bytes");
-    if (@sizeOf(Elf64Ehdr) != 64) @compileError("Elf64Ehdr must be 64 bytes");
-    if (@sizeOf(Elf32Phdr) != 32) @compileError("Elf32Phdr must be 32 bytes");
-    if (@sizeOf(Elf64Phdr) != 56) @compileError("Elf64Phdr must be 56 bytes");
-}
-
-pub const Ehdr = if (@sizeOf(usize) == 8) Elf64Ehdr else Elf32Ehdr;
-pub const Phdr = if (@sizeOf(usize) == 8) Elf64Phdr else Elf32Phdr;
-const EXPECTED_CLASS: u8 = if (@sizeOf(usize) == 8) ELFCLASS64 else ELFCLASS32;
+pub const Ehdr = if (@sizeOf(usize) == 8) std.elf.Elf64.Ehdr else std.elf.Elf32.Ehdr;
+pub const Phdr = if (@sizeOf(usize) == 8) std.elf.Elf64.Phdr else std.elf.Elf32.Phdr;
+const EXPECTED_CLASS: std.elf.CLASS = @enumFromInt(if (@sizeOf(usize) == 8) std.elf.ELFCLASS64 else std.elf.ELFCLASS32);
+const EXPECTED_DATA: std.elf.DATA = @enumFromInt(std.elf.ELFDATA2LSB);
 
 pub const LoadError = error{
     OutOfMemory,
@@ -95,6 +27,45 @@ pub const LoadError = error{
     SegmentOutOfRange,
     UserCopyFailed,
 };
+
+/// Rewinds an open FCB to byte 0 by resetting extent (`EX`), module (`S2`), and
+/// current record (`CR`) so sequential `C-20` reads restart from record 0.
+pub fn rewindFcb(fcb: *[36]u8) void {
+    fcb[12] = 0; // EX
+    fcb[14] = 0; // S2 (files >= 512 KB)
+    fcb[32] = 0; // CR
+}
+
+pub fn validateHeaderTyped(
+    comptime HeaderT: type,
+    comptime PhdrT: type,
+    expected_class: std.elf.CLASS,
+    hdr_buf: []const u8,
+    tpa_size: usize,
+) LoadError!HeaderT {
+    if (hdr_buf.len < @sizeOf(HeaderT)) return error.TruncatedElf;
+
+    var ehdr: HeaderT = undefined;
+    @memcpy(std.mem.asBytes(&ehdr), hdr_buf[0..@sizeOf(HeaderT)]);
+
+    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return error.InvalidElf;
+    if (ehdr.ident.class != expected_class) return error.InvalidElf;
+    if (ehdr.ident.data != EXPECTED_DATA or ehdr.ident.version != 1) return error.InvalidElf;
+    if (ehdr.type != std.elf.ET.EXEC or ehdr.machine != std.elf.EM.RISCV or ehdr.version != 1) return error.InvalidElf;
+    if (ehdr.phentsize != @sizeOf(PhdrT) or ehdr.phnum == 0) return error.InvalidElf;
+
+    const ph_bytes = std.math.mul(u64, ehdr.phnum, @sizeOf(PhdrT)) catch return error.InvalidElf;
+    const ph_end = std.math.add(u64, ehdr.phoff, ph_bytes) catch return error.InvalidElf;
+    if (ph_end > hdr_buf.len) return error.InvalidElf;
+
+    const tpa_end = std.math.add(usize, TPA_BASE, tpa_size) catch return error.SegmentOutOfRange;
+    if (ehdr.entry < TPA_BASE or ehdr.entry >= tpa_end) return error.SegmentOutOfRange;
+    return ehdr;
+}
+
+pub fn validateHeader(hdr_buf: []const u8, tpa_size: usize) LoadError!Ehdr {
+    return validateHeaderTyped(Ehdr, Phdr, EXPECTED_CLASS, hdr_buf, tpa_size);
+}
 
 fn closeFcbQuiet(fcb: *[36]u8) void {
     var regs: netreq.Regs = .{ .cl = 16 };
@@ -143,60 +114,44 @@ pub fn loadFromOpenFcb(fcb: *[36]u8, tpa_size: usize) (LoadError || osntry.Error
         hdr_len += 128;
     }
 
-    if (hdr_len < @sizeOf(Ehdr)) return error.TruncatedElf;
-
-    var ehdr: Ehdr = undefined;
-    @memcpy(std.mem.asBytes(&ehdr), hdr_buf[0..@sizeOf(Ehdr)]);
-
-    if (!std.mem.eql(u8, ehdr.e_ident[0..4], "\x7fELF")) return error.InvalidElf;
-    if (ehdr.e_ident[4] != EXPECTED_CLASS) return error.InvalidElf;
-    if (ehdr.e_ident[5] != ELFDATA2LSB or ehdr.e_ident[6] != EV_CURRENT) return error.InvalidElf;
-    if (ehdr.e_type != ET_EXEC or ehdr.e_machine != EM_RISCV or ehdr.e_version != 1) return error.InvalidElf;
-    if (ehdr.e_phentsize != @sizeOf(Phdr) or ehdr.e_phnum == 0) return error.InvalidElf;
-
-    const ph_bytes = std.math.mul(u64, ehdr.e_phnum, @sizeOf(Phdr)) catch return error.InvalidElf;
-    const ph_end = std.math.add(u64, ehdr.e_phoff, ph_bytes) catch return error.InvalidElf;
-    if (ph_end > hdr_len) return error.InvalidElf;
-
-    if (ehdr.e_entry < TPA_BASE or ehdr.e_entry >= tpa_end) return error.SegmentOutOfRange;
+    const ehdr = try validateHeader(hdr_buf[0..hdr_len], tpa_size);
 
     var loaded_any = false;
     var pi: usize = 0;
-    while (pi < ehdr.e_phnum) : (pi += 1) {
+    while (pi < ehdr.phnum) : (pi += 1) {
         try osntry.checkAbort();
-        const ph_off: usize = @intCast(ehdr.e_phoff + @as(u64, pi) * @sizeOf(Phdr));
+        const ph_off: usize = @intCast(ehdr.phoff + @as(u64, pi) * @sizeOf(Phdr));
         var ph: Phdr = undefined;
         @memcpy(std.mem.asBytes(&ph), hdr_buf[ph_off .. ph_off + @sizeOf(Phdr)]);
 
-        if (ph.p_type != PT_LOAD) continue;
-        if (ph.p_filesz > ph.p_memsz) return error.InvalidElf;
-        if (ph.p_memsz == 0) continue;
+        if (ph.type != std.elf.PT.LOAD) continue;
+        if (ph.filesz > ph.memsz) return error.InvalidElf;
+        if (ph.memsz == 0) continue;
 
-        if (ph.p_vaddr < TPA_BASE) return error.SegmentOutOfRange;
-        if (ph.p_vaddr > std.math.maxInt(usize) or ph.p_memsz > std.math.maxInt(usize)) {
+        if (ph.vaddr < TPA_BASE) return error.SegmentOutOfRange;
+        if (ph.vaddr > std.math.maxInt(usize) or ph.memsz > std.math.maxInt(usize)) {
             return error.SegmentOutOfRange;
         }
-        const vaddr: usize = @intCast(ph.p_vaddr);
-        const memsz: usize = @intCast(ph.p_memsz);
-        const filesz: usize = @intCast(ph.p_filesz);
+        const vaddr: usize = @intCast(ph.vaddr);
+        const memsz: usize = @intCast(ph.memsz);
+        const filesz: usize = @intCast(ph.filesz);
         const seg_end = std.math.add(usize, vaddr, memsz) catch return error.SegmentOutOfRange;
         if (seg_end > tpa_end) return error.SegmentOutOfRange;
 
         loaded_any = true;
-        const file_end = std.math.add(u64, ph.p_offset, ph.p_filesz) catch return error.InvalidElf;
-        var cur_off: u64 = ph.p_offset;
+        const file_end = std.math.add(u64, ph.offset, ph.filesz) catch return error.InvalidElf;
+        var cur_off: u64 = ph.offset;
 
-        // Rewind if a segment starts before the currently buffered record.
-        if (cur_off < file_end and cur_off < cur_rec_start and cur_off >= hdr_len) {
-            fcb[12] = 0;
-            fcb[32] = 0;
+        // Rewind if the file-backed portion needs records before cur_rec_start.
+        if (cur_off < file_end and file_end > hdr_len and @max(cur_off, @as(u64, hdr_len)) < cur_rec_start) {
+            rewindFcb(fcb);
             stream_pos = 0;
             cur_rec_start = 0;
         }
 
         while (cur_off < file_end) {
             try osntry.checkAbort();
-            const seg_rel: usize = @intCast(cur_off - ph.p_offset);
+            const seg_rel: usize = @intCast(cur_off - ph.offset);
             const dst_addr = vaddr + seg_rel;
 
             if (cur_off < hdr_len) {
@@ -235,5 +190,125 @@ pub fn loadFromOpenFcb(fcb: *[36]u8, tpa_size: usize) (LoadError || osntry.Error
     if (!loaded_any) return error.InvalidElf;
 
     hal.fenceI();
-    return @intCast(ehdr.e_entry);
+    return @intCast(ehdr.entry);
+}
+
+// --- Host unit tests ---
+
+test "rewindFcb resets EX (fcb[12]), S2 (fcb[14]), and CR (fcb[32]) to zero" {
+    var fcb: [36]u8 = @splat(0xAA);
+    fcb[0] = 1;
+    @memcpy(fcb[1..9], "PROG    ");
+    @memcpy(fcb[9..12], "R64");
+    fcb[12] = 0x1F; // EX
+    fcb[14] = 0x03; // S2 (> 512 KB offset)
+    fcb[32] = 0x7F; // CR
+
+    rewindFcb(&fcb);
+
+    try std.testing.expectEqual(@as(u8, 0), fcb[12]);
+    try std.testing.expectEqual(@as(u8, 0), fcb[14]);
+    try std.testing.expectEqual(@as(u8, 0), fcb[32]);
+    try std.testing.expectEqual(@as(u8, 1), fcb[0]);
+    try std.testing.expectEqualSlices(u8, "PROG    R64", fcb[1..12]);
+    try std.testing.expectEqual(@as(u8, 0xAA), fcb[13]);
+    try std.testing.expectEqual(@as(u8, 0xAA), fcb[33]);
+}
+
+test "validateHeaderTyped validates std.elf ELF64 and ELF32 headers" {
+    const tpa_size: usize = 8 * 1024 * 1024;
+
+    var buf64: [256]u8 = @splat(0);
+    var eh64: std.elf.Elf64.Ehdr = std.mem.zeroes(std.elf.Elf64.Ehdr);
+    eh64.ident = .{
+        .magic = std.elf.MAGIC.*,
+        .class = @enumFromInt(std.elf.ELFCLASS64),
+        .data = @enumFromInt(std.elf.ELFDATA2LSB),
+        .version = 1,
+        .osabi = .NONE,
+        .abiversion = 0,
+    };
+    eh64.type = std.elf.ET.EXEC;
+    eh64.machine = std.elf.EM.RISCV;
+    eh64.version = 1;
+    eh64.entry = TPA_BASE;
+    eh64.phoff = @sizeOf(std.elf.Elf64.Ehdr);
+    eh64.ehsize = @sizeOf(std.elf.Elf64.Ehdr);
+    eh64.phentsize = @sizeOf(std.elf.Elf64.Phdr);
+    eh64.phnum = 1;
+    @memcpy(buf64[0..@sizeOf(std.elf.Elf64.Ehdr)], std.mem.asBytes(&eh64));
+
+    const parsed64 = try validateHeaderTyped(
+        std.elf.Elf64.Ehdr,
+        std.elf.Elf64.Phdr,
+        @enumFromInt(std.elf.ELFCLASS64),
+        &buf64,
+        tpa_size,
+    );
+    try std.testing.expectEqual(@as(u64, TPA_BASE), parsed64.entry);
+
+    // Reject truncated, bad magic, wrong class, and out-of-range entry.
+    try std.testing.expectError(error.TruncatedElf, validateHeaderTyped(
+        std.elf.Elf64.Ehdr,
+        std.elf.Elf64.Phdr,
+        @enumFromInt(std.elf.ELFCLASS64),
+        buf64[0..16],
+        tpa_size,
+    ));
+    try std.testing.expectError(error.InvalidElf, validateHeaderTyped(
+        std.elf.Elf64.Ehdr,
+        std.elf.Elf64.Phdr,
+        @enumFromInt(std.elf.ELFCLASS32),
+        &buf64,
+        tpa_size,
+    ));
+
+    var bad_magic = buf64;
+    bad_magic[0] = 0;
+    try std.testing.expectError(error.InvalidElf, validateHeaderTyped(
+        std.elf.Elf64.Ehdr,
+        std.elf.Elf64.Phdr,
+        @enumFromInt(std.elf.ELFCLASS64),
+        &bad_magic,
+        tpa_size,
+    ));
+
+    var eh32: std.elf.Elf32.Ehdr = std.mem.zeroes(std.elf.Elf32.Ehdr);
+    eh32.ident = .{
+        .magic = std.elf.MAGIC.*,
+        .class = @enumFromInt(std.elf.ELFCLASS32),
+        .data = @enumFromInt(std.elf.ELFDATA2LSB),
+        .version = 1,
+        .osabi = .NONE,
+        .abiversion = 0,
+    };
+    eh32.type = std.elf.ET.EXEC;
+    eh32.machine = std.elf.EM.RISCV;
+    eh32.version = 1;
+    eh32.entry = TPA_BASE + 0x100;
+    eh32.phoff = @sizeOf(std.elf.Elf32.Ehdr);
+    eh32.ehsize = @sizeOf(std.elf.Elf32.Ehdr);
+    eh32.phentsize = @sizeOf(std.elf.Elf32.Phdr);
+    eh32.phnum = 1;
+    var buf32: [128]u8 = @splat(0);
+    @memcpy(buf32[0..@sizeOf(std.elf.Elf32.Ehdr)], std.mem.asBytes(&eh32));
+
+    const parsed32 = try validateHeaderTyped(
+        std.elf.Elf32.Ehdr,
+        std.elf.Elf32.Phdr,
+        @enumFromInt(std.elf.ELFCLASS32),
+        &buf32,
+        tpa_size,
+    );
+    try std.testing.expectEqual(@as(u32, TPA_BASE + 0x100), parsed32.entry);
+
+    eh32.entry = TPA_BASE - 4;
+    @memcpy(buf32[0..@sizeOf(std.elf.Elf32.Ehdr)], std.mem.asBytes(&eh32));
+    try std.testing.expectError(error.SegmentOutOfRange, validateHeaderTyped(
+        std.elf.Elf32.Ehdr,
+        std.elf.Elf32.Phdr,
+        @enumFromInt(std.elf.ELFCLASS32),
+        &buf32,
+        tpa_size,
+    ));
 }

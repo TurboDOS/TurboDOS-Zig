@@ -83,9 +83,12 @@ enter_user_asm:
     /* Ensure interrupts are off while transitioning sscratch / sepc / sstatus. */
     csrci   sstatus, 0x2
 
-    /* Set FS=Initial (1<<13), SPIE=1 (1<<5), SPP=0, SIE=0 so clear_user_fp can execute. */
+    /* Set FS=Initial (1<<13), SPIE=1 (1<<5), SPP=0, SIE=0 so clear_user_fp can execute,
+       preserving UXL and all other upper sstatus bits on RV64 hardware. */
+    li      t0, (3 << 13) | (1 << 8) | (1 << 5) | (1 << 1)
+    csrc    sstatus, t0
     li      t0, (1 << 13) | (1 << 5)
-    csrw    sstatus, t0
+    csrs    sstatus, t0
 
     /* Preserve entry (a0) and user_sp (a1) in callee-saved s0/s1? No, clear_user_fp
        only touches FP registers and ra, so saving a0/a1 in s0/s1 is unnecessary,
@@ -94,9 +97,12 @@ enter_user_asm:
     mv      s1, a1
     call    clear_user_fp
 
-    /* Reset sstatus to FS=Initial (clear_user_fp set FS=Dirty), SPIE=1, SPP=0, SIE=0. */
+    /* Reset sstatus to FS=Initial (clear_user_fp set FS=Dirty), SPIE=1, SPP=0, SIE=0,
+       preserving UXL and all other upper sstatus bits on RV64 hardware. */
+    li      t0, (3 << 13) | (1 << 8) | (1 << 5) | (1 << 1)
+    csrc    sstatus, t0
     li      t0, (1 << 13) | (1 << 5)
-    csrw    sstatus, t0
+    csrs    sstatus, t0
     csrw    sepc, s0
 
     /* Store kernel sp into sscratch and switch sp to user_sp. */
