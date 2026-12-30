@@ -795,6 +795,7 @@ const MockCtx = struct {
     login_mask: u16 = 0b0011,
     ro_mask: u16 = 0,
     supports_t44: bool = true,
+    t44_mask: u16 = 0xFFFF,
     use_fatdir: bool = false,
     cwd: [16][]const u8 = @splat("/"),
     files: std.ArrayList(MockFile) = .empty,
@@ -971,8 +972,8 @@ const MockCtx = struct {
     }
     fn mockOpenLen(raw: *anyopaque, fcb: *[36]u8) u16 {
         const self: *MockCtx = @ptrCast(@alignCast(raw));
-        if (!self.supports_t44) return 0xFFFF;
         const drv = self.resolveDrv(fcb);
+        if (!self.supports_t44 or (self.t44_mask & (@as(u16, 1) << @intCast(drv & 0x0F))) == 0) return 0xFFFF;
         const fidx = self.findFile(drv, self.cur_user, self.cwd[drv], fcb[1..12]) orelse return 0xFF;
         if (self.files.items[fidx].fail_open) return 0xFF;
         const h = self.allocHandle(fidx, false) orelse return 0xFF;
@@ -991,7 +992,8 @@ const MockCtx = struct {
     }
     fn mockMakeLen(raw: *anyopaque, fcb: *[36]u8) u16 {
         const self: *MockCtx = @ptrCast(@alignCast(raw));
-        if (!self.supports_t44) return 0xFFFF;
+        const drv = self.resolveDrv(fcb);
+        if (!self.supports_t44 or (self.t44_mask & (@as(u16, 1) << @intCast(drv & 0x0F))) == 0) return 0xFFFF;
         return mockMakeCpm(raw, fcb);
     }
     fn mockMakeCpm(raw: *anyopaque, fcb: *[36]u8) u8 {
@@ -1210,4 +1212,34 @@ test "COPY rejects non-UG5 ;B and ;C options" {
     try std.testing.expectError(error.InvalidOption, tdos.prompt.parseArgs("A.TXT B: ;C", 2, copy_allowed));
     const ok = try tdos.prompt.parseArgs("A.TXT B: ;A;E;N;R", 2, copy_allowed);
     try std.testing.expect(ok.flags.opt_a and ok.flags.opt_e and ok.flags.opt_n and ok.flags.opt_r);
+}
+
+test "COPY between tdfsd (T-44/45) drive and legacy CP/M master (no T-44/45)" {
+    // Drive A: (0) has T-44/45; Drive B: (1) is a legacy TurboDOS 1.4x master without T-44/45.
+    var ctx: MockCtx = .{
+        .alloc = std.testing.allocator,
+        .t44_mask = 0b0001,
+    };
+    defer ctx.deinit();
+
+    const text67 = "Line 1 from Z80 TurboDOS 1.4x master without T-44/T-45 extensions!\n";
+    try std.testing.expectEqual(@as(usize, 67), text67.len);
+    _ = try ctx.addFile(1, 0, "/", "TEST.TXT", text67);
+    _ = try ctx.addFile(0, 0, "/", "README.TXT", "Hello from tdfsd with exact byte length!");
+
+    // Copy from non-T-44 master (B:) to T-44 tdfsd (A:): must copy whole record, not 1 byte.
+    const rc1 = runCopyCore(ctx.ops(), std.testing.allocator, "B:TEST.TXT", "A:BACK.TXT", .{ .opt_n = true });
+    try std.testing.expectEqual(@as(usize, 0), rc1);
+    const back_idx = ctx.findFile(0, 0, "/", "BACK    TXT").?;
+    try std.testing.expectEqual(@as(usize, 128), ctx.files.items[back_idx].data.items.len);
+    try std.testing.expectEqualSlices(u8, text67, ctx.files.items[back_idx].data.items[0..67]);
+
+    // Copy from T-44 tdfsd (A:) to non-T-45 master (B:): must fall back to C-22 and succeed.
+    ctx.out.clearRetainingCapacity();
+    const rc2 = runCopyCore(ctx.ops(), std.testing.allocator, "A:README.TXT", "B:WRITTEN.TXT", .{ .opt_n = true });
+    try std.testing.expectEqual(@as(usize, 0), rc2);
+    const wr_idx = ctx.findFile(1, 0, "/", "WRITTEN TXT").?;
+    try std.testing.expectEqual(@as(usize, 128), ctx.files.items[wr_idx].data.items.len);
+    try std.testing.expectEqualSlices(u8, "Hello from tdfsd with exact byte length!", ctx.files.items[wr_idx].data.items[0..40]);
+    try std.testing.expectEqual(@as(u8, 0x1A), ctx.files.items[wr_idx].data.items[40]);
 }

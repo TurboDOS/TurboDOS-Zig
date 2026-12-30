@@ -32,7 +32,10 @@ export fn main() callconv(.c) usize {
     const drv_ch: u8 = 'A' + @as(u8, @intCast(drv & 0x0F));
     var ai: tdos.tdos.TdosAllocInfo = .{ .drv = drv };
     const rc = tdos.sys.tdosAllocInfo(&ai);
-    if (rc != 0) {
+    if (rc == 0xFFFE) {
+        tdos.io.writeLine("Network error");
+        return 1;
+    } else if (rc != 0) {
         tdos.io.writeLine("Invalid drive");
         return 1;
     }

@@ -10,9 +10,16 @@
 //! and never shorten filenames silently.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
+
+comptime {
+    if (builtin.is_test) {
+        _ = tdfsd_fs;
+    }
+}
 
 pub const ENOTSUP: i32 = -95;
 
