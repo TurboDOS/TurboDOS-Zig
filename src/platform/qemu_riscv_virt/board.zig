@@ -4,12 +4,18 @@
 
 const std = @import("std");
 const csr = @import("../../arch/riscv/csr.zig");
+const ctx_mod = @import("../../arch/riscv/context.zig");
 const plic = @import("../../arch/riscv/plic.zig");
 const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const hal = @import("../../hal.zig");
 
 extern fn trap_entry() callconv(.c) void;
+extern const __kernel_start: u8;
+extern const __kernel_end: u8;
+
+pub const Context = ctx_mod.Context;
+pub const ProcessEntry = ctx_mod.ProcessEntry;
 
 const FALLBACK_VIRT_UART_BASE: usize = 0x1000_0000;
 const TICK_HZ: u64 = 50;
@@ -163,6 +169,23 @@ pub fn dtbRange() hal.MemRange {
         .start = info.dtb_start,
         .size = info.dtb_size,
     };
+}
+
+pub fn kernelRange() hal.MemRange {
+    const start = @intFromPtr(&__kernel_start);
+    const end = @intFromPtr(&__kernel_end);
+    return .{
+        .start = start,
+        .size = end - start,
+    };
+}
+
+pub fn contextInit(ctx: *Context, stack_top: usize, entry: ProcessEntry, arg: usize) void {
+    ctx_mod.contextInit(ctx, stack_top, entry, arg);
+}
+
+pub inline fn contextSwitch(from: *Context, to: *const Context) void {
+    ctx_mod.contextSwitch(from, to);
 }
 
 pub fn consoleDeviceAddr() usize {

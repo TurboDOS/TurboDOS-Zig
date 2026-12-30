@@ -12,6 +12,8 @@ pub const InterruptSource = enum {
 };
 
 pub const InterruptHandler = *const fn () void;
+pub const Context = impl.Context;
+pub const ProcessEntry = impl.ProcessEntry;
 
 pub const MemRange = struct {
     start: usize,
@@ -78,6 +80,18 @@ pub fn ramSize() usize {
 
 pub fn dtbRange() MemRange {
     return impl.dtbRange();
+}
+
+pub fn kernelRange() MemRange {
+    return impl.kernelRange();
+}
+
+pub fn contextInit(ctx: *Context, stack_top: usize, entry: ProcessEntry, arg: usize) void {
+    impl.contextInit(ctx, stack_top, entry, arg);
+}
+
+pub inline fn contextSwitch(from: *Context, to: *const Context) void {
+    impl.contextSwitch(from, to);
 }
 
 pub fn consoleDeviceAddr() usize {

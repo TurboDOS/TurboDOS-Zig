@@ -1,0 +1,515 @@
+//! TurboDOS Process Dispatcher (`DSPCHR`)
+//!
+//! Non-preemptive cooperative kernel dispatcher matching TurboDOS `DSPCHR`:
+//! - All dispatcher state lives in a single `Dispatcher` struct (Phase 2 SMP ready).
+//! - Context switches occur only in `wait()`, `delay()`, and process exit.
+//! - Interrupts are masked while modifying ready/wait/delay queues or semaphores.
+//! - `Semaphore.signal()`, `MessageNode.send()`, and `onTick()` are ISR-safe.
+
+const std = @import("std");
+const hal = @import("hal");
+const memmgr = @import("memmgr.zig");
+
+pub const Error = error{
+    OutOfMemory,
+    OutOfPollSlots,
+};
+
+pub const ProcessState = enum {
+    ready,
+    running,
+    waiting,
+    delayed,
+    exited,
+};
+
+pub const Process = struct {
+    id: u8 = 0,
+    name: [16]u8 = @splat(0),
+    name_len: u8 = 0,
+    state: ProcessState = .ready,
+    is_idle: bool = false,
+    ctx: hal.Context = .{},
+    stack_base: usize = 0,
+    wake_tick: u64 = 0,
+    q_next: ?*Process = null,
+    q_prev: ?*Process = null,
+    all_next: ?*Process = null,
+    all_prev: ?*Process = null,
+
+    pub fn nameSlice(self: *const Process) []const u8 {
+        return self.name[0..self.name_len];
+    }
+};
+
+const ProcessQueue = struct {
+    head: ?*Process = null,
+    tail: ?*Process = null,
+    len: usize = 0,
+
+    fn isEmpty(self: *const ProcessQueue) bool {
+        return self.head == null;
+    }
+
+    fn pushBack(self: *ProcessQueue, proc: *Process) void {
+        proc.q_next = null;
+        proc.q_prev = self.tail;
+        if (self.tail) |t| {
+            t.q_next = proc;
+        } else {
+            self.head = proc;
+        }
+        self.tail = proc;
+        self.len += 1;
+    }
+
+    fn popFront(self: *ProcessQueue) ?*Process {
+        const first = self.head orelse return null;
+        self.head = first.q_next;
+        if (self.head) |h| {
+            h.q_prev = null;
+        } else {
+            self.tail = null;
+        }
+        first.q_next = null;
+        first.q_prev = null;
+        self.len -= 1;
+        return first;
+    }
+
+    fn remove(self: *ProcessQueue, proc: *Process) void {
+        if (proc.q_prev) |p| {
+            p.q_next = proc.q_next;
+        } else {
+            self.head = proc.q_next;
+        }
+        if (proc.q_next) |n| {
+            n.q_prev = proc.q_prev;
+        } else {
+            self.tail = proc.q_prev;
+        }
+        proc.q_next = null;
+        proc.q_prev = null;
+        self.len -= 1;
+    }
+};
+
+pub const PollFn = *const fn (ctx: usize) void;
+const MAX_POLLS: usize = 32;
+
+const PollSlot = struct {
+    func: ?PollFn = null,
+    ctx: usize = 0,
+};
+
+const MsgItem = struct {
+    next: ?*MsgItem = null,
+    payload: *anyopaque,
+};
+
+pub const Dispatcher = struct {
+    started: bool = false,
+    next_pid: u8 = 1,
+    current: ?*Process = null,
+    idle_proc: ?*Process = null,
+    pending_exit: ?*Process = null,
+    ready_queue: ProcessQueue = .{},
+    delay_queue: ProcessQueue = .{},
+    all_head: ?*Process = null,
+    all_tail: ?*Process = null,
+    polls: [MAX_POLLS]PollSlot = @splat(.{}),
+    active_polls: usize = 0,
+    switch_count: u64 = 0,
+    idle_wfi_count: u64 = 0,
+    proc_pool: memmgr.Pool(Process) = .{},
+    msg_item_pool: memmgr.Pool(MsgItem) = .{},
+
+    fn linkAllProcsLocked(self: *Dispatcher, proc: *Process) void {
+        proc.all_next = null;
+        proc.all_prev = self.all_tail;
+        if (self.all_tail) |t| {
+            t.all_next = proc;
+        } else {
+            self.all_head = proc;
+        }
+        self.all_tail = proc;
+    }
+
+    fn unlinkAllProcsLocked(self: *Dispatcher, proc: *Process) void {
+        if (proc.all_prev) |p| {
+            p.all_next = proc.all_next;
+        } else {
+            self.all_head = proc.all_next;
+        }
+        if (proc.all_next) |n| {
+            n.all_prev = proc.all_prev;
+        } else {
+            self.all_tail = proc.all_prev;
+        }
+        proc.all_next = null;
+        proc.all_prev = null;
+    }
+
+    fn reapExitedLocked(self: *Dispatcher) void {
+        if (self.pending_exit) |dead| {
+            if (dead != self.current) {
+                self.pending_exit = null;
+                if (dead.stack_base != 0) {
+                    memmgr.freeStack(dead.stack_base);
+                    dead.stack_base = 0;
+                }
+                self.proc_pool.free(dead);
+            }
+        }
+    }
+
+    fn runPolls(self: *Dispatcher) void {
+        if (@atomicLoad(usize, &self.active_polls, .acquire) == 0) return;
+        for (0..MAX_POLLS) |i| {
+            const irq = hal.disableInterrupts();
+            const slot = self.polls[i];
+            hal.restoreInterrupts(irq);
+            if (slot.func) |f| {
+                f(slot.ctx);
+            }
+        }
+    }
+
+    /// Picks the next runnable process (or idle) and performs a context switch.
+    /// Caller MUST hold interrupts disabled and have already placed `current`
+    /// onto its target queue (or left `idle_proc` off `ready_queue`).
+    fn dispatchLocked(self: *Dispatcher) void {
+        self.runPolls();
+
+        const curr = self.current.?;
+        const next = self.ready_queue.popFront() orelse self.idle_proc.?;
+
+        if (next == curr) {
+            curr.state = .running;
+            return;
+        }
+
+        next.state = .running;
+        self.current = next;
+        self.switch_count += 1;
+        hal.contextSwitch(&curr.ctx, &next.ctx);
+
+        // Resumed back in `curr`.
+        self.reapExitedLocked();
+    }
+};
+
+/// Phase 1 single-CPU dispatcher instance (becomes per-CPU in Phase 2 SMP).
+pub var disp: Dispatcher = .{};
+
+pub const Semaphore = struct {
+    count: isize = 0,
+    waiters: ProcessQueue = .{},
+
+    pub fn init(initial_count: isize) Semaphore {
+        return .{ .count = initial_count };
+    }
+
+    /// `WAIT#`: decrements count; blocks in FIFO order if count < 0.
+    pub fn wait(self: *Semaphore) void {
+        const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+
+        self.count -= 1;
+        if (self.count >= 0) return;
+
+        const curr = disp.current orelse @panic("Semaphore.wait called before dispatcher start");
+        if (curr.is_idle) @panic("idle process cannot wait on semaphore");
+
+        curr.state = .waiting;
+        self.waiters.pushBack(curr);
+        disp.dispatchLocked();
+    }
+
+    /// `SIGNAL#`: increments count and wakes longest-waiting process (FIFO).
+    /// Safe to call from ISRs.
+    pub fn signal(self: *Semaphore) void {
+        const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+
+        self.count += 1;
+        if (self.waiters.popFront()) |waiter| {
+            waiter.state = .ready;
+            disp.ready_queue.pushBack(waiter);
+        }
+    }
+};
+
+pub const MessageNode = struct {
+    sem: Semaphore = Semaphore.init(0),
+    head: ?*MsgItem = null,
+    tail: ?*MsgItem = null,
+
+    /// `SNDMSG#`: appends `msg` to the FIFO queue and signals the semaphore.
+    /// Safe to call from ISRs.
+    pub fn send(self: *MessageNode, msg: *anyopaque) Error!void {
+        const item = disp.msg_item_pool.alloc() orelse return error.OutOfMemory;
+        item.* = .{
+            .next = null,
+            .payload = msg,
+        };
+
+        const irq = hal.disableInterrupts();
+        if (self.tail) |t| {
+            t.next = item;
+        } else {
+            self.head = item;
+        }
+        self.tail = item;
+        hal.restoreInterrupts(irq);
+
+        self.sem.signal();
+    }
+
+    /// `RCVMSG#`: waits until a message is queued and returns it in FIFO order.
+    pub fn receive(self: *MessageNode) *anyopaque {
+        self.sem.wait();
+
+        const irq = hal.disableInterrupts();
+        const item = self.head orelse @panic("MessageNode.receive: empty queue after semaphore wait");
+        self.head = item.next;
+        if (self.head == null) {
+            self.tail = null;
+        }
+        hal.restoreInterrupts(irq);
+
+        const payload = item.payload;
+        disp.msg_item_pool.free(item);
+        return payload;
+    }
+};
+
+fn allocProcessStruct(name: []const u8, entry: hal.ProcessEntry, arg: usize, is_idle: bool) Error!*Process {
+    const proc = disp.proc_pool.alloc() orelse return error.OutOfMemory;
+    errdefer disp.proc_pool.free(proc);
+
+    const stack = memmgr.allocStack() orelse return error.OutOfMemory;
+
+    var name_buf: [16]u8 = @splat(0);
+    const copy_len: usize = @min(name.len, name_buf.len);
+    @memcpy(name_buf[0..copy_len], name[0..copy_len]);
+
+    const irq = hal.disableInterrupts();
+    const pid = disp.next_pid;
+    disp.next_pid +%= 1;
+    if (disp.next_pid == 0) disp.next_pid = 1;
+    hal.restoreInterrupts(irq);
+
+    proc.* = .{
+        .id = pid,
+        .name = name_buf,
+        .name_len = @intCast(copy_len),
+        .state = .ready,
+        .is_idle = is_idle,
+        .stack_base = stack.base,
+    };
+    hal.contextInit(&proc.ctx, stack.top, entry, arg);
+    return proc;
+}
+
+pub fn init() void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    hal.setInterruptHandler(.timer, null);
+    disp = .{};
+}
+
+/// `CRPROC#`: creates a process with a canary-guarded stack and queues it on `ready_queue`.
+pub fn createProcess(name: []const u8, entry: hal.ProcessEntry, arg: usize) Error!*Process {
+    const proc = try allocProcessStruct(name, entry, arg, false);
+
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    disp.reapExitedLocked();
+    disp.linkAllProcsLocked(proc);
+    disp.ready_queue.pushBack(proc);
+    return proc;
+}
+
+fn idleLoop(_: usize) callconv(.c) void {
+    while (true) {
+        {
+            const irq = hal.disableInterrupts();
+            disp.reapExitedLocked();
+            hal.restoreInterrupts(irq);
+        }
+
+        disp.runPolls();
+
+        const irq = hal.disableInterrupts();
+        if (!disp.ready_queue.isEmpty()) {
+            disp.dispatchLocked();
+            hal.restoreInterrupts(irq);
+            continue;
+        }
+        disp.idle_wfi_count += 1;
+        hal.waitInterrupt();
+        hal.restoreInterrupts(irq);
+    }
+}
+
+/// Timer ISR hook: wakes delayed processes whose `wake_tick` has elapsed.
+pub fn onTick() void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    if (!disp.started) return;
+    const now = hal.ticks50Hz();
+
+    var cur = disp.delay_queue.head;
+    while (cur) |proc| {
+        const next = proc.q_next;
+        if (now >= proc.wake_tick) {
+            disp.delay_queue.remove(proc);
+            proc.state = .ready;
+            disp.ready_queue.pushBack(proc);
+        }
+        cur = next;
+    }
+}
+
+/// Starts the dispatcher, creating the idle process, hooking the 50 Hz timer,
+/// and switching into the first runnable process. Never returns.
+pub fn start() noreturn {
+    const idle = allocProcessStruct("idle", idleLoop, 0, true) catch
+        @panic("dspchr: failed to allocate idle process");
+
+    const irq = hal.disableInterrupts();
+    disp.linkAllProcsLocked(idle);
+    disp.idle_proc = idle;
+    disp.started = true;
+    hal.setInterruptHandler(.timer, onTick);
+
+    const first = disp.ready_queue.popFront() orelse idle;
+    first.state = .running;
+    disp.current = first;
+    disp.switch_count += 1;
+
+    var boot_dummy_ctx: hal.Context = .{};
+    hal.contextSwitch(&boot_dummy_ctx, &first.ctx);
+    _ = irq;
+
+    while (true) {
+        hal.waitInterrupt();
+    }
+}
+
+/// `DELAY#`: `0` yields once (round-robin); `> 0` sleeps until `ticks50Hz() >= wake_tick`.
+pub fn delay(ticks: u64) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    const curr = disp.current orelse @panic("dspchr.delay called before start");
+    if (curr.is_idle) @panic("idle process cannot call delay");
+
+    if (ticks == 0) {
+        curr.state = .ready;
+        disp.ready_queue.pushBack(curr);
+    } else {
+        curr.wake_tick = hal.ticks50Hz() + ticks;
+        curr.state = .delayed;
+        disp.delay_queue.pushBack(curr);
+    }
+    disp.dispatchLocked();
+}
+
+/// `LNKPOL#`: registers a poll routine invoked on every dispatch cycle.
+pub fn linkPoll(func: PollFn, ctx: usize) Error!void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    for (&disp.polls) |slot| {
+        if (slot.func == func and slot.ctx == ctx) return;
+    }
+    for (&disp.polls) |*slot| {
+        if (slot.func == null) {
+            slot.* = .{ .func = func, .ctx = ctx };
+            disp.active_polls += 1;
+            return;
+        }
+    }
+    return error.OutOfPollSlots;
+}
+
+/// `UNLINK#`: removes a registered poll routine.
+pub fn unlinkPoll(func: PollFn, ctx: usize) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    for (&disp.polls) |*slot| {
+        if (slot.func == func and slot.ctx == ctx) {
+            slot.* = .{};
+            if (disp.active_polls > 0) {
+                disp.active_polls -= 1;
+            }
+        }
+    }
+}
+
+/// Verifies that no live process's kernel stack canary was overwritten.
+pub fn checkAllStacks() bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+
+    var cur = disp.all_head;
+    while (cur) |proc| {
+        if (proc.stack_base != 0) {
+            if (!memmgr.checkStackCanary(proc.stack_base)) {
+                return false;
+            }
+        }
+        cur = proc.all_next;
+    }
+    return true;
+}
+
+pub fn switchCount() u64 {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return disp.switch_count;
+}
+
+pub fn idleWfiCount() u64 {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return disp.idle_wfi_count;
+}
+
+pub fn readyCount() usize {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return disp.ready_queue.len;
+}
+
+export fn dspchr_process_exit() callconv(.c) noreturn {
+    _ = hal.disableInterrupts();
+    const curr = disp.current orelse @panic("dspchr_process_exit with no current process");
+    if (curr.is_idle) @panic("idle process exited");
+
+    if (curr.stack_base != 0 and !memmgr.checkStackCanary(curr.stack_base)) {
+        @panic("stack canary corrupted on process exit");
+    }
+
+    disp.reapExitedLocked();
+    disp.unlinkAllProcsLocked(curr);
+    curr.state = .exited;
+    disp.pending_exit = curr;
+
+    const next = disp.ready_queue.popFront() orelse disp.idle_proc.?;
+    next.state = .running;
+    disp.current = next;
+    disp.switch_count += 1;
+
+    hal.contextSwitch(&curr.ctx, &next.ctx);
+    unreachable;
+}
+
+comptime {
+    _ = &dspchr_process_exit;
+}
