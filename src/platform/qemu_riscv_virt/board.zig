@@ -11,8 +11,14 @@ const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
 const hal = @import("../../hal.zig");
+const user_mem = @import("../../arch/riscv/user_mem.zig");
+const mmu = switch (build_options.arch) {
+    .rv64 => @import("../../arch/riscv/mmu_sv39.zig"),
+    .rv32 => @import("../../arch/riscv/mmu_sv32.zig"),
+};
 
 extern fn trap_entry() callconv(.c) void;
+extern fn enter_user_asm(entry: usize, user_sp: usize) callconv(.c) void;
 extern const __kernel_start: u8;
 extern const __kernel_end: u8;
 
@@ -33,6 +39,9 @@ var console_tx_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
 var tx_wait_handler: ?hal.TxWaitHandler = null;
+var syscall_handler: ?hal.SyscallHandler = null;
+var user_tick_handler: ?hal.UserTickHandler = null;
+var user_exit_result: hal.UserExit = .aborted;
 
 var reserved_buf: [dtb.MAX_RESERVED_RANGES]hal.PhysRange = @splat(.{ .start = 0, .size = 0 });
 var reserved_len: usize = 0;
@@ -93,7 +102,8 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
         };
     }
 
-    // Direct trap vector mode (lower 2 bits = 0).
+    // Direct trap vector mode (lower 2 bits = 0), with sscratch == 0 in S-mode.
+    csr.writeSscratch(0);
     csr.writeStvec(@intFromPtr(&trap_entry) & ~@as(usize, 0x3));
 
     // Schedule first 50 Hz timer tick.
@@ -108,9 +118,10 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
     initialized = true;
 }
 
-export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
+export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
     const is_irq = (tf.scause & csr.CAUSE_INTERRUPT_BIT) != 0;
     const code = tf.scause & ~csr.CAUSE_INTERRUPT_BIT;
+    const from_user = (tf.sstatus & csr.SSTATUS_SPP) == 0;
 
     if (is_irq) {
         switch (code) {
@@ -123,6 +134,17 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
                 }
                 csr.sbiSetTimer(next_tick_deadline);
                 if (timer_handler) |h| h();
+                if (from_user) {
+                    if (user_tick_handler) |uh| {
+                        enableInterrupts();
+                        const keep_going = uh();
+                        _ = disableInterrupts();
+                        if (!keep_going) {
+                            user_exit_result = .aborted;
+                            return 1;
+                        }
+                    }
+                }
             },
             csr.CAUSE_SUPERVISOR_EXTERNAL => {
                 const irq = plic.claim();
@@ -145,7 +167,45 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) void {
             },
             else => {},
         }
-        return;
+        return 0;
+    }
+
+    if (from_user) {
+        if (code == csr.CAUSE_USER_ECALL) {
+            tf.sepc +%= 4;
+            if (syscall_handler) |sh| {
+                const a7 = tf.regs[17];
+                const a0 = tf.regs[10];
+                const a1 = tf.regs[11];
+                const a2 = tf.regs[12];
+                enableInterrupts();
+                const res = sh(a7, a0, a1, a2);
+                _ = disableInterrupts();
+                switch (res) {
+                    .continue_with_result => |val| {
+                        tf.regs[10] = val;
+                        return 0;
+                    },
+                    .exit => |exit_code| {
+                        user_exit_result = .{ .exited = exit_code };
+                        return 1;
+                    },
+                    .aborted => {
+                        user_exit_result = .aborted;
+                        return 1;
+                    },
+                }
+            }
+            user_exit_result = .aborted;
+            return 1;
+        }
+
+        user_exit_result = .{ .fault = .{
+            .scause = tf.scause,
+            .sepc = tf.sepc,
+            .stval = tf.stval,
+        } };
+        return 1;
     }
 
     var buf: [160]u8 = undefined;
@@ -340,4 +400,52 @@ pub fn panicHalt(msg: []const u8, ret_addr: ?usize) noreturn {
     }
     consoleWritePolled("\r\n");
     csr.sbiShutdown(true);
+}
+
+pub fn mmuSetPageAllocator(alloc: hal.PageAllocFn, free: hal.PageFreeFn) void {
+    mmu.setPageAllocator(alloc, free);
+}
+
+pub fn mmuCreateUser(tpa_size: usize) !void {
+    try mmu.createUser(tpa_size, ramStart(), ramSize(), info.uart_base, info.plic_base);
+}
+
+pub fn mmuDestroyUser() void {
+    mmu.destroyUser();
+}
+
+pub fn fenceI() void {
+    csr.fenceI();
+}
+
+pub fn isValidUserRange(user_addr: usize, len: usize) bool {
+    return user_mem.isValidUserRange(user_addr, len, mmu.activeTpaSize());
+}
+
+pub fn copyFromUser(dst: []u8, user_addr: usize) bool {
+    return user_mem.copyFromUser(dst, user_addr, mmu.activeTpaSize());
+}
+
+pub fn copyToUser(user_addr: usize, src: []const u8) bool {
+    return user_mem.copyToUser(user_addr, src, mmu.activeTpaSize());
+}
+
+pub fn setSyscallHandler(handler: ?hal.SyscallHandler) void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    syscall_handler = handler;
+}
+
+pub fn setUserTickHandler(handler: ?hal.UserTickHandler) void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    user_tick_handler = handler;
+}
+
+pub fn enterUser(entry: usize, user_sp: usize) hal.UserExit {
+    const prev_irq = disableInterrupts();
+    defer restoreInterrupts(prev_irq);
+    user_exit_result = .aborted;
+    enter_user_asm(entry, user_sp);
+    return user_exit_result;
 }

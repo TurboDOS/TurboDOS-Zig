@@ -16,6 +16,8 @@ const link_v3 = if (builtin.is_test) struct {} else @import("link_v3.zig");
 const netreq = if (builtin.is_test) struct {} else @import("netreq.zig");
 const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
+const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
+const sysgen_par = @import("sysgen_par.zig");
 
 pub const FcbParseError = error{
     InvalidDrive,
@@ -515,6 +517,119 @@ fn doShutdown() noreturn {
     hal.shutdown();
 }
 
+fn populateBasePage(args: []const u8) !void {
+    var bp: [256]u8 = @splat(0);
+    @memset(bp[0x5D..0x68], ' ');
+    @memset(bp[0x6D..0x78], ' ');
+
+    var rest = args;
+    if (nextToken(&rest)) |tok1| {
+        if (parseFcb(tok1)) |p1| {
+            @memcpy(bp[0x5C..0x68], p1.fcb[0..12]);
+        } else |_| {}
+        if (nextToken(&rest)) |tok2| {
+            if (parseFcb(tok2)) |p2| {
+                @memcpy(bp[0x6C..0x78], p2.fcb[0..12]);
+            } else |_| {}
+        }
+    }
+
+    if (args.len > 0) {
+        const max_copy: usize = @min(args.len, 125);
+        bp[0x80] = @intCast(1 + max_copy);
+        bp[0x81] = ' ';
+        @memcpy(bp[0x82 .. 0x82 + max_copy], args[0..max_copy]);
+    }
+
+    if (!hal.copyToUser(elf_load.BASE_PAGE_ADDR, &bp)) {
+        return error.UserCopyFailed;
+    }
+}
+
+fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
+    var parsed = parseFcb(cmd) catch {
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Invalid command\r\n");
+        return;
+    };
+    if (!parsed.has_name or parsed.has_wild) {
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Invalid command\r\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, parsed.fcb[9..12], "   ")) {
+        @memcpy(parsed.fcb[9..12], hal.arch_ext[1..4]);
+    }
+
+    var open_rc = try osntry.fOpen(&parsed.fcb);
+    if (open_rc != 0 and !parsed.has_drive) {
+        const cfg = sysgen_par.readConfig();
+        const srh_1based: u8 = if (cfg.srhdrv == 0xFF)
+            1
+        else if (cfg.srhdrv <= 16)
+            cfg.srhdrv
+        else
+            0;
+        if (srh_1based != 0 and (srh_1based - 1) != osntry.state.current_drive) {
+            parsed.fcb[0] = srh_1based;
+            open_rc = try osntry.fOpen(&parsed.fcb);
+        }
+    }
+
+    if (open_rc != 0) {
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Command not found\r\n");
+        return;
+    }
+
+    const cfg = sysgen_par.readConfig();
+    const tpa_size: usize = @as(usize, cfg.tpamb) * 1024 * 1024;
+
+    hal.mmuCreateUser(tpa_size) catch |err| {
+        var close_regs: netreq.Regs = .{ .cl = 16 };
+        netreq.callCFunction(&close_regs, &parsed.fcb, null, null) catch {};
+        osntry.endProgramCleanup();
+        writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
+        return;
+    };
+    defer hal.mmuDestroyUser();
+    defer osntry.endProgramCleanup();
+
+    const entry = elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size) catch |err| {
+        if (err == error.Aborted) return error.Aborted;
+        writeFmt("Program load unsuccessful ({s})\r\n", .{@errorName(err)});
+        return;
+    };
+
+    try populateBasePage(args);
+
+    osntry.state.user_dma_addr = 0x1080;
+    osntry.state.return_code = 0;
+    osntry.state.string_delim = '$';
+    osntry.state.last_lock_count_m1 = 0;
+    conmgr.clearAbort();
+
+    const user_sp = elf_load.TPA_BASE + tpa_size;
+    const exit = hal.enterUser(entry, user_sp);
+    switch (exit) {
+        .exited => |code| {
+            osntry.state.return_code = code;
+        },
+        .fault => |f| {
+            writeFmt("\r\nProgram fault: scause=0x{x} sepc=0x{x} stval=0x{x}\r\n", .{
+                f.scause,
+                f.sepc,
+                f.stval,
+            });
+        },
+        .aborted => {
+            conmgr.writeStr("\r\n^C\r\n");
+            conmgr.clearAbort();
+        },
+    }
+}
+
 fn executeCommand(line: []const u8) !void {
     const split = splitCommandLine(line) orelse return;
     const cmd = split.cmd;
@@ -565,8 +680,7 @@ fn executeCommand(line: []const u8) !void {
     } else if (std.ascii.eqlIgnoreCase(cmd, "SHUTDOWN")) {
         doShutdown();
     } else {
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Command not found\r\n");
+        try tryRunProgram(cmd, split.args);
     }
 }
 

@@ -5,6 +5,9 @@ const builtin = @import("builtin");
 pub const SSTATUS_SIE: usize = 1 << 1;
 pub const SSTATUS_SPIE: usize = 1 << 5;
 pub const SSTATUS_SPP: usize = 1 << 8;
+pub const SSTATUS_FS_MASK: usize = 3 << 13;
+pub const SSTATUS_FS_INITIAL: usize = 1 << 13;
+pub const SSTATUS_SUM: usize = 1 << 18;
 
 pub const SIE_SSIE: usize = 1 << 1;
 pub const SIE_STIE: usize = 1 << 5;
@@ -14,6 +17,7 @@ pub const CAUSE_INTERRUPT_BIT: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
 pub const CAUSE_SUPERVISOR_SOFTWARE: usize = 1;
 pub const CAUSE_SUPERVISOR_TIMER: usize = 5;
 pub const CAUSE_SUPERVISOR_EXTERNAL: usize = 9;
+pub const CAUSE_USER_ECALL: usize = 8;
 
 /// Layout matching `trap.S`.
 pub const TrapFrame = extern struct {
@@ -150,6 +154,44 @@ pub inline fn wfi() void {
 
 pub inline fn fenceIo() void {
     asm volatile ("fence iorw, iorw"
+        :
+        :
+        : .{ .memory = true }
+    );
+}
+
+pub inline fn readSatp() usize {
+    return asm volatile ("csrr %[ret], satp"
+        : [ret] "=r" (-> usize),
+    );
+}
+
+pub inline fn writeSatp(val: usize) void {
+    asm volatile ("csrw satp, %[val]"
+        :
+        : [val] "r" (val),
+        : .{ .memory = true }
+    );
+}
+
+pub inline fn writeSscratch(val: usize) void {
+    asm volatile ("csrw sscratch, %[val]"
+        :
+        : [val] "r" (val),
+        : .{ .memory = true }
+    );
+}
+
+pub inline fn sfenceVma() void {
+    asm volatile ("sfence.vma zero, zero"
+        :
+        :
+        : .{ .memory = true }
+    );
+}
+
+pub inline fn fenceI() void {
+    asm volatile ("fence.i"
         :
         :
         : .{ .memory = true }

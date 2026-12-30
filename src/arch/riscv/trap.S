@@ -7,6 +7,11 @@
 
 /*
  * S-mode trap entry point (stvec direct mode).
+ *
+ * Invariant:
+ *   - While executing in S-mode, sscratch == 0.
+ *   - While executing in U-mode, sscratch == saved kernel sp (from enter_user_asm).
+ *
  * Frame size = 36 * REGBYTES (288 bytes on RV64, 144 bytes on RV32) -> 16-byte aligned.
  * Layout matches csr.TrapFrame:
  *   [0..31]  x0..x31
@@ -16,10 +21,30 @@
  *   [35]     stval
  */
 trap_entry:
+    csrrw   sp, sscratch, sp
+    bnez    sp, .Ltrap_from_user
+
+    /* Trapped from S-mode: restore sp and keep sscratch == 0. */
+    csrrw   sp, sscratch, sp
     addi    sp, sp, -(36 * REGBYTES)
 
     REG_S   zero, (0 * REGBYTES)(sp)
     REG_S   x1,   (1 * REGBYTES)(sp)
+    addi    x1,   sp, (36 * REGBYTES)
+    REG_S   x1,   (2 * REGBYTES)(sp)
+    j       .Lsave_rest
+
+.Ltrap_from_user:
+    /* Trapped from U-mode: sp == kernel sp, sscratch == user sp. */
+    addi    sp, sp, -(36 * REGBYTES)
+
+    REG_S   zero, (0 * REGBYTES)(sp)
+    REG_S   x1,   (1 * REGBYTES)(sp)
+    /* Atomically read user sp from sscratch and set sscratch = 0 (now in S-mode). */
+    csrrw   x1, sscratch, zero
+    REG_S   x1,   (2 * REGBYTES)(sp)
+
+.Lsave_rest:
     REG_S   x3,   (3 * REGBYTES)(sp)
     REG_S   x4,   (4 * REGBYTES)(sp)
     REG_S   x5,   (5 * REGBYTES)(sp)
@@ -50,11 +75,6 @@ trap_entry:
     REG_S   x30,  (30 * REGBYTES)(sp)
     REG_S   x31,  (31 * REGBYTES)(sp)
 
-    /* Save pre-trap sp */
-    addi    t0, sp, (36 * REGBYTES)
-    REG_S   t0,   (2 * REGBYTES)(sp)
-
-    /* Save trap CSRs */
     csrr    t0, sepc
     csrr    t1, sstatus
     csrr    t2, scause
@@ -67,12 +87,21 @@ trap_entry:
     mv      a0, sp
     call    trapDispatch
 
-    /* Restore sepc and sstatus (SIE stays 0 until sret restores SPIE) */
+    /* trapDispatch returns != 0 only when exiting U-mode back to enter_user_asm caller. */
+    bnez    a0, .Lexit_user_mode
+
     REG_L   t0,   (32 * REGBYTES)(sp)
     REG_L   t1,   (33 * REGBYTES)(sp)
     csrw    sepc, t0
     csrw    sstatus, t1
 
+    /* If returning to U-mode (SPP == 0), set sscratch = kernel sp before restoring user sp. */
+    andi    t2, t1, (1 << 8)
+    bnez    t2, .Lrestore_regs
+    addi    t0, sp, (36 * REGBYTES)
+    csrw    sscratch, t0
+
+.Lrestore_regs:
     REG_L   x1,   (1 * REGBYTES)(sp)
     REG_L   x3,   (3 * REGBYTES)(sp)
     REG_L   x4,   (4 * REGBYTES)(sp)
@@ -103,8 +132,12 @@ trap_entry:
     REG_L   x29,  (29 * REGBYTES)(sp)
     REG_L   x30,  (30 * REGBYTES)(sp)
     REG_L   x31,  (31 * REGBYTES)(sp)
-
-    addi    sp, sp, (36 * REGBYTES)
+    REG_L   x2,   (2 * REGBYTES)(sp)
     sret
+
+.Lexit_user_mode:
+    /* Discard TrapFrame -> sp now points to enter_user_asm's saved kernel frame. */
+    addi    sp, sp, (36 * REGBYTES)
+    tail    user_exit_return
 
 .size trap_entry, . - trap_entry

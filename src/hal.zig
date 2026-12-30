@@ -17,6 +17,30 @@ pub const TxWaitHandler = *const fn () void;
 pub const Context = impl.Context;
 pub const ProcessEntry = impl.ProcessEntry;
 
+pub const PageAllocFn = *const fn (count: usize) ?[*]align(4096) u8;
+pub const PageFreeFn = *const fn (ptr: [*]align(4096) u8, count: usize) void;
+
+pub const FaultInfo = struct {
+    scause: usize,
+    sepc: usize,
+    stval: usize,
+};
+
+pub const UserExit = union(enum) {
+    exited: u16,
+    fault: FaultInfo,
+    aborted,
+};
+
+pub const SyscallResult = union(enum) {
+    continue_with_result: usize,
+    exit: u16,
+    aborted,
+};
+
+pub const SyscallHandler = *const fn (func: usize, a0: usize, a1: usize, a2: usize) SyscallResult;
+pub const UserTickHandler = *const fn () bool;
+
 pub const MemRange = struct {
     start: usize,
     size: usize,
@@ -155,4 +179,44 @@ pub fn shutdown() noreturn {
 
 pub fn panic(msg: []const u8, ret_addr: ?usize) noreturn {
     impl.panicHalt(msg, ret_addr);
+}
+
+pub fn mmuSetPageAllocator(alloc: PageAllocFn, free: PageFreeFn) void {
+    impl.mmuSetPageAllocator(alloc, free);
+}
+
+pub fn mmuCreateUser(tpa_size: usize) !void {
+    try impl.mmuCreateUser(tpa_size);
+}
+
+pub fn mmuDestroyUser() void {
+    impl.mmuDestroyUser();
+}
+
+pub fn fenceI() void {
+    impl.fenceI();
+}
+
+pub fn isValidUserRange(user_addr: usize, len: usize) bool {
+    return impl.isValidUserRange(user_addr, len);
+}
+
+pub fn copyFromUser(dst: []u8, user_addr: usize) bool {
+    return impl.copyFromUser(dst, user_addr);
+}
+
+pub fn copyToUser(user_addr: usize, src: []const u8) bool {
+    return impl.copyToUser(user_addr, src);
+}
+
+pub fn setSyscallHandler(handler: ?SyscallHandler) void {
+    impl.setSyscallHandler(handler);
+}
+
+pub fn setUserTickHandler(handler: ?UserTickHandler) void {
+    impl.setUserTickHandler(handler);
+}
+
+pub fn enterUser(entry: usize, user_sp: usize) UserExit {
+    return impl.enterUser(entry, user_sp);
 }
