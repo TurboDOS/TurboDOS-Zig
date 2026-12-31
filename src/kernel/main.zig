@@ -18,6 +18,7 @@ const osntry = @import("osntry.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
 const svcmgr = @import("svcmgr.zig");
+const autlod = @import("autlod.zig");
 const netfrm = @import("netfrm.zig");
 const usrsup = @import("usrsup.zig");
 
@@ -197,6 +198,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         vfs.init();
         osntry.initSystem();
         if (svcmgr.enabled) svcmgr.watchForSkip();
+        autlod.watchForSkip();
         conmgr.init(cfg.atnchr);
         session.init();
         const s1 = session.create() catch @panic("failed to create primary session");

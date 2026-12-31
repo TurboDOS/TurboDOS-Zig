@@ -28,6 +28,7 @@ const session = if (builtin.is_test) struct {} else @import("session.zig");
 const logon = if (builtin.is_test) struct {} else @import("logon.zig");
 const svcmgr = if (builtin.is_test) struct {} else @import("svcmgr.zig");
 const svctab = @import("svctab.zig");
+const autlod = if (builtin.is_test) struct {} else @import("autlod.zig");
 
 pub const MAX_SAVED_LINES: usize = 16;
 pub const MAX_LINE_LEN: usize = 160;
@@ -524,6 +525,9 @@ fn commandFailed(reason: svctab.Reason) void {
 }
 
 fn cancelDoAndLines() void {
+    if (session.current()) |s| {
+        if (s.warm == .running) s.warm = .failed;
+    }
     domgr.cancelAll();
     activeLineState().clear();
 }
@@ -762,9 +766,9 @@ fn executeSingleCommand(split: SplitCmd) !void {
     try tryRunProgram(cmd, split.args);
 }
 
-/// The user has left `LOGON`, or it can't run. False: Ctrl-C, or the session ends.
-fn waitForReturn(buf: *[MAX_LINE_LEN]u8) bool {
-    conmgr.writeStr("Press RETURN to log on: ");
+/// False: Ctrl-C, or the session ends.
+fn waitForReturn(text: []const u8, buf: *[MAX_LINE_LEN]u8) bool {
+    conmgr.writeStr(text);
     _ = conmgr.readLine(buf) catch return false;
     return !session.isCurrentExiting();
 }
@@ -789,6 +793,60 @@ fn runLogon(log: *netreq.Session) void {
         break;
     } else conmgr.writeStr("A:LOGON" ++ hal.arch_ext ++ " not found\r\n");
     if (log.log_count == log_count) logon.nobody(log);
+}
+
+/// `COLDSTRT.AUT` runs once, not again when session 1 is started again.
+var cold_done: bool = false;
+
+/// Runs one command. An error ends the rest of the line and of the do-files.
+fn runCommand(split: SplitCmd) void {
+    executeSingleCommand(split) catch |err| switch (err) {
+        error.Aborted, error.ServerAbort => {
+            if (!session.isCurrentExiting()) conmgr.writeStr("\r\n^C\r\n");
+            commandFailed(if (err == error.ServerAbort) .server_lost else .aborted);
+            osntry.endProgramCleanup();
+            conmgr.clearAbort();
+        },
+        error.LocalDriveNotImplemented => {
+            conmgr.writeStr("Local drive not implemented\r\n");
+            commandFailed(.other_error);
+        },
+        error.InvalidDrive => {
+            conmgr.writeStr("Invalid drive\r\n");
+            commandFailed(.other_error);
+        },
+        else => {
+            writeFmt("Error: {s}\r\n", .{@errorName(err)});
+            commandFailed(.other_error);
+        },
+    };
+}
+
+/// Runs what `autlod` has found. False: nothing.
+fn runAutoload(found: autlod.Found) bool {
+    switch (found) {
+        .commands => |line| activeLineState().setLine(line),
+        .program => |name| runCommand(.{ .cmd = name, .args = "" }),
+        else => return false,
+    }
+    return true;
+}
+
+/// The warm start. False: ask the user for a command.
+fn warmStart(s: *session.SessionCtx, privileged: bool, buf: *[MAX_LINE_LEN]u8) bool {
+    if (s.warm == .failed) {
+        // Not again and again without anybody there. Only a privileged user gets out.
+        const text = if (privileged) "Press RETURN to go on, or Ctrl-C for the prompt: " else "Press RETURN to go on: ";
+        if (waitForReturn(text, buf)) {
+            s.warm = .on;
+        } else {
+            conmgr.clearAbort();
+            if (privileged) s.warm = .off;
+            return true;
+        }
+    }
+    const found = autlod.warm(s, buf) catch return true;
+    return runAutoload(found);
 }
 
 /// Runs the current session: commands from its console, or the one command line
@@ -821,6 +879,10 @@ pub fn shellProc(_: usize) callconv(.c) void {
 
     var line_buf: [MAX_LINE_LEN]u8 = undefined;
     var tried_logon = false;
+    if (sid == 1 and !cold_done) {
+        cold_done = true;
+        _ = runAutoload(autlod.cold(&line_buf));
+    }
     while (true) {
         if (session.isCurrentExiting()) break;
         conmgr.clearAbort();
@@ -830,31 +892,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
             vfs.resetDirectories(); // they are not for the next user
         }
         if (activeLineState().nextPendingCommand()) |split| {
-            executeSingleCommand(split) catch |err| {
-                switch (err) {
-                    error.Aborted, error.ServerAbort => {
-                        if (!session.isCurrentExiting()) {
-                            conmgr.writeStr("\r\n^C\r\n");
-                        }
-                        commandFailed(if (err == error.ServerAbort) .server_lost else .aborted);
-                        osntry.endProgramCleanup();
-                        conmgr.clearAbort();
-                        if (session.isCurrentExiting()) break;
-                    },
-                    error.LocalDriveNotImplemented => {
-                        conmgr.writeStr("Local drive not implemented\r\n");
-                        commandFailed(.other_error);
-                    },
-                    error.InvalidDrive => {
-                        conmgr.writeStr("Invalid drive\r\n");
-                        commandFailed(.other_error);
-                    },
-                    else => {
-                        writeFmt("Error: {s}\r\n", .{@errorName(err)});
-                        commandFailed(.other_error);
-                    },
-                }
-            };
+            runCommand(split);
             if (session.isCurrentExiting()) break;
             continue;
         }
@@ -873,12 +911,16 @@ pub fn shellProc(_: usize) callconv(.c) void {
                 .end => break,
                 .run_logon => {
                     // Not again and again without anybody there.
-                    if (!tried_logon or waitForReturn(&line_buf)) runLogon(log);
+                    if (!tried_logon or waitForReturn("Press RETURN to log on: ", &line_buf)) runLogon(log);
                     tried_logon = true;
                     continue;
                 },
             }
         }
+        if (session.current()) |s| if (service == null and !domgr.isActive()) {
+            const privileged = (netreq.currentSession() catch break).privileged;
+            if (warmStart(s, privileged, &line_buf)) continue;
+        };
         if (svcmgr.enabled and service == null) if (svcmgr.takeNotice()) |text| conmgr.writeStr(text);
         printPrompt();
         const len = conmgr.readLine(&line_buf) catch |err| {
