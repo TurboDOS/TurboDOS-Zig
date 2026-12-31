@@ -2,7 +2,8 @@
 //!
 //! The design has fixed addresses, so there is no device tree. The console is
 //! two devices that show the same: the screen (`CONVGA`), and registers that
-//! look like a 16550 (`CONUART`), which are read and typed on over JTAG. The timer
+//! look like a 16550 (`CONUART`), which are read and typed on over JTAG; the USB
+//! keyboard (`KBDUSB`) types on both. The timer
 //! and the devices reach the CPU through VexRiscv's own interrupt mask and
 //! pending registers, so there is no PLIC, and the machine-mode monitor is
 //! only used to start the kernel. Registers: `docs/registers.md` of the FPGA
@@ -14,6 +15,7 @@ const csr = @import("../../arch/riscv/csr.zig");
 const ctx_mod = @import("../../arch/riscv/context.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const vga = @import("../../drivers/pano_vga.zig");
+const usb_kbd = @import("../../drivers/usb_kbd.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
@@ -47,6 +49,7 @@ const SYS_RAM_SIZE: usize = IO_BASE + 0x004;
 const SYS_TIMEBASE: usize = IO_BASE + 0x008;
 const SYS_ENTROPY: usize = IO_BASE + 0x00C;
 const SYS_POWER: usize = IO_BASE + 0x010;
+const SYS_USB_RUN: usize = IO_BASE + 0x018;
 const TIMER_NOW_LO: usize = IO_BASE + 0x100;
 const TIMER_NOW_HI: usize = IO_BASE + 0x104;
 const TIMER_CMP_LO: usize = IO_BASE + 0x108;
@@ -54,6 +57,7 @@ const TIMER_CMP_HI: usize = IO_BASE + 0x10C;
 const UART_BASE: usize = IO_BASE + 0x1000;
 const ETH_BASE: usize = IO_BASE + 0x2000;
 const VGA_BASE: usize = IO_BASE + 0x7000;
+const USB_BASE: usize = IO_BASE + 0x40000;
 
 const SYS_ID_VALUE: u32 = 0x3147_4E50; // "PNG1"
 const POWER_OFF: u32 = 0x5555;
@@ -62,6 +66,7 @@ const POWER_FAIL: u32 = 0x3333;
 const IRQ_TIMER: usize = 1 << 0;
 const IRQ_CONSOLE: usize = 1 << 1;
 const IRQ_ETH: usize = 1 << 2;
+const IRQ_USB: usize = 1 << 3;
 
 const TICK_HZ: u32 = 50;
 
@@ -147,7 +152,7 @@ pub fn init(_: usize, _: usize) void {
         uart.write("\r\nFATAL: this is not the Pano G1 design\r\n");
         powerOff(true);
     }
-    if (build_options.has_convga) vga.init(VGA_BASE, screenReplied);
+    if (build_options.has_convga) vga.init(VGA_BASE, deviceTyped);
     ram_size = ioReg(SYS_RAM_SIZE).*;
     timebase = ioReg(SYS_TIMEBASE).*;
     mmu.initKernel(RAM_BASE, ram_size);
@@ -184,6 +189,7 @@ fn handleTimer() void {
         next_tick_deadline +%= tick_interval;
     }
     setTimer(next_tick_deadline);
+    if (build_options.has_kbdusb) usb_kbd.tick();
     if (timer_handler) |h| h();
 }
 
@@ -225,6 +231,10 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
                 h();
                 woke = true;
             }
+        }
+        if (build_options.has_kbdusb and (pending & IRQ_USB) != 0) {
+            usb_kbd.handleInterrupt();
+            woke = true;
         }
         if (from_user and woke) {
             if (user_tick_handler) |uh| {
@@ -307,11 +317,31 @@ comptime {
     _ = &trapDispatch;
 }
 
-/// The terminal answers a program that asked for its state.
-fn screenReplied(bytes: []const u8) void {
+/// Input that doesn't come through the console's registers: keys of the USB
+/// keyboard, and what the terminal answers a program that asked for its state.
+fn deviceTyped(bytes: []const u8) void {
     for (bytes) |b| _ = uart.receiveLocked(b);
     if (console_rx_handler) |h| h();
 }
+
+fn usbReset(on: bool) void {
+    ioReg(SYS_USB_RUN).* = if (on) 0 else 3;
+}
+
+fn usbEnableInterrupt(on: bool) void {
+    setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH | if (on) IRQ_USB else 0);
+}
+
+fn usbProcess(delay: hal.DelayFn) void {
+    usb_kbd.run(USB_BASE, .{
+        .irq = .{ .disable = irqDisable, .restore = irqRestore },
+        .reset = usbReset,
+        .enableInterrupt = usbEnableInterrupt,
+        .typed = deviceTyped,
+    }, delay);
+}
+
+pub const driver_process: ?hal.DriverProcess = if (build_options.has_kbdusb) usbProcess else null;
 
 fn consoleWritePolled(bytes: []const u8) void {
     const prev = disableInterrupts();

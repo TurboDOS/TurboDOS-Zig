@@ -58,6 +58,10 @@ fn waitConsoleTx() void {
     console_tx_sem.wait();
 }
 
+fn driverProc(_: usize) callconv(.c) void {
+    if (hal.driver_process) |run| run(dspchr.delay);
+}
+
 fn consoleEchoProc(_: usize) callconv(.c) void {
     // Verify 50 Hz timer interrupt advances reliably (~200 ms for 10 ticks).
     const start_ticks = hal.ticks50Hz();
@@ -204,6 +208,11 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     } else {
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");
+    }
+
+    if (hal.driver_process != null) {
+        _ = dspchr.createProcess("driver", driverProc, 0) catch
+            @panic("failed to create driver process");
     }
 
     dspchr.start();
