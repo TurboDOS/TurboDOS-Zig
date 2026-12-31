@@ -99,14 +99,15 @@ s.close();
 
 - `send` and `receive` move at least one byte, or fail with `Again` when the time is
   over. They seldom move all, so call them in a loop.
-- `wait` waits for up to 40 sockets at once.
+- `wait.wait` waits for up to 40 sockets at once, and also for terminals and for the
+  request to stop (`TURBODOS_ZIG_TERMINALS.md`, function 265).
 - A service should not wait longer than a second, so that it notices `shouldStop()`.
 - When a program ends, however it ends, its connections are closed. What it has sent
   still arrives. If it left data unread, the other side sees a reset.
 - When `TCPIP` ends, all calls fail with `Reset` or `NoNetwork`. Close the sockets, wait
   until `localAddress()` works, and listen again, as `ECHOD` does.
 
-### Functions 263 and 265: connections
+### Function 263: connections
 
 `263` takes a block of 32 bytes (28 in 32-bit programs):
 
@@ -133,11 +134,6 @@ s.close();
 
 The numbers are the ones that the TurboDOS roadmap reserves for sockets, so that the
 same calls can come to the other versions.
-
-`265` waits: address of a list, number of entries (1 to 40), ticks. It returns how many
-entries are ready. An entry has 8 bytes: the handle, 1 for a socket, what to wait for
-(1 = data, the end, or a connection to accept; 2 = room to send), and the answer (also
-4 = failed). Other kinds of things to wait for can come later.
 
 | Result | Meaning |
 |---|---|

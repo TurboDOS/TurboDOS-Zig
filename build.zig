@@ -28,6 +28,7 @@ const GenConfig = struct {
     has_svcmgr: bool = false,
     has_netfrm: bool = false,
     has_socmgr: bool = false,
+    has_ptymgr: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -145,6 +146,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_netfrm = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "SOCMGR")) {
                 cfg.has_socmgr = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "PTYMGR")) {
+                cfg.has_ptymgr = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -260,6 +263,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_svcmgr", gen_cfg.has_svcmgr);
     opts.addOption(bool, "has_netfrm", gen_cfg.has_netfrm);
     opts.addOption(bool, "has_socmgr", gen_cfg.has_socmgr);
+    opts.addOption(bool, "has_ptymgr", gen_cfg.has_ptymgr);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
@@ -383,6 +387,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "MEMTST", .src = "src/user/test_progs/memtst.zig" },
             .{ .name = "NETTST", .src = "src/user/test_progs/nettst.zig" },
             .{ .name = "SOCTST", .src = "src/user/test_progs/soctst.zig" },
+            .{ .name = "PTYTST", .src = "src/user/test_progs/ptytst.zig" },
         };
 
         for (test_progs) |tp| {

@@ -3,7 +3,7 @@
 **Repository:** `TurboDOS/TurboDOS-Zig`  
 **Related Plans:** `TurboDOS86/docs/plans/PLAN_TURBODOS_ZIG.md`, `TurboDOS86/docs/plans/PLAN_MULTITASKING_TCPIP.md`, `docs/TURBODOS_ZIG_COMMANDS.md`  
 **References Studied:** `TurboDOS86/docs/manuals/8086-implementors-guide/` (IIG1 "Process Level", IIG4 "Console Driver", IIG5 "User-Defined Functions" / `T-41`), `TurboDOS86/tools/tcpip386/telnet.c`, `TurboDOS86/pcsmp/CONVC.A`, `TurboDOS86/CONMGR.A`, `MJW-TDOS-Sources/src/{CONMDMPL.MAC,SETATTN.MAC,XM.MAC}`, `MJW-TDOS-Sources/16Bit/CONDRV.A`, QNX Neutrino, OpenVMS (`TTDRIVER`/`VTAn:`), LiberNT/NT  
-**Status:** Steps S1, S2, and S3 (8-bit passthrough, per-process `SessionCtx`, and concurrent multi-session execution with per-process MMU/FP/RSP0 switching, PTY/UART focus switching, `T-41 SESCTL`, and `SESSION`) implemented; Step S4 (Telnet/SSH integration) queued next.
+**Status:** Steps S1, S2, and S3 (8-bit passthrough, per-process `SessionCtx`, and concurrent multi-session execution with per-process MMU/FP/RSP0 switching, PTY/UART focus switching, `T-41 SESCTL`, and `SESSION`) implemented; of Step S4 (Telnet/SSH integration), the pseudo terminals are implemented (`docs/TURBODOS_ZIG_TERMINALS.md`), Telnet and SSH come next.
 
 ---
 
@@ -179,7 +179,8 @@ After the attention character (`ATNCHR`, Ctrl-S) the program is suspended and th
 - **At a disk error prompt** (`[Retry, Ignore, Abort]`) a digit only rings the bell: answer the prompt first.
 - **No switch in raw 8-bit mode or after `SETATTN OFF`:** Ctrl-S goes to the program then.
 - **The screen isn't redrawn:** a full-screen program has to redraw it itself.
-- **`D` is kept free** for step S4 (John, 2026-12-31): disconnect an SSH or Telnet session. Until then it rings the bell.
+- **`D`** (John, 2026-12-31) disconnects a session that a program holds, such as an SSH or Telnet server. On the machine's own console it rings the bell.
+- **Sessions from 11 on** (`docs/TURBODOS_ZIG_TERMINALS.md`) are in the list, but no digit leads to them, and in them a digit rings the bell.
 
 ---
 
@@ -208,8 +209,7 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
    - Services (`docs/TURBODOS_ZIG_SERVICES.md`) run in sessions of their own without a terminal, numbered from 101. They are not among the sessions 1 to 4, and no key, `SESSION` command or `SESCTL` call reaches them.
 4. **Step S4 — Telnet (`RFC 856 BINARY`) & SSH integration:**
    - Wire PTY sessions into the future TCP/IP stack (and/or `pcsmp` Telnet binary-option support) with VMS-style detach/reconnect and clean 8-bit XMODEM/ZMODEM over both SSH and Telnet.
-   - Attention key `D` (Ctrl-S `D`): disconnect the SSH or Telnet connection of this session (John, 2026-12-31). On a local console it keeps ringing the bell.
-   - The session digits (section 3.5) act on the local console only. Decide what they do in a remote session.
+   - **Implemented:** the terminals for it (`PTYMGR`, functions 245 to 247 and 265): `docs/TURBODOS_ZIG_TERMINALS.md`. This includes the attention key `D`, and sessions that go on when their holder ends. In such a session the digits ring the bell.
 
 ---
 

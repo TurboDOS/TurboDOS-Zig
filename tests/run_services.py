@@ -84,7 +84,10 @@ class Machine:
             "-netdev", f"socket,id=n0,udp=127.0.0.1:{udp},localaddr=127.0.0.1:{qemu_udp}",
             "-device", f"{'virtio-net-pci' if is_x64 else 'virtio-net-device'},netdev=n0,mac=52:54:00:00:08:{mac}",
         ]
-        return QemuSession(cmd, tdfsd)
+        return QemuSession(cmd + self.devices(), tdfsd)
+
+    def devices(self) -> list[str]:
+        return []
 
     def restart_tdfsd(self, sess: QemuSession) -> None:
         sess.tdfsd = subprocess.Popen(

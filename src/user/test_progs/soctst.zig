@@ -6,6 +6,7 @@ const tdos = @import("libtdos");
 const io = tdos.io;
 const sys = tdos.sys;
 const socket = tdos.socket;
+const wait = tdos.wait;
 
 var out: [100_000]u8 = undefined;
 var in: [100_000]u8 = undefined;
@@ -59,8 +60,8 @@ fn run(mode: []const u8, rest: *[]const u8) !void {
         var sent: usize = 0;
         var got: usize = 0;
         while (got < in.len) {
-            var items = [_]socket.WaitItem{.of(s, .{ .readable = true, .writable = sent < out.len })};
-            if (try socket.wait(&items, 500) == 0) return error.Silence;
+            var items = [_]wait.Item{.ofSocket(s, .{ .readable = true, .writable = sent < out.len })};
+            if (try wait.wait(&items, 500) == 0) return error.Silence;
             if (items[0].got.writable) sent += try s.send(out[sent..], 0);
             if (items[0].got.readable or items[0].got.failed) {
                 const n = try s.receive(in[got..], 0);
@@ -133,10 +134,10 @@ fn args() !void {
     for ([_]usize{ 263, 264, 265 }) |f| {
         same("block outside", number(socket.check(sys.ecall(f, outside, 1, 0))), if (f == 264) error.NotOwner else error.BadParameter);
     }
-    var items: [socket.MAX_WAIT_ITEMS + 1]socket.WaitItem = @splat(.of(l, .{ .readable = true }));
-    same("no items", socket.wait(items[0..0], 0), error.BadParameter);
-    same("too many items", socket.wait(&items, 0), error.BadParameter);
-    same("all items", socket.wait(items[0..socket.MAX_WAIT_ITEMS], 0), 0);
+    var items: [wait.MAX_ITEMS + 1]wait.Item = @splat(.ofSocket(l, .{ .readable = true }));
+    same("no items", wait.wait(items[0..0], 0), error.BadParameter);
+    same("too many items", wait.wait(&items, 0), error.BadParameter);
+    same("all items", wait.wait(items[0..wait.MAX_ITEMS], 0), 0);
     var n: usize = 1;
     while (socket.Socket.listen(@intCast(3000 + n), 1)) |_| n += 1 else |err| {
         same("listeners", @as(anyerror!usize, err), error.TooMany);

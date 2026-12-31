@@ -369,7 +369,8 @@ def run_attention_keys_test(sess: QemuSession, label: str) -> None:
     send(b"\x13")
     expect(b"\x07", "bell")
     send(b"2")
-    expect(b"[Session 2]\r\n", "switch to 2")
+    # Its prompt is shown, although `pty_wait` has read it.
+    expect(b"[Session 2]\r\n0A}", "switch to 2")
     out = sess.run_cmd("SESSION")
     assert re.search(r"\*\s+2 .*UART", out), f"{label}: session 2 not in front:\n{out}"
     send(b"\x131")

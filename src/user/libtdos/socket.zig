@@ -1,16 +1,15 @@
-//! Functions 263 and 265: TCP connections. `TCPIP` must run, on a system with
+//! Function 263: TCP connections. `TCPIP` must run, on a system with
 //! the module `SOCMGR`.
 //!
 //! All sockets of a program are closed when it ends. When `TCPIP` ends, every
 //! call fails with `Reset` or `NoNetwork`: close the socket and start again.
+//! `wait.zig` waits for several sockets at once.
 
 const std = @import("std");
 const sys = @import("sys.zig");
 
 pub const Address = [4]u8;
 pub const FOREVER: u32 = 0xFFFF_FFFF;
-/// The longest list for `wait`.
-pub const MAX_WAIT_ITEMS: usize = 40;
 
 pub const Error = error{
     /// `TCPIP` does not run.
@@ -99,7 +98,7 @@ pub const Socket = struct {
         return .{ .handle = try call(&req) };
     }
 
-    /// Starts a connection and returns at once. It is open when `wait` reports
+    /// Starts a connection and returns at once. It is open when `wait.wait` reports
     /// `writable`. `send` and `receive` also wait for that.
     pub fn connect(addr: Address, port: u16) Error!Socket {
         var req: Request = .{ .op = 0x0303, .port = port, .addr = addr };
@@ -150,39 +149,3 @@ pub const Socket = struct {
         _ = call(&req) catch {};
     }
 };
-
-pub const Events = packed struct(u8) {
-    /// Data, the end of the data, or a connection to accept.
-    readable: bool = false,
-    writable: bool = false,
-    /// Reported also when it is not wanted. The next call says what it is.
-    failed: bool = false,
-    reserved: u5 = 0,
-
-    pub fn any(self: Events) bool {
-        return @as(u8, @bitCast(self)) != 0;
-    }
-};
-
-/// `WaitItem` in `src/kernel/socmgr.zig`.
-pub const WaitItem = extern struct {
-    handle: u32,
-    kind: u8 = 1,
-    want: Events,
-    got: Events = .{},
-    reserved: u8 = 0,
-
-    pub fn of(s: Socket, want: Events) WaitItem {
-        return .{ .handle = s.handle, .want = want };
-    }
-};
-
-/// Waits up to `ticks` until something in `items` is ready, and sets `got` in
-/// each. Returns how many are.
-pub fn wait(items: []WaitItem, ticks: u32) Error!usize {
-    return try check(sys.ecall(265, @intFromPtr(items.ptr), items.len, ticks));
-}
-
-comptime {
-    if (@sizeOf(WaitItem) != 8) @compileError("WaitItem must be 8 bytes");
-}

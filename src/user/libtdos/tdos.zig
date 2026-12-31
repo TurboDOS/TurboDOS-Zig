@@ -69,7 +69,9 @@ pub const SES_FLAG_UART_FOCUS: u8 = 0x02;
 pub const SES_FLAG_IN_USER_MODE: u8 = 0x04;
 pub const SES_FLAG_EXITING: u8 = 0x08;
 pub const SES_FLAG_RAW_8BIT: u8 = 0x10;
+pub const SES_FLAG_HELD: u8 = 0x20;
 pub const SES_MAX_SESSIONS: usize = 4;
+const SES_LIST_LEN: usize = 7;
 
 pub const SessionEntryInfo = extern struct {
     id: u16 align(1) = 0,
@@ -87,9 +89,11 @@ pub const SesCtlList = extern struct {
     max_sessions: u8 = SES_MAX_SESSIONS,
     current_id: u16 align(1) = 0,
     uart_id: u16 align(1) = 0,
-    rsvd: u16 align(1) = 0,
-    entries: [SES_MAX_SESSIONS]SessionEntryInfo = @splat(.{}),
-    pad: [128 - 8 - SES_MAX_SESSIONS * @sizeOf(SessionEntryInfo)]u8 = @splat(0),
+    /// How many sessions there are. `count` is how many are in this block.
+    total: u8 = 0,
+    rsvd: u8 = 0,
+    entries: [SES_LIST_LEN]SessionEntryInfo = @splat(.{}),
+    pad: [128 - 8 - SES_LIST_LEN * @sizeOf(SessionEntryInfo)]u8 = @splat(0),
 };
 
 pub const DISKIO_OK: u8 = 0;
@@ -447,12 +451,14 @@ pub fn sesctlLookup() ?u8 {
     return base;
 }
 
-pub fn sesctlList(out: *SesCtlList) u8 {
+/// Lists up to 7 sessions, without the first `skip`.
+pub fn sesctlList(out: *SesCtlList, skip: u16) u8 {
     const base = sesctlLookup() orelse return 0xFF;
     var buf: [128]u8 = @splat(0);
     var req: TdosUserFunc = .{
         .route_ch = 0x00,
         .func_bl = base,
+        .dx = skip,
         .buf_ptr = @intFromPtr(&buf),
     };
     const rc = sys.tdosUserFunc(&req);

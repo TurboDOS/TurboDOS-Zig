@@ -17,6 +17,7 @@
 //! - Registers console disk-error prompt (`Retry, Ignore, Abort?`) with `netreq`.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const hal = @import("hal");
 const dspchr = @import("dspchr.zig");
 const netreq = @import("netreq.zig");
@@ -35,6 +36,12 @@ const RX_MASK: usize = RX_CAP - 1;
 const TX_CAP: usize = 512;
 const TX_MASK: usize = TX_CAP - 1;
 const LINE_CAP: usize = 160;
+/// How often a process that waits for the holder of its terminal looks if it
+/// should end, in ticks.
+const LOOK_TICKS: u64 = 50;
+/// How long a disk error waits for an answer from the holder of a terminal, in
+/// ticks. The disk is not available to others meanwhile.
+const REMOTE_PROMPT_TICKS: u64 = 60 * 50;
 
 /// The unfinished line at the cursor, such as the prompt and what was typed
 /// after it. It is shown again after a session switch or a session list.
@@ -94,6 +101,21 @@ pub const ConsoleState = struct {
     tx_head: usize = 0,
     tx_tail: usize = 0,
     tx_lost: bool = false,
+    /// Which bytes of `tx_buf` the session has written, and not the attention
+    /// process. Only those make up `line`.
+    tx_own: std.StaticBitSet(TX_CAP) = .empty,
+    /// The program that holds this console as a terminal (`ptymgr`).
+    holder: ?*dspchr.Process = null,
+    /// The holder waits for output or for room for input.
+    holder_waits: bool = false,
+    /// The holder is asked to disconnect (attention key `D`).
+    leave: bool = false,
+    /// How much of `line` a new holder has read. Null: it is not shown (again).
+    line_shown: ?usize = null,
+    /// The process that waits until the holder has read some output.
+    writer: ?*dspchr.Process = null,
+    /// The next key for the attention process, on a console without the UART.
+    atn_key: ?u8 = null,
     rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
     atn_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
 };
@@ -170,25 +192,59 @@ fn popRxLocked(con: *ConsoleState) ?u8 {
     if (con.rx_tail == con.rx_head) return null;
     const ch = con.rx_buf[con.rx_tail];
     con.rx_tail = (con.rx_tail + 1) & RX_MASK;
+    wakeHolderLocked(con);
     return ch;
 }
 
-fn pushTxLocked(con: *ConsoleState, ch: u8) void {
+/// Nobody holds a terminal in a system without `PTYMGR`.
+pub fn isHeld(con: *const ConsoleState) bool {
+    return build_options.has_ptymgr and con.holder != null;
+}
+
+fn wakeHolderLocked(con: *ConsoleState) void {
+    if (!build_options.has_ptymgr or !con.holder_waits) return;
+    con.holder_waits = false;
+    if (con.holder) |p| dspchr.wakeDelayed(p);
+}
+
+fn isTxFull(con: *const ConsoleState) bool {
+    return ((con.tx_head + 1) & TX_MASK) == con.tx_tail;
+}
+
+/// `own`: written by the session, not by the attention process.
+fn pushTxLocked(con: *ConsoleState, ch: u8, own: bool) void {
     const next = (con.tx_head + 1) & TX_MASK;
     if (next == con.tx_tail) {
+        // A holder gets all output in order: `waitForHolder` has waited for
+        // room, unless the program is being ended.
+        if (isHeld(con)) return;
         // Circular drop-oldest so detached/background sessions never deadlock.
         con.tx_tail = (con.tx_tail + 1) & TX_MASK;
         con.tx_lost = true;
     }
     con.tx_buf[con.tx_head] = ch;
+    con.tx_own.setValue(con.tx_head, own);
     con.tx_head = next;
+    wakeHolderLocked(con);
 }
 
-fn popTxLocked(con: *ConsoleState) ?u8 {
+const TxByte = struct { ch: u8, own: bool };
+
+fn popTxLocked(con: *ConsoleState) ?TxByte {
     if (con.tx_tail == con.tx_head) return null;
-    const ch = con.tx_buf[con.tx_tail];
+    const b: TxByte = .{ .ch = con.tx_buf[con.tx_tail], .own = con.tx_own.isSet(con.tx_tail) };
     con.tx_tail = (con.tx_tail + 1) & TX_MASK;
-    return ch;
+    return b;
+}
+
+/// While somebody holds the terminal, no output is lost: the program waits until
+/// the holder has read some. Not at a disk error prompt, which holds up others.
+fn waitForHolder(con: *ConsoleState) void {
+    while (isHeld(con) and isTxFull(con) and !con.prompting and !con.abort_requested and !isExiting()) {
+        con.writer = dspchr.currentProcess();
+        dspchr.delay(LOOK_TICKS);
+        con.writer = null;
+    }
 }
 
 /// Writes one byte to the UART. Returns false, with nothing written, if `con`
@@ -217,8 +273,9 @@ noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
         // The focus can change while a write waits for the UART: the rest then
         // belongs to the session's buffer, not on the other session's screen.
         if (writeUartByte(con, ch, true)) continue;
+        waitForHolder(con);
         const irq = hal.disableInterrupts();
-        pushTxLocked(con, ch);
+        pushTxLocked(con, ch, true);
         hal.restoreInterrupts(irq);
     }
 }
@@ -229,7 +286,7 @@ pub noinline fn writeAttention(con: *ConsoleState, bytes: []const u8) void {
     for (bytes) |ch| {
         if (writeUartByte(con, ch, false)) continue;
         const irq = hal.disableInterrupts();
-        pushTxLocked(con, ch);
+        pushTxLocked(con, ch, false);
         hal.restoreInterrupts(irq);
     }
 }
@@ -239,6 +296,8 @@ fn triggerAbortLocked(con: *ConsoleState) void {
     con.atn_pending = false;
     con.rx_head = 0;
     con.rx_tail = 0;
+    wakeHolderLocked(con);
+    if (con.writer) |p| dspchr.wakeDelayed(p);
     // Wake any blocked console reader immediately, then reset semaphore count.
     while (con.rx_sem.count < 0) {
         con.rx_sem.signal();
@@ -260,6 +319,8 @@ fn endAttentionLocked(con: *ConsoleState) void {
     con.atn_pending = false;
     con.attending = false;
     con.listed = false;
+    con.atn_key = null;
+    wakeHolderLocked(con);
     if (isUartConsole(con)) hal.consoleEndAttention();
     // `checkAttention()` clears the count before each wait, so a signal that
     // nobody waits for does no harm.
@@ -385,6 +446,69 @@ pub fn initPty(con: *ConsoleState, atnchr: u8) void {
     con.vterm.transport_kind = .pty;
 }
 
+/// Makes `p` the holder of the terminal: it reads the output, first the line that
+/// the session was left at, and types. Returns false if the terminal is in use.
+pub fn hold(con: *ConsoleState, p: *dspchr.Process) bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (con.holder != null or isUartConsole(con)) return false;
+    // As in `switchUart`.
+    if (con.tx_lost) con.line.len = LINE_CAP + 1;
+    con.tx_lost = false;
+    con.line_shown = 0;
+    con.holder = p;
+    con.vterm.transport_kind = .pty;
+    return true;
+}
+
+/// Nobody holds the terminal any more. The session goes on, and only its last
+/// output is kept.
+pub fn letGo(con: *ConsoleState, kind: vterm.TransportKind) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (con.holder == null) return;
+    con.holder = null;
+    con.holder_waits = false;
+    con.leave = false;
+    con.vterm.transport_kind = kind;
+    // Nobody can answer an attention request now.
+    if (con.atn_pending) endAttentionLocked(con);
+    if (con.writer) |p| dspchr.wakeDelayed(p);
+}
+
+/// Attention key `D`. Returns false if nobody holds the terminal.
+pub fn askToLeave(con: *ConsoleState) bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (!isHeld(con)) return false;
+    con.leave = true;
+    endAttentionLocked(con);
+    return true;
+}
+
+pub fn setHolderWaits(con: *ConsoleState, on: bool) void {
+    con.holder_waits = on;
+}
+
+/// The session has ended, and the holder should know.
+pub fn wakeHolder(con: *ConsoleState) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    wakeHolderLocked(con);
+}
+
+pub const PtyReady = struct { output: bool, room: bool };
+
+pub fn ptyReady(con: *ConsoleState) PtyReady {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    const line_left = if (con.line_shown) |n| n < con.line.text().len else false;
+    return .{
+        .output = line_left or con.tx_tail != con.tx_head,
+        .room = if (con.atn_pending) con.atn_key == null else hasRxSpaceLocked(con),
+    };
+}
+
 /// Gives the UART to `con` and shows `banner`, the line that `con` was left at
 /// and the output it has buffered since. An attention request that is still open
 /// on the console that loses the UART ends, so that its program runs on.
@@ -401,6 +525,7 @@ pub noinline fn switchUart(con: *ConsoleState, banner: []const u8) void {
         }
         uart_console = con;
         con.vterm.transport_kind = .uart;
+        con.line_shown = null;
         con.replaying = true;
         syncHardwareAttentionLocked(con);
         drainHardwareRxLocked(con);
@@ -412,15 +537,14 @@ pub noinline fn switchUart(con: *ConsoleState, banner: []const u8) void {
     writeAttention(con, con.line.text());
     while (true) {
         const irq = hal.disableInterrupts();
-        const ch = if (isUartConsole(con)) popTxLocked(con) else null;
-        if (ch == null) {
+        const b = (if (isUartConsole(con)) popTxLocked(con) else null) orelse {
             con.replaying = false;
             con.tx_lost = false;
             hal.restoreInterrupts(irq);
             return;
-        }
+        };
         hal.restoreInterrupts(irq);
-        _ = writeUartByte(con, ch.?, true);
+        _ = writeUartByte(con, b.ch, b.own);
     }
 }
 
@@ -443,15 +567,18 @@ pub fn ptyFeedRx(con: *ConsoleState, bytes: []const u8) usize {
     const eff_atn = con.vterm.effectiveAttentionChar();
     var accepted: usize = 0;
     for (bytes) |ch| {
-        if (eff_atn != null and eff_atn.? == ch) {
+        if (con.atn_pending) {
+            // The keys after the attention character are not for the program,
+            // and what was typed ahead of it is not for the attention process.
+            if (con.atn_key != null) break;
+            con.atn_key = ch;
+            wakeAttentionProcLocked();
+        } else if (eff_atn != null and eff_atn.? == ch) {
             beginAttentionLocked(con);
-            accepted += 1;
-        } else if (pushRxLocked(con, ch)) {
-            if (con.atn_pending) wakeAttentionProcLocked();
-            accepted += 1;
-        } else {
+        } else if (!pushRxLocked(con, ch)) {
             break;
         }
+        accepted += 1;
     }
     return accepted;
 }
@@ -460,11 +587,20 @@ pub fn ptyReadTx(con: *ConsoleState, out: []u8) usize {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     var n: usize = 0;
+    if (con.line_shown) |shown| {
+        const rest = con.line.text()[shown..];
+        n = @min(rest.len, out.len);
+        @memcpy(out[0..n], rest[0..n]);
+        con.line_shown = if (n < rest.len) shown + n else null;
+        if (n < rest.len) return n;
+    }
     while (n < out.len) {
-        const ch = popTxLocked(con) orelse break;
-        out[n] = ch;
+        const b = popTxLocked(con) orelse break;
+        if (b.own) con.line.note(b.ch);
+        out[n] = b.ch;
         n += 1;
     }
+    if (con.writer) |p| dspchr.wakeDelayed(p);
     return n;
 }
 
@@ -533,7 +669,11 @@ pub fn nextAttentionKey(con: *ConsoleState) ?u8 {
             writeAttention(con, "\x07");
             continue;
         }
-        const key = if (isUartConsole(con)) hal.consoleTryReadAttentionKey() else popRxLocked(con);
+        const key = if (con.atn_key) |k| blk: {
+            con.atn_key = null;
+            wakeHolderLocked(con);
+            break :blk k;
+        } else if (isUartConsole(con)) hal.consoleTryReadAttentionKey() else null;
         const ch = key orelse {
             hal.restoreInterrupts(irq);
             return null;
@@ -869,6 +1009,7 @@ pub fn readLine(buf: []u8) Error!usize {
 /// Reads one raw key directly from the console keyboard (never from an active
 /// `.DO` file), for interactive operator prompts such as disk errors.
 fn readConsoleChar(con: *ConsoleState) u8 {
+    const deadline = hal.ticks50Hz() + REMOTE_PROMPT_TICKS;
     while (true) {
         {
             const irq = hal.disableInterrupts();
@@ -887,7 +1028,9 @@ fn readConsoleChar(con: *ConsoleState) u8 {
             }
             if (!isUartConsole(con)) {
                 hal.restoreInterrupts(irq);
-                return 'A';
+                if (!isHeld(con) or hal.ticks50Hz() >= deadline) return 'A';
+                dspchr.delay(5);
+                continue;
             }
             con.rx_sem.count = 0;
             hal.restoreInterrupts(irq);
@@ -984,9 +1127,13 @@ pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
             .{ info.err_type, drv_ch, server_node, info.track, info.sector },
         ) catch "\r\n\x07Disk Error [Retry, Ignore, Abort] ";
     };
+    const con = activeConsole();
+    // Ctrl-S and a digit can't leave the session here: the disk error would
+    // hold up the other sessions, or be answered without the user.
+    con.prompting = true;
+    defer con.prompting = false;
     writeStr(msg);
 
-    const con = activeConsole();
     const auto_abort_raw = blk: {
         const irq = hal.disableInterrupts();
         defer hal.restoreInterrupts(irq);
@@ -997,15 +1144,11 @@ pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
         drainRxUntilQuiet(con, 50, 500);
         return 'A';
     }
-    if (!isUartAttached(con)) {
+    if (!isUartAttached(con) and !isHeld(con)) {
         writeStr("A (background session)\r\n");
         return 'A';
     }
 
-    // Ctrl-S and a digit can't leave the session here: the disk error would
-    // hold up the other sessions, or be answered without the user.
-    con.prompting = true;
-    defer con.prompting = false;
     while (true) {
         const ch = readConsoleChar(con);
         switch (ch) {

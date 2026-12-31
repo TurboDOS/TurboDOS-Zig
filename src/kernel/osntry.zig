@@ -84,6 +84,12 @@ const netfrm = if (builtin.is_test) struct {
 const socmgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("socmgr.zig");
+const ptymgr = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("ptymgr.zig");
+const waitmgr = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("waitmgr.zig");
 const lod386 = @import("lod386.zig");
 const emu86 = @import("emu86.zig");
 
@@ -387,6 +393,7 @@ pub fn checkAbort() Error!void {
 /// mode, closes program handles, flushes disks, and runs `T-28` + `T-0`.
 pub fn endProgramCleanup() void {
     if (socmgr.enabled) socmgr.endProgram();
+    if (ptymgr.enabled) ptymgr.endProgram();
     if (netfrm.enabled) netfrm.release();
     conmgr.clearProgramMode();
     vfs.closeProgramHandles();
@@ -1084,13 +1091,19 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                     return 0xFF;
                 };
                 var list: session.SesCtlList = .{};
-                session.fillList(&list);
+                session.fillList(&list, req.dx);
                 @memcpy(b, std.mem.asBytes(&list));
                 req.ax_out = 0;
                 return 0;
             },
             33 => {
                 const make_fg = (req.arg_bh == 1);
+                // Not from afar: `make_fg` changes the machine's own console, and
+                // the new session has the user of `AUTUSR`.
+                if (session.isCurrentTerminal() and (make_fg or !netreq.isPrivileged())) {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                }
                 const s = session.spawn(make_fg) catch {
                     req.ax_out = 0xFF;
                     return 0xFF;
@@ -1106,6 +1119,10 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return rc;
             },
             35 => {
+                if (!session.mayEnd(req.dx)) {
+                    req.ax_out = 3;
+                    return 3;
+                }
                 const rc: u16 = switch (session.requestEnd(req.dx)) {
                     .ok => 0,
                     .last_session => 1,
@@ -1116,7 +1133,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return rc;
             },
             36 => {
-                const b = buf orelse {
+                const b = (if (netreq.isPrivileged()) buf else null) orelse {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 };
@@ -1335,13 +1352,18 @@ noinline fn frameCall(func: usize, block: usize, mem: UserMem) DispatchOutcome {
     return .{ .ok = res.value() };
 }
 
-/// Functions 263 to 265: TCP connections (`socmgr`).
-fn socketCall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
-    const res = switch (func) {
-        263 => socmgr.programCall(a0, mem),
-        264 => socmgr.providerCall(a0, mem),
-        else => socmgr.waitCall(a0, a1, a2, mem),
-    } catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = -4 };
+/// Functions 263 and 264: TCP connections (`socmgr`).
+fn socketCall(func: usize, a0: usize, mem: UserMem) DispatchOutcome {
+    if (func == 264) return .{ .ok = socmgr.providerCall(a0, mem) };
+    const res = socmgr.programCall(a0, mem) catch |err|
+        return if (isAbortError(err)) abortWithCleanup() else .{ .ok = -4 };
+    return .{ .ok = res };
+}
+
+/// Function 265: waits for several things (`waitmgr`).
+fn waitCall(a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
+    const res = waitmgr.call(a0, a1, a2, mem) catch |err|
+        return if (isAbortError(err)) abortWithCleanup() else .{ .ok = -4 };
     return .{ .ok = res };
 }
 
@@ -1616,7 +1638,8 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
         },
         241 => syscallUserFunc(a0, mem),
         242...244 => if (netfrm.enabled) frameCall(func, a0, mem) else .{ .ok = -1 },
-        245...248, 251...255 => .{ .ok = 0xFFFF },
+        245...247 => .{ .ok = if (ptymgr.enabled) ptymgr.call(func, a0, mem) else -1 },
+        248, 251...255 => .{ .ok = 0xFFFF },
         249 => blk: {
             if (a0 == 0) {
                 domgr.cancelAll();
@@ -1632,7 +1655,8 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             break :blk .{ .ok = al };
         },
         256...261 => .{ .ok = vfs.vfsNotSupported() },
-        263...265 => if (socmgr.enabled) socketCall(func, a0, a1, a2, mem) else .{ .ok = -1 },
+        263, 264 => if (socmgr.enabled) socketCall(func, a0, mem) else .{ .ok = -1 },
+        265 => if (waitmgr.enabled) waitCall(a0, a1, a2, mem) else .{ .ok = -1 },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },
     };
