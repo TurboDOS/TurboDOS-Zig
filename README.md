@@ -45,6 +45,14 @@ What differs from TurboDOS 86:
 - There is no network interface (functions 242-244), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
 - 16-bit `.CMD` programs run in another way, see below: a 64-bit kernel has no virtual 8086 mode.
 
+## Pano Logic G1 (`PLAT_PANO_G1`)
+
+```sh
+.tools/zig build -Dgen=sys/PANOG1.GEN       # tdos-pano-g1.elf
+```
+
+RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 16 MB of RAM. Timer, console (16550 registers) and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. It has run only in that simulator, not on a Pano. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
+
 ## Program memory (`TPAMB`)
 
 `TPAMB` in the `.PAR` file is the most memory in MB that one program may have. It takes nothing by itself: a program gets a page of real memory when it first touches it, and all of it comes back when the program ends. So it can be larger than the memory of the machine, and a small program stays small.

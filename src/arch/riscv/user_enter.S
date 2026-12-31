@@ -1,6 +1,7 @@
 #include "asm.h"
 
 .section .text, "ax", @progbits
+#ifndef TDOS_NO_FPU
 .balign 4
 .global clear_user_fp
 .type clear_user_fp, @function
@@ -170,6 +171,16 @@ clear_user_fp_safe:
     tail    clear_user_fp
     .option pop
 .size clear_user_fp_safe, . - clear_user_fp_safe
+
+#else
+/* A CPU without floating point registers: there is nothing to clear or save. */
+.balign 4
+.global clear_user_fp
+.type clear_user_fp, @function
+clear_user_fp:
+    ret
+.size clear_user_fp, . - clear_user_fp
+#endif /* TDOS_NO_FPU */
 
 .balign 4
 .global enter_user_asm
