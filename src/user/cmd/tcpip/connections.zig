@@ -280,10 +280,26 @@ pub fn mayBeForNewListener(frame: []const u8) bool {
     return true;
 }
 
+/// A request can come from the same port as a connection that is over and only waits
+/// for late packets. If its sequence number is higher it is a new one (RFC 9293, 3.6.1),
+/// and the old one gives way. zmoltcp would let the other side wait for 10 seconds.
+fn forgetOld(frame: []const u8, port: u16) void {
+    const segment = frame[14 + @as(usize, frame[14] & 15) * 4 ..];
+    const from = std.mem.readInt(u16, segment[0..2], .big);
+    const seq: zmoltcp.wire.tcp.SeqNumber = .fromU32(std.mem.readInt(u32, segment[4..8], .big));
+    for (&conns, 0..) |*c, i| {
+        const t = c.tcp.tuple orelse continue;
+        if (c.use != .closing or c.tcp.state != .time_wait or t.local.port != port or t.remote.port != from) continue;
+        if (!std.mem.eql(u8, &t.remote.addr, frame[26..30])) continue;
+        if (seq.greaterThan(c.tcp.remote_seq_no)) renew(i);
+    }
+}
+
 /// False for a request to a listener that has no socket for it now. It must not
 /// reach zmoltcp, which would refuse it. The other side asks again after a second.
 pub fn admits(frame: []const u8) bool {
     const port = requestedPort(frame) orelse return true;
+    forgetOld(frame, port);
     var listens = false;
     for (&table, 0..) |*e, slot| {
         if (e.kind != .listener or e.port != port or !isListener(@intCast(slot))) continue;
