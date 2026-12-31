@@ -264,13 +264,26 @@ fn syncListener(e: *const Entry, slot: usize, now: i64) void {
     }
 }
 
+/// The port that a frame asks for a connection to, if it does.
+fn requestedPort(frame: []const u8) ?u16 {
+    if (!active or frame.len < 14 + 20 or frame[12] != 0x08 or frame[13] != 0x00 or frame[23] != 6) return null;
+    const segment = frame[@min(frame.len, 14 + @as(usize, frame[14] & 15) * 4)..];
+    if (segment.len < 20 or segment[13] & 0x17 != 0x02) return null; // SYN, but not ACK, RST or FIN
+    return std.mem.readInt(u16, segment[2..4], .big);
+}
+
+/// True for a request to a port without a listener. A program can have begun to
+/// listen there since the last `sync`.
+pub fn mayBeForNewListener(frame: []const u8) bool {
+    const port = requestedPort(frame) orelse return false;
+    for (&table, 0..) |*e, slot| if (e.port == port and isListener(@intCast(slot))) return false;
+    return true;
+}
+
 /// False for a request to a listener that has no socket for it now. It must not
 /// reach zmoltcp, which would refuse it. The other side asks again after a second.
 pub fn admits(frame: []const u8) bool {
-    if (!active or frame.len < 14 + 20 or frame[12] != 0x08 or frame[13] != 0x00 or frame[23] != 6) return true;
-    const segment = frame[@min(frame.len, 14 + @as(usize, frame[14] & 15) * 4)..];
-    if (segment.len < 20 or segment[13] & 0x17 != 0x02) return true; // SYN, but not ACK, RST or FIN
-    const port = std.mem.readInt(u16, segment[2..4], .big);
+    const port = requestedPort(frame) orelse return true;
     var listens = false;
     for (&table, 0..) |*e, slot| {
         if (e.kind != .listener or e.port != port or !isListener(@intCast(slot))) continue;

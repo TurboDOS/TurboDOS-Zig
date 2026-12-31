@@ -305,6 +305,14 @@ def test_programs(m: Machine) -> None:
 
         expect(sess.run_cmd("SOCTST TRY 10.99.0.77 5009", timeout=45), "TRY: TimedOut")
 
+        # Once a program says that it listens, nobody is refused.
+        for _ in range(40):
+            sess.run_cmd("SOCTST BYE 4000", expect_prompt=b"LISTENS")
+            with connect(4000) as s:
+                while s.recv(100):
+                    pass
+            sess.wait_for(b"0A}")
+
         # However a program ends, its connection does too.
         for mode, how in (("BYE", b"GOOD BYE"), ("FAULT", b""), ("HOLD", b"")):
             sess.run_cmd(f"SOCTST {mode} 4000", expect_prompt=b"LISTENS")

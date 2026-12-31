@@ -38,6 +38,8 @@ const Card = struct {
     /// A frame that the main loop has waited for.
     len: usize = 0,
     budget: usize = 0,
+    /// The frame above has waited for `connections.sync`.
+    synced: bool = false,
     lost: u32 = 0,
 
     pub fn receive(self: *Card) ?[]const u8 {
@@ -45,6 +47,14 @@ const Card = struct {
             self.budget -= 1;
             const frame = if (self.len > 0) self.frame[0..self.len] else (net.receive(&self.frame, 0) catch null) orelse return null;
             self.len = 0;
+            if (!self.synced and connections.mayBeForNewListener(frame)) {
+                // Look at the programs' sockets first, then go on with this frame.
+                self.len = frame.len;
+                self.synced = true;
+                self.budget = 0;
+                return null;
+            }
+            self.synced = false;
             if (connections.admits(frame)) return frame;
         }
         return null;
