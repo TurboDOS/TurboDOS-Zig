@@ -61,7 +61,7 @@ for 5 minutes it has all three tries again. Ends while the file server is away
 don't count, and nothing is started until the server is back.
 
 **Esc** during the start, until about a second after the file was read, starts
-none of the services. Use it when a service keeps the machine from working.
+none of the services, and skips `COLDSTRT.AUT` (`TURBODOS_ZIG_AUTOLOAD.md`). Use it when a service keeps the machine from working.
 `SERVICE START` still starts them one by one.
 
 ## The command `SERVICE`

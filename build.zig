@@ -527,6 +527,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "SERVICE", .src = "src/user/cmd/service.zig" },
             .{ .name = "LOGON", .src = "src/user/cmd/logon.zig" },
             .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
+            .{ .name = "AUTOLOAD", .src = "src/user/cmd/autoload.zig" },
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
@@ -789,6 +790,13 @@ pub fn build(b: *std.Build) void {
     const cpmsup_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/cpmsup.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const autlod_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/autlod.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
@@ -1067,6 +1075,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(lod386_tests).step);
     test_step.dependOn(&b.addRunArtifact(cpmsup_tests).step);
     test_step.dependOn(&b.addRunArtifact(emu86_tests).step);
+    test_step.dependOn(&b.addRunArtifact(autlod_tests).step);
     test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
     test_step.dependOn(&b.addRunArtifact(logon_tests).step);
     test_step.dependOn(&b.addRunArtifact(telnet_tests).step);

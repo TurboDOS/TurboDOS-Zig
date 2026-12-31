@@ -1723,6 +1723,10 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             const done = logon.call(@truncate(a0), &name) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             break :blk .{ .ok = if (done) 0 else 0xFF };
         },
+        269 => blk: { // T-17
+            if (session.current()) |s| s.warm = if (a0 & 0xFF == 0) .off else .on;
+            break :blk .{ .ok = 0 };
+        },
         267 => if (random.enabled) randomCall(a0, a1, mem) else .{ .ok = 0xFFFF },
         268 => .{ .ok = if (usrsup.enabled) usrsup.call(a0, a1, netreq.isPrivileged(), mem) else -1 },
         265 => if (waitmgr.enabled) waitCall(a0, a1, a2, mem) else .{ .ok = -1 },

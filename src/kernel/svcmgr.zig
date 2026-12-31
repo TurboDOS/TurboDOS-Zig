@@ -25,8 +25,6 @@ const svctab = @import("svctab.zig");
 
 pub const enabled = build_options.has_svcmgr;
 
-/// How long after the start of the system Esc still skips the services.
-const ESC_WINDOW: u64 = 1 * svctab.TICKS_PER_SECOND;
 /// How long a service that asks for the stop request has to end by itself.
 const POLITE_STOP: u64 = 5 * svctab.TICKS_PER_SECOND;
 /// How long to wait for a service whose session was told to end.
@@ -88,7 +86,7 @@ fn hasServicesFile() bool {
 
 /// From the first key on, Esc skips the services: called before `conmgr.init`.
 pub fn watchForSkip() void {
-    if (hasServicesFile()) _ = conmgr.watchEsc(true);
+    if (hasServicesFile()) conmgr.watchEsc();
 }
 
 /// Creates the manager's process. Without a services file in the `.PAR` file
@@ -103,9 +101,9 @@ fn managerProc(_: usize) callconv(.c) void {
     while (!link_v3.isUp()) dspchr.delay(1);
     loadFile();
 
-    const window_end = hal.ticks50Hz() + ESC_WINDOW;
+    const window_end = hal.ticks50Hz() + conmgr.ESC_WINDOW;
     while (table.count > 0 and hal.ticks50Hz() < window_end) dspchr.delay(1);
-    const skip = conmgr.watchEsc(false);
+    const skip = conmgr.endWatchEsc();
     if (skip) problem(null, &.{"not started: Esc was pressed"});
     for (services[0..table.count], table.defs[0..table.count]) |*s, *d| {
         if (!skip and !d.options.off and !shutting_down and s.state == .off) s.state = .waiting;
