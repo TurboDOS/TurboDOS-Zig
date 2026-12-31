@@ -349,7 +349,10 @@ fn usbProcess(delay: hal.DelayFn) void {
     isp1760.init(USB_BASE, .{ .irq = irq, .reset = usbReset, .enableInterrupt = usbEnableInterrupt });
     if (build_options.has_kbdusb) usb_kbd.init(.{ .irq = irq, .typed = deviceTyped });
     if (build_options.has_dskusb) usb_msc.init(.{ .irq = irq, .wake = wakeDisk });
-    usb_bus.run(&isp1760.host, &usb_drivers, delay);
+    const state = irqDisable();
+    usb_bus.init(&isp1760.host, &usb_drivers, delay);
+    irqRestore(state);
+    usb_bus.run();
 }
 
 pub const driver_process: ?hal.DriverProcess = if (build_options.has_usbmgr) usbProcess else null;

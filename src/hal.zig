@@ -128,13 +128,13 @@ pub fn consoleTryRead() ?u8 {
     return impl.consoleTryRead();
 }
 
-/// Columns and rows of the machine's own console.
 /// `DELAY#`, for a driver.
 pub const DelayFn = *const fn (ticks: u64) void;
 /// A driver whose set-up has to wait gets a process, which the kernel starts.
 pub const DriverProcess = *const fn (delay: DelayFn) void;
 pub const driver_process: ?DriverProcess = if (@hasDecl(impl, "driver_process")) impl.driver_process else null;
 
+/// Columns and rows of the machine's own console.
 pub const console_size: struct { cols: u16, rows: u16 } = if (@hasDecl(impl, "console_size"))
     .{ .cols = impl.console_size[0], .rows = impl.console_size[1] }
 else

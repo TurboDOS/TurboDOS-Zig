@@ -16,6 +16,7 @@ const PORT_ENABLED = 1 << 1;
 const PORT_RESET = 1 << 4;
 const PORT_LOW_SPEED = 1 << 9;
 const PORT_HIGH_SPEED = 1 << 10;
+const FEATURE_ENABLE = 1;
 const FEATURE_RESET = 4;
 const FEATURE_POWER = 8;
 const FEATURE_C_CONNECTION = 16;
@@ -25,7 +26,7 @@ const FEATURE_C_RESET = 20;
 const CLASS_HUB = 9;
 const MAX_PORTS = 7;
 const MAX_DRIVERS = 8;
-/// Attempts to start a device before it is left alone until it is replugged.
+/// Failed attempts to start a device before it is left alone until it is replugged.
 const MAX_TRIES = 3;
 const LOOK_EVERY = 5; // ticks
 const SCAN_EVERY = 5; // looks
@@ -145,6 +146,7 @@ var trace: extern struct { starts: u32 = 0, port: u32 = 0, err: u32 = 0 } = .{};
 
 /// A control transfer. Only in the process of the bus.
 pub fn request(t: Target, kind: u8, req: u8, value: u16, index: u16, data: []u8) Error!usize {
+    std.debug.assert(data.len <= MAX_CONTROL);
     const len: u16 = @intCast(data.len);
     return host.control(t, .{
         kind,             req,
@@ -201,7 +203,7 @@ fn portStatus(hub: *const Device, port: u8) Error!u32 {
 fn addDevice(first: Target, parent: u8, port: u8) Error!void {
     const place: u8 = for (devices, 0..) |d, i| {
         if (d.kind == .none) break @intCast(i);
-    } else return;
+    } else return error.Failed;
     var t = first;
     t.addr = 0;
     t.max_packet = if (t.speed == .high) 64 else 8;
@@ -311,10 +313,15 @@ fn scanHub(place: usize) Error!void {
             removeBehind(place, port);
         } else if (!hasDevice(place, port) and hub.tries[port] < MAX_TRIES) {
             hub.tries[port] += 1;
-            startPort(place, port) catch |err| {
+            if (startPort(place, port)) {
+                // The hub can switch it off again after an error on the wire.
+                hub.tries[port] = 0;
+            } else |err| {
                 trace.port = @as(u32, @intCast(place)) << 4 | port;
                 trace.err = @intFromError(err);
-            };
+                // Or it would keep the address that the next device gets.
+                clearPort(hub, port, FEATURE_ENABLE) catch {};
+            }
         }
     }
 }
@@ -336,12 +343,16 @@ fn session() Error!void {
     }
 }
 
-/// The process. It never returns.
-pub fn run(controller: *const Host, class_drivers: []const *const Driver, delay_fn: DelayFn) void {
+/// Before `run`, with interrupts off: `tick` uses the list too.
+pub fn init(controller: *const Host, class_drivers: []const *const Driver, delay_fn: DelayFn) void {
     std.debug.assert(class_drivers.len <= MAX_DRIVERS);
     host = controller;
     drivers = class_drivers;
     delay = delay_fn;
+}
+
+/// The process. It never returns.
+pub fn run() void {
     while (true) {
         trace.starts += 1;
         session() catch |err| {
@@ -354,7 +365,7 @@ pub fn run(controller: *const Host, class_drivers: []const *const Driver, delay_
     }
 }
 
-/// From the timer interrupt, also before `run`.
+/// From the timer interrupt, also before `init`.
 pub fn tick() void {
     for (drivers) |d| if (d.tick) |f| f();
 }
@@ -367,6 +378,7 @@ const TestBus = struct {
         in: bool = false,
         changed: bool = false,
         enabled: bool = false,
+        switched_off: bool = false,
         address: u8 = 0,
         config: []const u8 = &keyboard_like,
         resets: usize = 0,
@@ -404,6 +416,12 @@ const TestBus = struct {
         plugs[port].enabled = false;
     }
 
+    /// What a hub does after an error on the wire.
+    fn switchOff(port: usize) void {
+        plugs[port].enabled = false;
+        plugs[port].switched_off = true;
+    }
+
     fn give(data: []u8, bytes: []const u8) usize {
         const n = @min(data.len, bytes.len);
         @memcpy(data[0..n], bytes[0..n]);
@@ -425,7 +443,7 @@ const TestBus = struct {
             0xA300 => {
                 const p = &plugs[s[4]];
                 const connected = @intFromBool(p.in);
-                return give(data, &.{ @as(u8, connected) | @as(u8, @intFromBool(p.enabled)) << 1, 1, @intFromBool(p.changed), 0 });
+                return give(data, &.{ @as(u8, connected) | @as(u8, @intFromBool(p.enabled)) << 1, 1, @as(u8, @intFromBool(p.changed)) | @as(u8, @intFromBool(p.switched_off)) << 1, 0 });
             },
             0x2303, 0x2301 => {
                 const p = &plugs[s[4]];
@@ -435,6 +453,8 @@ const TestBus = struct {
                     p.resets += 1;
                 }
                 if (kind == 0x2301 and value == FEATURE_C_CONNECTION) p.changed = false;
+                if (kind == 0x2301 and value == FEATURE_C_ENABLE) p.switched_off = false;
+                if (kind == 0x2301 and value == FEATURE_ENABLE) p.enabled = false;
                 return 0;
             },
             else => return error.Stalled,
@@ -589,6 +609,40 @@ test "a driver that fails: the others let go, three times" {
     try TestBus.go(&.{ &TestDriver('k', 3, null).driver, &TestDriver('d', 8, error.Stalled).driver });
     try std.testing.expectEqualStrings("k+1 k-1 k+1 k-1 k+1 k-1 ", Log.text[0..Log.len]);
     try std.testing.expectEqual(@as(usize, 3), TestBus.plugs[1].resets);
+}
+
+test "a port that the hub switches off now and then starts each time" {
+    const script = struct {
+        fn f(step: u64) void {
+            if (step == 1) TestBus.plug(1, true);
+            if (step % 100 == 0 and step <= 500) TestBus.switchOff(1);
+            if (step == 700) TestBus.lost = true;
+        }
+    }.f;
+    TestBus.reset(script);
+    try TestBus.go(&.{&TestDriver('k', 3, null).driver});
+    try std.testing.expectEqualStrings("k+1 k-1 k+1 k-1 k+1 k-1 k+1 k-1 k+1 k-1 k+1 k-1 ", Log.text[0..Log.len]);
+}
+
+test "a device that couldn't be started doesn't keep its address" {
+    const script = struct {
+        fn f(step: u64) void {
+            if (step == 1) {
+                TestBus.plug(1, true);
+                TestBus.plugs[1].config = &TestBus.disk_like;
+            }
+            if (step == 400) TestBus.plug(2, true);
+            if (step == 600) {
+                // The place of the first one is free, so this has its address.
+                std.debug.assert(TestBus.plugs[2].enabled and TestBus.plugs[2].address == TestBus.plugs[1].address);
+                std.debug.assert(!TestBus.plugs[1].enabled);
+                TestBus.lost = true;
+            }
+        }
+    }.f;
+    TestBus.reset(script);
+    try TestBus.go(&.{ &TestDriver('k', 3, null).driver, &TestDriver('d', 8, error.Stalled).driver });
+    try std.testing.expectEqualStrings("k+1 k-1 ", Log.text[0..Log.len]);
 }
 
 test "descriptors that don't add up" {
