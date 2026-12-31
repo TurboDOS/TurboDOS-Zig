@@ -75,6 +75,7 @@ const domgr = if (builtin.is_test) struct {
 } else @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
+const logon = @import("logon.zig");
 const svcmgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("svcmgr.zig");
@@ -114,7 +115,9 @@ pub const TdosNodeInfo = extern struct {
     unit: u16 = 0,
     version: u8 = 0,
     priv: u8 = 0,
-    rsvd: u16 = 0,
+    /// 1: somebody is logged on in this session.
+    logged_on: u8 = 0,
+    rsvd: u8 = 0,
 };
 
 /// `tdos_allocinfo_t` (8 bytes).
@@ -520,7 +523,8 @@ pub fn drvReset(mask: u16) Error!u16 {
 pub fn fUserNum(val: u8) Error!u8 {
     try checkAbort();
     const sess = try netreq.currentSession();
-    if (val == 0xFF) return sess.user;
+    if (val == 0xFF or val == sess.user) return sess.user;
+    if (!sess.privileged) return 0xFF;
     try netreq.setUser(val);
     return sess.user;
 }
@@ -603,6 +607,7 @@ pub fn sOsVer() Error!u16 {
 
 fn callFcb(fn_num: u8, fcb: *[36]u8, has_dma_in: bool, has_dma_out: bool, ch: u8) Error!u8 {
     try checkAbort();
+    if (!logon.mayUseFile(fn_num, fcb)) return 0xFF;
     const sess = try netreq.currentSession();
     const s = activeState();
     var regs: netreq.Regs = .{ .cl = fn_num, .ch = ch };
@@ -797,6 +802,7 @@ pub fn tdosNodeInfo(out: *TdosNodeInfo) Error!u16 {
         .unit = link_v3.myNode(),
         .version = 0x14,
         .priv = if (sess.privileged) 0x80 else 0x00,
+        .logged_on = @intFromBool(sess.logged_on),
         .rsvd = 0,
     };
     return 0;
@@ -841,24 +847,35 @@ pub fn tdosGetcwd(cwd: *TdosCwd) Error!u16 {
     return al;
 }
 
+/// Directories, and what the module `FATDIR` changes, belong to user 0. The
+/// file systems don't know who asks, so others are refused here.
+fn mayChangeDirectories() Error!bool {
+    const s = try netreq.currentSession();
+    return s.privileged or s.user == 0;
+}
+
 pub fn tdosMkdir(path: []const u8) Error!u16 {
     try checkAbort();
+    if (!try mayChangeDirectories()) return 0xFF;
     return try vfs.mkdir((try netreq.currentSession()).current_drive, path);
 }
 
 pub fn tdosRmdir(path: []const u8) Error!u16 {
     try checkAbort();
+    if (!try mayChangeDirectories()) return 0xFF;
     return try vfs.rmdir((try netreq.currentSession()).current_drive, path);
 }
 
 pub fn tdosOpenLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
+    if (!logon.mayUseFile(15, fcb)) return 0xFF;
     const sess = try netreq.currentSession();
     return try vfs.openLen(sess.current_drive, sess.user, sess.compat, fcb);
 }
 
 pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
+    if (!logon.mayUseFile(22, fcb)) return 0xFF;
     const sess = try netreq.currentSession();
     return try vfs.makeLen(sess.current_drive, sess.user, sess.compat, fcb);
 }
@@ -1044,6 +1061,10 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return 0;
             },
             2 => {
+                if (!netreq.isPrivileged()) {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                }
                 if (svcmgr.enabled) svcmgr.stopAll();
                 session.shutdownAll();
                 hal.shutdown();
@@ -1293,6 +1314,16 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
     }
     if ((req.route_ch & 0xF0) == 0x10) {
         const drv = req.route_ch & 0x0F;
+        // `FATDIR` has base 1 on every drive: make, remove, set attributes, rename.
+        const changes = switch (req.func_bl) {
+            4, 5, 8 => true,
+            7 => req.dx >> 8 != 0,
+            else => false,
+        };
+        if (changes and !try mayChangeDirectories()) {
+            req.ax_out = 0xFF;
+            return 0xFF;
+        }
         if (vfs.isLocalDrive(drv)) {
             const res = try vfs.localUserFunc(drv, req.func_bl, req.dx, buf);
             req.ax_out = res.al;
@@ -1656,6 +1687,12 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
         },
         256...261 => .{ .ok = vfs.vfsNotSupported() },
         263, 264 => if (socmgr.enabled) socketCall(func, a0, mem) else .{ .ok = -1 },
+        266 => blk: {
+            var name: [8]u8 = @splat(' ');
+            if (a1 != 0 and !mem.copyFromUser(&name, a1)) break :blk .{ .ok = 0xFFFF };
+            const done = logon.call(@truncate(a0), &name) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+            break :blk .{ .ok = if (done) 0 else 0xFF };
+        },
         265 => if (waitmgr.enabled) waitCall(a0, a1, a2, mem) else .{ .ok = -1 },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },

@@ -84,7 +84,8 @@ typedef struct {
     uint16_t unit;       /* +2 */
     uint8_t  version;    /* +4 */
     uint8_t  priv;       /* +5 */
-    uint16_t rsvd;       /* +6 */
+    uint8_t  logged_on;  /* +6: 1 = somebody is, in this session */
+    uint8_t  rsvd;       /* +7 */
 } tdos_node_info_t;
 
 typedef struct {

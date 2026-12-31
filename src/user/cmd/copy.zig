@@ -109,6 +109,12 @@ fn resolveSpec(ops: Ops, raw_spec: []const u8, is_src: bool, orig_user: u8, cur_
 
     const spec_user = sp.user orelse orig_user;
     ensureUser(ops, cur_user, spec_user);
+    if (ops.getUser(ops.ctx) != spec_user) {
+        // Only privileged users can do that. Never go on with the wrong files.
+        cur_user.* = orig_user;
+        ops.writeLine("Invalid user number");
+        return null;
+    }
 
     const caps = ops.probeDrive(ops.ctx, drv);
     const use_fatdir = caps.has_fatdir and (spec_user == 0 or caps.kind == .fat);

@@ -19,7 +19,9 @@ pub const TdosNodeInfo = extern struct {
     unit: u16 = 0,
     version: u8 = 0,
     priv: u8 = 0,
-    rsvd: u16 = 0,
+    /// 1: somebody is logged on in this session.
+    logged_on: u8 = 0,
+    rsvd: u8 = 0,
 };
 
 /// `tdos_allocinfo_t` (8 bytes).

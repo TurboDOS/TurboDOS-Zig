@@ -20,6 +20,7 @@ const hal = if (builtin.is_test) struct {
     }
 } else @import("hal");
 const cpmsup = @import("cpmsup.zig");
+const logon = @import("logon.zig");
 const netreq = @import("netreq.zig");
 const osntry = @import("osntry.zig");
 const vfs = @import("vfs.zig");
@@ -106,6 +107,10 @@ fn call(t: *TFunc, fcb: *[36]u8, rec: *[128]u8) osntry.Error!bool {
             };
         },
         13 => try netreq.setCompat(t.dl), // until the program ends
+        14 => { // log-on and log-off
+            const done = try logon.call(@as(u16, t.dh) << 8 | t.dl, &@splat(' '));
+            t.al = if (done) 0 else 0xFF;
+        },
         20 => t.* = .fromRegs(try cpmsup.physicalInfo(t.dl & 0x0F)),
         21 => {
             const drv = try vfs.resolveDriveIndex(t.dl & 0x0F);

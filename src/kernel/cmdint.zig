@@ -25,6 +25,7 @@ const lod386 = if (builtin.is_test) struct {} else @import("lod386.zig");
 const emu86 = if (builtin.is_test) struct {} else @import("emu86.zig");
 const domgr = if (builtin.is_test) struct {} else @import("domgr.zig");
 const session = if (builtin.is_test) struct {} else @import("session.zig");
+const logon = if (builtin.is_test) struct {} else @import("logon.zig");
 const svcmgr = if (builtin.is_test) struct {} else @import("svcmgr.zig");
 const svctab = @import("svctab.zig");
 
@@ -623,7 +624,10 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
 
     // Save current user (USRSAV in CMDINT.A) and restore on every exit path,
     // while preserving any drive change made via C-14.
-    defer netreq.setUser(saved_user) catch {};
+    // A log-on or log-off stays, of course.
+    const log = try netreq.currentSession();
+    const log_count = log.log_count;
+    defer if (log.log_count == log_count) netreq.setUser(saved_user) catch {};
 
     const is_386 = lod386.enabled and isType(&parsed.fcb, "386");
     const service = if (session.current()) |s| s.service else null;
@@ -734,7 +738,10 @@ fn executeSingleCommand(split: SplitCmd) !void {
                 }
             }
             if (sw.user) |u| {
-                _ = try osntry.fUserNum(u);
+                if (try osntry.fUserNum(u) != u) {
+                    conmgr.writeStr("Privileged users only\r\n");
+                    cancelDoAndLines();
+                }
             }
             return;
         } else |err| switch (err) {
@@ -755,6 +762,34 @@ fn executeSingleCommand(split: SplitCmd) !void {
     try tryRunProgram(cmd, split.args);
 }
 
+/// The user has left `LOGON`, or it can't run. False: Ctrl-C, or the session ends.
+fn waitForReturn(buf: *[MAX_LINE_LEN]u8) bool {
+    conmgr.writeStr("Press RETURN to log on: ");
+    _ = conmgr.readLine(buf) catch return false;
+    return !session.isCurrentExiting();
+}
+
+/// Nobody is logged on: runs `LOGON` from drive A, from the library for it or as
+/// a global command. See `logon`.
+fn runLogon(log: *netreq.Session) void {
+    log.privileged = true;
+    const log_count = log.log_count;
+    for ([_]u8{ logon.USER, 0 }) |user| {
+        log.user = user;
+        var fcb = (parseFcb("A:LOGON") catch unreachable).fcb;
+        const rc = openCommandFile(&fcb, default_types[0..1], null, 0) catch break;
+        if (rc != 0) continue;
+        _ = osntry.fClose(&fcb) catch {};
+        tryRunProgram("A:LOGON" ++ hal.arch_ext, "") catch |err| {
+            osntry.endProgramCleanup();
+            if (err != error.Aborted) writeFmt("Unable to log on ({s})\r\n", .{@errorName(err)});
+        };
+        conmgr.clearAbort();
+        break;
+    } else conmgr.writeStr("A:LOGON" ++ hal.arch_ext ++ " not found\r\n");
+    if (log.log_count == log_count) logon.nobody(log);
+}
+
 /// Runs the current session: commands from its console, or the one command line
 /// of a service.
 pub fn shellProc(_: usize) callconv(.c) void {
@@ -764,16 +799,8 @@ pub fn shellProc(_: usize) callconv(.c) void {
     }
 
     osntry.initSession();
-    if (netreq.currentSession()) |sess| {
-        if (service != null) {
-            sess.user = 0;
-            sess.privileged = true;
-            sess.logged_on = true;
-        } else if (if (session.current()) |s| s.start_user else null) |u| {
-            sess.user = u.number;
-            sess.privileged = u.privileged;
-            sess.logged_on = true;
-        }
+    if (netreq.currentSession()) |log| {
+        if (session.current()) |s| logon.begin(s, log);
     } else |_| {}
     osntry.syncLocalClockFromMaster();
 
@@ -791,9 +818,12 @@ pub fn shellProc(_: usize) callconv(.c) void {
     }
 
     var line_buf: [MAX_LINE_LEN]u8 = undefined;
+    var tried_logon = false;
     while (true) {
         if (session.isCurrentExiting()) break;
         conmgr.clearAbort();
+        // What a program has left behind after the log-off is not for the next user.
+        if (logon.hasLoggedOff()) cancelDoAndLines();
         if (activeLineState().nextPendingCommand()) |split| {
             executeSingleCommand(split) catch |err| {
                 switch (err) {
@@ -831,6 +861,19 @@ pub fn shellProc(_: usize) callconv(.c) void {
         if (service != null and !domgr.isActive()) break;
 
         activeLineState().cur_quiet = false;
+        if (session.current()) |s| {
+            const log = netreq.currentSession() catch break;
+            switch (logon.next(s, log, tried_logon)) {
+                .go_on => tried_logon = false,
+                .end => break,
+                .run_logon => {
+                    // Not again and again without anybody there.
+                    if (!tried_logon or waitForReturn(&line_buf)) runLogon(log);
+                    tried_logon = true;
+                    continue;
+                },
+            }
+        }
         if (svcmgr.enabled and service == null) if (svcmgr.takeNotice()) |text| conmgr.writeStr(text);
         printPrompt();
         const len = conmgr.readLine(&line_buf) catch |err| {
