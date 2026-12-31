@@ -66,8 +66,10 @@ var table: [CHANNELS]u8 = @splat(0);
 /// Before any program runs.
 pub fn init() void {
     if (!has_comm) return;
-    table = sysgen_par.readConfig().comast;
+    const cfg = sysgen_par.readConfig();
+    table = cfg.comast;
     hal.setInterruptHandler(.comm, changed);
+    hal.commSetPlaces(cfg.usbcom);
 }
 
 fn portOf(channel: usize) u8 {
@@ -365,6 +367,7 @@ const Fake = struct {
         s.rate = rate;
         s.settled = false;
     }
+    pub fn commSetPlaces(_: [2]u16) void {}
     pub fn commSetControls(_: u8, _: u8) void {}
     var other: Process = 2;
     var current: *Process = &process;

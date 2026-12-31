@@ -70,8 +70,8 @@ Without `COMAST`, channels 0 to 7 are the ports 0 to 7 of `COMDRA`, and channels
 | 2 | COM4 (2E8, IRQ 3) | third |
 | 3 to 7 | ports on PCI cards, in the order of the bus | fourth to eighth |
 
-COM2 to COM4 keep their numbers when one is missing. The ports of `COMUSB` are in "Comm
-Channels" of `README.md`.
+COM2 to COM4 keep their numbers when one is missing. The ports of `COMUSB`, and the line
+`USBCOM` that gives each adapter a fixed one, are in "Comm Channels" of `README.md`.
 
 ## The driver `COMUART`
 

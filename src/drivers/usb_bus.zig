@@ -50,6 +50,9 @@ pub const Target = struct {
     max_packet: u11 = 64,
     tt_hub: u7 = 0,
     tt_port: u7 = 0,
+    /// The ports of the hubs that lead to it, 4 bits each, the last one in the
+    /// lowest. It stays the same until somebody plugs it in somewhere else.
+    path: u32 = 0,
 };
 
 pub const Error = error{ NoChip, NoPort, Stalled, Failed, TimedOut };
@@ -286,6 +289,7 @@ fn startPort(place: usize, port: u8) Error!void {
         .speed = if (status & PORT_HIGH_SPEED != 0) .high else if (status & PORT_LOW_SPEED != 0) .low else .full,
         .tt_hub = hub.target.tt_hub,
         .tt_port = hub.target.tt_port,
+        .path = hub.target.path << 4 | port,
     };
     if (hub.target.speed == .high) {
         t.tt_hub = hub.target.addr;

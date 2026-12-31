@@ -125,6 +125,21 @@ var channels: [CHANNELS]Channel = @splat(.{});
 /// Interrupts are off while it is used.
 var packet: [MAX_PACKET]u8 = undefined;
 
+/// The place on the bus (`usb.Target.path`) that each port is for. 0: any that
+/// isn't here. Without that, two adapters could change channels at the next start.
+var places: [CHANNELS]u16 = @splat(0);
+
+/// Before the bus runs.
+pub fn setPlaces(p: [CHANNELS]u16) void {
+    places = p;
+}
+
+fn channelFor(path: u32) ?usize {
+    for (places, 0..) |p, i| if (p != 0 and p == path) return if (channels[i].place == null) i else null;
+    for (places, &channels, 0..) |p, *c, i| if (p == 0 and c.place == null) return i;
+    return null;
+}
+
 pub const driver: usb.Driver = .{ .attach = attach, .detach = detach, .look = look, .tick = tick };
 
 /// The options of a rate code that a chip has.
@@ -167,9 +182,7 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
         config,
     ) orelse return false;
     if (ends.in_packet <= chip.header) return false;
-    const n = for (&channels, 0..) |*c, i| {
-        if (c.place == null) break i;
-    } else return false;
+    const n = channelFor(t.path) orelse return false;
     const c = &channels[n];
 
     c.chip = chip;
@@ -552,6 +565,20 @@ test "an adapter that can't do something doesn't change what was asked for" {
     Loop.product = .{ 0x03, 4, 1, 0x60 };
     try std.testing.expect(try attach(6, .{ .addr = 7, .speed = .full, .max_packet = 8 }, &Loop.config));
     try std.testing.expectEqual(0x60 | 15, state(0).rate);
+}
+
+test "each adapter gets the channel of its place" {
+    try Loop.setUp();
+    detach(3);
+    setPlaces(.{ 0x12, 0 });
+    defer setPlaces(@splat(0));
+    try std.testing.expectEqual(1, channelFor(0x13).?);
+    try std.testing.expect(try attach(3, .{ .addr = 4, .speed = .full, .max_packet = 8, .path = 0x121 }, &Loop.config));
+    try std.testing.expect(!state(0).present);
+    try std.testing.expect(state(1).present);
+    // The other one is kept free for its place.
+    try std.testing.expectEqual(null, channelFor(0x13));
+    try std.testing.expectEqual(0, channelFor(0x12).?);
 }
 
 test "an endpoint that stalls is started again" {

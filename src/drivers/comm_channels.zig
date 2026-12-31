@@ -58,3 +58,8 @@ pub fn setControls(port: u8, controls: u8) void {
         else => {},
     }
 }
+
+/// `USBCOM`: only a system with `COMUSB` has use for it.
+pub fn setPlaces(places: [usb.CHANNELS]u16) void {
+    if (build_options.has_comusb) usb.setPlaces(places);
+}

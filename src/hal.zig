@@ -308,6 +308,11 @@ pub fn commSetControls(port: u8, controls: u8) void {
     impl.comm.setControls(port, controls);
 }
 
+/// `USBCOM` of the `.PAR` file, before the driver runs.
+pub fn commSetPlaces(places: [2]u16) void {
+    impl.comm.setPlaces(places);
+}
+
 pub fn setDiskWaitHandler(handler: ?DiskWaitHandler) void {
     if (!build_options.has_disk) return;
     impl.setDiskWaitHandler(handler);
