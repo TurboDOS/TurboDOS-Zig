@@ -17,7 +17,7 @@ const virtio_pci = @import("../../drivers/virtio_pci.zig");
 const hal = @import("../../hal.zig");
 const pvh = @import("pvh.zig");
 
-extern fn enter_user_asm(entry: usize, user_sp: usize, rsp0_ptr: usize) callconv(.c) void;
+extern fn enter_user_asm(entry: usize, user_sp: usize, rsp0_ptr: usize, cs: usize, ss: usize, data_sel: usize) callconv(.c) void;
 extern fn save_user_fp(state: *UserFpState) callconv(.c) void;
 extern fn restore_user_fp(state: *const UserFpState) callconv(.c) void;
 extern fn clear_user_fp() callconv(.c) void;
@@ -286,7 +286,11 @@ export fn trapDispatch(tf: *cpu.TrapFrame) callconv(.c) usize {
                 return 1;
             };
             cpu.enableInterrupts();
-            const res = handler(tf.rax, tf.rdi, tf.rsi, tf.rdx);
+            const res = if (tf.cs == cpu.SEL_UCODE32)
+                // A .386 program: function in EAX, argument in EDX
+                handler(@as(u32, @truncate(tf.rax)), @as(u32, @truncate(tf.rdx)), 0, 0)
+            else
+                handler(tf.rax, tf.rdi, tf.rsi, tf.rdx);
             _ = cpu.disableInterrupts();
             switch (res) {
                 .continue_with_result => |val| {
@@ -614,9 +618,18 @@ pub fn setUserTickHandler(handler: ?hal.UserTickHandler) void {
 }
 
 pub fn enterUser(entry: usize, user_sp: usize) hal.UserExit {
+    return runUser(entry, user_sp, cpu.SEL_UCODE, cpu.SEL_UDATA, 0);
+}
+
+/// Compatibility mode, with the segments that MON32 gives `.386` programs.
+pub fn enterUser386(entry: usize, user_sp: usize) hal.UserExit {
+    return runUser(entry, user_sp, cpu.SEL_UCODE32, cpu.SEL_UDATA32, cpu.SEL_UDATA32);
+}
+
+fn runUser(entry: usize, user_sp: usize, cs: u16, ss: u16, data_sel: u16) hal.UserExit {
     const prev_irq = disableInterrupts();
     defer restoreInterrupts(prev_irq);
     user_exit_result = .aborted;
-    enter_user_asm(entry, user_sp, cpu.rsp0Ptr());
+    enter_user_asm(entry, user_sp, cpu.rsp0Ptr(), cs, ss, data_sel);
     return user_exit_result;
 }

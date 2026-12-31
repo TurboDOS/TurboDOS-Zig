@@ -344,6 +344,20 @@ pub fn setLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
     return try tdfsd_fs.setLen(fcb);
 }
 
+/// `T-46` and `T-47`: locks or unlocks a range of bytes in an open file.
+pub fn lockRange(current_drive: u8, fcb: *[36]u8, start: u32, len: u32, unlock: bool) Error!u8 {
+    const drv = try resolveFcbDrive(fcb[0], current_drive);
+    if (drive_table[drv] == .local) {
+        if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
+            return fat_fs.lockRange(drv, fcb, start, len, unlock);
+        }
+        return error.LocalDriveNotImplemented;
+    }
+    return try tdfsd_fs.lockRange(fcb, start, len, unlock);
+}
+
 pub fn getLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (drive_table[drv] == .local) {

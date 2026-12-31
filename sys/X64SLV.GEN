@@ -4,3 +4,4 @@ PLAT_PC
 STDSLAVE
 CONUART
 CKTVIO
+LOD386		; runs .386 programs too
