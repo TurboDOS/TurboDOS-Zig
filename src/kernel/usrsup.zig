@@ -83,6 +83,8 @@ const Module = struct {
     def: Definition,
     /// The owner waits for a call.
     waits: bool = false,
+    /// The owner ends. Its place is free only when all open calls have an answer.
+    ending: bool = false,
 };
 
 const Slot = struct {
@@ -124,7 +126,7 @@ pub fn onRequest(msg: []const u8) bool {
     }
     const i = (regs.bl - 1) / MAX_FUNCTIONS;
     const module = if (i < modules.len) &modules[i] else return false;
-    if (module.* == null or (regs.bl - 1) % MAX_FUNCTIONS >= module.*.?.def.functions) return false;
+    if (module.* == null or module.*.?.ending or (regs.bl - 1) % MAX_FUNCTIONS >= module.*.?.def.functions) return false;
     const slot = for (&slots) |*s| {
         if (s.state == .free) break s;
     } else return false;
@@ -140,7 +142,7 @@ fn lookUp(name: *const [8]u8) u8 {
     var wanted = name.*;
     std.mem.replaceScalar(u8, &wanted, 0, ' ');
     for (modules, 0..) |module, i| if (module) |m| {
-        if (std.mem.eql(u8, &m.def.name, &wanted)) return @intCast(1 + i * MAX_FUNCTIONS);
+        if (!m.ending and std.mem.eql(u8, &m.def.name, &wanted)) return @intCast(1 + i * MAX_FUNCTIONS);
     };
     return 0;
 }
@@ -228,7 +230,8 @@ fn describe(slot: *const Slot) Call {
 /// At the end of every program: whoever waits for an answer of it gets an error.
 pub fn endProgram() void {
     const i = mine() orelse return;
-    modules[i] = null;
+    modules[i].?.ending = true;
+    defer modules[i] = null;
     for (&slots) |*s| if (s.state != .free and s.module == i) {
         sendAnswer(s.message[0..s.len], 0xFF, s.message[msgfmt.MSG_BASE_LEN..s.len]);
         s.state = .free;
@@ -272,6 +275,8 @@ const TestNetmgr = struct {
     var last: [msgfmt.MSG_MAX_LEN]u8 = undefined;
     var last_len: usize = 0;
     var sent: usize = 0;
+    /// Another process that runs while the message goes out.
+    var meanwhile: ?*const fn () void = null;
 
     /// As in `netmgr`, which has a test of its own for it.
     pub fn buildNosvcReply(req: []const u8, out: *[msgfmt.MSG_MAX_LEN]u8) error{InvalidLength}!usize {
@@ -285,6 +290,7 @@ const TestNetmgr = struct {
         @memcpy(last[0..msg.len], msg);
         last_len = msg.len;
         sent += 1;
+        if (meanwhile) |f| f();
     }
 };
 
@@ -363,6 +369,36 @@ test "a program gets the calls of its module, in order, and its answers go back"
     try expect(ready() == null and call(2, @intFromPtr(&c), true, mem) == -3);
     TestDspchr.current = 1;
     endProgram();
+}
+
+test "a new program doesn't get the calls of one that ends" {
+    const expect = std.testing.expect;
+    const mem: TestMem = .{};
+    const Other = struct {
+        var result: isize = -99;
+        fn run() void {
+            if (result != -99) return;
+            result = -98;
+            defer TestDspchr.current = 0;
+            const refused = !onRequest(&testMessage(1, 0, ""));
+            TestDspchr.current = 1;
+            var def: Definition = .{ .name = "ATTACH  ".*, .functions = 6 };
+            var c: Call = undefined;
+            const m: TestMem = .{};
+            if (refused and call(1, @intFromPtr(&def), true, m) == 0) result = call(2, @intFromPtr(&c), true, m);
+        }
+    };
+    var def: Definition = .{ .name = "ATTACH  ".*, .functions = 6 };
+    TestDspchr.current = 0;
+    try expect(call(1, @intFromPtr(&def), true, mem) == 0);
+    for (0..3) |_| try expect(onRequest(&testMessage(1, 0, "")));
+    TestNetmgr.meanwhile = Other.run;
+    endProgram();
+    TestNetmgr.meanwhile = null;
+    try expect(Other.result == 0 and ready() == null);
+    TestDspchr.current = 1;
+    endProgram();
+    TestDspchr.current = 0;
 }
 
 test "only T-functions 0 and 41 with whole messages" {

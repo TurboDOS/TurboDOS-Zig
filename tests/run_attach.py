@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -288,6 +289,29 @@ def test_limits(m: Machine) -> None:
         print(f"{m.arch}: 20 commands beside 7 others took {time.monotonic() - start:.1f} s", flush=True)
         for c in others:
             c.kill()
+        # Callers that never pause.
+        stop = threading.Event()
+
+        def ask() -> None:
+            link = h.link()
+            while not stop.is_set():
+                link.tfunc(int(h.node, 16), 41, 6, 11, b"")
+
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            asking = [pool.submit(ask) for _ in range(4)]
+            try:
+                start = time.monotonic()
+                for _ in range(5):
+                    first.cmd("USER", "0A}")
+                took = time.monotonic() - start
+                h.sess.run_cmd("SERVICE STOP ATTACHD")
+                first.rest()
+            finally:
+                stop.set()
+        for a in asking:
+            a.result()
+        print(f"{m.arch}: 5 commands beside 4 callers without a pause took {took:.1f} s", flush=True)
+        assert took < 5, took
 
 
 def test_console(m: Machine) -> None:

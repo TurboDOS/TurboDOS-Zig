@@ -17,6 +17,7 @@ const Call = calls.Call;
 const VERSION = 3;
 /// Who doesn't call for so many milliseconds has gone. `tdattach` calls 10 times a second.
 const CALL_TIME = 10_000;
+const CALLS_AT_ONCE = 16;
 const NOBODY: u8 = 0xFF;
 /// The sessions of the machine's own console are 1 to 4. Privileged users can join them.
 const CONSOLES = 4;
@@ -141,7 +142,9 @@ const NetworkDoor = struct {
     /// Serves the calls that have come, up to one that the server has to act on.
     pub fn accept(_: NetworkDoor) calls.Error!?Conn {
         var call: Call = undefined;
-        while (calls.next(&call)) {
+        // Not for ever: the sessions want to be served too, and the service can be told to stop.
+        for (0..CALLS_AT_ONCE) |_| {
+            if (!calls.next(&call)) break;
             const line = lineOf(.of(&call));
             if (line) |l| l.last_call = calls.now();
             switch (@as(Function, @fromBackingInt(call.function))) {
@@ -260,6 +263,7 @@ fn attention(l: *Line) u8 {
     const st = terminal.status(l.number) catch return 1;
     if (st.attention == 0) return 1;
     l.attention = st.attention;
+    @memset(&l.in, 0); // it can be a password
     l.in_len = 0;
     return 0;
 }

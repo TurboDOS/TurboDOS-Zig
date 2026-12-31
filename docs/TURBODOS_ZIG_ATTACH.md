@@ -11,7 +11,9 @@ gets a session of its own, which begins with `LOGON`, as with Telnet
 
 **Nothing is encrypted, and nobody checks who sends a message.** Any machine in the network
 of tdfsd can call. It can see passwords that pass by, and with a false sender it can type
-into a session where somebody has logged on. Use `ATTACHD` only in a network that you trust.
+into a session where somebody has logged on. When a `tdattach` is killed, its session stays
+open to its number in the network for up to 10 seconds, and the next client can get that
+number. Use `ATTACHD` only in a network that you trust.
 It runs only if the services file starts it.
 
 ## Setting it up
