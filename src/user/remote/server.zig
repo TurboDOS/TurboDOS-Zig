@@ -26,6 +26,8 @@
 //! - `opened(link, number)`: the session that this connection has now.
 //! - `wanted(link) ?u32`: the session that the user has asked for, instead of the
 //!   question about old ones. 0: a new one.
+//! - `CONSOLES`: privileged users can ask for the sessions of the machine's own console
+//!   too. They share them with whoever is there.
 //! - `takeAttention(link) ?u8`: a key that goes before all others, which are dropped.
 
 const std = @import("std");
@@ -383,9 +385,14 @@ pub fn Server(comptime Link: type) type {
                 _ = self.term.write(self.first_keys) catch {};
             }
 
+            fn isConsole(n: u32) bool {
+                return n < terminal.FIRST_NUMBER;
+            }
+
             /// Is session `n` one of this user, and free?
             fn mayHave(st: *const terminal.Status, n: u32) bool {
                 const old = terminal.status(n) catch return false;
+                if (isConsole(n)) return @hasDecl(Link, "CONSOLES") and st.flags & 2 != 0 and old.up != 0 and old.owner == 0;
                 if (old.up == 0 or old.owner != 0 or old.flags != st.flags or !std.mem.eql(u8, &old.name, &st.name)) return false;
                 // Privileged users can have changed the number there.
                 return old.user == st.user or st.flags & 2 != 0;
@@ -393,7 +400,8 @@ pub fn Server(comptime Link: type) type {
 
             /// Takes session `n` instead of the one that `LOGON` has run in.
             fn goBack(self: *Client, st: *const terminal.Status, n: u32) bool {
-                const old = Terminal.claim(n) catch return false;
+                const old = (if (isConsole(n)) Terminal.share(n) else Terminal.claim(n)) catch return false;
+                if (isConsole(n)) io.writeFmt("{s} joins session {d}\r\n", .{ st.name, n });
                 self.text_len = 0;
                 old.setSize(st.cols, st.rows);
                 endSession(self.term);

@@ -354,18 +354,22 @@ fn isHeld(s: *const SessionCtx) bool {
     return if (comptime builtin.is_test) false else conmgr.isHeld(&s.console);
 }
 
+fn isHeldAlone(s: *const SessionCtx) bool {
+    return if (comptime builtin.is_test) false else conmgr.isHeldAlone(&s.console);
+}
+
 /// The session that gets the machine's own console when `exclude` ends. One whose
 /// terminal a program holds is the last choice: the program loses it.
 fn findAlternateActiveNonExiting(exclude: *const SessionCtx) ?*SessionCtx {
     if (current()) |cur| {
-        if (cur != exclude and cur.in_use and !cur.exiting and !cur.isService() and !cur.isTerminal() and !isHeld(cur)) {
+        if (cur != exclude and cur.in_use and !cur.exiting and !cur.isService() and !cur.isTerminal() and !isHeldAlone(cur)) {
             return cur;
         }
     }
     var held: ?*SessionCtx = null;
     for (sessions[0..MAX_SESSIONS]) |*s| {
         if (s == exclude or !s.in_use or s.exiting) continue;
-        if (!isHeld(s)) return s;
+        if (!isHeldAlone(s)) return s;
         if (held == null) held = s;
     }
     if (comptime !builtin.is_test) if (held) |s| release(s);
@@ -458,7 +462,7 @@ pub fn spawnTerminal(holder: *dspchr.Process, start: Start, name_of_user: [8]u8)
     s.start_user = start;
     s.owner_user_id = name_of_user;
     conmgr.initPty(&s.console, sysgen_par.readConfig().atnchr);
-    _ = conmgr.hold(&s.console, holder);
+    _ = conmgr.hold(&s.console, holder, false);
     var name_buf: [16]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, "cmdint{d}", .{s.id}) catch "cmdint";
     const proc = dspchr.createProcess(name, cmdint.shellProc, 0) catch {
@@ -481,10 +485,10 @@ pub fn beginEnd(s: *SessionCtx) void {
     interrupt(s);
 }
 
-/// A session that a program holds, or that `ptymgr` started, does not get the
+/// A session that a program holds for itself, or that `ptymgr` started, does not get the
 /// machine's own console.
 fn canHaveUart(s: *const SessionCtx) bool {
-    return !s.exiting and !s.isTerminal() and !isHeld(s);
+    return !s.exiting and !s.isTerminal() and !isHeldAlone(s);
 }
 
 pub fn isCurrentTerminal() bool {

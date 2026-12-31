@@ -7,7 +7,7 @@ calls the module `ATTACH` with T-function 41, as it does on TurboDOS 86 and Z80.
 
 Unlike there, nobody gets the machine's own console without a question. Each `tdattach`
 gets a session of its own, which begins with `LOGON`, as with Telnet
-(`TURBODOS_ZIG_TELNET.md`).
+(`TURBODOS_ZIG_TELNET.md`). After that, a privileged user can join the machine's own console.
 
 **Nothing is encrypted, and nobody checks who sends a message.** Any machine in the network
 of tdfsd can call. It can see passwords that pass by, and with a false sender it can type
@@ -39,6 +39,7 @@ there.
 ```sh
 tdattach 0120                  # a session on machine 0120
 tdattach -n 11 0120            # back to session 11, without the question
+tdattach -n 1 0120             # join session 1, on the machine's own console
 tdattach --new 0120            # a new session, without the question
 tdattach --status 0120         # which sessions are free
 tdattach -c joe -c 'DIR A:' 0120                          # for a user without a password
@@ -51,11 +52,29 @@ tdattach -p '[0-9]+[A-P]}|: ' -c ann -c secret -c DIR 0120  # with one
 - **To come back,** start `tdattach` again and log on with the same user id. The question is
   that of Telnet, and sessions of `TELNETD`, `SSHD` and `ATTACHD` are offered by all three.
 - Ctrl-] `A` types the attention character, and drops what still waits to be typed.
-- `-n` finds a session only after the log-on, and only one of the same user that nobody has.
+- `-n 11` to `-n 18` finds a session only after the log-on, and only one of the same user that nobody has.
   Otherwise it says so and asks as usual. A privileged user can go back to it also when the
   user number there has been changed.
 
-What is different from other machines:
+### Joining the machine's own console
+
+`tdattach -n 1` joins session 1 after the log-on of a **privileged** user, and `-n 2` to
+`-n 4` the others that `SESSION NEW` has started. Whoever sits at the machine keeps the
+session: both see all output, and both type. It begins with the line that the session was
+left at.
+
+- The user of the session doesn't change. You work there as whoever is logged on there.
+- Ctrl-S `D` or Ctrl-] `D` in `tdattach` leaves the console as it is. At the machine's
+  keyboard, `D` only rings the bell.
+- Ctrl-S and a digit at the machine's keyboard shows another session there, as always.
+  `tdattach` stays with its own. In `tdattach`, digits ring the bell.
+- Programs wait until `tdattach` has fetched the output. When it hangs, that holds up the
+  console for 10 seconds at most.
+- Only one `tdattach` can join a session.
+- `SERVICE LOG ATTACH` shows who has joined which session. The console itself doesn't show it.
+
+### What is different from other machines
+
 
 - `-f` doesn't take a session from somebody else. For that there is `SESSION END n`.
 - `--as` has no effect: the user id of `LOGON` counts.
@@ -125,6 +144,6 @@ attached, the record is empty.
 
 `python3 tests/run_attach.py` runs the real `tdattach` through tdfsd on all three CPUs:
 logging on, a long file, the attention keys, commands without a terminal, coming back, a
-client that sleeps, a restart of the service, all places taken, a client of version 1, two
+client that sleeps, joining the machine's console, a restart of the service, all places taken, a client of version 1, two
 processes of one machine, and random calls. `src/kernel/usrsup.zig` has tests of its own in
 `zig build test`.
