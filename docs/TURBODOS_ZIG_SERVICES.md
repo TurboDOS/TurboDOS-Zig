@@ -38,7 +38,7 @@ TELNET,  RESTART AFTER=TCPIP,   TELNETD 23
 NIGHTLY, OFF,                   DO NIGHTLY
 ```
 
-(`TCPIP` and `TELNETD` are examples. These programs don't exist yet.)
+(For `TCPIP` see `TURBODOS_ZIG_TCPIP.md`. `TELNETD` is an example and doesn't exist yet.)
 
 - **Name:** 1 to 8 letters or digits.
 - **Options:** any of these with spaces between them, or nothing.
@@ -119,14 +119,15 @@ has no more, the program that asks for it is ended: a service fails with
 
 ## Writing a program for a service
 
-Any program works. Two calls in `src/user/libtdos/service.zig` make it work
-better. In a program started at the prompt they do nothing.
+Any program works. Three calls in `src/user/libtdos/service.zig` make it work
+better. In a program started at the prompt the first two do nothing.
 
 - `reportReady()`: call it once, when other programs can use this one. For
   services with the option `READY`.
 - `shouldStop()`: ask at least once a second. When it returns true, finish and
   end. A program that has asked once gets 5 seconds after `SERVICE STOP` and
   `SHUTDOWN`. One that never asks is ended at once.
+- `isService()`: true in a service, which has no keyboard.
 
 A program that ends with a return code other than 0 has failed. The return code
 is what `main` returns, or what C-function 108 set.

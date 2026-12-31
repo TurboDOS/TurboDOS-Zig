@@ -265,15 +265,14 @@ pub const DecodedFrame = struct {
     payload: []const u8,
 };
 
+fn isLinkFrame(raw: []const u8) bool {
+    return raw.len >= ETH_HDR_LEN and std.mem.readInt(u16, raw[12..14], .big) == ETH_TDFS;
+}
+
 /// Decodes and validates an incoming `0x88B5` Ethernet frame addressed to `my_mac`.
 /// Ignores broadcasts and frames sent by `my_mac` (per `link-protocol.md` "Ethernet").
 pub fn decodeFrame(raw: []const u8, my_mac: [6]u8) ?DecodedFrame {
-    if (raw.len < FRAME_HDR_LEN) return null;
-    if (raw[12] != @as(u8, @truncate(ETH_TDFS >> 8)) or
-        raw[13] != @as(u8, @truncate(ETH_TDFS & 0xFF)))
-    {
-        return null;
-    }
+    if (raw.len < FRAME_HDR_LEN or !isLinkFrame(raw)) return null;
 
     // Accept only unicast frames addressed directly to our MAC; ignore broadcasts
     // so another slave's broadcast HELLO cannot be mistaken for tdfsd.
@@ -570,11 +569,19 @@ fn processRxFrame(raw: []const u8, now: u64) void {
     }
 }
 
+/// Gets the frames that are not for the link (`netfrm`).
+pub var other_frame_hook: ?*const fn (frame: []const u8) void = null;
+
+/// Used only by the worker process. Long enough for any frame.
+var rx_buf: [1514]u8 = undefined;
+/// After this many frames the link's own work comes first again.
+const RX_BURST: usize = 32;
+
 fn processStep(now: u64) void {
-    var rx_buf: [MAX_ETH_FRAME]u8 = undefined;
-    while (hal.linkTryReceive(&rx_buf)) |n| {
-        processRxFrame(rx_buf[0..n], now);
-    }
+    for (0..RX_BURST) |_| {
+        const frame = rx_buf[0 .. hal.linkTryReceive(&rx_buf) orelse break];
+        if (isLinkFrame(frame)) processRxFrame(frame, now) else if (other_frame_hook) |f| f(frame);
+    } else signalWork();
 
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);

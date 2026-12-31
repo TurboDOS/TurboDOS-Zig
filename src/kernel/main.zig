@@ -18,6 +18,7 @@ const osntry = @import("osntry.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
 const svcmgr = @import("svcmgr.zig");
+const netfrm = @import("netfrm.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -182,6 +183,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
             .par_node = cfg.cktast[0].addr,
             .default_peer_node = cfg.defdid,
         });
+        if (netfrm.enabled) link_v3.other_frame_hook = netfrm.onFrame;
         link_v3.start();
         netmgr.init();
         netmgr.start();

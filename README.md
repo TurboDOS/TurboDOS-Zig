@@ -42,7 +42,7 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_386.py    # T386_DIR=... also runs ST
 
 What differs from TurboDOS 86:
 
-- There is no network interface (functions 242-244), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
+- `.386` programs get no network interface (functions 242-244; programs for this kernel do, see "TCP/IP"), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
 - 16-bit `.CMD` programs run in another way, see below: a 64-bit kernel has no virtual 8086 mode.
 
 ## Program memory (`TPAMB`)
@@ -94,6 +94,14 @@ With `SVCFN = 0,"SERVICES","SYS"` in the `.PAR` file, the system starts the prog
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_services.py
+```
+
+## TCP/IP (`NETFRM` / `TCPIP`)
+
+`TCPIP` runs as a service and gives the machine an IPv4 address on the card that it uses for tdfsd. For now it answers ping; Telnet and SSH come later. TCP/IP is a program outside the kernel, with zmoltcp (`third_party/zmoltcp`); the kernel module `NETFRM` hands it the frames. See `docs/TURBODOS_ZIG_TCPIP.md`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_tcpip.py
 ```
 
 ## 8-Bit Console Passthrough & Concurrent Multi-Sessions (`SETATTN` / `SESSION`)

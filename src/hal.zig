@@ -254,6 +254,11 @@ pub fn linkSend(frame: []const u8) bool {
     return impl.linkSend(frame);
 }
 
+/// How many frames `linkSend` can take now.
+pub fn linkTransmitRoom() usize {
+    return impl.linkTransmitRoom();
+}
+
 pub fn linkTryReceive(buf: []u8) ?usize {
     return impl.linkTryReceive(buf);
 }

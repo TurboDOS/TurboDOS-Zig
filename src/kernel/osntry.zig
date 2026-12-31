@@ -76,6 +76,9 @@ const session = @import("session.zig");
 const svcmgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("svcmgr.zig");
+const netfrm = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("netfrm.zig");
 const lod386 = @import("lod386.zig");
 const emu86 = @import("emu86.zig");
 
@@ -332,6 +335,7 @@ pub fn checkAbort() Error!void {
 /// Section 4.7 program end / abort cleanup: restores per-program `VTerm`
 /// mode, closes program handles, flushes disks, and runs `T-28` + `T-0`.
 pub fn endProgramCleanup() void {
+    if (netfrm.enabled) netfrm.release();
     conmgr.clearProgramMode();
     vfs.closeProgramHandles();
     vfs.flushAll();
@@ -985,6 +989,38 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
 
 // --- Unified ECALL dispatch for U-mode callers (Step 1.6 ready) ---
 
+/// Functions 242 to 244: IPv4 and ARP frames for the program that has claimed
+/// the network card. `block` is the address of its parameters.
+noinline fn frameCall(func: usize, block: usize, mem: UserMem) DispatchOutcome {
+    const res: netfrm.Result = blk: {
+        if (func == 242) {
+            var ctl: netfrm.Control = undefined;
+            if (!mem.copyFromUser(std.mem.asBytes(&ctl), block)) break :blk .bad_parameter;
+            const sess = netreq.currentSession() catch break :blk .not_privileged;
+            const res = netfrm.control(&ctl, sess.privileged);
+            if (res != .no_interface and res != .bad_parameter and
+                !mem.copyToUser(block, std.mem.asBytes(&ctl))) break :blk .bad_parameter;
+            break :blk res;
+        }
+        if (!netfrm.isOwner()) break :blk .not_owner;
+        var io: netfrm.Transfer = undefined;
+        if (!mem.copyFromUser(std.mem.asBytes(&io), block)) break :blk .bad_parameter;
+        if (func == 243) {
+            if (io.len < netfrm.MAX_FRAME) break :blk .bad_parameter;
+            checkAbort() catch return abortWithCleanup();
+            const frame = netfrm.next(io.wait);
+            checkAbort() catch return abortWithCleanup();
+            const f = frame orelse return .{ .ok = 0 };
+            defer netfrm.drop();
+            return if (mem.copyToUser(io.buf, f)) .{ .ok = @intCast(f.len) } else .{ .ok = netfrm.Result.bad_parameter.value() };
+        }
+        var buf: [netfrm.MAX_FRAME]u8 = undefined;
+        if (io.len > buf.len or !mem.copyFromUser(buf[0..io.len], io.buf)) break :blk .bad_parameter;
+        break :blk netfrm.send(&buf, io.len);
+    };
+    return .{ .ok = res.value() };
+}
+
 /// Module `SVCCTL`, functions from its base:
 ///
 /// - +0: entry of service `dx` (`svcmgr.SvcEntry`) in the buffer
@@ -1250,7 +1286,8 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             if (!mem.copyToUser(a0, std.mem.asBytes(&req))) break :blk .{ .ok = 0xFFFF };
             break :blk .{ .ok = @intCast(res) };
         },
-        242...248, 250...255 => .{ .ok = 0xFFFF },
+        242...244 => if (netfrm.enabled) frameCall(func, a0, mem) else .{ .ok = -1 },
+        245...248, 250...255 => .{ .ok = 0xFFFF },
         249 => blk: {
             if (a0 == 0) {
                 domgr.cancelAll();

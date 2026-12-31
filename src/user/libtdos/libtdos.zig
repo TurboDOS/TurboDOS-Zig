@@ -3,6 +3,7 @@
 pub const sys = @import("sys.zig");
 pub const tdos = @import("tdos.zig");
 pub const fs_cap = @import("fs_cap.zig");
+pub const net = @import("net.zig");
 pub const path = @import("path.zig");
 pub const args = @import("args.zig");
 pub const date = @import("date.zig");

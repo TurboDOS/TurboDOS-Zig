@@ -525,6 +525,10 @@ pub fn linkSend(frame: []const u8) bool {
     return virtio_net.sendFrame(frame);
 }
 
+pub fn linkTransmitRoom() usize {
+    return if (linkAvailable()) virtio_net.transmitRoom() else 0;
+}
+
 pub fn linkTryReceive(buf: []u8) ?usize {
     if (!build_options.has_cktvio or !virtio_net.isAvailable()) return null;
     return virtio_net.tryReceiveFrame(buf);
