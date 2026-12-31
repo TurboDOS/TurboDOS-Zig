@@ -120,6 +120,8 @@ fn uartWrite(base: usize, offset: usize, val: u8) void {
     ioReg(base + offset * 4).* = val;
 }
 
+/// Only reports the end: nothing is switched off, so a panic message stays on
+/// the screen. The simulator ends here.
 fn powerOff(failure: bool) noreturn {
     ioReg(SYS_POWER).* = if (failure) POWER_FAIL else POWER_OFF;
     _ = csr.disableInterrupts();
@@ -389,7 +391,10 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
         .console_rx => console_rx_handler = handler,
         .console_tx => console_tx_handler = handler,
         .timer => timer_handler = handler,
-        .link => link_handler = handler,
+        .link => {
+            link_handler = handler;
+            if (build_options.has_circuit and handler != null) pano_eth.enableInterrupt();
+        },
         .disk => {},
     }
 }

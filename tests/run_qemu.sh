@@ -85,7 +85,22 @@ grep -qi "planned but not built" "${TMP_DIR}/unbuilt.log" || {
 }
 echo "Negative test PASS: planned-but-unbuilt .GEN module rejected."
 
+sed 's/^STDSLAVE/&\nNETFRM/' "${ROOT}/sys/PANOG1.GEN" > "${TMP_DIR}/PANO_NETFRM.GEN"
+if (cd "${ROOT}" && "${ZIG}" build -Dgen="${TMP_DIR}/PANO_NETFRM.GEN" >"${TMP_DIR}/pano_netfrm.log" 2>&1); then
+    echo "ERROR: Expected build to fail on NETFRM with PLAT_PANO_G1, but it succeeded!" >&2
+    exit 1
+fi
+grep -q "PLAT_PANO_G1 doesn't support NETFRM" "${TMP_DIR}/pano_netfrm.log" || {
+    echo "ERROR: Unexpected error output for NETFRM with PLAT_PANO_G1:" >&2
+    cat "${TMP_DIR}/pano_netfrm.log" >&2
+    exit 1
+}
+echo "Negative test PASS: NETFRM rejected for PLAT_PANO_G1."
+
 echo "=== [3/12] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
+# Only built: the Pano Logic G1 has no emulator here.
+(cd "${ROOT}" && "${ZIG}" build -Dgen=sys/PANOG1.GEN)
+readelf -S "${ROOT}/zig-out/bin/tdos-pano-g1.elf" | grep -q "\.tdos_par" || { echo "ERROR: .tdos_par missing in the Pano ELF" >&2; exit 1; }
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV64SLV.GEN)
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/RV32SLV.GEN)
 
