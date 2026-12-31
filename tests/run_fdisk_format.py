@@ -137,9 +137,9 @@ def fsck_fat(img_path: str, label: str, step: str, part_offset: int = 0, part_se
             os.unlink(tmp_part)
 
 
-def make_par(dskast_lines: str, tpamb: int = 16) -> str:
+def make_par(dskast_lines: str, tpamb: int = 16, autusr: int = 0x80) -> str:
     return (
-        "AUTUSR = 0x80\n"
+        f"AUTUSR = 0x{autusr:02X}\n"
         "COMPAT = 0x80\n"
         "SRHDRV = 0xFF\n"
         "ATNCHR = 0x13\n"
@@ -439,6 +439,47 @@ def verify_host_images(imgs: dict[str, object], label: str) -> None:
     fsck_fat(disk1_path, label, "disk1 superfloppy (FAT12)")
 
 
+def run_rv64_unpriv_check(
+    tmp: str,
+    elf: str,
+    dskast: str,
+    tpamb: int,
+    drive_a: str,
+    disk0_path: str,
+    qemu_bin: str,
+    extra_qemu: list[str],
+) -> None:
+    unpriv_par = os.path.join(tmp, "rv64_unpriv.par")
+    unpriv_elf = os.path.join(tmp, "tdos-rv64-unpriv.elf")
+    with open(unpriv_par, "w") as f:
+        f.write(make_par(dskast, tpamb=tpamb, autusr=0x00))
+    subprocess.run([ZIG, "build", "par", "--", elf, unpriv_par, "-o", unpriv_elf], cwd=ROOT, check=True)
+
+    tdfsd_proc, tdfsd_udp, qemu_udp = start_tdfsd(tmp, drive_a, "RV64_unpriv")
+    qemu_cmd = [
+        qemu_bin, "-machine", "virt", "-m", "128M", "-nographic",
+        *extra_qemu, "-global", "virtio-mmio.force-legacy=false", "-kernel", unpriv_elf,
+        "-netdev", f"socket,id=n0,udp=127.0.0.1:{tdfsd_udp},localaddr=127.0.0.1:{qemu_udp}",
+        "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:09:11",
+        "-drive", f"if=none,id=d0,format=raw,cache=writethrough,file={disk0_path},readonly=on",
+        "-device", "virtio-blk-device,drive=d0",
+    ]
+    sess = QemuSession(qemu_cmd, tdfsd_proc)
+    try:
+        sess.wait_for(b"0A}", timeout=30.0)
+        out = sess.run_cmd("TDFDISK PRINT 0")
+        assert "Privileged logon required" in out, (
+            f"RV64-unpriv: TDFDISK PRINT 0 did not refuse unprivileged DISKIO read:\n{out}"
+        )
+        out = sess.run_cmd("FORMAT B: ;N ;Q")
+        assert "privileged logon" in out.lower(), (
+            f"RV64-unpriv: FORMAT B: did not refuse unprivileged caller:\n{out}"
+        )
+    finally:
+        sess.close()
+    print("  [RV64] unprivileged DISKIO refusal (AUTUSR=0x00) PASS")
+
+
 def run_arch_suite(
     tmp: str,
     label: str,
@@ -457,7 +498,9 @@ def run_arch_suite(
         "0x00,(0x0002), "  # C: dev 0 Partition 2
         "0x01,(0x0000), "  # D: dev 1 auto/superfloppy
         "0x02,(0x0000), "  # E: dev 2 GPT protective disk
-        "0x03,(0x0000)"    # F: dev 3 hardware RO disk
+        "0x03,(0x0000), "  # F: dev 3 hardware RO disk
+        "0x00,(0x0000), "  # G: dev 0 auto -> aliases Partition 1 (B:)
+        "0x04,(0x0000)"    # H: dev 4 (not attached in QEMU -> missing physical disk)
     )
     elf, bin_dir = build_bundle(tmp, f"{label}FDISK", arch_mod, plat_mod, elf_name, dskast, tpamb=tpamb)
     drive_a = os.path.join(tmp, f"{label}_driveA")
@@ -557,8 +600,13 @@ def run_arch_suite(
         out = sess.run_cmd("FORMAT B: ;N ;Q ;L=TDOSFAT32", timeout=30.0)
         assert "Drive B: formatted as FAT32" in out, f"{label}: FORMAT B: failed:\n{out}"
 
+        t_fmt16_0 = time.monotonic()
         out = sess.run_cmd("FORMAT C: ;N ;L=TDOSFAT16", timeout=90.0)
+        t_fmt16 = time.monotonic() - t_fmt16_0
         assert "Drive C: formatted as FAT16" in out, f"{label}: FORMAT C: failed:\n{out}"
+        assert "Verifying... 100%" in out, f"{label}: FORMAT C: missing verify progress output:\n{out}"
+        assert t_fmt16 < 6.0, f"{label}: FORMAT C: took {t_fmt16:.2f}s (expected < 6.0s)"
+        print(f"  [{label}] FORMAT C: (31 MiB FAT16 + batched verify) completed in {t_fmt16:.2f}s")
 
         out = sess.run_cmd("FORMAT D: ;N ;S ;FAT12 ;L=FLOPPY12", timeout=30.0)
         assert "Drive D: formatted as FAT12" in out, f"{label}: FORMAT D: failed:\n{out}"
@@ -582,12 +630,41 @@ def run_arch_suite(
                     f"{label}: {host_out} mismatch ({len(got)} vs {len(sample_bytes)})"
                 )
 
+        # Fault 1: FAT superfloppy protection on Disk 1 (D: holds FAT12 + TEST12.TXT)
+        out = sess.run_cmd("TDFDISK ADD 1 1 AUTO ;N")
+        assert "holds a FAT volume" in out, f"{label}: TDFDISK ADD on superfloppy not refused:\n{out}"
+        out = sess.run_cmd("DIR D:")
+        assert "TEST12  .TXT" in out, f"{label}: D:TEST12.TXT missing after refused ADD:\n{out}"
+
+        sess.proc.stdin.write(b"TDFDISK INIT 1\r")
+        sess.proc.stdin.flush()
+        out_warn = sess.wait_for(b"(y/N)? ", timeout=15.0).decode("latin1", "replace")
+        assert "holds a FAT volume" in out_warn, f"{label}: TDFDISK INIT 1 missing FAT warning:\n{out_warn}"
+        sess.proc.stdin.write(b"N")
+        sess.proc.stdin.flush()
+        out_cancel = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "Cancelled" in out_cancel, f"{label}: TDFDISK INIT 1 N did not cancel:\n{out_cancel}"
+        out = sess.run_cmd("DIR D:")
+        assert "TEST12  .TXT" in out, f"{label}: D:TEST12.TXT missing after cancelled INIT:\n{out}"
+
+        sess.proc.stdin.write(b"TDFDISK 1\r")
+        sess.proc.stdin.flush()
+        out_int = sess.wait_for(
+            b"N)ew D)elete T)ype A)ctive P)rint W)rite S)elect Q)uit: ",
+            timeout=15.0,
+        ).decode("latin1", "replace")
+        assert "holds a FAT volume" in out_int, f"{label}: Interactive TDFDISK 1 missing FAT warning:\n{out_int}"
+        sess.proc.stdin.write(b"Q\r")
+        sess.proc.stdin.flush()
+        sess.wait_for(b"0A}", timeout=15.0)
+
         out = sess.run_cmd("FORMAT B: ;V", timeout=90.0)
         assert "Drive B: verified" in out, f"{label}: FORMAT B: ;V failed:\n{out}"
+        assert "Verifying... 100%" in out, f"{label}: FORMAT B: ;V missing verify progress output:\n{out}"
         out = sess.run_cmd("DIR B:/SUB")
         assert "TEST32  .TXT" in out, f"{label}: DIR B:/SUB missing TEST32.TXT after ;V:\n{out}"
 
-        # 5) Safety checks: GPT, hardware RO, software RO, invalid FAT32 size, 2-session busy refusal
+        # 5) Safety checks: GPT, hardware RO, missing disk, ;S safety, software RO, invalid FAT32 size, 2-session busy refusal
         out = sess.run_cmd("TDFDISK INIT 2 ;N")
         assert "0xEE" in out or "GPT" in out, f"{label}: TDFDISK INIT 2 did not refuse GPT:\n{out}"
         out = sess.run_cmd("FORMAT E: ;N")
@@ -597,6 +674,28 @@ def run_arch_suite(
         assert "read-only" in out.lower(), f"{label}: TDFDISK INIT 3 did not refuse RO:\n{out}"
         out = sess.run_cmd("FORMAT F: ;N")
         assert "read-only" in out.lower(), f"{label}: FORMAT F: did not refuse RO:\n{out}"
+
+        # Smaller Point 3: missing physical Disk 4 (H:)
+        out = sess.run_cmd("FORMAT H: ;N ;Q")
+        assert "not ready" in out.lower() and "not present" in out.lower(), (
+            f"{label}: FORMAT H: missing disk did not report not ready/not present:\n{out}"
+        )
+        assert "read-only" not in out.lower(), f"{label}: FORMAT H: falsely reported read-only:\n{out}"
+
+        # Smaller Point 2: ;S superfloppy safety
+        out = sess.run_cmd("FORMAT B: ;N ;Q ;S")
+        assert "fixed partition" in out.lower(), f"{label}: FORMAT B: ;S not refused on fixed partition:\n{out}"
+
+        sess.proc.stdin.write(b"FORMAT G: ;S\r")
+        sess.proc.stdin.flush()
+        out_s_warn = sess.wait_for(b"(y/N)? ", timeout=15.0).decode("latin1", "replace")
+        assert "erase the MBR" in out_s_warn and "ALL partitions" in out_s_warn, (
+            f"{label}: FORMAT G: ;S missing MBR erase warning:\n{out_s_warn}"
+        )
+        sess.proc.stdin.write(b"N")
+        sess.proc.stdin.flush()
+        out_s_cancel = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
+        assert "cancelled" in out_s_cancel.lower(), f"{label}: FORMAT G: ;S N did not cancel:\n{out_s_cancel}"
 
         out = sess.run_cmd("SET D: ;+R")
         assert "read-only" in out.lower(), f"{label}: SET D: ;+R failed:\n{out}"
@@ -610,19 +709,24 @@ def run_arch_suite(
 
         # 2-session busy safety
         out = sess.run_cmd("SESSION NEW")
-        assert "Session 2 started" in out, f"{label}: SESSION NEW failed:\n{out}"
-        out = sess.run_cmd("SESTST PTY 2 B:")
+        m_sid = re.search(r"Session (\d+) started", out)
+        assert m_sid is not None, f"{label}: SESSION NEW failed:\n{out}"
+        sid2 = int(m_sid.group(1))
+        out = sess.run_cmd(f"SESTST PTY {sid2} B:")
         assert "PTY SENT" in out
-        pty_wait(sess, 2, "B}", label)
-        out = sess.run_cmd("SESTST PTY 2 CD /SUB")
+        pty_wait(sess, sid2, "B}", label)
+        out = sess.run_cmd(f"SESTST PTY {sid2} CD /SUB")
         assert "PTY SENT" in out
-        pty_wait(sess, 2, "B/SUB}", label)
-        out = sess.run_cmd("SESTST PTY 2 SESTST LOCK B:TEST32.TXT 0 HOLD")
+        pty_wait(sess, sid2, "B/SUB}", label)
+        out = sess.run_cmd(f"SESTST PTY {sid2} SESTST LOCK B:TEST32.TXT 0 HOLD")
         assert "PTY SENT" in out
-        pty_wait(sess, 2, "LOCK HELD 0", label)
+        pty_wait(sess, sid2, "LOCK HELD 0", label)
 
         out = sess.run_cmd("FORMAT B: ;N ;Q")
         assert "in use by an open file" in out, f"{label}: FORMAT B: while locked not refused:\n{out}"
+        # Fault 2: overlapping drive alias G: refused while B: has open file
+        out = sess.run_cmd("FORMAT G: ;N ;Q")
+        assert "in use" in out, f"{label}: FORMAT G: (alias of B:) while B: open not refused:\n{out}"
         out = sess.run_cmd("TDFDISK DEL 0 1 ;N")
         assert "in use by an open file" in out, f"{label}: TDFDISK DEL 0 1 while locked not refused:\n{out}"
 
@@ -631,14 +735,14 @@ def run_arch_suite(
             f"{label}: FORMAT C: (different partition on Disk 0) failed while B: locked:\n{out}"
         )
 
-        out = sess.run_cmd("SESTST PTYRAW 2 Q")
+        out = sess.run_cmd(f"SESTST PTYRAW {sid2} Q")
         assert "PTY SENT" in out
-        p2 = pty_wait(sess, 2, "LOCK RELEASED OK", label)
+        p2 = pty_wait(sess, sid2, "LOCK RELEASED OK", label)
         if "B/SUB}" not in p2:
-            pty_wait(sess, 2, "B/SUB}", label)
+            pty_wait(sess, sid2, "B/SUB}", label)
 
-        out = sess.run_cmd("SESSION END 2")
-        assert "Session 2 ended" in out, f"{label}: SESSION END 2 failed:\n{out}"
+        out = sess.run_cmd(f"SESSION END {sid2}")
+        assert f"Session {sid2} ended" in out, f"{label}: SESSION END {sid2} failed:\n{out}"
 
         out = sess.run_cmd("COPY A:SAMPLE.TXT C:AFTER.TXT ;N", timeout=30.0)
         assert "copied to" in out, f"{label}: COPY to C:AFTER.TXT failed:\n{out}"
@@ -646,6 +750,71 @@ def run_arch_suite(
         assert "copied to" in out, f"{label}: readback C:AFTER.TXT failed:\n{out}"
         with open(os.path.join(drive_a, "OUTAFT.TXT"), "rb") as f:
             assert f.read() == sample_bytes, f"{label}: OUTAFT.TXT mismatch!"
+
+        # Fault 2 (part 2): overlapping alias G: mount + cache/mount invalidation on FORMAT B:
+        out = sess.run_cmd("DIR G:")
+        assert "SUB" in out, f"{label}: DIR G: did not show SUB before reformat:\n{out}"
+        out = sess.run_cmd("FORMAT B: ;N ;Q ;L=ALIAS32", timeout=30.0)
+        assert "Drive B: formatted as FAT32" in out, f"{label}: FORMAT B: ;L=ALIAS32 failed:\n{out}"
+        out = sess.run_cmd("DIR G:")
+        assert "SUB" not in out, f"{label}: DIR G: still showed stale SUB after FORMAT B:\n{out}"
+        out = sess.run_cmd("COPY A:SAMPLE.TXT G:NEWALIAS.TXT ;N", timeout=30.0)
+        assert "copied to" in out, f"{label}: COPY to G:NEWALIAS.TXT failed:\n{out}"
+        out = sess.run_cmd("DIR B:")
+        assert "NEWALIAS.TXT" in out, f"{label}: DIR B: missing NEWALIAS.TXT written via G:\n{out}"
+
+        # Fault 4: T-25 Lock/Unlock Drive & auto-unlock on SESSION END
+        out = sess.run_cmd("SESSION NEW")
+        m_sid = re.search(r"Session (\d+) started", out)
+        assert m_sid is not None, f"{label}: SESSION NEW (LOCKDRV) failed:\n{out}"
+        sid_lock = int(m_sid.group(1))
+        out = sess.run_cmd(f"SESTST PTY {sid_lock} SESTST LOCKDRV B:")
+        assert "PTY SENT" in out
+        pty_wait(sess, sid_lock, "LOCKDRV HELD 0", label)
+
+        out = sess.run_cmd("COPY A:SAMPLE.TXT B:BLK.TXT ;N", timeout=15.0)
+        assert "copied to" not in out, f"{label}: COPY to locked B: succeeded unexpectedly:\n{out}"
+        out = sess.run_cmd("COPY A:SAMPLE.TXT G:BLK.TXT ;N", timeout=15.0)
+        assert "copied to" not in out, f"{label}: COPY to overlapping alias G: succeeded unexpectedly:\n{out}"
+        out = sess.run_cmd("FORMAT G: ;N ;Q")
+        assert ("in use" in out or "locked" in out), (
+            f"{label}: FORMAT G: while B: T-25 locked not refused:\n{out}"
+        )
+        out = sess.run_cmd("TDFDISK DEL 0 1 ;N")
+        assert "in use or locked" in out, (
+            f"{label}: TDFDISK DEL 0 1 while B: T-25 locked not refused:\n{out}"
+        )
+        out = sess.run_cmd("DIR C:")
+        assert "AFTER   .TXT" in out, f"{label}: DIR C: (non-overlapping P2) failed while B: locked:\n{out}"
+
+        # End Session WITHOUT sending 'Q' -> auto-unlocks T-25 drive lock
+        out = sess.run_cmd(f"SESSION END {sid_lock}")
+        assert f"Session {sid_lock} ended" in out, f"{label}: SESSION END {sid_lock} failed:\n{out}"
+
+        out = sess.run_cmd("COPY A:SAMPLE.TXT B:POSTLOCK.TXT ;N", timeout=30.0)
+        assert "copied to" in out, f"{label}: COPY to B:POSTLOCK.TXT after auto-unlock failed:\n{out}"
+        out = sess.run_cmd("DIR G:")
+        assert "POSTLOCK.TXT" in out, f"{label}: DIR G: missing POSTLOCK.TXT after auto-unlock:\n{out}"
+
+        # Fault 4 (concurrent FORMAT C:): background FORMAT C: holds T-25 lock across verify + flush
+        out = sess.run_cmd("SESSION NEW")
+        m_sid = re.search(r"Session (\d+) started", out)
+        assert m_sid is not None, f"{label}: SESSION NEW (CONC16) failed:\n{out}"
+        sid_conc = int(m_sid.group(1))
+        out = sess.run_cmd(f"SESTST PTY {sid_conc} FORMAT C: ;N ;L=CONC16")
+        assert "PTY SENT" in out
+        p_conc = pty_wait(sess, sid_conc, "Verifying...", label, max_rounds=40, ticks=1)
+        if "Drive C: formatted as FAT16" not in p_conc:
+            out = sess.run_cmd("COPY A:SAMPLE.TXT C:RACE.TXT ;N", timeout=15.0)
+            if "Drive C: formatted as FAT16" not in pty_read_once(sess, sid_conc, ticks=1):
+                assert "copied to" not in out, (
+                    f"{label}: concurrent COPY to C: succeeded while FORMAT C: held T-25 lock:\n{out}"
+                )
+        pty_wait(sess, sid_conc, "Drive C: formatted as FAT16", label, max_rounds=60, ticks=5)
+        out = sess.run_cmd(f"SESSION END {sid_conc}")
+        assert f"Session {sid_conc} ended" in out, f"{label}: SESSION END {sid_conc} failed:\n{out}"
+        out = sess.run_cmd("COPY A:SAMPLE.TXT C:FINAL16.TXT ;N", timeout=30.0)
+        assert "copied to" in out, f"{label}: post-CONC16 COPY to C:FINAL16.TXT failed:\n{out}"
 
         # 6) Clean SHUTDOWN + host Microsoft MBR & fsck.fat verification
         sess.proc.stdin.write(b"SHUTDOWN\r")
@@ -655,7 +824,9 @@ def run_arch_suite(
         sess.close()
 
     verify_host_images(imgs, label)
-    print(f"{label} TDFDISK + FORMAT suite (Tests 1-6 + Microsoft MBR + fsck.fat) PASS")
+    if label == "RV64":
+        run_rv64_unpriv_check(tmp, elf, dskast, tpamb, drive_a, imgs["disk0"], qemu_bin, extra_qemu)
+    print(f"{label} TDFDISK + FORMAT suite (Tests 1-6 + PR #29 review checks + Microsoft MBR + fsck.fat) PASS")
 
 
 def main() -> int:

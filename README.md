@@ -47,7 +47,7 @@ What differs from TurboDOS 86:
 
 ## Local FAT Drives (`VFS_FAT32`)
 
-Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives), along with `TDFDISK` (Microsoft-compliant MBR partitioning) and `FORMAT` (strict FAT12/16/32 formatting) backed by local `T-41 "DISKIO  "` (base `48`):
+Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives), along with `TDFDISK` (Microsoft-compliant MBR partitioning) and `FORMAT` (strict FAT12/16/32 formatting; `;S` selects superfloppy mode rather than classic UG5 floppy single density) backed by IPG5 `T-25` Lock/Unlock Drive (syscall `250`) and privileged local `T-41 "DISKIO  "` (base `48`, used instead of `T-22` because `T-22` is drive-letter-scoped and uses a 16-bit 8086 `segment:offset` packet rather than whole-disk LBA access with a `usize` pointer):
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py

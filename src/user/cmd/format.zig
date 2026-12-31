@@ -564,16 +564,80 @@ fn writeZeroedRange(dev_idx: u8, drv: u8, start_lba: u64, sector_count: u64, buf
     return tdos.tdos.DISKIO_OK;
 }
 
+fn lockAllDeviceDrives(dev_idx: u8, locked_mask: *u16) bool {
+    locked_mask.* = 0;
+    var drv: u8 = 0;
+    while (drv < 16) : (drv += 1) {
+        var di: tdos.tdos.LocalDriveInfo = .{};
+        if (tdos.tdos.diskioDriveInfo(drv, &di) == tdos.tdos.DISKIO_OK and di.dev_idx == dev_idx) {
+            if (tdos.tdos.tdosLockDrive(drv, true) != 0) {
+                unlockDriveMask(locked_mask.*);
+                locked_mask.* = 0;
+                return false;
+            }
+            locked_mask.* |= @as(u16, 1) << @intCast(drv);
+        }
+    }
+    return true;
+}
+
+fn unlockDriveMask(locked_mask: u16) void {
+    var drv: u8 = 0;
+    while (drv < 16) : (drv += 1) {
+        if ((locked_mask & (@as(u16, 1) << @intCast(drv))) != 0) {
+            _ = tdos.tdos.tdosLockDrive(drv, false);
+        }
+    }
+}
+
+const FormatLock = struct {
+    drv: u8 = 0,
+    whole_device: bool = false,
+    mask: u16 = 0,
+    active: bool = false,
+
+    fn acquire(drv: u8, dev_idx: u8, whole_device: bool) ?FormatLock {
+        var lock: FormatLock = .{ .drv = drv, .whole_device = whole_device };
+        if (whole_device) {
+            if (!lockAllDeviceDrives(dev_idx, &lock.mask)) return null;
+        } else {
+            if (tdos.tdos.tdosLockDrive(drv, true) != 0) return null;
+        }
+        lock.active = true;
+        return lock;
+    }
+
+    fn release(self: *FormatLock) void {
+        if (!self.active) return;
+        self.active = false;
+        if (self.whole_device) {
+            unlockDriveMask(self.mask);
+            self.mask = 0;
+        } else {
+            _ = tdos.tdos.tdosLockDrive(self.drv, false);
+        }
+    }
+};
+
 fn verifyPartitionRange(dev_idx: u8, start_lba: u64, sector_count: u64, buf: *[4096]u8) u8 {
     var rem = sector_count;
     var cur_lba = start_lba;
+    var done: u64 = 0;
+    var last_pct: u64 = 101;
     while (rem > 0) {
         const chunk_secs: usize = @intCast(@min(rem, 8));
         const rc = tdos.tdos.diskioReadSectors(dev_idx, cur_lba, buf[0 .. chunk_secs * 512]);
         if (rc != tdos.tdos.DISKIO_OK) return rc;
         cur_lba += chunk_secs;
         rem -= chunk_secs;
+        done += chunk_secs;
+        const pct: u64 = (done * 100) / sector_count;
+        if (pct < 100 and (last_pct > 100 or pct >= last_pct + 5)) {
+            tdos.io.writeFmt("\rVerifying... {d}%", .{pct});
+            last_pct = pct;
+        }
     }
+    tdos.io.writeStr("\rVerifying... 100%\r\n");
     return tdos.tdos.DISKIO_OK;
 }
 
@@ -585,16 +649,27 @@ fn formatOnce(opts: *const CliOpts) usize {
         tdos.io.writeFmt("Drive {c}: is not a local disk drive\r\n", .{drv_ch});
         return 1;
     }
+    if (dinfo.dev_sectors == 0) {
+        tdos.io.writeFmt("Drive {c}: is not ready (disk not present)\r\n", .{drv_ch});
+        return 1;
+    }
     if (dinfo.hw_ro != 0 or dinfo.sw_ro != 0) {
         tdos.io.writeFmt("Drive {c}: is read-only\r\n", .{drv_ch});
         return 1;
     }
     if (dinfo.busy != 0) {
-        tdos.io.writeFmt("Drive {c}: is in use by an open file\r\n", .{drv_ch});
+        tdos.io.writeFmt("Drive {c}: is in use by an open file or locked by another session\r\n", .{drv_ch});
         return 1;
     }
-    if (dinfo.sector_size != 512 or dinfo.dev_sectors == 0) {
+    if (dinfo.sector_size != 512) {
         tdos.io.writeFmt("Drive {c}: unsupported disk geometry\r\n", .{drv_ch});
+        return 1;
+    }
+    if (opts.opt_s and dinfo.part_sel >= 1 and dinfo.part_sel <= 4) {
+        tdos.io.writeFmt(
+            "Cannot use ;S (superfloppy) on drive {c}: (assigned to fixed partition {d})\r\n",
+            .{ drv_ch, dinfo.part_sel },
+        );
         return 1;
     }
 
@@ -664,6 +739,12 @@ fn formatOnce(opts: *const CliOpts) usize {
     var buf: [4096]u8 = @splat(0);
 
     if (opts.opt_v) {
+        var lock = FormatLock.acquire(opts.drv, dinfo.dev_idx, part_lba == 0) orelse {
+            tdos.io.writeFmt("Drive {c}: is in use or locked by another session\r\n", .{drv_ch});
+            return 1;
+        };
+        defer lock.release();
+
         tdos.io.writeFmt("Verifying Drive {c}: ({d} sectors)...\r\n", .{ drv_ch, part_sectors });
         const vrc = verifyPartitionRange(dinfo.dev_idx, part_lba, part_sectors, &buf);
         if (vrc != tdos.tdos.DISKIO_OK) {
@@ -680,6 +761,12 @@ fn formatOnce(opts: *const CliOpts) usize {
     };
 
     if (!opts.opt_n) {
+        if (opts.opt_s and dinfo.part_sel == 0 and mbr.isValidMbr(&lba0)) {
+            tdos.io.writeFmt(
+                "WARNING: Superfloppy mode (;S) will erase the MBR partition table and ALL partitions on Disk {d}!\r\n",
+                .{dinfo.dev_idx},
+            );
+        }
         var msg_buf: [96]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &msg_buf,
@@ -691,6 +778,12 @@ fn formatOnce(opts: *const CliOpts) usize {
             return 1;
         }
     }
+
+    var lock = FormatLock.acquire(opts.drv, dinfo.dev_idx, layout.part_lba == 0) orelse {
+        tdos.io.writeFmt("Drive {c}: is in use or locked by another session\r\n", .{drv_ch});
+        return 1;
+    };
+    defer lock.release();
 
     const dt = currentDosDateTimeAndSerial(layout.part_lba);
 

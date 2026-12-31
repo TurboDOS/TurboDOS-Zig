@@ -217,6 +217,17 @@ pub fn driveStatus(drv: u8) netreq.Error!netreq.Regs {
     return regs;
 }
 
+/// `T-25` (`TDOS_LOCK_DRIVE`): locks (`DH = 0xFF`) or unlocks (`DH = 0x00`) remote drive `drv`.
+pub fn lockDrive(drv: u8, lock: bool) netreq.Error!u8 {
+    var regs: netreq.Regs = .{
+        .cl = 25,
+        .dl = drv & 0x0F,
+        .dh = if (lock) 0xFF else 0x00,
+    };
+    try netreq.callTFunction(&regs, null, null, null);
+    return regs.al;
+}
+
 /// Probes `"FATDIR  "` on remote drive `drv` via `T-41 BL=0` (caching base fn).
 pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
     const idx = drv & 0x0F;

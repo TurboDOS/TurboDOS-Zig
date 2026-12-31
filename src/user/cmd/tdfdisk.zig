@@ -221,6 +221,32 @@ fn cmdPrint(dev: u8) usize {
     return 0;
 }
 
+fn lockAllDeviceDrives(dev_idx: u8, locked_mask: *u16) bool {
+    locked_mask.* = 0;
+    var drv: u8 = 0;
+    while (drv < 16) : (drv += 1) {
+        var di: tdos.tdos.LocalDriveInfo = .{};
+        if (tdos.tdos.diskioDriveInfo(drv, &di) == tdos.tdos.DISKIO_OK and di.dev_idx == dev_idx) {
+            if (tdos.tdos.tdosLockDrive(drv, true) != 0) {
+                unlockDriveMask(locked_mask.*);
+                locked_mask.* = 0;
+                return false;
+            }
+            locked_mask.* |= @as(u16, 1) << @intCast(drv);
+        }
+    }
+    return true;
+}
+
+fn unlockDriveMask(locked_mask: u16) void {
+    var drv: u8 = 0;
+    while (drv < 16) : (drv += 1) {
+        if ((locked_mask & (@as(u16, 1) << @intCast(drv))) != 0) {
+            _ = tdos.tdos.tdosLockDrive(drv, false);
+        }
+    }
+}
+
 fn writeAndFlushMbr(
     dev: u8,
     sec: *[512]u8,
@@ -228,6 +254,13 @@ fn writeAndFlushMbr(
     disk_sig: u32,
     preserve_boot: bool,
 ) bool {
+    var mask: u16 = 0;
+    if (!lockAllDeviceDrives(dev, &mask)) {
+        tdos.io.writeLine("Disk is in use or locked by another session");
+        return false;
+    }
+    defer unlockDriveMask(mask);
+
     mbr.writeTable(sec, entries, disk_sig, preserve_boot);
     const wrc = tdos.tdos.diskioWriteSectors(dev, 0xFF, 0, sec);
     if (wrc != tdos.tdos.DISKIO_OK) {
@@ -272,6 +305,10 @@ fn cmdInit(dev: u8, opt_n: bool) usize {
         return 1;
     }
 
+    if (!opt_n and mbr.looksLikeFatVbr(&sec)) {
+        tdos.io.writeFmt("WARNING: Disk {d} holds a FAT volume; all its files will be lost!\r\n", .{dev});
+    }
+
     var msg_buf: [80]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, "Initialize empty MBR on Disk {d} (y/N)? ", .{dev}) catch "Initialize MBR (y/N)? ";
     if (!promptConfirm(msg, opt_n)) {
@@ -303,6 +340,13 @@ fn cmdAdd(dev: u8, slot: usize, spec: TypeSpec, size_mb: u64, opt_n: bool) usize
     }
     if (mbr.isGptProtective(&sec)) {
         tdos.io.writeLine("GPT protective MBR (type 0xEE) detected; refusing to modify");
+        return 1;
+    }
+    if (mbr.looksLikeFatVbr(&sec)) {
+        tdos.io.writeFmt(
+            "Disk {d} holds a FAT volume without a partition table. Run TDFDISK INIT {d} first to erase it.\r\n",
+            .{ dev, dev },
+        );
         return 1;
     }
 
@@ -487,6 +531,7 @@ const InteractiveState = struct {
     entries: [4]mbr.PartitionEntry = @splat(.{}),
     sig: u32 = mbr.DEFAULT_DISK_SIG,
     preserve_boot: bool = false,
+    holds_fat_vbr: bool = false,
     dirty: bool = false,
 };
 
@@ -508,6 +553,7 @@ fn loadInteractiveDisk(dev: u8, st: *InteractiveState) bool {
     st.dev = dev;
     st.dinfo = dinfo;
     st.sec = sec;
+    st.holds_fat_vbr = mbr.looksLikeFatVbr(&sec);
     st.dirty = false;
     if (mbr.isValidMbr(&sec)) {
         st.entries = mbr.parseEntries(&sec);
@@ -518,7 +564,14 @@ fn loadInteractiveDisk(dev: u8, st: *InteractiveState) bool {
         st.entries = @splat(.{});
         st.sig = generateDiskSig(dev);
         st.preserve_boot = false;
-        tdos.io.writeLine("No valid MBR found; editing empty MBR table in memory.");
+        if (st.holds_fat_vbr) {
+            tdos.io.writeFmt(
+                "WARNING: Disk {d} holds a FAT volume without a partition table.\r\nWriting a partition table will erase all its files!\r\n",
+                .{dev},
+            );
+        } else {
+            tdos.io.writeLine("No valid MBR found; editing empty MBR table in memory.");
+        }
     }
     return true;
 }
@@ -680,12 +733,16 @@ fn runInteractive(initial_dev: ?u8) usize {
                     printValidateError(err);
                     continue;
                 };
+                if (st.holds_fat_vbr) {
+                    tdos.io.writeFmt("WARNING: Disk {d} holds a FAT volume; all its files will be lost!\r\n", .{st.dev});
+                }
                 var msg_buf: [80]u8 = undefined;
                 const msg = std.fmt.bufPrint(&msg_buf, "Write MBR to Disk {d} (y/N)? ", .{st.dev}) catch "Write MBR (y/N)? ";
                 if (!promptConfirm(msg, false)) continue;
                 if (writeAndFlushMbr(st.dev, &st.sec, &st.entries, st.sig, st.preserve_boot)) {
                     st.dirty = false;
                     st.preserve_boot = true;
+                    st.holds_fat_vbr = false;
                     tdos.io.writeFmt("MBR written to Disk {d}\r\n", .{st.dev});
                 }
             },

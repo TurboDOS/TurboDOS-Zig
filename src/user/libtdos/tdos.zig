@@ -11,6 +11,7 @@ pub const TdosNodeInfo = sys.TdosNodeInfo;
 pub const TdosAllocInfo = sys.TdosAllocInfo;
 pub const TdosCwd = sys.TdosCwd;
 pub const TdosUserFunc = sys.TdosUserFunc;
+pub const tdosLockDrive = sys.tdosLockDrive;
 
 /// `T-41 FATDIR` subfunction `5` (`DOFIND`) / `6` (`DOATTR`) 128-byte record.
 pub const FatDirEntry = extern struct {

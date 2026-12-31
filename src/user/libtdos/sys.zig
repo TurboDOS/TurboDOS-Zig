@@ -449,6 +449,10 @@ pub fn tdosActivateDo(fcb: ?*const [36]u8) u8 {
     return @truncate(ecall(249, if (fcb) |p| @intFromPtr(p) else 0, 0, 0));
 }
 
+pub fn tdosLockDrive(drv: u8, lock: bool) u8 {
+    return @truncate(ecall(250, drv, if (lock) 0xFF else 0x00, 0));
+}
+
 pub fn vfsProbe(drv: u8) isize {
     return @bitCast(ecall(256, drv, 0, 0));
 }
