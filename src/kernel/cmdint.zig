@@ -769,10 +769,22 @@ fn waitForReturn(buf: *[MAX_LINE_LEN]u8) bool {
     return !session.isCurrentExiting();
 }
 
+/// The current directories of the user who has left are not for the next one, and
+/// `LOGON` and its files are in none of them.
+fn resetDirectories() void {
+    for ('A'..'P' + 1) |letter| {
+        _ = vfs.chdir(0, &.{ @intCast(letter), ':', '/' }) catch |err| switch (err) {
+            error.InvalidDrive, error.LocalDriveNotImplemented => continue,
+            else => break, // no file server now
+        };
+    }
+}
+
 /// Nobody is logged on: runs `LOGON` from drive A, from the library for it or as
 /// a global command. See `logon`.
 fn runLogon(log: *netreq.Session) void {
     log.privileged = true;
+    resetDirectories();
     const log_count = log.log_count;
     for ([_]u8{ logon.USER, 0 }) |user| {
         log.user = user;
@@ -823,7 +835,10 @@ pub fn shellProc(_: usize) callconv(.c) void {
         if (session.isCurrentExiting()) break;
         conmgr.clearAbort();
         // What a program has left behind after the log-off is not for the next user.
-        if (logon.hasLoggedOff()) cancelDoAndLines();
+        if (logon.hasLoggedOff()) {
+            cancelDoAndLines();
+            resetDirectories();
+        }
         if (activeLineState().nextPendingCommand()) |split| {
             executeSingleCommand(split) catch |err| {
                 switch (err) {

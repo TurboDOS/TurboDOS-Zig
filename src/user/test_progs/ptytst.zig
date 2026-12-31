@@ -20,6 +20,7 @@ export fn main() callconv(.c) usize {
     if (std.mem.eql(u8, mode, "ARGS")) args();
     if (std.mem.eql(u8, mode, "SERVICE")) return serve();
     if (std.mem.eql(u8, mode, "AFTER")) afterLogOff();
+    if (std.mem.eql(u8, mode, "MAKEDIR")) makeDirectories();
     if (std.mem.eql(u8, mode, "SIZE")) {
         var st: tdos.tdos.ConCtlStatus = .{};
         _ = tdos.tdos.conctlGetStatus(&st);
@@ -98,7 +99,28 @@ fn afterLogOff() void {
         fcb[1..12].* = name.*;
         io.writeFmt("{s} {d} {d} {d}\r\n", .{ name, rc, sys.tdosOpenLen(&fcb), sys.fDelete(&fcb) });
     }
+    // A file that is not open: the file server opens it when it is read.
+    var secret: [128]u8 = @splat(0);
+    _ = sys.fDmaOff(&secret);
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 1;
+    fcb[1..12].* = "USERID  SYS".*;
+    io.writeFmt("READ {d}", .{sys.fReadSeq(&fcb)});
+    fcb[32..36].* = @splat(0);
+    io.writeFmt(" {d}", .{sys.fReadRand(&fcb)});
+    io.writeFmt(" {s}\r\n", .{if (std.mem.allEqual(u8, &secret, 0)) "NOTHING" else "SECRETS"});
+    io.writeFmt("DO {d}\r\n", .{sys.ecall(249, @intFromPtr(&fcb), 0, 0)});
     _ = sys.pCli("A:VER");
+}
+
+/// `FATDIR` makes a directory on drive A, however the request finds its way.
+fn makeDirectories() void {
+    for ([_]u8{ 0x10, 0x20, 0x30, 0x40 }, "PQRS") |route, letter| {
+        var name: [128]u8 = @splat(0);
+        name[0..5].* = "\\DIR".* ++ .{letter};
+        var req: sys.TdosUserFunc = .{ .route_ch = route, .func_bl = 4, .buf_ptr = @intFromPtr(&name) };
+        io.writeFmt("{x} {d}\r\n", .{ route, sys.tdosUserFunc(&req) });
+    }
 }
 
 fn run(cmd: u8, rest: *[]const u8) !void {

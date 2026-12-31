@@ -729,6 +729,7 @@ fn dosDateToCpmDays(fdate: u16) ?u16 {
 /// `C-102` (`F_TIMEDATE` Read File Date Stamps), matching `TurboDOS86/pcsmp/FILDAT.A`.
 pub fn fTimeDate(fcb: *[36]u8) Error!u8 {
     try checkAbort();
+    if (!logon.mayUseFile(102, fcb)) return 0xFF;
 
     var clean_pat: [11]u8 = undefined;
     for (0..11) |i| {
@@ -837,6 +838,7 @@ pub fn tdosAllocInfo(info: *TdosAllocInfo) Error!u16 {
 
 pub fn tdosChdir(path: []const u8) Error!u16 {
     try checkAbort();
+    if (logon.hasLoggedOff()) return 0xFF;
     return try vfs.chdir((try netreq.currentSession()).current_drive, path);
 }
 
@@ -886,11 +888,13 @@ pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
 
 pub fn tdosSetLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
+    if (!logon.mayUseFile(47, fcb)) return 0xFF;
     return try vfs.setLen((try netreq.currentSession()).current_drive, fcb);
 }
 
 pub fn tdosGetLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
+    if (!logon.mayUseFile(47, fcb)) return 0xFF;
     return try vfs.getLen((try netreq.currentSession()).current_drive, fcb);
 }
 
@@ -1027,6 +1031,10 @@ noinline fn diskioWriteSectorsUser(req: *TdosUserFunc, buf: ?*[128]u8, user_mem:
 
 noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?UserMem) Error!u16 {
     try checkAbort();
+    if (logon.hasLoggedOff()) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
     if (req.route_ch == 0x00) {
         req.bx_out = 0;
         req.cx_out = 0;
@@ -1316,18 +1324,19 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
             },
         }
     }
+    // `FATDIR` has base 1 on every server: make, remove, set attributes, rename. It
+    // takes these requests on every way to it, not only on that of a drive.
+    const changes = switch (req.func_bl) {
+        4, 5, 8 => true,
+        7 => req.dx >> 8 != 0,
+        else => false,
+    };
+    if (changes and !try mayChangeDirectories()) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
     if ((req.route_ch & 0xF0) == 0x10) {
         const drv = req.route_ch & 0x0F;
-        // `FATDIR` has base 1 on every drive: make, remove, set attributes, rename.
-        const changes = switch (req.func_bl) {
-            4, 5, 8 => true,
-            7 => req.dx >> 8 != 0,
-            else => false,
-        };
-        if (changes and !try mayChangeDirectories()) {
-            req.ax_out = 0xFF;
-            return 0xFF;
-        }
         if (vfs.isLocalDrive(drv)) {
             const res = try vfs.localUserFunc(drv, req.func_bl, req.dx, buf);
             req.ax_out = res.al;
@@ -1682,6 +1691,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             }
             var fcb12: [12]u8 = undefined;
             if (!mem.copyFromUser(&fcb12, a0)) break :blk .{ .ok = 0xFFFF };
+            if (logon.hasLoggedOff()) break :blk .{ .ok = 0xFF };
             break :blk .{ .ok = domgr.activate(&fcb12) };
         },
         250 => blk: {
