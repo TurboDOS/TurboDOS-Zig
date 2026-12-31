@@ -3,7 +3,7 @@
 //! Strictly CPU- and board-independent: relies only on `dspchr`, `link_v3`,
 //! `netreq`, `vfs`, `fs/tdfsd_fs`, and `conmgr`.
 //!
-//! Implements TurboDOS syscall dispatch (`0..261`, matching `ROADMAP.md` 3.3
+//! Implements TurboDOS syscall dispatch (`0..262`, matching `ROADMAP.md` 3.3
 //! and `PLAN_TURBODOS_ZIG.md` 4.2) for both in-kernel callers (`cmdint`) and
 //! Step 1.6 U-mode `ECALL` callers.
 
@@ -22,6 +22,7 @@ const dspchr = if (builtin.is_test) struct {
 } else @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
+const sysgen_par = @import("sysgen_par.zig");
 const vfs = @import("vfs.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 const vterm = @import("vterm.zig");
@@ -74,7 +75,11 @@ const domgr = if (builtin.is_test) struct {
 } else @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
+const svcmgr = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("svcmgr.zig");
 const lod386 = @import("lod386.zig");
+const emu86 = @import("emu86.zig");
 
 pub const Error = error{
     Aborted,
@@ -382,6 +387,8 @@ pub fn endProgramCleanup() void {
     var regs: netreq.Regs = .{ .cl = 28 };
     netreq.callTFunction(&regs, null, null, null) catch {};
     netreq.resetSession() catch {};
+    // The flags that a program set with T-13 end with it.
+    if (emu86.enabled) netreq.setCompat(sysgen_par.readConfig().compat) catch {};
 }
 
 // --- Console syscalls (1, 2, 3, 4, 6, 9, 10, 11, 110) ---
@@ -1008,6 +1015,10 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                         return 48;
                     }
                 }
+                if (svcmgr.enabled and std.mem.eql(u8, b[0..8], "SVCCTL  ")) {
+                    req.ax_out = svcmgr.MODULE_BASE;
+                    return svcmgr.MODULE_BASE;
+                }
             }
             req.ax_out = 0;
             return 0;
@@ -1018,6 +1029,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return 0;
             },
             2 => {
+                if (svcmgr.enabled) svcmgr.stopAll();
                 session.shutdownAll();
                 hal.shutdown();
             },
@@ -1248,8 +1260,9 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return 0;
             },
             else => {
-                req.ax_out = 0xFF;
-                return 0xFF;
+                const rc = if (svcmgr.enabled) try serviceFunc(req, buf) else 0xFF;
+                req.ax_out = rc;
+                return rc;
             },
         }
     }
@@ -1280,6 +1293,37 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
 }
 
 // --- Unified ECALL dispatch for U-mode callers (Step 1.6 ready) ---
+
+/// Module `SVCCTL`, functions from its base:
+///
+/// - +0: entry of service `dx` (`svcmgr.SvcEntry`) in the buffer
+/// - +1: start (`bh` = 0), stop (1) or restart (2) service `dx`
+/// - +2: log of service `bh` (0xFF: the manager's) from the position in the
+///   first 4 bytes of the buffer. Returns the next position, the number of
+///   bytes and up to 123 bytes
+/// - +3: for a service itself: report ready (`bh` = 1), or only ask (0).
+///   `bx` = 1 when it should stop
+fn serviceFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
+    switch (req.func_bl -% svcmgr.MODULE_BASE) {
+        0 => {
+            const b = buf orelse return 0xFF;
+            var entry: svcmgr.SvcEntry = .{};
+            if (!svcmgr.fillEntry(req.dx, &entry)) return 0xFF;
+            b.* = std.mem.asBytes(&entry).*;
+        },
+        1 => return try svcmgr.control(req.arg_bh, req.dx),
+        2 => {
+            const b = buf orelse return 0xFF;
+            var next: u32 = 0;
+            const n = svcmgr.readLog(req.arg_bh, std.mem.readInt(u32, b[0..4], .little), b[5..], &next) orelse return 0xFF;
+            std.mem.writeInt(u32, b[0..4], next, .little);
+            b[4] = @intCast(n);
+        },
+        3 => req.bx_out = @intFromBool(svcmgr.ownStatus(req.arg_bh == 1) orelse return 0xFF),
+        else => return 0xFF,
+    }
+    return 0;
+}
 
 fn readUserCString(user_addr: usize, out: []u8, mem: UserMem) bool {
     var i: usize = 0;
@@ -1375,6 +1419,8 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
     _ = a2;
 
     if (func == 0) {
+        // What `main` of a native program returned, unless C-108 set a code.
+        if (a0 != 0 and lastReturnCode() == 0) setReturnCode(@truncate(a0));
         return .terminated;
     }
 
@@ -1423,6 +1469,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
         },
         28 => .{ .ok = @intCast(drvWriteProtect() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF }) },
         29 => .{ .ok = @intCast(drvRoVec() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        31 => if (emu86.enabled) emu86.diskParameterBlock(a0, mem) else .{ .ok = 0xFFFF },
         32 => .{ .ok = @intCast(fUserNum(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         37 => .{ .ok = @intCast(drvReset(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF }) },
         46 => blk: {
@@ -1535,6 +1582,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             break :blk .{ .ok = al };
         },
         256...261 => .{ .ok = vfs.vfsNotSupported() },
+        262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },
     };
     return outcome;

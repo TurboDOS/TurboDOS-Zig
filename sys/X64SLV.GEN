@@ -5,3 +5,5 @@ STDSLAVE
 CONUART
 CKTVIO
 LOD386		; runs .386 programs too
+EMU86		; and .CMD programs, through EMU86.X64
+SVCMGR		; starts the services named in the file of SVCFN

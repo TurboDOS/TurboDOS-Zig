@@ -4,9 +4,13 @@
 //! - Interrupt-driven console RX via `hal.setInterruptHandler(.console_rx, ...)`
 //!   and `dspchr.Semaphore` (zero polling loops).
 //! - TurboDOS Attention (`ATNCHR`, default `0x13` Ctrl-S) handling (`ATTEND`):
-//!   when `ATNCHR` arrives, records `atn_pending = true` without dropping keys
-//!   in the ISR; `checkAttention()` rings bell (`0x07`) and suspends until
-//!   `Ctrl-Q`/`Ctrl-P`/`Ctrl-L` (resume) or `Ctrl-C` (flush type-ahead & abort).
+//!   when `ATNCHR` arrives, the ISR records `atn_pending = true` and wakes the
+//!   attention process (`session.attentionProc`). That process rings the bell
+//!   (`0x07`) and reads the attention key through `nextAttentionKey()`, so it
+//!   also answers while the session's own process waits in the kernel.
+//!   `checkAttention()` suspends the session's process until the request ends:
+//!   `Ctrl-Q`/`Ctrl-P`/`Ctrl-L` (resume), `Ctrl-C` (flush type-ahead & abort),
+//!   or a switch to another session, which lets the program run on.
 //! - Back-pressure: stops draining hardware RX when `conmgr`'s ring is full so
 //!   `uart16550` masks `ERBFI` and QEMU holds back pasted input without loss.
 //! - `INPLN` line editor (`BS`/`DEL`, `Ctrl-U`/`Ctrl-X`, `CR`/`LF`, echo).
@@ -19,6 +23,7 @@ const netreq = @import("netreq.zig");
 const domgr = @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
 const vterm = @import("vterm.zig");
+const svctab = @import("svctab.zig");
 
 pub const Error = error{
     Aborted,
@@ -29,12 +34,57 @@ const RX_CAP: usize = 256;
 const RX_MASK: usize = RX_CAP - 1;
 const TX_CAP: usize = 512;
 const TX_MASK: usize = TX_CAP - 1;
+const LINE_CAP: usize = 160;
+
+/// The unfinished line at the cursor, such as the prompt and what was typed
+/// after it. It is shown again after a session switch or a session list.
+/// `len > LINE_CAP` means that it can't be shown again (too long, or it holds
+/// control codes such as escape sequences).
+const CursorLine = struct {
+    buf: [LINE_CAP]u8 = @splat(0),
+    len: usize = 0,
+
+    fn note(self: *CursorLine, ch: u8) void {
+        switch (ch) {
+            '\r', '\n' => self.len = 0,
+            0x07 => {},
+            0x08 => {
+                if (self.len > 0 and self.len <= LINE_CAP) self.len -= 1;
+            },
+            0x20...0x7E => {
+                if (self.len < LINE_CAP) self.buf[self.len] = ch;
+                if (self.len <= LINE_CAP) self.len += 1;
+            },
+            else => self.len = LINE_CAP + 1,
+        }
+    }
+
+    fn text(self: *const CursorLine) []const u8 {
+        return if (self.len <= LINE_CAP) self.buf[0..self.len] else "";
+    }
+};
 
 pub const ConsoleState = struct {
     vterm: vterm.VTerm = .{},
     atn_pending: bool = false,
+    /// The bell for the open attention request has been rung.
     attending: bool = false,
+    /// The session list was shown during this attention request.
+    listed: bool = false,
     abort_requested: bool = false,
+    /// Set with `abort_requested` when `Ctrl-C` came as an attention key: the
+    /// session's own process still has to cancel its do-files and saved lines.
+    abort_cancels_lines: bool = false,
+    /// A disk error prompt waits for its answer on this console.
+    prompting: bool = false,
+    /// `switchUart` is still showing earlier output; new output has to wait.
+    replaying: bool = false,
+    line: CursorLine = .{},
+    /// A service has no terminal: its output goes to this log, and it can't
+    /// read the keyboard.
+    log: ?*svctab.LogRing = null,
+    /// The program of a service was aborted because it read the keyboard.
+    wanted_keyboard: bool = false,
     last_was_cr: bool = false,
     col_cnt: u8 = 0,
     rx_buf: [RX_CAP]u8 = @splat(0),
@@ -43,12 +93,18 @@ pub const ConsoleState = struct {
     tx_buf: [TX_CAP]u8 = @splat(0),
     tx_head: usize = 0,
     tx_tail: usize = 0,
+    tx_lost: bool = false,
     rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
     atn_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
 };
 
 var fallback_console: ConsoleState = .{};
 var uart_console: ?*ConsoleState = null;
+/// While the system starts, Esc skips the services (`svcmgr`).
+var esc_watch: bool = false;
+var esc_seen: bool = false;
+/// Wakes the attention process.
+var attention_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
 
 pub const ConsoleProvider = *const fn () ?*ConsoleState;
 var console_provider: ?ConsoleProvider = null;
@@ -76,6 +132,10 @@ fn isUartConsole(con: *const ConsoleState) bool {
     return uart_console == con;
 }
 
+fn hasRxSpaceLocked(con: *const ConsoleState) bool {
+    return ((con.rx_head + 1) & RX_MASK) != con.rx_tail;
+}
+
 fn pushRxLocked(con: *ConsoleState, ch: u8) bool {
     const next = (con.rx_head + 1) & RX_MASK;
     if (next == con.rx_tail) {
@@ -85,6 +145,25 @@ fn pushRxLocked(con: *ConsoleState, ch: u8) bool {
     con.rx_head = next;
     con.rx_sem.signal();
     return true;
+}
+
+/// Takes the next key from the UART, without an Esc that is meant for `svcmgr`.
+fn readHardwareLocked() ?u8 {
+    while (true) {
+        const ch = hal.consoleTryRead() orelse return null;
+        if (!esc_watch or ch != 0x1B) return ch;
+        esc_seen = true;
+    }
+}
+
+/// Starts or ends watching for Esc. Returns true if it came.
+pub fn watchEsc(on: bool) bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    const seen = esc_seen;
+    esc_watch = on;
+    esc_seen = false;
+    return seen;
 }
 
 fn popRxLocked(con: *ConsoleState) ?u8 {
@@ -99,6 +178,7 @@ fn pushTxLocked(con: *ConsoleState, ch: u8) void {
     if (next == con.tx_tail) {
         // Circular drop-oldest so detached/background sessions never deadlock.
         con.tx_tail = (con.tx_tail + 1) & TX_MASK;
+        con.tx_lost = true;
     }
     con.tx_buf[con.tx_head] = ch;
     con.tx_head = next;
@@ -111,17 +191,47 @@ fn popTxLocked(con: *ConsoleState) ?u8 {
     return ch;
 }
 
-fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
-    const irq = hal.disableInterrupts();
-    if (isUartConsole(con)) {
+/// Writes one byte to the UART. Returns false, with nothing written, if `con`
+/// does not have the UART (any more).
+noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
+    while (true) {
+        const irq = hal.disableInterrupts();
+        if (!isUartConsole(con)) {
+            hal.restoreInterrupts(irq);
+            return false;
+        }
+        if (hal.consoleTryWrite(ch)) {
+            if (track) con.line.note(ch);
+            hal.restoreInterrupts(irq);
+            return true;
+        }
         hal.restoreInterrupts(irq);
-        hal.consoleWrite(bytes);
-        return;
+        hal.consoleWaitTx();
     }
+}
+
+noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
+    if (con.log) |log| return log.write(bytes);
     for (bytes) |ch| {
+        while (con.replaying) dspchr.delay(1);
+        // The focus can change while a write waits for the UART: the rest then
+        // belongs to the session's buffer, not on the other session's screen.
+        if (writeUartByte(con, ch, true)) continue;
+        const irq = hal.disableInterrupts();
         pushTxLocked(con, ch);
+        hal.restoreInterrupts(irq);
     }
-    hal.restoreInterrupts(irq);
+}
+
+/// Writes text of the attention process (bell, session list) that is not part
+/// of the session's own output.
+pub noinline fn writeAttention(con: *ConsoleState, bytes: []const u8) void {
+    for (bytes) |ch| {
+        if (writeUartByte(con, ch, false)) continue;
+        const irq = hal.disableInterrupts();
+        pushTxLocked(con, ch);
+        hal.restoreInterrupts(irq);
+    }
 }
 
 fn triggerAbortLocked(con: *ConsoleState) void {
@@ -136,12 +246,24 @@ fn triggerAbortLocked(con: *ConsoleState) void {
     con.rx_sem.count = 0;
 }
 
-fn signalAttentionWakeupLocked(con: *ConsoleState) void {
-    if (con.attending) {
-        con.atn_sem.signal();
-    } else if (con.rx_sem.count <= 0) {
-        con.rx_sem.signal();
-    }
+fn wakeAttentionProcLocked() void {
+    if (attention_sem.count <= 0) attention_sem.signal();
+}
+
+fn beginAttentionLocked(con: *ConsoleState) void {
+    con.atn_pending = true;
+    wakeAttentionProcLocked();
+}
+
+/// Ends the attention request and lets the session's process go on.
+fn endAttentionLocked(con: *ConsoleState) void {
+    con.atn_pending = false;
+    con.attending = false;
+    con.listed = false;
+    if (isUartConsole(con)) hal.consoleEndAttention();
+    // `checkAttention()` clears the count before each wait, so a signal that
+    // nobody waits for does no harm.
+    con.atn_sem.signal();
 }
 
 fn syncHardwareAttentionLocked(con: *ConsoleState) void {
@@ -149,48 +271,32 @@ fn syncHardwareAttentionLocked(con: *ConsoleState) void {
     if (isUartConsole(con)) {
         hal.setAttentionChar(eff_atn);
     }
-    if (eff_atn == null) {
-        con.atn_pending = false;
-        con.attending = false;
-    }
+    if (eff_atn == null and con.atn_pending) endAttentionLocked(con);
 }
 
 /// Drains available hardware RX bytes into `conmgr`'s ring buffer, stopping as
 /// soon as `rx_buf` is full so `uart16550` applies RX back-pressure without
-/// dropping bytes. Recognizes `ATNCHR` without swallowing subsequent keys in
-/// the ISR (`checkAttention()` / `attend()` handles them in process context).
+/// dropping bytes. After `ATNCHR`, only what was typed ahead of it is taken: the
+/// keys that follow belong to the attention process (`nextAttentionKey()`).
 /// Caller MUST hold interrupts disabled.
-fn drainHardwareRxLocked(con: *ConsoleState) void {
+noinline fn drainHardwareRxLocked(con: *ConsoleState) void {
     if (!isUartConsole(con)) return;
     const eff_atn = con.vterm.effectiveAttentionChar();
-    while (true) {
-        if (eff_atn != null) {
-            if (hal.takeAttentionFlag()) {
-                con.atn_pending = true;
-                signalAttentionWakeupLocked(con);
-                break;
-            }
-            if (con.atn_pending) {
-                if (con.attending) {
-                    con.atn_sem.signal();
-                }
-                break;
-            }
-        } else {
-            _ = hal.takeAttentionFlag();
+    const seen = hal.takeAttentionFlag();
+    if (eff_atn != null and (con.atn_pending or seen)) {
+        while (hal.consoleInputBeforeAttention() > 0 and hasRxSpaceLocked(con)) {
+            _ = pushRxLocked(con, readHardwareLocked() orelse break);
         }
-        const next = (con.rx_head + 1) & RX_MASK;
-        if (next == con.rx_tail) {
-            // Buffer full: stop draining so uart16550 masks ERBFI for back-pressure.
+        beginAttentionLocked(con);
+        return;
+    }
+    // Buffer full: stop draining so uart16550 masks ERBFI for back-pressure.
+    while (hasRxSpaceLocked(con)) {
+        const ch = readHardwareLocked() orelse break;
+        if (eff_atn != null and ch == eff_atn.?) {
+            hal.consoleBeginAttention();
+            beginAttentionLocked(con);
             break;
-        }
-        const ch = hal.consoleTryRead() orelse break;
-        if (eff_atn) |atn_ch| {
-            if (ch == atn_ch) {
-                con.atn_pending = true;
-                signalAttentionWakeupLocked(con);
-                break;
-            }
         }
         _ = pushRxLocked(con, ch);
     }
@@ -218,8 +324,8 @@ fn transferPendingRxLocked(src: *ConsoleState, dst: *ConsoleState) void {
         _ = pushRxLocked(dst, ch);
     }
     if (src.atn_pending) {
-        dst.atn_pending = true;
         src.atn_pending = false;
+        beginAttentionLocked(dst);
     }
     src.rx_sem.count = 0;
 }
@@ -252,6 +358,26 @@ pub fn detachUart(con: *const ConsoleState) void {
     }
 }
 
+/// The console of a service: no terminal, no keyboard, no attention character.
+pub fn initService(con: *ConsoleState, log: *svctab.LogRing) void {
+    con.vterm.atn_char = 0;
+    con.vterm.transport_kind = .detached;
+    con.log = log;
+}
+
+/// A service that waits for a key would wait forever: end its program instead.
+fn refuseKeyboard(con: *ConsoleState) Error!void {
+    if (con.log == null) return;
+    con.wanted_keyboard = true;
+    return error.Aborted;
+}
+
+pub fn takeWantedKeyboard() bool {
+    const con = activeConsole();
+    defer con.wanted_keyboard = false;
+    return con.wanted_keyboard;
+}
+
 pub fn initPty(con: *ConsoleState, atnchr: u8) void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
@@ -259,39 +385,43 @@ pub fn initPty(con: *ConsoleState, atnchr: u8) void {
     con.vterm.transport_kind = .pty;
 }
 
-pub fn switchUart(con: *ConsoleState) void {
-    var tmp: [TX_CAP]u8 = undefined;
-    var n: usize = 0;
-
+/// Gives the UART to `con` and shows `banner`, the line that `con` was left at
+/// and the output it has buffered since. An attention request that is still open
+/// on the console that loses the UART ends, so that its program runs on.
+pub noinline fn switchUart(con: *ConsoleState, banner: []const u8) void {
     {
         const irq = hal.disableInterrupts();
-        if (uart_console == con) {
-            hal.restoreInterrupts(irq);
-            return;
-        }
+        defer hal.restoreInterrupts(irq);
+        if (uart_console == con) return;
         if (uart_console) |p| {
+            if (p.atn_pending) endAttentionLocked(p);
             if (p != &fallback_console) {
                 p.vterm.transport_kind = .pty;
             }
         }
         uart_console = con;
         con.vterm.transport_kind = .uart;
+        con.replaying = true;
         syncHardwareAttentionLocked(con);
-        while (n < tmp.len) {
-            const ch = popTxLocked(con) orelse break;
-            tmp[n] = ch;
-            n += 1;
+        drainHardwareRxLocked(con);
+    }
+
+    writeAttention(con, banner);
+    // Without the output that was dropped, the old line would only mislead.
+    if (con.tx_lost) con.line.len = LINE_CAP + 1;
+    writeAttention(con, con.line.text());
+    while (true) {
+        const irq = hal.disableInterrupts();
+        const ch = if (isUartConsole(con)) popTxLocked(con) else null;
+        if (ch == null) {
+            con.replaying = false;
+            con.tx_lost = false;
+            hal.restoreInterrupts(irq);
+            return;
         }
         hal.restoreInterrupts(irq);
+        _ = writeUartByte(con, ch.?, true);
     }
-
-    if (n > 0) {
-        hal.consoleWrite(tmp[0..n]);
-    }
-
-    const irq2 = hal.disableInterrupts();
-    drainHardwareRxLocked(con);
-    hal.restoreInterrupts(irq2);
 }
 
 pub fn isUartAttached(con: *const ConsoleState) bool {
@@ -303,12 +433,8 @@ pub fn isUartAttached(con: *const ConsoleState) bool {
 pub fn setAbortFor(con: *ConsoleState) void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
-    con.attending = false;
     triggerAbortLocked(con);
-    while (con.atn_sem.count < 0) {
-        con.atn_sem.signal();
-    }
-    con.atn_sem.count = 0;
+    endAttentionLocked(con);
 }
 
 pub fn ptyFeedRx(con: *ConsoleState, bytes: []const u8) usize {
@@ -318,10 +444,10 @@ pub fn ptyFeedRx(con: *ConsoleState, bytes: []const u8) usize {
     var accepted: usize = 0;
     for (bytes) |ch| {
         if (eff_atn != null and eff_atn.? == ch) {
-            con.atn_pending = true;
-            signalAttentionWakeupLocked(con);
+            beginAttentionLocked(con);
             accepted += 1;
         } else if (pushRxLocked(con, ch)) {
+            if (con.atn_pending) wakeAttentionProcLocked();
             accepted += 1;
         } else {
             break;
@@ -384,38 +510,94 @@ pub fn setAttentionChar(ch: u8) void {
     syncHardwareAttentionLocked(con);
 }
 
-fn readAttendKey(con: *ConsoleState) u8 {
+/// Blocks the attention process until a console has an open attention request.
+pub fn waitAttention() void {
+    attention_sem.wait();
+}
+
+/// TurboDOS `ATTEND`, run by the attention process: rings the bell for a new
+/// request on `con` and handles its keys. Returns a key that is not one of
+/// `CONMGR`'s own (the caller handles it, or rings the bell for it), or null
+/// when there is nothing more to do now.
+pub fn nextAttentionKey(con: *ConsoleState) ?u8 {
     while (true) {
         const irq = hal.disableInterrupts();
-        if (con.abort_requested or isExiting()) {
+        drainHardwareRxLocked(con);
+        if (!con.atn_pending) {
             hal.restoreInterrupts(irq);
-            return 0x03;
+            return null;
         }
-        if (isUartConsole(con)) {
-            _ = hal.takeAttentionFlag();
-            if (hal.consoleTryRead()) |ch| {
+        if (!con.attending) {
+            con.attending = true;
+            hal.restoreInterrupts(irq);
+            writeAttention(con, "\x07");
+            continue;
+        }
+        const key = if (isUartConsole(con)) hal.consoleTryReadAttentionKey() else popRxLocked(con);
+        const ch = key orelse {
+            hal.restoreInterrupts(irq);
+            return null;
+        };
+        switch (ch) {
+            0x11, 0x10, 0x0C => {
+                // Ctrl-Q (resume), Ctrl-P / Ctrl-L (printer toggle stubs)
+                const listed = con.listed;
+                con.listed = false;
                 hal.restoreInterrupts(irq);
-                return ch;
-            }
-        } else {
-            if (popRxLocked(con)) |ch| {
-                if (con.rx_sem.count > 0) {
-                    con.rx_sem.count -= 1;
+                if (listed) {
+                    writeAttention(con, "\r\n");
+                    writeAttention(con, con.line.text());
                 }
+                const irq2 = hal.disableInterrupts();
+                endAttentionLocked(con);
+                drainHardwareRxLocked(con);
+                hal.restoreInterrupts(irq2);
+            },
+            0x03 => {
+                // Ctrl-C: clear attention, flush type-ahead, cancel do-files/lines, abort
+                con.abort_cancels_lines = true;
+                triggerAbortLocked(con);
+                if (isUartConsole(con)) {
+                    while (hal.consoleTryRead() != null) {}
+                }
+                endAttentionLocked(con);
+                hal.restoreInterrupts(irq);
+            },
+            else => {
                 hal.restoreInterrupts(irq);
                 return ch;
-            }
+            },
         }
-        con.atn_sem.count = 0;
-        hal.restoreInterrupts(irq);
-        con.atn_sem.wait();
     }
 }
 
-/// TurboDOS `ATTEND`: checks for `abort_requested` or pending `ATNCHR`.
-/// When `atn_pending` is set, rings the bell (`0x07`) and suspends the calling
-/// process waiting on raw console input until `Ctrl-Q`/`Ctrl-P`/`Ctrl-L`
-/// resumes or `Ctrl-C` flushes type-ahead and aborts.
+/// True if the UART can leave `con` now. It can't while a disk error prompt
+/// waits there, or while typed-ahead input for `con` does not fit into its
+/// buffer: the session that gets the UART would read it.
+pub fn canLeaveUart(con: *ConsoleState) bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    drainHardwareRxLocked(con);
+    return isUartConsole(con) and !con.prompting and hal.consoleInputBeforeAttention() == 0;
+}
+
+/// Shows `text` during an attention request. The line at the cursor is shown
+/// again when the program resumes.
+pub fn showAttentionList(con: *ConsoleState, text: []const u8) void {
+    writeAttention(con, text);
+    con.listed = true;
+}
+
+/// Ends the abort of an attention `Ctrl-C` in the session's own process.
+fn finishAbort(con: *ConsoleState) void {
+    if (!con.abort_cancels_lines) return;
+    con.abort_cancels_lines = false;
+    domgr.cancelAll();
+    cmdint.clearSavedLines();
+}
+
+/// Checks for `abort_requested` and suspends the calling process while an
+/// attention request is open on its console.
 pub fn checkAttention() Error!void {
     const con = activeConsole();
     while (true) {
@@ -423,51 +605,16 @@ pub fn checkAttention() Error!void {
         drainHardwareRxLocked(con);
         if (isExiting() or con.abort_requested) {
             hal.restoreInterrupts(irq);
+            finishAbort(con);
             return error.Aborted;
         }
-        if (con.vterm.effectiveAttentionChar() == null) {
+        if (con.vterm.effectiveAttentionChar() == null or !con.atn_pending) {
             hal.restoreInterrupts(irq);
             return;
         }
-        if (!con.atn_pending) {
-            hal.restoreInterrupts(irq);
-            return;
-        }
-        con.attending = true;
+        con.atn_sem.count = 0;
         hal.restoreInterrupts(irq);
-
-        writeByte(0x07);
-
-        while (true) {
-            const ch = readAttendKey(con);
-            switch (ch) {
-                0x11, 0x10, 0x0C => {
-                    // Ctrl-Q (resume), Ctrl-P / Ctrl-L (printer toggle stubs)
-                    const irq2 = hal.disableInterrupts();
-                    con.atn_pending = false;
-                    con.attending = false;
-                    drainHardwareRxLocked(con);
-                    hal.restoreInterrupts(irq2);
-                    return;
-                },
-                0x03 => {
-                    // Ctrl-C: clear attention, flush type-ahead, cancel do-files/lines, abort
-                    const irq2 = hal.disableInterrupts();
-                    con.attending = false;
-                    triggerAbortLocked(con);
-                    if (isUartConsole(con)) {
-                        while (hal.consoleTryRead() != null) {}
-                    }
-                    hal.restoreInterrupts(irq2);
-                    domgr.cancelAll();
-                    cmdint.clearSavedLines();
-                    return error.Aborted;
-                },
-                else => {
-                    writeByte(0x07);
-                },
-            }
-        }
+        con.atn_sem.wait();
     }
 }
 
@@ -479,28 +626,18 @@ pub fn isAbortRequested() bool {
     return con.abort_requested or isExiting();
 }
 
+/// Forgets an abort before the next command. An attention request that is still
+/// open stays open.
 pub fn clearAbort() void {
     const con = activeConsole();
+    finishAbort(con);
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
-    if (isExiting()) {
-        con.abort_requested = true;
-        return;
-    }
-    con.abort_requested = false;
-    con.atn_pending = false;
-    con.attending = false;
-    if (isUartConsole(con)) {
-        _ = hal.takeAttentionFlag();
-    }
+    con.abort_requested = isExiting();
 }
 
 pub fn setAbortRequested() void {
-    const con = activeConsole();
-    const irq = hal.disableInterrupts();
-    defer hal.restoreInterrupts(irq);
-    con.attending = false;
-    triggerAbortLocked(con);
+    setAbortFor(activeConsole());
 }
 
 pub fn hasInput() bool {
@@ -538,6 +675,7 @@ pub fn readChar() Error!u8 {
             drainHardwareRxLocked(con);
             if (con.abort_requested or isExiting()) {
                 hal.restoreInterrupts(irq);
+                finishAbort(con);
                 return error.Aborted;
             }
             if (con.atn_pending) {
@@ -570,6 +708,7 @@ pub fn readChar() Error!u8 {
             return domgr.nextChar();
         }
 
+        try refuseKeyboard(con);
         con.rx_sem.wait();
     }
 }
@@ -589,6 +728,7 @@ pub fn readRawByte() Error!u8 {
             drainHardwareRxLocked(con);
             if (con.abort_requested or isExiting()) {
                 hal.restoreInterrupts(irq);
+                finishAbort(con);
                 return error.Aborted;
             }
             if (con.atn_pending and con.vterm.effectiveAttentionChar() != null) {
@@ -606,6 +746,7 @@ pub fn readRawByte() Error!u8 {
             con.rx_sem.count = 0;
             hal.restoreInterrupts(irq);
         }
+        try refuseKeyboard(con);
         con.rx_sem.wait();
     }
 }
@@ -765,10 +906,7 @@ fn drainRxUntilQuiet(con: *ConsoleState, quiet_ticks: u16, max_ticks: u16) void 
         var drained_any = false;
         {
             const irq = hal.disableInterrupts();
-            if (isUartConsole(con)) {
-                _ = hal.takeAttentionFlag();
-            }
-            con.atn_pending = false;
+            endAttentionLocked(con);
             while (popRxLocked(con) != null) {
                 drained_any = true;
             }
@@ -789,10 +927,7 @@ fn drainRxUntilQuiet(con: *ConsoleState, quiet_ticks: u16, max_ticks: u16) void 
         dspchr.delay(1);
     }
     const irq = hal.disableInterrupts();
-    if (isUartConsole(con)) {
-        _ = hal.takeAttentionFlag();
-    }
-    con.atn_pending = false;
+    endAttentionLocked(con);
     while (popRxLocked(con) != null) {}
     con.rx_sem.count = 0;
     if (isUartConsole(con)) {
@@ -867,6 +1002,10 @@ pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
         return 'A';
     }
 
+    // Ctrl-S and a digit can't leave the session here: the disk error would
+    // hold up the other sessions, or be answered without the user.
+    con.prompting = true;
+    defer con.prompting = false;
     while (true) {
         const ch = readConsoleChar(con);
         switch (ch) {

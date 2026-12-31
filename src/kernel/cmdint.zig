@@ -5,8 +5,8 @@
 //! - Bare drive/user switch (`B:`, `3:`, `3B:`, `B3:`)
 //! - `\` (`CLSCHR`) command chaining
 //! - External program lookup & load (`.R64`/`.R32`/`.X64`, then `.386` with
-//!   `LOD386`; `SRHDRV` + root fallback, `FCD_FIRST` `T-0` reset after
-//!   loading, `USRSAV` restore, `T-28` + `T-0` cleanup)
+//!   `LOD386` and `.CMD` with `EMU86`; `SRHDRV` + root fallback, `FCD_FIRST`
+//!   `T-0` reset after loading, `USRSAV` restore, `T-28` + `T-0` cleanup)
 //! - Pending `BDOS 150` (`P_CLI`) command execution.
 
 const std = @import("std");
@@ -22,8 +22,11 @@ const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 const vfs = if (builtin.is_test) struct {} else @import("vfs.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
 const lod386 = if (builtin.is_test) struct {} else @import("lod386.zig");
+const emu86 = if (builtin.is_test) struct {} else @import("emu86.zig");
 const domgr = if (builtin.is_test) struct {} else @import("domgr.zig");
 const session = if (builtin.is_test) struct {} else @import("session.zig");
+const svcmgr = if (builtin.is_test) struct {} else @import("svcmgr.zig");
+const svctab = @import("svctab.zig");
 
 pub const MAX_SAVED_LINES: usize = 16;
 pub const MAX_LINE_LEN: usize = 160;
@@ -513,6 +516,12 @@ fn tryOpenOnDriveWithRootFallback(fcb: *[36]u8, target_drv: u8, cur_drv: u8, try
     return try osntry.fOpen(fcb);
 }
 
+/// A command failed: cancels the do-files and the rest of the command line.
+fn commandFailed(reason: svctab.Reason) void {
+    session.noteEnd(reason, 0);
+    cancelDoAndLines();
+}
+
 fn cancelDoAndLines() void {
     domgr.cancelAll();
     activeLineState().clear();
@@ -521,11 +530,13 @@ fn cancelDoAndLines() void {
 /// File types to try for a command without one, on each drive in turn.
 const default_types = blk: {
     const native: [3]u8 = hal.arch_ext[1..4].*;
-    break :blk if (lod386.enabled) [_][3]u8{ native, "386".* } else [_][3]u8{native};
+    break :blk [_][3]u8{native} ++
+        (if (lod386.enabled) [_][3]u8{"386".*} else [_][3]u8{}) ++
+        (if (emu86.enabled) [_][3]u8{"CMD".*} else [_][3]u8{});
 };
 
-fn isType386(fcb: *const [36]u8) bool {
-    for (fcb[9..12], "386") |c, want| {
+fn isType(fcb: *const [36]u8, comptime file_type: *const [3]u8) bool {
+    for (fcb[9..12], file_type) |c, want| {
         if (c & 0x7F != want) return false; // bit 7 holds a file attribute
     }
     return true;
@@ -554,13 +565,13 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     var parsed = parseFcb(cmd) catch {
         conmgr.writeStr(cmd);
         conmgr.writeStr(" <-- Invalid command\r\n");
-        cancelDoAndLines();
+        commandFailed(.not_found);
         return;
     };
     if (!parsed.has_name or parsed.has_wild) {
         conmgr.writeStr(cmd);
         conmgr.writeStr(" <-- Invalid command\r\n");
-        cancelDoAndLines();
+        commandFailed(.not_found);
         return;
     }
 
@@ -585,22 +596,46 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     if (open_rc != 0) {
         conmgr.writeStr(cmd);
         conmgr.writeStr(" <-- Command not found\r\n");
-        cancelDoAndLines();
+        commandFailed(.not_found);
         return;
+    }
+
+    // A `.CMD` file is run by the program EMU86, which opens it again.
+    var cmd_name: [12]u8 = @splat(0);
+    if (emu86.enabled and isType(&parsed.fcb, "CMD")) {
+        for (&cmd_name, parsed.fcb[0..12]) |*c, f| c.* = f & 0x7F; // without attributes
+        if (cmd_name[0] == 0) cmd_name[0] = cur_drv + 1;
+        _ = osntry.fClose(&parsed.fcb) catch {};
+
+        parsed.fcb = @splat(0);
+        @memcpy(parsed.fcb[1..9], "EMU86   ");
+        open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], null, cur_drv);
+        if (open_rc != 0 and srh_1based != 0) {
+            open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], srh_1based - 1, cur_drv);
+        }
+        if (open_rc != 0) {
+            conmgr.writeStr(cmd);
+            conmgr.writeStr(" <-- EMU86" ++ hal.arch_ext ++ " not found\r\n");
+            commandFailed(.not_found);
+            return;
+        }
     }
 
     // Save current user (USRSAV in CMDINT.A) and restore on every exit path,
     // while preserving any drive change made via C-14.
     defer netreq.setUser(saved_user) catch {};
 
-    const is_386 = lod386.enabled and isType386(&parsed.fcb);
-    const tpa_size: usize = if (is_386) lod386.TPA_SIZE else @as(usize, cfg.tpamb) * 1024 * 1024;
+    const is_386 = lod386.enabled and isType(&parsed.fcb, "386");
+    const service = if (session.current()) |s| s.service else null;
+    const own_mb = if (service) |d| d.options.mem_mb else 0;
+    const tpa_mb: usize = if (own_mb != 0) own_mb else cfg.tpamb;
+    const tpa_size: usize = if (is_386) lod386.TPA_SIZE else tpa_mb * 1024 * 1024;
 
     var ummu = hal.mmuCreateUser(tpa_size) catch |err| {
         _ = osntry.fClose(&parsed.fcb) catch {};
         osntry.endProgramCleanup();
         writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
-        cancelDoAndLines();
+        commandFailed(.no_memory);
         return;
     };
     dspchr.setCurrentUserMmu(ummu);
@@ -617,7 +652,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const entry = loaded catch |err| {
         if (err == error.Aborted) return error.Aborted;
         writeFmt("Program load unsuccessful ({s})\r\n", .{@errorName(err)});
-        cancelDoAndLines();
+        commandFailed(.load_error);
         return;
     };
     if (session.isCurrentExiting()) return error.Aborted;
@@ -631,11 +666,13 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         try populateBasePage(lod386.TPA_BASE, std.ascii.upperString(&upper, args));
     } else {
         try populateBasePage(elf_load.BASE_PAGE_ADDR, args);
+        if (emu86.enabled and cmd_name[0] != 0 and
+            !hal.copyToUser(elf_load.BASE_PAGE_ADDR + emu86.BASE_PAGE_NAME, &cmd_name)) return error.UserCopyFailed;
     }
 
     osntry.resetProgramState();
-    conmgr.clearAbort();
-    if (session.isCurrentExiting()) return error.Aborted;
+    // Ctrl-S Ctrl-C while the program was loading: don't start it.
+    try conmgr.checkAttention();
 
     const fp_ptr = session.currentFpState();
     if (fp_ptr) |fp| fp.initialized = false;
@@ -649,6 +686,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     switch (exit) {
         .exited => |code| {
             osntry.setReturnCode(code);
+            session.noteEnd(.exited, code);
         },
         .fault => |f| {
             const n = hal.fault_names;
@@ -657,13 +695,13 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
                 f.sepc,
                 f.stval,
             });
-            cancelDoAndLines();
+            commandFailed(.fault);
         },
         .aborted => {
             if (!session.isCurrentExiting()) {
                 conmgr.writeStr("\r\n^C\r\n");
             }
-            cancelDoAndLines();
+            commandFailed(if (conmgr.takeWantedKeyboard()) .keyboard else .aborted);
             conmgr.clearAbort();
         },
     }
@@ -704,17 +742,29 @@ fn executeSingleCommand(split: SplitCmd) !void {
     try tryRunProgram(cmd, split.args);
 }
 
+/// Runs the current session: commands from its console, or the one command line
+/// of a service.
 pub fn shellProc(_: usize) callconv(.c) void {
-    while (!link_v3.isUp()) {
+    const service = if (session.current()) |s| s.service else null;
+    while (!link_v3.isUp() and !session.isCurrentExiting()) {
         dspchr.delay(1);
     }
 
     osntry.initSession();
-    _ = netreq.currentSession() catch {};
+    if (netreq.currentSession()) |sess| {
+        if (service != null) {
+            sess.user = 0;
+            sess.privileged = true;
+            sess.logged_on = true;
+        }
+    } else |_| {}
     osntry.syncLocalClockFromMaster();
 
     const sid = session.currentId();
-    if (sid <= 1) {
+    if (service) |def| {
+        activeLineState().setLine(def.command());
+        session.noteEnd(.exited, 0); // unless a command of the line fails
+    } else if (sid <= 1) {
         writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
             link_v3.myNode(),
             link_v3.peerNode(),
@@ -734,22 +784,22 @@ pub fn shellProc(_: usize) callconv(.c) void {
                         if (!session.isCurrentExiting()) {
                             conmgr.writeStr("\r\n^C\r\n");
                         }
-                        cancelDoAndLines();
+                        commandFailed(if (err == error.ServerAbort) .server_lost else .aborted);
                         osntry.endProgramCleanup();
                         conmgr.clearAbort();
                         if (session.isCurrentExiting()) break;
                     },
                     error.LocalDriveNotImplemented => {
                         conmgr.writeStr("Local drive not implemented\r\n");
-                        cancelDoAndLines();
+                        commandFailed(.other_error);
                     },
                     error.InvalidDrive => {
                         conmgr.writeStr("Invalid drive\r\n");
-                        cancelDoAndLines();
+                        commandFailed(.other_error);
                     },
                     else => {
                         writeFmt("Error: {s}\r\n", .{@errorName(err)});
-                        cancelDoAndLines();
+                        commandFailed(.other_error);
                     },
                 }
             };
@@ -761,7 +811,10 @@ pub fn shellProc(_: usize) callconv(.c) void {
             continue;
         }
 
+        if (service != null and !domgr.isActive()) break;
+
         activeLineState().cur_quiet = false;
+        if (svcmgr.enabled and service == null) if (svcmgr.takeNotice()) |text| conmgr.writeStr(text);
         printPrompt();
         const len = conmgr.readLine(&line_buf) catch |err| {
             switch (err) {
@@ -779,7 +832,11 @@ pub fn shellProc(_: usize) callconv(.c) void {
     }
 
     if (session.current()) |sess| {
+        const reason = sess.end_reason;
+        const code = sess.end_code;
+        const index = session.currentServiceIndex();
         session.destroy(sess);
+        if (svcmgr.enabled) if (index) |i| svcmgr.serviceEnded(i, reason, code);
     }
 }
 

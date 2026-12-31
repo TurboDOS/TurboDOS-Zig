@@ -34,6 +34,9 @@ var rx_irq_enabled: bool = false;
 var rx_paused: bool = false;
 var atn_char: ?u8 = null;
 var atn_seen: bool = false;
+/// Position in `rx_buf` of the first byte that arrived after the attention
+/// character, while an attention request is open.
+var atn_mark: ?usize = null;
 var stashed_rx: ?u8 = null;
 
 var tx_buf: [TX_BUF_SIZE]u8 = @splat(0);
@@ -81,6 +84,7 @@ pub fn init(base_addr: usize, ops: RegOps) void {
     rx_paused = false;
     atn_char = null;
     atn_seen = false;
+    atn_mark = null;
     stashed_rx = null;
     tx_head = 0;
     tx_tail = 0;
@@ -110,7 +114,71 @@ pub fn enableRxInterrupt() void {
 /// Caller must hold interrupts disabled.
 pub fn setAttentionCharLocked(ch: ?u8) void {
     atn_char = ch;
+    endAttentionLocked();
+}
+
+/// Opens an attention request at the next unread byte, for an attention
+/// character that the caller found in the input itself.
+/// Caller must hold interrupts disabled.
+pub fn beginAttentionLocked() void {
+    atn_mark = rx_tail;
+}
+
+/// Closes the attention request: the next attention character opens a new one.
+/// Caller must hold interrupts disabled.
+pub fn endAttentionLocked() void {
     atn_seen = false;
+    atn_mark = null;
+}
+
+/// Number of unread bytes that were typed before the attention character.
+/// Caller must hold interrupts disabled.
+pub fn inputBeforeAttentionLocked() usize {
+    const mark = atn_mark orelse return 0;
+    return (mark -% rx_tail) & RX_BUF_MASK;
+}
+
+/// Takes the first byte typed after the attention character and leaves what
+/// was typed ahead of it in the buffer.
+/// Caller must hold interrupts disabled.
+pub fn tryReadAttentionKeyLocked() ?u8 {
+    const mark = atn_mark orelse return tryReadLocked();
+    if (mark == rx_tail) return tryReadLocked();
+    if (mark == rx_head) {
+        // The ring was full of older bytes, so the key can only be the stashed one.
+        const key = stashed_rx orelse return null;
+        stashed_rx = null;
+        rx_paused = false;
+        updateIer();
+        return key;
+    }
+    const key = rx_buf[mark];
+    var pos = mark;
+    while (pos != rx_tail) {
+        const prev = (pos -% 1) & RX_BUF_MASK;
+        rx_buf[pos] = rx_buf[prev];
+        pos = prev;
+    }
+    rx_tail = (rx_tail + 1) & RX_BUF_MASK;
+    atn_mark = (mark + 1) & RX_BUF_MASK;
+    unstashLocked();
+    return key;
+}
+
+/// Moves the stashed byte into the ring if there is room, and lets the UART
+/// interrupt again.
+fn unstashLocked() void {
+    if (stashed_rx) |sb| {
+        const next = (rx_head + 1) & RX_BUF_MASK;
+        if (next == rx_tail) return;
+        rx_buf[rx_head] = sb;
+        rx_head = next;
+        stashed_rx = null;
+    }
+    if (rx_paused and uart_base != 0) {
+        rx_paused = false;
+        updateIer();
+    }
 }
 
 /// Returns and clears whether `atn_char` was intercepted in the UART ISR.
@@ -143,6 +211,7 @@ pub fn handleInterrupt() IrqEvents {
             }
             const b = regRead(REG_RBR);
             if (atn_char != null and b == atn_char.?) {
+                if (atn_mark == null) atn_mark = head;
                 atn_seen = true;
                 events.rx_ready = true;
                 continue;
@@ -160,7 +229,10 @@ pub fn handleInterrupt() IrqEvents {
             continue;
         }
         const b = regRead(REG_RBR);
-        if (atn_char != null and b == atn_char.?) {
+        // While a request is open, another attention character stays in the
+        // input, in its place among the keys.
+        if (atn_char != null and b == atn_char.? and atn_mark == null) {
+            atn_mark = head;
             atn_seen = true;
             events.rx_ready = true;
             continue;
@@ -228,20 +300,8 @@ pub fn tryReadLocked() ?u8 {
     const ch = rx_buf[tail];
     const new_tail = (tail + 1) & RX_BUF_MASK;
     @atomicStore(usize, &rx_tail, new_tail, .release);
-
-    if (stashed_rx) |sb| {
-        const next_head = (head + 1) & RX_BUF_MASK;
-        if (next_head != new_tail) {
-            rx_buf[head] = sb;
-            stashed_rx = null;
-            @atomicStore(usize, &rx_head, next_head, .release);
-        }
-    }
-
-    if (rx_paused and stashed_rx == null and uart_base != 0) {
-        rx_paused = false;
-        updateIer();
-    }
+    if (atn_mark == tail) atn_mark = new_tail;
+    unstashLocked();
     return ch;
 }
 
@@ -301,4 +361,75 @@ pub fn write(bytes: []const u8) void {
     for (bytes) |b| {
         writeByte(b);
     }
+}
+
+// --- Host unit tests ---
+
+const FakeUart = struct {
+    var input: []const u8 = "";
+
+    fn readReg(_: usize, offset: usize) u8 {
+        if (offset == REG_LSR) return if (input.len > 0) LSR_DR else 0;
+        if (offset == REG_RBR and input.len > 0) {
+            const b = input[0];
+            input = input[1..];
+            return b;
+        }
+        return 0;
+    }
+
+    fn writeReg(_: usize, _: usize, _: u8) void {}
+
+    fn start() void {
+        input = "";
+        init(1, .{ .read = readReg, .write = writeReg });
+        enableRxInterrupt();
+        setAttentionCharLocked(0x13);
+    }
+
+    fn receive(bytes: []const u8) void {
+        input = bytes;
+        _ = handleInterrupt();
+    }
+};
+
+test "the key after the attention character is found behind typed-ahead input" {
+    const std = @import("std");
+    FakeUart.start();
+    FakeUart.receive("12\x133L");
+    try std.testing.expect(takeAttentionFlagLocked());
+    try std.testing.expectEqual(@as(usize, 2), inputBeforeAttentionLocked());
+    try std.testing.expectEqual(@as(?u8, '3'), tryReadAttentionKeyLocked());
+    try std.testing.expectEqual(@as(usize, 2), inputBeforeAttentionLocked());
+    try std.testing.expectEqual(@as(?u8, '1'), tryReadLocked());
+    try std.testing.expectEqual(@as(?u8, 'L'), tryReadAttentionKeyLocked());
+    try std.testing.expectEqual(@as(?u8, '2'), tryReadLocked());
+    try std.testing.expectEqual(@as(usize, 0), inputBeforeAttentionLocked());
+    try std.testing.expectEqual(@as(?u8, null), tryReadAttentionKeyLocked());
+
+    // A second attention character keeps its place among the keys.
+    FakeUart.receive("\x11\x132");
+    try std.testing.expectEqual(@as(?u8, 0x11), tryReadAttentionKeyLocked());
+    endAttentionLocked();
+    try std.testing.expectEqual(@as(?u8, 0x13), tryReadLocked());
+    beginAttentionLocked();
+    try std.testing.expectEqual(@as(?u8, '2'), tryReadAttentionKeyLocked());
+}
+
+test "the attention key is found when the receive ring is full" {
+    const std = @import("std");
+    FakeUart.start();
+    const older: [RX_BUF_SIZE - 1]u8 = @splat('1');
+    FakeUart.receive(&older);
+    FakeUart.receive("\x13");
+    try std.testing.expect(takeAttentionFlagLocked());
+    try std.testing.expectEqual(@as(usize, older.len), inputBeforeAttentionLocked());
+    try std.testing.expectEqual(@as(?u8, null), tryReadAttentionKeyLocked());
+    FakeUart.receive("2");
+    try std.testing.expectEqual(@as(?u8, '2'), tryReadAttentionKeyLocked());
+    FakeUart.receive("L");
+    try std.testing.expectEqual(@as(?u8, 'L'), tryReadAttentionKeyLocked());
+    endAttentionLocked();
+    for (0..older.len) |_| try std.testing.expectEqual(@as(?u8, '1'), tryReadLocked());
+    try std.testing.expectEqual(@as(?u8, null), tryReadLocked());
 }

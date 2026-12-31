@@ -27,9 +27,14 @@ const vterm = @import("vterm.zig");
 const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const vfs = @import("vfs.zig");
 const netreq = @import("netreq.zig");
+const svctab = @import("svctab.zig");
 
 pub const SessionId = u16;
+/// Sessions of users.
 pub const MAX_SESSIONS: usize = 4;
+/// The session of service `i` (`svcmgr`) has the number `FIRST_SERVICE_ID + i`.
+/// It is not a user's session: no list, key or session call reaches it.
+const FIRST_SERVICE_ID: SessionId = 101;
 
 pub const Error = error{
     SessionTableFull,
@@ -83,6 +88,8 @@ const UserFpState = if (builtin.is_test) struct { initialized: bool = false } el
 pub const SessionCtx = struct {
     in_use: bool = false,
     id: SessionId = 0,
+    /// Unique for each session, unlike `id`, which is used again.
+    serial: u32 = 0,
     proc: ?*dspchr.Process = null,
     exiting: bool = false,
     owner_user_id: [16]u8 = @splat(0),
@@ -94,11 +101,23 @@ pub const SessionCtx = struct {
     fs_state: vfs.SessionFsState = .{},
     net_session: netreq.Session = .{},
     fp_state: UserFpState = .{},
+    /// What to run, in the session of a service.
+    service: ?*const svctab.Definition = null,
+    /// How the last command of a service ended.
+    end_reason: svctab.Reason = .none,
+    end_code: u16 = 0,
+
+    pub fn isService(self: *const SessionCtx) bool {
+        return self.service != null;
+    }
 };
 
-var sessions: [MAX_SESSIONS]SessionCtx = undefined;
+/// First the sessions of users, then one for each service.
+var all_sessions: [MAX_SESSIONS + svctab.MAX_SERVICES]SessionCtx = undefined;
+const sessions = all_sessions[0..MAX_SESSIONS];
+const service_sessions = all_sessions[MAX_SESSIONS..];
 var sessions_initialized: bool = false;
-var next_session_id: SessionId = 1;
+var next_serial: u32 = 1;
 var test_current: ?*SessionCtx = null;
 
 fn zeroSessionSlot(s: *SessionCtx) void {
@@ -111,6 +130,8 @@ fn initSessionSlot(s: *SessionCtx, id: SessionId) void {
     zeroSessionSlot(s);
     s.in_use = true;
     s.id = id;
+    s.serial = next_serial;
+    next_serial +%= 1;
     s.proc = null;
     s.exiting = false;
     s.os_state = .{};
@@ -121,22 +142,17 @@ fn initSessionSlot(s: *SessionCtx, id: SessionId) void {
 }
 
 fn isSessionIdInUse(id: SessionId) bool {
-    for (&sessions) |*s| {
+    for (sessions) |*s| {
         if (s.in_use and s.id == id) return true;
     }
     return false;
 }
 
+/// Returns the lowest free number (`1..MAX_SESSIONS`), so that each session can
+/// be reached with one digit after the attention character.
 fn allocSessionId() SessionId {
-    var candidate = next_session_id;
-    if (candidate == 0) candidate = 1;
-    while (isSessionIdInUse(candidate)) {
-        candidate +%= 1;
-        if (candidate == 0) candidate = 1;
-    }
-    var next = candidate +% 1;
-    if (next == 0) next = 1;
-    next_session_id = next;
+    var candidate: SessionId = 1;
+    while (isSessionIdInUse(candidate)) candidate += 1;
     return candidate;
 }
 
@@ -171,9 +187,8 @@ fn provideNetSession() ?*netreq.Session {
 }
 
 pub fn init() void {
-    @memset(std.mem.asBytes(&sessions), 0);
+    @memset(std.mem.asBytes(&all_sessions), 0);
     sessions_initialized = true;
-    next_session_id = 1;
     if (comptime builtin.is_test) {
         test_current = null;
     }
@@ -191,10 +206,10 @@ pub fn init() void {
 
 pub fn create() Error!*SessionCtx {
     if (!sessions_initialized) {
-        @memset(std.mem.asBytes(&sessions), 0);
+        @memset(std.mem.asBytes(&all_sessions), 0);
         sessions_initialized = true;
     }
-    for (&sessions) |*s| {
+    for (sessions) |*s| {
         if (!s.in_use) {
             const id = allocSessionId();
             initSessionSlot(s, id);
@@ -240,7 +255,7 @@ pub fn destroy(sess: *SessionCtx) void {
 
     if (conmgr.isUartAttached(&sess.console)) {
         if (findAlternateActiveNonExiting(sess)) |alt| {
-            conmgr.switchUart(&alt.console);
+            conmgr.switchUart(&alt.console, "");
         } else {
             conmgr.detachUart(&sess.console);
         }
@@ -267,7 +282,7 @@ pub fn setTestCurrent(sess: ?*SessionCtx) void {
 }
 
 pub fn findById(id: SessionId) ?*SessionCtx {
-    for (&sessions) |*s| {
+    for (sessions) |*s| {
         if (s.in_use and s.id == id) return s;
     }
     return null;
@@ -283,7 +298,7 @@ pub fn currentId() SessionId {
 
 pub fn activeNonExitingCount() usize {
     var count: usize = 0;
-    for (&sessions) |*s| {
+    for (sessions) |*s| {
         if (s.in_use and !s.exiting) count += 1;
     }
     return count;
@@ -291,11 +306,11 @@ pub fn activeNonExitingCount() usize {
 
 fn findAlternateActiveNonExiting(exclude: *const SessionCtx) ?*SessionCtx {
     if (current()) |cur| {
-        if (cur != exclude and cur.in_use and !cur.exiting) {
+        if (cur != exclude and cur.in_use and !cur.exiting and !cur.isService()) {
             return cur;
         }
     }
-    for (&sessions) |*s| {
+    for (sessions) |*s| {
         if (s != exclude and s.in_use and !s.exiting) {
             return s;
         }
@@ -308,7 +323,7 @@ pub fn fillList(out: *SesCtlList) void {
     const cur = current();
     out.current_id = if (cur) |c| c.id else 0;
     var idx: usize = 0;
-    for (&sessions) |*s| {
+    for (sessions) |*s| {
         if (!s.in_use) continue;
         const is_cur = (cur == s);
         const st = if (comptime builtin.is_test)
@@ -348,7 +363,7 @@ pub fn spawn(make_foreground: bool) (Error || error{OutOfMemory})!*SessionCtx {
     if (comptime builtin.is_test) {
         const s = try create();
         if (make_foreground) {
-            for (&sessions) |*other| {
+            for (sessions) |*other| {
                 if (other.in_use and other != s) {
                     other.console.vterm.transport_kind = .pty;
                 }
@@ -364,7 +379,7 @@ pub fn spawn(make_foreground: bool) (Error || error{OutOfMemory})!*SessionCtx {
     const s = try create();
     conmgr.initPty(&s.console, cfg.atnchr);
     if (make_foreground) {
-        conmgr.switchUart(&s.console);
+        conmgr.switchUart(&s.console, "");
     }
     var name_buf: [16]u8 = undefined;
     const name = std.fmt.bufPrint(&name_buf, "cmdint{d}", .{s.id}) catch "cmdint";
@@ -380,7 +395,7 @@ pub fn switchFocus(id: SessionId) bool {
     const s = findById(id) orelse return false;
     if (s.exiting) return false;
     if (comptime builtin.is_test) {
-        for (&sessions) |*other| {
+        for (sessions) |*other| {
             if (other.in_use and other != s) {
                 other.console.vterm.transport_kind = .pty;
             }
@@ -388,8 +403,69 @@ pub fn switchFocus(id: SessionId) bool {
         s.console.vterm.transport_kind = .uart;
         return true;
     }
-    conmgr.switchUart(&s.console);
+    conmgr.switchUart(&s.console, "");
     return true;
+}
+
+/// The attention process (`ATTEND`): answers the attention character on every
+/// session's console. It is a process of its own so that it also answers while
+/// a session's process computes or waits in the kernel, for example for a disk
+/// or a server.
+pub fn attentionProc(_: usize) callconv(.c) void {
+    while (true) {
+        conmgr.waitAttention();
+        for (sessions) |*s| {
+            while (s.in_use and !s.exiting) {
+                const key = conmgr.nextAttentionKey(&s.console) orelse break;
+                handleSessionKey(s, key);
+            }
+        }
+    }
+}
+
+/// Handles an attention key that isn't one of `CONMGR`'s: a digit goes to that
+/// session, `L` lists the sessions. Any other key rings the bell, and the
+/// request stays open.
+fn handleSessionKey(s: *SessionCtx, key: u8) void {
+    switch (key) {
+        '1'...'9' => if (switchByKey(s, key - '0')) return,
+        'L', 'l' => {
+            var buf: [256]u8 = undefined;
+            conmgr.showAttentionList(&s.console, formatKeyList(&buf, s));
+            return;
+        },
+        else => {},
+    }
+    conmgr.writeAttention(&s.console, "\x07");
+}
+
+fn switchByKey(from: *SessionCtx, id: SessionId) bool {
+    const to = findById(id) orelse return false;
+    if (to == from or to.exiting or !conmgr.canLeaveUart(&from.console)) return false;
+    var buf: [24]u8 = undefined;
+    const banner = std.fmt.bufPrint(&buf, "\r\n[Session {d}]\r\n", .{id}) catch "\r\n";
+    conmgr.switchUart(&to.console, banner);
+    return true;
+}
+
+/// The list for `L`, in the order of the numbers. `cur` is marked with `*`.
+fn formatKeyList(buf: []u8, cur: *const SessionCtx) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll("\r\n  ID  USR  DRV  STATE\r\n") catch {};
+    var id: SessionId = 1;
+    while (id <= MAX_SESSIONS) : (id += 1) {
+        const s = findById(id) orelse continue;
+        const in_user = if (s.proc) |p| p.in_user_mode else false;
+        const state: []const u8 = if (s.exiting) "EXIT" else if (in_user) "USER" else "CMD";
+        w.print("{c} {d:>2}  {d:>3}   {c}:  {s}\r\n", .{
+            @as(u8, if (s == cur) '*' else ' '),
+            s.id,
+            s.net_session.user,
+            'A' + (s.net_session.current_drive & 0x0F),
+            state,
+        }) catch {};
+    }
+    return w.buffered();
 }
 
 pub fn requestEnd(id: SessionId) EndResult {
@@ -397,10 +473,11 @@ pub fn requestEnd(id: SessionId) EndResult {
         (current() orelse return .not_found)
     else
         (findById(id) orelse return .not_found);
+    if (target.isService()) return .not_found;
 
     if (!target.exiting and activeNonExitingCount() <= 1) return .last_session;
 
-    const target_id = target.id;
+    const target_serial = target.serial;
     target.exiting = true;
     if (comptime builtin.is_test) {
         destroy(target);
@@ -409,23 +486,64 @@ pub fn requestEnd(id: SessionId) EndResult {
 
     if (conmgr.isUartAttached(&target.console)) {
         if (findAlternateActiveNonExiting(target)) |alt| {
-            conmgr.switchUart(&alt.console);
+            conmgr.switchUart(&alt.console, "");
         }
     }
-    conmgr.setAbortFor(&target.console);
-    if (target.proc) |p| {
-        dspchr.wakeDelayed(p);
-    }
+    interrupt(target);
     if (target != current()) {
         var waited: usize = 0;
-        while (target.in_use and target.id == target_id and waited < 250) : (waited += 1) {
+        while (target.in_use and target.serial == target_serial and waited < 250) : (waited += 1) {
             dspchr.delay(1);
         }
-        if (target.in_use and target.id == target_id) {
+        if (target.in_use and target.serial == target_serial) {
             return .timeout;
         }
     }
     return .ok;
+}
+
+/// Takes the process of a session that is `exiting` out of its wait.
+fn interrupt(target: *SessionCtx) void {
+    conmgr.setAbortFor(&target.console);
+    if (target.proc) |p| {
+        dspchr.wakeDelayed(p);
+    }
+}
+
+/// Starts the session of service `i`: the command interpreter runs its command
+/// and ends. Its output goes to `log`.
+pub fn startService(i: usize, def: *const svctab.Definition, log: *svctab.LogRing) error{OutOfMemory}!void {
+    const s = &service_sessions[i];
+    initSessionSlot(s, FIRST_SERVICE_ID + @as(SessionId, @intCast(i)));
+    conmgr.initService(&s.console, log);
+    s.service = def;
+    var name_buf: [16]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "service{d}", .{i + 1}) catch "service";
+    const proc = dspchr.createProcess(name, cmdint.shellProc, 0) catch {
+        zeroSessionSlot(s);
+        return error.OutOfMemory;
+    };
+    attachProcess(s, proc);
+}
+
+/// Tells the session of service `i` to end, whatever its program does.
+pub fn endService(i: usize) void {
+    const s = &service_sessions[i];
+    if (!s.in_use) return;
+    s.exiting = true;
+    interrupt(s);
+}
+
+pub fn currentServiceIndex() ?usize {
+    const s = current() orelse return null;
+    return if (s.isService()) s.id - FIRST_SERVICE_ID else null;
+}
+
+/// Notes how a command ended, for `svcmgr`.
+pub fn noteEnd(reason: svctab.Reason, code: u16) void {
+    const s = current() orelse return;
+    s.end_reason = reason;
+    s.end_code = code;
 }
 
 pub fn ptyFeedRx(id: SessionId, bytes: []const u8) ?usize {
@@ -442,7 +560,7 @@ pub fn ptyReadTx(id: SessionId, out: []u8) ?usize {
 
 pub fn shutdownAll() void {
     const cur = current();
-    for (&sessions) |*s| {
+    for (&all_sessions) |*s| {
         if (!s.in_use or s == cur) continue;
         vfs.closeSessionHandles(s.id);
         if (s.net_session.in_use and s.net_session.server_count > 0) {
@@ -475,14 +593,14 @@ pub fn currentFpState() ?*UserFpState {
 
 pub fn activeCount() usize {
     var count: usize = 0;
-    for (&sessions) |*s| {
+    for (sessions) |*s| {
         if (s.in_use) count += 1;
     }
     return count;
 }
 
 pub fn forEachFsState(ctx: *anyopaque, visit: vfs.SessionFsVisitor) void {
-    for (&sessions) |*s| {
+    for (&all_sessions) |*s| {
         if (s.in_use) {
             if (visit(ctx, &s.fs_state)) break;
         }
@@ -551,6 +669,24 @@ test "SessionCtx isolation across os_state, line_state, vterm, fs_state, net_ses
     try std.testing.expectEqual(@as(usize, 1), activeCount());
     try std.testing.expect(!s2.in_use);
     try std.testing.expectEqual(@as(SessionId, 0), s2.id);
+
+    // The next session takes the lowest free number again.
+    const s2b = try create();
+    try std.testing.expectEqual(@as(SessionId, 2), s2b.id);
+    const s3 = try create();
+    try std.testing.expectEqual(@as(SessionId, 3), s3.id);
+    destroy(s2b);
+    const s2c = try create();
+    try std.testing.expectEqual(@as(SessionId, 2), s2c.id);
+    try std.testing.expect(s2c.serial > s3.serial);
+    var list_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "\r\n  ID  USR  DRV  STATE\r\n* " ++ " 1    3   C:  CMD\r\n" ++
+            "   2    0   A:  CMD\r\n   3    0   A:  CMD\r\n",
+        formatKeyList(&list_buf, s1),
+    );
+    destroy(s2c);
+    destroy(s3);
 
     test_current = s1;
     try std.testing.expectEqual(@as(u8, 0xAA), osntry.dmaBuf()[0]);

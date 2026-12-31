@@ -43,7 +43,20 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_386.py    # T386_DIR=... also runs ST
 What differs from TurboDOS 86:
 
 - There is no network interface (functions 242-244), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
-- Only `.386` programs run, not 16-bit `.CMD` programs: a 64-bit kernel has no virtual 8086 mode.
+- 16-bit `.CMD` programs run in another way, see below: a 64-bit kernel has no virtual 8086 mode.
+
+## 16-bit `.CMD` programs (`EMU86`)
+
+With `EMU86` in the `.GEN` file, as in all of `sys/`, the kernel also runs 16-bit TurboDOS 8086 and CP/M-86 `.CMD` programs, unchanged, on x64, RV64 and RV32. A command without a file type runs the native program when there is one, then the `.386` (x64), then the `.CMD`; `DIR.CMD` picks the old one.
+
+The 8086 is in a user program, `EMU86.X64` (`.R64`, `.R32`), which has to be on the current or the search drive, marked Global. It is built in the repository [emu2-cpm86-TurboDOS](https://github.com/TurboDOS/emu2-cpm86-TurboDOS), whose `emu86/README.md` says what works and what doesn't: no printing, log-on, queues or comm channels yet, no programs that use the hardware of a PC, no DOS `.EXE` files. The kernel only starts it with the name of the `.CMD` file, and answers functions 31 and 262 for it (`src/kernel/emu86.zig`). No part of the emulator is in this repository.
+
+```sh
+make -C /path/to/emu2-cpm86-TurboDOS emu86
+EMU86_DIR=/path/to/emu2-cpm86-TurboDOS/emu86/build TDFSD_BIN=/path/to/tdfsd python3 tests/run_cmd.py x64
+```
+
+The test needs `nasm`. `CMD_DIR=...` also runs TASM and TLINK of TurboDOS 86 and compares what they write.
 
 ## Local FAT Drives (`VFS_FAT32`)
 
@@ -58,9 +71,19 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 - Partitioning: `TDFDISK` and `VFS_FAT32` follow Microsoft MBR rules (1 MiB / 2048-sector alignment on disks `>= 4 MiB`, 63-sector track alignment on `< 4 MiB`, 255×63 CHS with `FE FF FF` saturation, at most one active partition, strict non-overlap/32-bit LBA bounds) and unpartitioned superfloppy volumes; GPT protective disks (`0xEE`) are detected and refused without modification.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
 
+## Services (`SVCMGR` / `SERVICE`)
+
+With `SVCFN = 0,"SERVICES","SYS"` in the `.PAR` file, the system starts the programs that `SERVICES.SYS` names, starts them again when they end, and stops them before a shutdown. Esc during the start skips them. `SERVICE` lists them, `SERVICE START|STOP|RESTART name` controls one, and `SERVICE LOG {name}` shows what it wrote. See `docs/TURBODOS_ZIG_SERVICES.md`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_services.py
+```
+
 ## 8-Bit Console Passthrough & Concurrent Multi-Sessions (`SETATTN` / `SESSION`)
 
-Programs can switch a session into 8-bit clean passthrough (`atn_enable = false, raw_8bit = true`) through local `T-41 "CONCTL  "` (using `C-3`/`C-4` for raw `0x00..0xFF` RX/TX while leaving `C-2` unchanged, with automatic restore on program exit, fault, or abort), or operators can toggle session mode manually with `SETATTN [ON | OFF | RAW | 0xXX]`. Multiple concurrent user sessions (up to 4) run with isolated `SessionCtx` state, per-process MMU/FP/SSE/stack switching, PTY buffering with runtime UART focus switching, and isolated remote (`tdfsd`) and local (`VFS_FAT32`) open files and `C-42` record locks, controlled via `SESSION [LIST | NEW [SWITCH | ;S] | SWITCH <id> | END <id>]` (`T-41 "SESCTL  "`):
+Programs can switch a session into 8-bit clean passthrough (`atn_enable = false, raw_8bit = true`) through local `T-41 "CONCTL  "` (using `C-3`/`C-4` for raw `0x00..0xFF` RX/TX while leaving `C-2` unchanged, with automatic restore on program exit, fault, or abort), or operators can toggle session mode manually with `SETATTN [ON | OFF | RAW | 0xXX]`. Multiple concurrent user sessions (up to 4) run with isolated `SessionCtx` state, per-process MMU/FP/SSE/stack switching, PTY buffering with runtime UART focus switching, and isolated remote (`tdfsd`) and local (`VFS_FAT32`) open files and `C-42` record locks, controlled via `SESSION [LIST | NEW [SWITCH | ;S] | SWITCH <id> | END <id>]` (`T-41 "SESCTL  "`).
+
+After the attention character (Ctrl-S), a digit goes to that session and `L` lists the sessions, also while a program runs: see "Attention Keys for Sessions" in `docs/TURBODOS_ZIG_SESSIONS.md`.
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_raw8.py

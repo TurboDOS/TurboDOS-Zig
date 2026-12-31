@@ -130,6 +130,34 @@ pub fn takeAttentionFlag() bool {
     return impl.takeAttentionFlag();
 }
 
+/// Opens an attention request at the next unread byte (for an attention
+/// character found in the input itself, not reported by `takeAttentionFlag`).
+pub fn consoleBeginAttention() void {
+    impl.consoleBeginAttention();
+}
+
+/// Closes the attention request, so that the next attention character is
+/// reported again.
+pub fn consoleEndAttention() void {
+    impl.consoleEndAttention();
+}
+
+/// Number of unread bytes typed before the attention character.
+pub fn consoleInputBeforeAttention() usize {
+    return impl.consoleInputBeforeAttention();
+}
+
+/// Takes the first byte typed after the attention character. What was typed
+/// ahead of it stays unread.
+pub fn consoleTryReadAttentionKey() ?u8 {
+    return impl.consoleTryReadAttentionKey();
+}
+
+/// Waits until `consoleTryWrite` may have room again. Interrupts must be enabled.
+pub fn consoleWaitTx() void {
+    impl.consoleWaitTx();
+}
+
 pub fn consoleTryWrite(ch: u8) bool {
     return impl.consoleTryWrite(ch);
 }
