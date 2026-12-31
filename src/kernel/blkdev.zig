@@ -31,6 +31,8 @@ pub const BlockOps = struct {
     sectorSize: *const fn (ctx: usize) u32,
     isReadOnly: *const fn (ctx: usize) bool,
     name: *const fn (ctx: usize) []const u8,
+    /// Another number: another medium, or none. Null: it can't be changed.
+    media: ?*const fn (ctx: usize) u32 = null,
 };
 
 pub const DeviceInfo = struct {
@@ -51,6 +53,17 @@ const DeviceSlot = struct {
     ctx: usize = 0,
     ops: BlockOps = undefined,
     mutex: dspchr.Semaphore = dspchr.Semaphore.init(1),
+    /// The medium that the file system knows. Reads and writes are refused while
+    /// there is another, so that nothing of the old one ends up on it.
+    media: u32 = 0,
+
+    fn mediaNow(self: *const DeviceSlot) u32 {
+        return if (self.ops.media) |f| f(self.ctx) else 0;
+    }
+
+    fn checkMedia(self: *const DeviceSlot) Error!void {
+        if (self.mediaNow() != self.media) return error.NotReady;
+    }
 };
 
 var slots: [MAX_DEVICES]DeviceSlot = @splat(.{});
@@ -101,6 +114,10 @@ fn halName(ctx: usize) []const u8 {
     return hal_names[ctx][0..hal_name_lens[ctx]];
 }
 
+fn halMedia(ctx: usize) u32 {
+    return if (hal.diskInfo(ctx)) |info| info.media else 0;
+}
+
 const hal_block_ops: BlockOps = .{
     .readSectors = halReadSectors,
     .writeSectors = halWriteSectors,
@@ -109,6 +126,7 @@ const hal_block_ops: BlockOps = .{
     .sectorSize = halSectorSize,
     .isReadOnly = halIsReadOnly,
     .name = halName,
+    .media = halMedia,
 };
 
 fn onDiskIrq() void {
@@ -172,6 +190,7 @@ pub fn register(ops: BlockOps, ctx: usize) Error!usize {
         .ops = ops,
         .mutex = dspchr.Semaphore.init(1),
     };
+    slots[idx].media = slots[idx].mediaNow();
     slot_count += 1;
     return idx;
 }
@@ -204,6 +223,17 @@ pub fn deviceInfo(dev_idx: usize) ?DeviceInfo {
     };
 }
 
+/// True once after the medium has changed. The caller has to forget what it knows
+/// of the old one; from now on the new one can be read and written.
+pub fn takeMediaChange(dev_idx: usize) bool {
+    if (dev_idx >= slot_count or !slots[dev_idx].active) return false;
+    const slot = &slots[dev_idx];
+    const now = slot.mediaNow();
+    if (now == slot.media) return false;
+    slot.media = now;
+    return true;
+}
+
 fn validateTransfer(slot: *const DeviceSlot, lba: u64, count: usize, buf_len: usize) Error!void {
     const sec_size: usize = @intCast(slot.ops.sectorSize(slot.ctx));
     const expected_len = std.math.mul(usize, count, sec_size) catch return error.InvalidBufferSize;
@@ -217,18 +247,21 @@ fn validateTransfer(slot: *const DeviceSlot, lba: u64, count: usize, buf_len: us
 pub fn readSectors(dev_idx: usize, lba: u64, count: usize, buf: []u8) Error!void {
     if (dev_idx >= slot_count or !slots[dev_idx].active) return error.InvalidDevice;
     const slot = &slots[dev_idx];
+    try slot.checkMedia();
     try validateTransfer(slot, lba, count, buf.len);
 
     slot.mutex.wait();
     defer slot.mutex.signal();
 
     if (count == 0) return;
+    try slot.checkMedia();
     try slot.ops.readSectors(slot.ctx, lba, count, buf);
 }
 
 pub fn writeSectors(dev_idx: usize, lba: u64, count: usize, buf: []const u8) Error!void {
     if (dev_idx >= slot_count or !slots[dev_idx].active) return error.InvalidDevice;
     const slot = &slots[dev_idx];
+    try slot.checkMedia();
     try validateTransfer(slot, lba, count, buf.len);
     if (slot.ops.isReadOnly(slot.ctx)) return error.ReadOnly;
 
@@ -236,6 +269,7 @@ pub fn writeSectors(dev_idx: usize, lba: u64, count: usize, buf: []const u8) Err
     defer slot.mutex.signal();
 
     if (count == 0) return;
+    try slot.checkMedia();
     try slot.ops.writeSectors(slot.ctx, lba, count, buf);
 }
 
@@ -246,6 +280,7 @@ pub fn flush(dev_idx: usize) Error!void {
     slot.mutex.wait();
     defer slot.mutex.signal();
 
+    try slot.checkMedia();
     try slot.ops.flush(slot.ctx);
 }
 
@@ -257,6 +292,7 @@ const TestHal = struct {
         sector_size: u32 = 512,
         read_only: bool = false,
         flush_supported: bool = false,
+        media: u32 = 0,
         name: [16]u8 = @splat(0),
         name_len: u8 = 0,
     };
@@ -460,4 +496,32 @@ test "blkdev registry capacity limit" {
         try std.testing.expectEqual(i, try register(mock_ops, @intFromPtr(&disk)));
     }
     try std.testing.expectError(error.RegistryFull, register(mock_ops, @intFromPtr(&disk)));
+}
+
+test "a changed medium is refused until the file system has seen it" {
+    reset();
+    defer reset();
+    const S = struct {
+        var media: u32 = 5;
+        fn number(_: usize) u32 {
+            return media;
+        }
+    };
+    var storage: [4 * 512]u8 = @splat(0);
+    var disk: MockDisk = .{ .data = &storage, .sector_count = 4, .name_str = "stick" };
+    var stick_ops = mock_ops;
+    stick_ops.media = S.number;
+    const idx = try register(stick_ops, @intFromPtr(&disk));
+
+    var buf: [512]u8 = @splat(1);
+    try writeSectors(idx, 0, 1, &buf);
+    try std.testing.expect(!takeMediaChange(idx));
+    S.media += 2;
+    try std.testing.expectError(error.NotReady, writeSectors(idx, 0, 1, &buf));
+    try std.testing.expectError(error.NotReady, readSectors(idx, 0, 1, &buf));
+    try std.testing.expectError(error.NotReady, flush(idx));
+    try std.testing.expectEqual(@as(usize, 1), disk.write_calls);
+    try std.testing.expect(takeMediaChange(idx));
+    try std.testing.expect(!takeMediaChange(idx));
+    try readSectors(idx, 0, 1, &buf);
 }

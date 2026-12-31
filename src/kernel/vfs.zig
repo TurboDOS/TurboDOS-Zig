@@ -16,17 +16,17 @@ const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 
-pub const has_disk_virtio: bool = if (builtin.is_test)
+pub const has_disk: bool = if (builtin.is_test)
     true
 else
-    @import("build_options").has_disk_virtio;
+    @import("build_options").has_disk;
 
 pub const has_vfs_fat32: bool = if (builtin.is_test)
     true
 else
     @import("build_options").has_vfs_fat32;
 
-pub const blkdev = if (has_disk_virtio) @import("blkdev.zig") else struct {
+pub const blkdev = if (has_disk) @import("blkdev.zig") else struct {
     pub const Error = error{
         InvalidDevice,
         OutOfBounds,
@@ -55,6 +55,11 @@ var fat_fs_mutex = if (use_fat_mutex) dspchr.Semaphore.init(1) else struct {}{};
 fn lockFatFs() void {
     if (comptime use_fat_mutex) {
         fat_fs_mutex.wait();
+    }
+    if (comptime has_disk and has_vfs_fat32) {
+        for (0..blkdev.deviceCount()) |i| {
+            if (blkdev.takeMediaChange(i)) fat_fs.mediaChanged(@intCast(i));
+        }
     }
 }
 
@@ -698,12 +703,12 @@ pub fn localUserFunc(
 }
 
 pub fn diskCount() usize {
-    if (comptime has_disk_virtio) return blkdev.deviceCount();
+    if (comptime has_disk) return blkdev.deviceCount();
     return 0;
 }
 
 pub fn diskInfo(dev_idx: usize) ?blkdev.DeviceInfo {
-    if (comptime has_disk_virtio) return blkdev.deviceInfo(dev_idx);
+    if (comptime has_disk) return blkdev.deviceInfo(dev_idx);
     return null;
 }
 
@@ -734,7 +739,7 @@ pub fn localDriveGeom(drv_idx: u8) ?LocalDriveGeom {
                 defer unlockFatFs();
                 break :blk fat_fs.localDriveGeom(drv_idx);
             }
-            const hw_ro = if (comptime has_disk_virtio)
+            const hw_ro = if (comptime has_disk)
                 (if (blkdev.deviceInfo(loc.unit)) |info| info.read_only else false)
             else
                 false;
@@ -749,7 +754,7 @@ pub fn localDriveGeom(drv_idx: u8) ?LocalDriveGeom {
 }
 
 pub fn isDeviceRo(dev_idx: u8) bool {
-    if (comptime !has_disk_virtio) return false;
+    if (comptime !has_disk) return false;
     if (blkdev.deviceInfo(dev_idx)) |info| {
         if (info.read_only) return true;
     }
@@ -794,12 +799,13 @@ fn mapBlkErr(err: blkdev.Error) RawDiskErr {
 }
 
 pub fn rawDiskRead(dev_idx: u8, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
-    if (comptime !has_disk_virtio) return error.Unsupported;
+    if (comptime !has_disk) return error.Unsupported;
     if (comptime has_vfs_fat32) {
         lockFatFs();
         defer unlockFatFs();
         return blkdev.readSectors(dev_idx, lba, count, buf);
     }
+    _ = blkdev.takeMediaChange(dev_idx);
     return blkdev.readSectors(dev_idx, lba, count, buf);
 }
 
@@ -816,7 +822,7 @@ fn isOverlappingDriveRo(drv_idx: u8) bool {
 }
 
 pub fn rawDiskWrite(dev_idx: u8, drv_idx: u8, lba: u64, count: usize, buf: []const u8) RawDiskErr!void {
-    if (comptime !has_disk_virtio) return error.Unsupported;
+    if (comptime !has_disk) return error.Unsupported;
     const info = blkdev.deviceInfo(dev_idx) orelse return error.InvalidDevice;
     if (comptime has_vfs_fat32) {
         lockFatFs();
@@ -851,11 +857,12 @@ pub fn rawDiskWrite(dev_idx: u8, drv_idx: u8, lba: u64, count: usize, buf: []con
     } else {
         return error.InvalidDevice;
     }
+    _ = blkdev.takeMediaChange(dev_idx);
     blkdev.writeSectors(dev_idx, lba, count, buf) catch |err| return mapBlkErr(err);
 }
 
 pub fn rawDiskFlushInvalidate(dev_idx: u8, drv_idx: u8) RawDiskErr!void {
-    if (comptime !has_disk_virtio) return error.Unsupported;
+    if (comptime !has_disk) return error.Unsupported;
     if (blkdev.deviceInfo(dev_idx) == null) return error.InvalidDevice;
     if (comptime has_vfs_fat32) {
         lockFatFs();
@@ -877,6 +884,7 @@ pub fn rawDiskFlushInvalidate(dev_idx: u8, drv_idx: u8) RawDiskErr!void {
         }
         return;
     }
+    _ = blkdev.takeMediaChange(dev_idx);
     blkdev.flush(dev_idx) catch |err| switch (err) {
         error.Unsupported => {},
         else => return mapBlkErr(err),
