@@ -121,6 +121,7 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_logon.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_tcpip.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_sockets.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_telnet.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_random.py
 ```
 
 ## 8-Bit Console Passthrough & Concurrent Multi-Sessions (`SETATTN` / `SESSION`)
@@ -128,6 +129,8 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_telnet.py
 Programs can switch a session into 8-bit clean passthrough (`atn_enable = false, raw_8bit = true`) through local `T-41 "CONCTL  "` (using `C-3`/`C-4` for raw `0x00..0xFF` RX/TX while leaving `C-2` unchanged, with automatic restore on program exit, fault, or abort), or operators can toggle session mode manually with `SETATTN [ON | OFF | RAW | 0xXX]`. Multiple concurrent user sessions (up to 4) run with isolated `SessionCtx` state, per-process MMU/FP/SSE/stack switching, PTY buffering with runtime UART focus switching, and isolated remote (`tdfsd`) and local (`VFS_FAT32`) open files and `C-42` record locks, controlled via `SESSION [LIST | NEW [SWITCH | ;S] | SWITCH <id> | END <id>]` (`T-41 "SESCTL  "`).
 
 With the module `PTYMGR`, a program can start up to eight more sessions and be their screen and keyboard, as a Telnet server is: see `docs/TURBODOS_ZIG_TERMINALS.md`.
+
+With the module `RNDMGR`, programs get random numbers for keys: see `docs/TURBODOS_ZIG_RANDOM.md`.
 
 After the attention character (Ctrl-S), a digit goes to that session and `L` lists the sessions, also while a program runs: see "Attention Keys for Sessions" in `docs/TURBODOS_ZIG_SESSIONS.md`.
 

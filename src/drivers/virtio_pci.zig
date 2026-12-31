@@ -17,6 +17,7 @@ pub const Error = error{ NoModernInterface, BarOutOfReach, NoInterruptLine };
 pub const DeviceKind = enum(u32) {
     net = 1,
     blk = 2,
+    rng = 4,
 };
 
 const VENDOR_VIRTIO: u16 = 0x1AF4;
@@ -24,6 +25,8 @@ const NET_TRANSITIONAL: u16 = 0x1000;
 const NET_MODERN: u16 = 0x1041;
 const BLK_TRANSITIONAL: u16 = 0x1001;
 const BLK_MODERN: u16 = 0x1042;
+const RNG_TRANSITIONAL: u16 = 0x1005;
+const RNG_MODERN: u16 = 0x1044;
 
 const CAP_VENDOR: u8 = 0x09;
 const CFG_COMMON: u8 = 1;
@@ -119,6 +122,7 @@ fn matchesKind(dev_id: u16, kind: DeviceKind) bool {
     return switch (kind) {
         .net => dev_id == NET_TRANSITIONAL or dev_id == NET_MODERN,
         .blk => dev_id == BLK_TRANSITIONAL or dev_id == BLK_MODERN,
+        .rng => dev_id == RNG_TRANSITIONAL or dev_id == RNG_MODERN,
     };
 }
 
@@ -139,6 +143,11 @@ pub fn probeKind(cfg: ConfigOps, kind: DeviceKind, out: []PciDevice) Error!usize
         cfg.write(df, 0x04, (cfg.read(df, 0x04) & 0xFFFF) | 0x0006); // memory, bus master
         var dev: PciDevice = .{ .device_id = @intFromEnum(kind) };
         try mapCapabilities(cfg, df, &dev);
+        if (kind == .rng) { // asked by looking: its interrupt is off, the line may be shared
+            cfg.write(df, 0x04, (cfg.read(df, 0x04) & 0xFFFF) | 0x0400);
+            out[count] = dev;
+            return count + 1;
+        }
         // Interrupt line as the firmware routed it: 0xFF is none, and 0 to 2
         // belong to the timer, the keyboard and the cascade.
         const line = cfg.read(df, 0x3C) & 0xFF;

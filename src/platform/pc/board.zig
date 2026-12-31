@@ -14,6 +14,7 @@ const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
 const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
 const virtio_pci = @import("../../drivers/virtio_pci.zig");
+const virtio_rng = @import("../../drivers/virtio_rng.zig");
 const hal = @import("../../hal.zig");
 const pvh = @import("pvh.zig");
 
@@ -68,6 +69,7 @@ var user_tick_handler: ?hal.UserTickHandler = null;
 var user_exit_result: hal.UserExit = .aborted;
 
 var net_pci_dev: virtio_pci.PciDevice = .{};
+var rng_pci_dev: [1]virtio_pci.PciDevice = @splat(.{});
 var blk_pci_devs: [dtb.MAX_VIRTIO_MMIO]virtio_pci.PciDevice = @splat(.{});
 
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
@@ -145,6 +147,7 @@ pub fn init(_: usize, start_info: usize) void {
 
     if (build_options.has_cktvio) initLink();
     if (build_options.has_disk_virtio) initDisks();
+    if (build_options.has_rndmgr) initRandom();
 
     pic.startTimer(TICK_HZ);
     pic.enableIrq(TIMER_IRQ);
@@ -175,6 +178,25 @@ fn initLink() void {
         .readConfigByte = virtio_pci.readConfigByte,
         .virtToPhys = virtToPhys,
     }) catch |err| fail("virtio-net init failed: {s}", .{@errorName(err)});
+}
+
+/// The entropy device is optional, and so is one that works.
+fn initRandom() void {
+    const found = virtio_pci.probeKind(.{
+        .read = pciRead,
+        .write = pciWrite,
+        .mapMmio = mmu.mapDevice,
+    }, .rng, &rng_pci_dev) catch return;
+    if (found == 0) return;
+    var info: dtb.DtbInfo = .{};
+    info.virtio_mmio[0] = .{ .base = @intFromPtr(&rng_pci_dev[0]), .irq = 0 };
+    info.virtio_mmio_count = 1;
+    _ = virtio_rng.init(&info, .{
+        .fenceIo = fenceIo,
+        .readReg = virtio_pci.readReg,
+        .writeReg = virtio_pci.writeReg,
+        .virtToPhys = virtToPhys,
+    });
 }
 
 fn initDisks() void {
@@ -583,6 +605,17 @@ pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) hal
 pub fn diskFlush(idx: usize) hal.DiskError!void {
     if (!build_options.has_disk_virtio) return error.InvalidDevice;
     virtio_blk.flush(idx) catch |err| return mapDiskError(err);
+}
+
+/// From the entropy device and the CPU. Both are mixed, so one that is bad does no harm
+/// beside the other.
+pub fn hardwareRandom(out: *[32]u8) bool {
+    const from_device = virtio_rng.take(out);
+    if (!from_device) @memset(out, 0);
+    var from_cpu: [4]u64 = undefined;
+    if (!cpu.hardwareRandom(&from_cpu)) return from_device;
+    for (out, std.mem.asBytes(&from_cpu)) |*o, c| o.* ^= c;
+    return true;
 }
 
 /// Start value for the link's boot id: the time stamp counter and the
