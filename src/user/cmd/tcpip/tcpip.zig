@@ -1,6 +1,6 @@
 //! `TCPIP {file}`: gives this machine an IPv4 address on its network card, beside
-//! the tdfsd link. It answers ARP and ping. Connections for other programs come
-//! later (see "A service manager for TurboDOS").
+//! the tdfsd link. It answers ARP and ping, and has the TCP connections of other
+//! programs (`connections.zig`).
 //!
 //! The protocols are those of zmoltcp (`third_party/zmoltcp`). The program is
 //! made to run as a service, but also runs at the prompt, where Q ends it.
@@ -9,6 +9,7 @@ const std = @import("std");
 const tdos = @import("libtdos");
 const zmoltcp = @import("zmoltcp");
 const config = @import("config.zig");
+const connections = @import("connections.zig");
 
 const io = tdos.io;
 const net = tdos.net;
@@ -18,8 +19,6 @@ const DEFAULT_CONFIG = "A:TCPIP.CFG";
 const TICK_MS = 20;
 /// How often to look for a request to stop, in ticks.
 const LOOK_TICKS = 10;
-/// Frames in one go, before anything else gets its turn.
-const BURST = 32;
 
 /// zmoltcp checks what it does. A fault in it ends the program with this message
 /// in its log, and the service manager starts it again.
@@ -42,13 +41,13 @@ const Card = struct {
     lost: u32 = 0,
 
     pub fn receive(self: *Card) ?[]const u8 {
-        if (self.budget == 0) return null;
-        self.budget -= 1;
-        if (self.len > 0) {
-            defer self.len = 0;
-            return self.frame[0..self.len];
+        while (self.budget > 0) {
+            self.budget -= 1;
+            const frame = if (self.len > 0) self.frame[0..self.len] else (net.receive(&self.frame, 0) catch null) orelse return null;
+            self.len = 0;
+            if (connections.admits(frame)) return frame;
         }
-        return net.receive(&self.frame, 0) catch null;
+        return null;
     }
 
     pub fn transmit(self: *Card, frame: []const u8) void {
@@ -64,7 +63,7 @@ const Card = struct {
     }
 };
 
-const Stack = zmoltcp.stack.Stack(Card, void);
+const Stack = zmoltcp.stack.Stack(Card, connections.Sockets);
 
 var card: Card = .{};
 var stack: Stack = undefined;
@@ -106,12 +105,13 @@ export fn main() callconv(.c) usize {
     defer net.release();
     const cfg = readConfig(name) orelse return 1;
 
-    stack = Stack.init(st.mac, {});
+    stack = Stack.init(st.mac, connections.sockets());
     stack.iface.setIpAddrs(&.{.{ .address = cfg.address, .prefix_len = cfg.prefix_len }});
     if (cfg.gateway) |g| _ = stack.iface.v4.routes.add(.newDefaultGateway(g));
 
     const a = cfg.address;
     io.writeFmt("TCPIP: address {d}.{d}.{d}.{d}/{d}\r\n", .{ a[0], a[1], a[2], a[3], cfg.prefix_len });
+    if (!connections.attach(a)) io.writeLine("TCPIP: only ping, because this system has no SOCMGR");
     if (tdos.service.isService()) tdos.service.reportReady() else io.writeLine("Q ends it");
     serve(tdos.service.isService()) catch |err| {
         io.writeFmt("TCPIP: the network card is gone: {s}\r\n", .{@errorName(err)});
@@ -125,14 +125,23 @@ fn serve(is_service: bool) !void {
     var look_at: i64 = 0;
     while (true) {
         const now = try clock.now();
-        card.budget = BURST;
-        while (stack.poll(now, &card) and card.budget > 0) {}
+        card.budget = connections.FRAMES;
+        _ = stack.poll(now, &card);
+        const more = card.budget == 0;
+        connections.sync(now.totalMillis());
+        card.budget = 0;
+        while (stack.poll(now, &card)) {}
 
         if (now.totalMillis() >= look_at) {
-            if (if (is_service) tdos.service.shouldStop() else quitKey()) return;
+            if (if (is_service) tdos.service.shouldStop() else quitKey()) {
+                connections.abortAll();
+                _ = stack.poll(now, &card);
+                return;
+            }
             look_at = now.totalMillis() + LOOK_TICKS * TICK_MS;
         }
 
+        if (more) continue;
         var wait: i64 = LOOK_TICKS;
         if (stack.pollAt()) |at| wait = std.math.clamp(@divFloor(at.totalMillis() - now.totalMillis(), TICK_MS) + 1, 1, wait);
         if (try net.receive(&card.frame, @intCast(wait))) |frame| card.len = frame.len;

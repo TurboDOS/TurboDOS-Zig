@@ -85,6 +85,8 @@ comptime {
 
 var owner: ?*dspchr.Process = null;
 var waiting: bool = false;
+/// `kick` was called since `clearKick`: the next wait ends at once.
+var kicked: bool = false;
 var ring: ?[*]Slot = null;
 var head: usize = 0;
 var count: usize = 0;
@@ -148,6 +150,7 @@ fn claim(me: *dspchr.Process, privileged: bool) Result {
     ring = @ptrCast(@alignCast(pages));
     head = 0;
     count = 0;
+    kicked = false;
     owner = me;
     return .ok;
 }
@@ -167,10 +170,20 @@ pub fn isOwner() bool {
     return owner != null and owner == dspchr.currentProcess();
 }
 
+/// The owner has something else to do than to wait for frames (`socmgr`).
+pub fn kick() void {
+    kicked = true;
+    if (waiting) if (owner) |p| dspchr.wakeDelayed(p);
+}
+
+pub fn clearKick() void {
+    kicked = false;
+}
+
 /// Function 243: the next frame, or null. It is valid until `drop`. The caller
 /// has checked `isOwner`, and has to look for an abort after a wait.
 pub fn next(wait: u32) ?[]const u8 {
-    if (count == 0 and wait > 0) {
+    if (count == 0 and wait > 0 and !kicked) {
         waiting = true;
         dspchr.delay(@min(wait, MAX_WAIT));
         waiting = false;

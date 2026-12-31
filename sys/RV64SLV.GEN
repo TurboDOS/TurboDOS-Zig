@@ -7,3 +7,4 @@ CKTVIO
 EMU86		; runs .CMD programs through EMU86.R64
 SVCMGR		; starts the services named in the file of SVCFN
 NETFRM		; IP frames for one program, such as TCPIP
+SOCMGR		; TCP connections for programs, through TCPIP

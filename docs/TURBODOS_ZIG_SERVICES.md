@@ -38,7 +38,7 @@ TELNET,  RESTART AFTER=TCPIP,   TELNETD 23
 NIGHTLY, OFF,                   DO NIGHTLY
 ```
 
-(For `TCPIP` see `TURBODOS_ZIG_TCPIP.md`. `TELNETD` is an example and doesn't exist yet.)
+(For `TCPIP` see `TURBODOS_ZIG_TCPIP.md`. `TELNETD` is only an example and doesn't exist yet.)
 
 - **Name:** 1 to 8 letters or digits.
 - **Options:** any of these with spaces between them, or nothing.

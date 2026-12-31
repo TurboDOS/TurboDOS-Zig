@@ -105,10 +105,10 @@ def services(sess: QemuSession, prompt: bytes = b"0A}") -> dict[str, list[str]]:
     return rows
 
 
-def wait_state(sess: QemuSession, name: str, state: str, seconds: float) -> list[str]:
+def wait_state(sess: QemuSession, name: str, state: str, seconds: float, prompt: bytes = b"0A}") -> list[str]:
     deadline = time.monotonic() + seconds
     while True:
-        row = services(sess)[name]
+        row = services(sess, prompt)[name]
         if row[0] == state:
             return row
         assert time.monotonic() < deadline, f"{name} is {row}, not {state}"

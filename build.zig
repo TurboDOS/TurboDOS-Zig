@@ -27,6 +27,7 @@ const GenConfig = struct {
     has_emu86: bool = false,
     has_svcmgr: bool = false,
     has_netfrm: bool = false,
+    has_socmgr: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -142,6 +143,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_svcmgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "NETFRM")) {
                 cfg.has_netfrm = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "SOCMGR")) {
+                cfg.has_socmgr = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -154,6 +157,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.platform == null) std.process.fatal("{s}: missing PLAT_QEMU_VIRT, PLAT_PC or PLAT_PANO_G1", .{gen_path});
     if ((cfg.arch.? == .x86_64) != (cfg.platform.? == .pc)) std.process.fatal("{s}: ARCH_X86_64 and PLAT_PC go together", .{gen_path});
     if (cfg.has_lod386 and cfg.arch.? != .x86_64) std.process.fatal("{s}: LOD386 needs ARCH_X86_64", .{gen_path});
+    if (cfg.has_socmgr and !cfg.has_netfrm) std.process.fatal("{s}: SOCMGR needs NETFRM", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
     if (cfg.platform.? == .pano_g1) {
@@ -255,6 +259,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_emu86", gen_cfg.has_emu86);
     opts.addOption(bool, "has_svcmgr", gen_cfg.has_svcmgr);
     opts.addOption(bool, "has_netfrm", gen_cfg.has_netfrm);
+    opts.addOption(bool, "has_socmgr", gen_cfg.has_socmgr);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
@@ -377,6 +382,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "SVCTST", .src = "src/user/test_progs/svctst.zig" },
             .{ .name = "MEMTST", .src = "src/user/test_progs/memtst.zig" },
             .{ .name = "NETTST", .src = "src/user/test_progs/nettst.zig" },
+            .{ .name = "SOCTST", .src = "src/user/test_progs/soctst.zig" },
         };
 
         for (test_progs) |tp| {
@@ -479,6 +485,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "TDFDISK", .src = "src/user/cmd/tdfdisk.zig" },
             .{ .name = "FORMAT", .src = "src/user/cmd/format.zig" },
             .{ .name = "SERVICE", .src = "src/user/cmd/service.zig" },
+            .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
         };
 
         for (wave1_cmds) |cmd_prog| {
@@ -715,6 +722,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const socmgr_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/socmgr.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const tcpip_config_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/user/cmd/tcpip/config.zig"),
@@ -921,6 +935,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
     test_step.dependOn(&b.addRunArtifact(netfrm_tests).step);
+    test_step.dependOn(&b.addRunArtifact(socmgr_tests).step);
     test_step.dependOn(&b.addRunArtifact(tcpip_config_tests).step);
     test_step.dependOn(&run_par_tool_tests.step);
     test_step.dependOn(&run_path_tests.step);
