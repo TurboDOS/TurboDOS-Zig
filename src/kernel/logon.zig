@@ -56,17 +56,17 @@ pub fn hasLoggedOff() bool {
     return (netreq.currentSession() catch return false).logged_off;
 }
 
-/// Before a function that names a file. A program that has logged its user off is in
-/// the library of `USERID.SYS`, but `LOGOFF` needs only the log there.
+/// Before every C-function with an FCB. A program that has logged its user off is in
+/// the library of `USERID.SYS`, but `LOGOFF` needs only the log there. The functions
+/// that read and write are among them: a file server opens a file again by its name.
 pub fn mayUseFile(func: u8, fcb: *const [36]u8) bool {
+    if (func == 16 or !hasLoggedOff()) return true;
     switch (func) {
-        15, 17, 19, 22, 23, 30, 35 => {},
-        else => return true,
+        17, 18, 19, 22, 23, 30 => return false,
+        else => {},
     }
-    if (!hasLoggedOff()) return true;
-    if (func != 15 and func != 35) return false;
-    for (fcb[1..12], "SYSLOG  SYS") |a, b| {
-        if (a & 0x7F != b) return false;
+    for (fcb[1..12], "SYSLOG  SYS") |x, y| {
+        if (x & 0x7F != y) return false;
     }
     return true;
 }
@@ -142,7 +142,7 @@ test "T-function 14, and what a session does without a user" {
     try t.expect(mayUseFile(15, &fcb) and mayUseFile(35, &fcb) and mayUseFile(21, &fcb));
     try t.expect(!mayUseFile(19, &fcb) and !mayUseFile(23, &fcb));
     fcb[1..12].* = "USERID  SYS".*;
-    try t.expect(!mayUseFile(15, &fcb));
+    try t.expect(!mayUseFile(15, &fcb) and !mayUseFile(20, &fcb) and !mayUseFile(33, &fcb) and mayUseFile(16, &fcb));
     fcb[1..12].* = @splat('?');
     try t.expect(!mayUseFile(15, &fcb) and !mayUseFile(17, &fcb));
     try t.expectEqual(Next.go_on, next(s, log, false));
