@@ -72,7 +72,7 @@ def port_test(marker):
 def boot_test(elf):
     """Step 1.1: sign-on, 50 Hz clock, interrupt-driven console, shutdown."""
     paste = "EchoTest-X64!" + "".join(f"P{i:03d}-ABCD\n" for i in range(100))
-    for mem, want in (("128", "PVH: RAM=0x100000.."), ("2048", "(1023 MiB)")):
+    for mem, want in (("128", "PVH: RAM=0x100000.."), ("2048", "(2046 MiB)")):
         p = subprocess.Popen([*QEMU, "-m", mem, "-nographic", "-nic", "none", "-kernel", elf],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         out = b""
@@ -205,7 +205,7 @@ def stresrv_test(tmp, elf):
         f.write("BOGUS_PAR_KEY = 1\nTPAMB = 12\n")
     bad_tpamb_par = os.path.join(work, "bad_tpamb.par")
     with open(bad_tpamb_par, "w") as f:
-        f.write("CKTAST = (0x0100),(CKTDRA)\nTPAMB = 189\n")
+        f.write("CKTAST = (0x0100),(CKTDRA)\nTPAMB = 65536\n")
 
     for bad_par, expected_err in ((bad_key_par, "UnknownParKey"), (bad_tpamb_par, "InvalidTpamb")):
         r = subprocess.run([ZIG, "build", "par", "--", elf, bad_par, "-o", os.path.join(work, "bad.elf")],

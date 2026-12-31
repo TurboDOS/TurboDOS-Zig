@@ -48,7 +48,12 @@ const TIMER_IRQ: usize = 0;
 const TICK_HZ: u32 = 50;
 const LOW_RAM_END: usize = 0x10_0000; // memory below 1 MiB is not used
 
-var ram_end_phys: usize = 0;
+var ram_buf: [16]mmu.PhysRange = undefined;
+/// RAM above 1 MiB, sorted. On a PC with more than about 3 GiB it has a hole.
+var ram_ranges: []mmu.PhysRange = &.{};
+var hole_buf: [ram_buf.len]hal.PhysRange = undefined;
+/// Where the kernel's image and the page tables behind it end.
+var kernel_end_phys: usize = 0;
 var tick_counter: u64 = 0;
 var initialized: bool = false;
 
@@ -102,11 +107,6 @@ fn uartWrite(base: usize, offset: usize, val: u8) void {
     port.out8(@intCast(base + offset), val);
 }
 
-fn mapMmio(phys: u64, len: u32) ?usize {
-    if (phys < mmu.MMIO_PHYS_BASE or phys + len > 0x1_0000_0000) return null;
-    return mmu.MMIO_WINDOW + (@as(usize, @intCast(phys)) - mmu.MMIO_PHYS_BASE);
-}
-
 fn fenceIo() void {
     cpu.fence();
 }
@@ -127,10 +127,17 @@ pub fn init(_: usize, start_info: usize) void {
     cpu.init();
     uart.init(COM1, .{ .read = uartRead, .write = uartWrite });
 
-    const kernel_phys = mmu.virtToPhys(@intFromPtr(&__kernel_start));
-    const end = pvh.ramEndAbove(start_info, kernel_phys, mmu.KERNEL_OFFSET) catch |err|
+    ram_ranges = pvh.ramRanges(start_info, mmu.KERNEL_OFFSET, LOW_RAM_END, mmu.MAX_RAM, &ram_buf) catch |err|
         fail("no memory map from the PVH loader: {s}", .{@errorName(err)});
-    ram_end_phys = @intCast(@min(end, mmu.MAX_RAM));
+    const ram_end = ram_ranges[ram_ranges.len - 1].end;
+    const tables = std.mem.alignForward(usize, mmu.virtToPhys(@intFromPtr(&__kernel_end)), mmu.PAGE_SIZE);
+    kernel_end_phys = tables + mmu.ramTablesSize(ram_end);
+    const fits = for (ram_ranges) |r| {
+        if (r.start <= LOW_RAM_END and r.end >= kernel_end_phys) break true;
+    } else false;
+    if (!fits) fail("not enough memory at 1 MiB", .{});
+    mmu.mapRam(ram_ranges, ram_end, tables) catch |err|
+        fail("can't map the memory: {s}", .{@errorName(err)});
 
     pic.init(@intCast(cpu.VEC_IRQ0));
     pic.enableIrq(COM1_IRQ);
@@ -150,7 +157,7 @@ fn initLink() void {
     const found = virtio_pci.probeKind(.{
         .read = pciRead,
         .write = pciWrite,
-        .mapMmio = mapMmio,
+        .mapMmio = mmu.mapDevice,
     }, .net, &found_devs) catch |err| fail("virtio-net PCI card: {s}", .{@errorName(err)});
     if (found == 0) return;
     net_pci_dev = found_devs[0];
@@ -175,7 +182,7 @@ fn initDisks() void {
     const found = virtio_pci.probeKind(.{
         .read = pciRead,
         .write = pciWrite,
-        .mapMmio = mapMmio,
+        .mapMmio = mmu.mapDevice,
     }, .blk, &blk_pci_devs) catch |err| fail("virtio-blk PCI card: {s}", .{@errorName(err)});
     if (found == 0) return;
 
@@ -294,14 +301,25 @@ export fn trapDispatch(tf: *cpu.TrapFrame) callconv(.c) usize {
             _ = cpu.disableInterrupts();
             switch (res) {
                 .continue_with_result => |val| {
-                    tf.rax = val;
-                    return 0;
+                    if (!mmu.lazy.takeStarved()) {
+                        tf.rax = val;
+                        return 0;
+                    }
+                    user_exit_result = .no_memory;
                 },
                 .exit => |code| user_exit_result = .{ .exited = code },
                 .aborted => user_exit_result = .aborted,
             }
             return 1;
         }
+        if (tf.vector == cpu.VEC_PAGE_FAULT) switch (mmu.lazy.touch(cpu.readCr2())) {
+            .mapped => return 0,
+            .no_memory => {
+                user_exit_result = .no_memory;
+                return 1;
+            },
+            .present, .outside => {},
+        };
         user_exit_result = .{ .fault = .{
             .scause = tf.vector,
             .sepc = tf.rip,
@@ -432,13 +450,20 @@ pub inline fn waitInterrupt() void {
     cpu.waitInterrupt();
 }
 
-/// RAM as the kernel sees it (`mmu.KERNEL_OFFSET` + physical address).
+/// RAM as the kernel sees it (`mmu.RAM_BASE` + physical address).
 pub fn ramStart() usize {
-    return mmu.KERNEL_OFFSET + LOW_RAM_END;
+    return mmu.RAM_BASE + LOW_RAM_END;
 }
 
+/// From the start to the end of RAM, with the hole for PCI cards.
 pub fn ramSize() usize {
-    return ram_end_phys - LOW_RAM_END;
+    return ram_ranges[ram_ranges.len - 1].end - LOW_RAM_END;
+}
+
+pub fn ramInstalled() u64 {
+    var sum: u64 = 0;
+    for (ram_ranges) |r| sum += r.end - r.start;
+    return sum;
 }
 
 pub fn ramPhysStart() u64 {
@@ -451,12 +476,21 @@ pub fn dtbRange() hal.MemRange {
 }
 
 pub fn kernelRange() hal.MemRange {
-    const start = @intFromPtr(&__kernel_start);
-    return .{ .start = start, .size = @intFromPtr(&__kernel_end) - start };
+    const start = mmu.virtToPhys(@intFromPtr(&__kernel_start));
+    return .{ .start = mmu.RAM_BASE + start, .size = kernel_end_phys - start };
 }
 
 pub fn reservedRanges() []const hal.PhysRange {
-    return &.{};
+    var n: usize = 0;
+    var end: usize = LOW_RAM_END;
+    for (ram_ranges) |r| {
+        if (r.start > end) {
+            hole_buf[n] = .{ .start = mmu.RAM_BASE + end, .size = r.start - end };
+            n += 1;
+        }
+        end = @max(end, r.end);
+    }
+    return hole_buf[0..n];
 }
 
 pub fn contextInit(ctx: *Context, stack_top: usize, entry: ProcessEntry, arg: usize) void {
@@ -588,6 +622,10 @@ pub fn mmuCreateUser(tpa_size: usize) !UserMmu {
     return try mmu.createUser(tpa_size);
 }
 
+pub fn mmuMaxTpaSize() usize {
+    return mmu.maxTpaSize();
+}
+
 pub fn mmuSwitchUser(mmu_ctx: ?UserMmu) void {
     mmu.switchUser(mmu_ctx);
 }
@@ -630,11 +668,23 @@ pub fn isValidUserRange(user_addr: usize, len: usize) bool {
 }
 
 pub fn copyFromUser(dst: []u8, user_addr: usize) bool {
+    if (!isValidUserRange(user_addr, dst.len) or !mmu.lazy.ensure(user_addr, dst.len)) return false;
     return user_mem.copyFromUser(dst, user_addr, mmu.activeTpaSize());
 }
 
 pub fn copyToUser(user_addr: usize, src: []const u8) bool {
+    if (!isValidUserRange(user_addr, src.len) or !mmu.lazy.ensure(user_addr, src.len)) return false;
     return user_mem.copyToUser(user_addr, src, mmu.activeTpaSize());
+}
+
+pub fn zeroUser(user_addr: usize, len: usize) bool {
+    if (!isValidUserRange(user_addr, len)) return false;
+    mmu.lazy.zero(user_addr, len);
+    return true;
+}
+
+pub fn takeUserOutOfMemory() bool {
+    return mmu.lazy.takeStarved();
 }
 
 pub fn setSyscallHandler(handler: ?hal.SyscallHandler) void {

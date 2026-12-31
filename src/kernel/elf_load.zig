@@ -78,15 +78,7 @@ fn closeFcbQuiet(fcb: *[36]u8) void {
 }
 
 fn zeroUserRange(user_addr: usize, len: usize) LoadError!void {
-    const zeros: [256]u8 = @splat(0);
-    var off: usize = 0;
-    while (off < len) {
-        const chunk: usize = @min(zeros.len, len - off);
-        if (!hal.copyToUser(user_addr + off, zeros[0..chunk])) {
-            return error.UserCopyFailed;
-        }
-        off += chunk;
-    }
+    if (!hal.zeroUser(user_addr, len)) return error.UserCopyFailed;
 }
 
 /// Loads an already-opened static ELF executable FCB into the active user TPA,

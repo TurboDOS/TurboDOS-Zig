@@ -52,7 +52,7 @@ NIGHTLY, OFF,                   DO NIGHTLY
 | `RESTART` | Start it again whenever it ends, also when it ends without an error |
 | `READY` | It is `starting` until the program reports that it is ready |
 | `AFTER=name` | Wait until that service, from an earlier line, is `running` or has `ended`. It matters only for the start: if the other one stops later, this one goes on |
-| `MEM=n` | Program memory in MB (1 to 188) in place of `TPAMB`. Not for `.386` programs |
+| `MEM=n` | The most memory the program may use, in MB (1 to 65535), in place of `TPAMB`. Not for `.386` programs |
 | `OFF` | Don't start it with the system, only with `SERVICE START` |
 
 With `RESTART`, a service that ends starts again after 1, 5 and 15 seconds. If it
@@ -112,9 +112,10 @@ It has no terminal. Its output goes to its log. A program that reads the keyboar
 is ended, and the service has failed: give everything on the command line, or in
 a do-file. The log is in memory and is lost at a restart of the system.
 
-The memory of all programs comes from the same machine: a service takes `MEM=` or
-`TPAMB` for as long as it runs. If there isn't enough, it fails with
-`not enough memory`.
+The memory of all programs comes from the same machine. A service takes only what
+it uses, up to `MEM=` or `TPAMB`, and gives it back when it ends. If the machine
+has no more, the program that asks for it is ended: a service fails with
+`not enough memory`. `MEM=` keeps a faulty service from taking everything.
 
 ## Writing a program for a service
 

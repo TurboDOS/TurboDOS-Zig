@@ -18,6 +18,9 @@ pub const CAUSE_SUPERVISOR_SOFTWARE: usize = 1;
 pub const CAUSE_SUPERVISOR_TIMER: usize = 5;
 pub const CAUSE_SUPERVISOR_EXTERNAL: usize = 9;
 pub const CAUSE_USER_ECALL: usize = 8;
+pub const CAUSE_FETCH_PAGE_FAULT: usize = 12;
+pub const CAUSE_LOAD_PAGE_FAULT: usize = 13;
+pub const CAUSE_STORE_PAGE_FAULT: usize = 15;
 
 /// Layout matching `trap.S`.
 pub const TrapFrame = extern struct {
@@ -188,6 +191,14 @@ pub inline fn sfenceVma() void {
         :
         : .{ .memory = true }
     );
+}
+
+/// As `sfenceVma`, for one page.
+pub inline fn sfenceVmaPage(va: usize) void {
+    asm volatile ("sfence.vma %[va], zero"
+        :
+        : [va] "r" (va),
+        : .{ .memory = true });
 }
 
 pub inline fn fenceI() void {

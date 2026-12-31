@@ -629,12 +629,16 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const service = if (session.current()) |s| s.service else null;
     const own_mb = if (service) |d| d.options.mem_mb else 0;
     const tpa_mb: usize = if (own_mb != 0) own_mb else cfg.tpamb;
-    const tpa_size: usize = if (is_386) lod386.TPA_SIZE else tpa_mb * 1024 * 1024;
+    // A limit, not a size: the program gets memory where it touches it.
+    const tpa_size: usize = if (is_386)
+        lod386.TPA_SIZE
+    else
+        @min(std.math.mul(usize, tpa_mb, 1024 * 1024) catch std.math.maxInt(usize), hal.mmuMaxTpaSize());
 
     var ummu = hal.mmuCreateUser(tpa_size) catch |err| {
         _ = osntry.fClose(&parsed.fcb) catch {};
         osntry.endProgramCleanup();
-        writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
+        if (err == error.OutOfMemory) conmgr.writeStr("Not enough memory\r\n") else writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
         commandFailed(.no_memory);
         return;
     };
@@ -651,6 +655,11 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size);
     const entry = loaded catch |err| {
         if (err == error.Aborted) return error.Aborted;
+        if (hal.takeUserOutOfMemory()) {
+            conmgr.writeStr("Not enough memory\r\n");
+            commandFailed(.no_memory);
+            return;
+        }
         writeFmt("Program load unsuccessful ({s})\r\n", .{@errorName(err)});
         commandFailed(.load_error);
         return;
@@ -696,6 +705,10 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
                 f.stval,
             });
             commandFailed(.fault);
+        },
+        .no_memory => {
+            conmgr.writeStr("\r\nNot enough memory\r\n");
+            commandFailed(.no_memory);
         },
         .aborted => {
             if (!session.isCurrentExiting()) {
