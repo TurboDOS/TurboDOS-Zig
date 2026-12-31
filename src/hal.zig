@@ -126,6 +126,12 @@ pub fn consoleTryRead() ?u8 {
     return impl.consoleTryRead();
 }
 
+/// Columns and rows of the machine's own console.
+pub const console_size: struct { cols: u16, rows: u16 } = if (@hasDecl(impl, "console_size"))
+    .{ .cols = impl.console_size[0], .rows = impl.console_size[1] }
+else
+    .{ .cols = 80, .rows = 24 };
+
 pub fn setAttentionChar(ch: ?u8) void {
     impl.setAttentionChar(ch);
 }

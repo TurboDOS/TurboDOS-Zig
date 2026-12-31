@@ -19,6 +19,7 @@ const GenConfig = struct {
     platform: ?Platform = null,
     has_stdslave: bool = false,
     has_conuart: bool = false,
+    has_convga: bool = false,
     has_cktvio: bool = false,
     has_cktpan: bool = false,
     has_disk_virtio: bool = false,
@@ -126,6 +127,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_stdslave = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONUART")) {
                 cfg.has_conuart = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CONVGA")) {
+                cfg.has_convga = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
                 cfg.has_cktvio = true;
                 cfg.bindings.cktdra = .cktvio;
@@ -169,6 +172,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         if (cfg.has_cktvio or cfg.has_disk_virtio) std.process.fatal("{s}: PLAT_PANO_G1 has no virtio devices", .{gen_path});
         if (cfg.has_netfrm) std.process.fatal("{s}: PLAT_PANO_G1 doesn't support NETFRM yet", .{gen_path});
     } else {
+        if (cfg.has_convga) std.process.fatal("{s}: CONVGA needs PLAT_PANO_G1", .{gen_path});
         if (cfg.has_cktpan) std.process.fatal("{s}: CKTPAN needs PLAT_PANO_G1", .{gen_path});
         if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
     }
@@ -255,6 +259,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption([@sizeOf(sysgen_par.SysConfig)]u8, "sys_config_bytes", std.mem.asBytes(&par_cfg).*);
     opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
+    opts.addOption(bool, "has_convga", gen_cfg.has_convga);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
@@ -647,6 +652,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const vt100_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/vt100.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const osntry_test_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/osntry.zig"),
         .target = b.graph.host,
@@ -916,6 +928,7 @@ pub fn build(b: *std.Build) void {
     const run_vfs_tests = b.addRunArtifact(vfs_tests);
     const run_vterm_tests = b.addRunArtifact(vterm_tests);
     const run_uart_tests = b.addRunArtifact(uart_tests);
+    const run_vt100_tests = b.addRunArtifact(vt100_tests);
     const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
     const run_domgr_tests = b.addRunArtifact(domgr_tests);
@@ -949,6 +962,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_vfs_tests.step);
     test_step.dependOn(&run_vterm_tests.step);
     test_step.dependOn(&run_uart_tests.step);
+    test_step.dependOn(&run_vt100_tests.step);
     test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
     test_step.dependOn(&run_domgr_tests.step);

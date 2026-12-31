@@ -1,7 +1,8 @@
 //! Pano Logic G1 board: VexRiscv (RV32IMAC, Sv32, no floating point) in the FPGA.
 //!
-//! The design has fixed addresses, so there is no device tree. The console
-//! registers look like a 16550 and are served by the I/O processor. The timer
+//! The design has fixed addresses, so there is no device tree. The console is
+//! two devices that show the same: the screen (`CONVGA`), and registers that
+//! look like a 16550 (`CONUART`), which are read and typed on over JTAG. The timer
 //! and the devices reach the CPU through VexRiscv's own interrupt mask and
 //! pending registers, so there is no PLIC, and the machine-mode monitor is
 //! only used to start the kernel. Registers: `docs/registers.md` of the FPGA
@@ -12,6 +13,7 @@ const build_options = @import("build_options");
 const csr = @import("../../arch/riscv/csr.zig");
 const ctx_mod = @import("../../arch/riscv/context.zig");
 const uart = @import("../../drivers/uart16550.zig");
+const vga = @import("../../drivers/pano_vga.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
@@ -34,6 +36,8 @@ pub const UserFpState = extern struct {
 
 pub const hw_info_name = "FPGA";
 
+pub const console_size = if (build_options.has_convga) .{ vga.COLS, vga.ROWS } else .{ 80, 24 };
+
 const RAM_BASE: usize = 0x4000_0000;
 /// All devices lie in the 4 MB from here, which one MMU entry covers. The CPU
 /// doesn't cache addresses above 0x8000_0000.
@@ -49,6 +53,7 @@ const TIMER_CMP_LO: usize = IO_BASE + 0x108;
 const TIMER_CMP_HI: usize = IO_BASE + 0x10C;
 const UART_BASE: usize = IO_BASE + 0x1000;
 const ETH_BASE: usize = IO_BASE + 0x2000;
+const VGA_BASE: usize = IO_BASE + 0x7000;
 
 const SYS_ID_VALUE: u32 = 0x3147_4E50; // "PNG1"
 const POWER_OFF: u32 = 0x5555;
@@ -142,6 +147,7 @@ pub fn init(_: usize, _: usize) void {
         uart.write("\r\nFATAL: this is not the Pano G1 design\r\n");
         powerOff(true);
     }
+    if (build_options.has_convga) vga.init(VGA_BASE, screenReplied);
     ram_size = ioReg(SYS_RAM_SIZE).*;
     timebase = ioReg(SYS_TIMEBASE).*;
     mmu.initKernel(RAM_BASE, ram_size);
@@ -301,7 +307,16 @@ comptime {
     _ = &trapDispatch;
 }
 
+/// The terminal answers a program that asked for its state.
+fn screenReplied(bytes: []const u8) void {
+    for (bytes) |b| _ = uart.receiveLocked(b);
+    if (console_rx_handler) |h| h();
+}
+
 fn consoleWritePolled(bytes: []const u8) void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    if (build_options.has_convga) vga.write(bytes);
     uart.write(bytes);
 }
 
@@ -369,7 +384,9 @@ pub fn consoleWaitTx() void {
 pub fn consoleTryWrite(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
-    return uart.tryWriteByteLocked(ch);
+    if (!uart.tryWriteByteLocked(ch)) return false;
+    if (build_options.has_convga) vga.write(&.{ch});
+    return true;
 }
 
 pub fn consoleTxReady() bool {

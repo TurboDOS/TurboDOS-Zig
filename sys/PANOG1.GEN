@@ -2,7 +2,8 @@
 ARCH_RV32
 PLAT_PANO_G1
 STDSLAVE
-CONUART		; the I/O processor's console registers look like a 16550
+CONUART		; console over JTAG, through registers like those of a 16550
+CONVGA		; the same console on the screen, a VT100 with 80 x 30 characters
 CKTPAN		; Ethernet controller in the FPGA
 EMU86		; runs .CMD programs through EMU86.R32
 SVCMGR		; starts the services named in the file of SVCFN
