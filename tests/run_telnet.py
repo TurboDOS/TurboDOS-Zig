@@ -118,6 +118,16 @@ def test_users(m: Machine) -> None:
             out = expect(c.wait(b"5A}").decode("latin1"), "SIZE 132 50\r\n")
             expect(out, "[Yes]")
             expect(sess.run_cmd("SERVICE LOG TELNETD"), f"BARBARA  from {HERE}, session 11")
+            # Ctrl-S at the machine's own console stops nobody else.
+            sess.proc.stdin.write(b"\x13")
+            time.sleep(1)
+            for _ in range(3):
+                expect(c.cmd("USER", "5A}"), "Current user: 5")
+            sess.proc.stdin.write(b"L")
+            expect(sess.wait_for(b"11    5").decode("latin1"), "STATE")
+            sess.proc.stdin.write(b"\x11")
+            sess.wait_for(b"0A}")
+            expect(sess.run_cmd("USER"), "Current user: 0")
             c.send(b"LOGOFF\r\n")
             assert "}" not in c.rest(), c.buf
         with Client() as c:  # nobody logs on
