@@ -770,11 +770,11 @@ fn waitForReturn(buf: *[MAX_LINE_LEN]u8) bool {
 }
 
 /// The current directories of the user who has left are not for the next one, and
-/// `LOGON` and its files are in none of them. Only on local disks: tdfsd has one
-/// directory for all sessions of this machine, and others may be working there.
+/// `LOGON` and its files are in none of them. An older tdfsd has one directory for
+/// all sessions of this machine: that one stays, others may be working there.
 fn resetDirectories() void {
     for (0..16) |drive| {
-        if (vfs.isLocalDrive(@intCast(drive))) _ = vfs.chdir(@intCast(drive), "/") catch {};
+        if (vfs.hasOwnDirectory(@intCast(drive))) _ = vfs.chdir(@intCast(drive), "/") catch {};
     }
 }
 
@@ -809,6 +809,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
     }
 
     osntry.initSession();
+    resetDirectories(); // of a process that had this number before
     if (netreq.currentSession()) |log| {
         if (session.current()) |s| logon.begin(s, log);
     } else |_| {}

@@ -260,6 +260,12 @@ pub fn isLocalDrive(drv_idx: u8) bool {
     return drv_idx < 16 and drive_table[drv_idx] == .local;
 }
 
+/// If this session may have a directory there that others don't share, and that is
+/// not the root.
+pub fn hasOwnDirectory(drv_idx: u8) bool {
+    return isLocalDrive(drv_idx) or tdfsd_fs.hasOwnDirectory(drv_idx);
+}
+
 pub fn loggedDriveMask() u16 {
     var mask: u16 = 0;
     for (0..16) |i| {
