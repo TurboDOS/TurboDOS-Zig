@@ -46,9 +46,8 @@ connection.
 
 ## Limits
 
-- On tdfsd drives, all sessions of a machine have the same current directory: `CD` in one
-  moves the others too. This concerns only users with number 0, or privileged ones who go
-  there. On a local FAT disk each session has its own.
+- Each session has its own current directories. On tdfsd drives this needs a tdfsd that is
+  as new as this. With an older one, `CD` in one session moves the others too.
 - 8 sessions, with those that go on without a connection. After that:
   `All sessions are in use. Try again later.`
 - Only 4 of them can be connections where nobody has logged on. They have two minutes, and

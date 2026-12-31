@@ -260,6 +260,20 @@ pub fn isLocalDrive(drv_idx: u8) bool {
     return drv_idx < 16 and drive_table[drv_idx] == .local;
 }
 
+/// Takes this session back to the root directory of all drives. An older tdfsd has
+/// one directory for all sessions of this machine: that one stays, others may be
+/// working there.
+pub fn resetDirectories() void {
+    for (0..16) |i| {
+        const drv: u8 = @intCast(i);
+        if (isLocalDrive(drv)) {
+            if (comptime has_vfs_fat32) fat_fs.resetDirectory(drv);
+        } else if (tdfsd_fs.hasOwnDirectory(drv)) {
+            _ = tdfsd_fs.fatdirPathOp(drv, 0, "/") catch {};
+        }
+    }
+}
+
 pub fn loggedDriveMask() u16 {
     var mask: u16 = 0;
     for (0..16) |i| {

@@ -251,6 +251,29 @@ pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
     return regs.al;
 }
 
+/// `CHDIR` with this in `DH` is only for the process that asks, and the reply has
+/// `OWN_DONE`. Without it, and in an older `tdfsd`, all sessions of this machine
+/// share one directory on each drive.
+const OWN_DIRECTORY = 1;
+const OWN_DONE = 2;
+
+/// The drives where a process has a directory of its own that is not the root.
+var own_directories: [256]u16 = @splat(0);
+
+/// A reply to `CHDIR`.
+fn noteChdir(drv: u8, regs: *const netreq.Regs, root: bool) void {
+    if (regs.al != 0 or regs.dh != OWN_DONE) return;
+    const session = netreq.currentSession() catch return;
+    const bit = @as(u16, 1) << @intCast(drv & 0x0F);
+    if (root) own_directories[session.pid] &= ~bit else own_directories[session.pid] |= bit;
+}
+
+/// If this session, or an earlier process with its number, has left the root of a drive.
+pub fn hasOwnDirectory(drv: u8) bool {
+    const session = netreq.currentSession() catch return false;
+    return own_directories[session.pid] & @as(u16, 1) << @intCast(drv & 0x0F) != 0;
+}
+
 /// `T-41 FATDIR` subfunction with NUL-terminated path (`0=CHDIR`, `3=MKDIR`, `4=RMDIR`).
 pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) Error!u8 {
     if (path.len > 127) return error.PathTooLong;
@@ -267,11 +290,13 @@ pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) Error!u8 {
         .ch = 0x10 | idx,
         .bl = base +% sub,
         .dl = idx,
+        .dh = if (sub == 0) OWN_DIRECTORY else 0,
     };
     netreq.callTFunction(&regs, null, &dma_in, &dma_out) catch |err| {
         if (err == error.PeerRestarted) fatdir_base_cache[idx] = 0;
         return err;
     };
+    if (sub == 0) noteChdir(idx, &regs, std.mem.eql(u8, path, "/"));
     return regs.al;
 }
 
@@ -345,7 +370,14 @@ pub fn userFunc(
         .dl = @truncate(dx),
         .dh = @truncate(dx >> 8),
     };
+    // `FATDIR` has base 1 on every server, so this is `CHDIR`.
+    const chdir = func_bl == 1 and regs.dh == 0;
+    if (chdir) regs.dh = OWN_DIRECTORY;
     try netreq.callTFunction(&regs, null, dma_in orelse &empty_dma, dma_out);
+    if (chdir) {
+        noteChdir(if (route_ch & 0xF0 == 0x10) route_ch else regs.dl, &regs, false);
+        regs.dh = 0;
+    }
     return regs;
 }
 

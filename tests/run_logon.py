@@ -161,11 +161,11 @@ def test_console(m: Machine) -> None:
         log_on(sess, "joe", None, b"0A}", "")
         expect(sess.run_cmd("USER 5", b"5A}"))
         expect(sess.run_cmd("USER 0"))
-        # On tdfsd, the current directory is that of the machine and stays. LOGON is found from there too.
+        # The current directory is not for the next user.
         sess.run_cmd("PTYTST MAKEDIR")
         sess.run_cmd("CD DIRP", b"0A/DIRP}")
         sess.run_cmd("LOGOFF", ID)
-        log_on(sess, "joe", None, b"0A/DIRP}")
+        log_on(sess, "joe", None, b"0A}")
         # A new session has nobody logged on.
         sess.run_cmd("SESSION NEW ;S", ID)
         out = log_on(sess, "CAROL", "pw", b"7A}")
@@ -177,7 +177,7 @@ def test_console(m: Machine) -> None:
         assert lines[1].endswith(" " * 8 + "05 OFF--------   LOG  OFF   ---------"), lines
         assert [x[17:31] for x in lines[2:]] == ["JOE     00 ON ", "        00 OFF", "JOE     00 ON ", "CAROL   07 ON "], lines
         sess.run_cmd("LOGOFF", ID)
-        log_on(sess, "joe", None, b"0A/DIRP}")
+        log_on(sess, "joe", None, b"0A}")
         sess.proc.stdin.write(b"SHUTDOWN\r")
         sess.proc.wait(timeout=20)
     finally:
@@ -233,8 +233,21 @@ def test_terminal(m: Machine) -> None:
         expect(sess.run_cmd("USER"), "Current user: 0")
         sess.run_cmd("MKDIR SUB")
         sess.run_cmd("CD SUB", b"0A/SUB}")
-        sess.run_cmd("LOGOFF", b"0A/SUB}")
+        sess.run_cmd("LOGOFF", b"0A}")
+        sess.run_cmd("CD SUB", b"0A/SUB}")
+        sess.run_cmd("MKDIR DIR2", b"0A/SUB}")
         holder(sess)
+        # Each session has its own directory.
+        for _ in range(2):
+            do(sess, "S", "STARTED 11")
+            do(sess, "X 11 0A}")
+            do(sess, "W 11 CD SUB/DIR2~r")
+            do(sess, "X 11 0A/SUB/DIR2}")
+            do(sess, "W 11 CD~r")
+            do(sess, "X 11 A:/SUB/DIR2")
+            do(sess, "E 11")
+            do(sess, "X 11 NEVER", "Ended <<")
+            do(sess, "R 11")
         do(sess, "S LOGON", "STARTED 11")
         do(sess, "X 11 id:", "System log on")
         do(sess, "I 11", "UP 1", "FLAGS 4")
