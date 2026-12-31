@@ -31,6 +31,7 @@ const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const vfs = @import("vfs.zig");
 const netreq = @import("netreq.zig");
 const svctab = @import("svctab.zig");
+const autlod = @import("autlod.zig");
 
 pub const SessionId = u16;
 /// Sessions of users.
@@ -117,6 +118,8 @@ pub const SessionCtx = struct {
     fs_state: vfs.SessionFsState = .{},
     net_session: netreq.Session = .{},
     fp_state: UserFpState = .{},
+    /// Whether `WARMSTRT.AUT` runs before the next prompt.
+    warm: autlod.Warm = .on,
     /// What to run, in the session of a service.
     service: ?*const svctab.Definition = null,
     /// How the last command of a service ended.

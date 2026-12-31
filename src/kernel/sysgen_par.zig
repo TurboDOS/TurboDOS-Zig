@@ -89,7 +89,13 @@ pub const SysConfig = extern struct {
     svcfn: [12]u8,
     /// The most memory a program can use, in MB.
     tpamb: u16,
-    reserved1: u16 = 0,
+    /// Automatic loading, as in TurboDOS: 0 turns off the file for the cold start
+    /// or the warm start.
+    ldcold: u8,
+    ldwarm: u8,
+    /// Drive and name of these files, in FCB format.
+    coldfn: [12]u8,
+    warmfn: [12]u8,
 
     pub fn defaultConfig() SysConfig {
         return .{
@@ -108,6 +114,10 @@ pub const SysConfig = extern struct {
             .ptrast = @splat(.invalid),
             .queast = @splat(.invalid),
             .svcfn = @splat(0),
+            .ldcold = 0xFF,
+            .ldwarm = 0xFF,
+            .coldfn = "\x00COLDSTRTAUT".*,
+            .warmfn = "\x00WARMSTRTAUT".*,
         };
     }
 
@@ -120,7 +130,7 @@ pub const SysConfig = extern struct {
         {
             return false;
         }
-        if (self.svcfn[0] > 16) return false;
+        for ([_]u8{ self.svcfn[0], self.coldfn[0], self.warmfn[0] }) |drive| if (drive > 16) return false;
         for (0..self.nmbckt) |i| {
             if (self.cktast[i].driver == .none) return false;
         }
@@ -139,7 +149,7 @@ comptime {
     if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
     if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
 
-    if (@sizeOf(SysConfig) != 240) @compileError("SysConfig size mismatch");
+    if (@sizeOf(SysConfig) != 264) @compileError("SysConfig size mismatch");
     if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
     if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
     if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
@@ -155,6 +165,8 @@ comptime {
     if (@offsetOf(SysConfig, "queast") != 160) @compileError("SysConfig.queast offset");
     if (@offsetOf(SysConfig, "svcfn") != 224) @compileError("SysConfig.svcfn offset");
     if (@offsetOf(SysConfig, "tpamb") != 236) @compileError("SysConfig.tpamb offset");
+    if (@offsetOf(SysConfig, "ldcold") != 238) @compileError("SysConfig.ldcold offset");
+    if (@offsetOf(SysConfig, "coldfn") != 240) @compileError("SysConfig.coldfn offset");
 }
 
 /// Live `.tdos_par` configuration embedded in the kernel ELF.
@@ -190,6 +202,10 @@ pub const ParKey = enum {
     QUEAST,
     TPAMB,
     SVCFN,
+    LDCOLD,
+    LDWARM,
+    COLDFN,
+    WARMFN,
 };
 
 pub const ParseError = error{
@@ -491,9 +507,25 @@ pub fn parsePar(
                     cfg.tpamb = @intCast(mb);
                     scalar_count += 1;
                 },
-                .SVCFN => {
-                    setFileNamePart(&cfg.svcfn, scalar_count, val) catch |err| {
-                        setDiag(diag, line_no, tok, "SVCFN is drive,\"NAME    \",\"TYP\"");
+                .LDCOLD, .LDWARM => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "LDCOLD and LDWARM take a single byte");
+                        return error.TooManyEntries;
+                    }
+                    (if (key == .LDCOLD) &cfg.ldcold else &cfg.ldwarm).* = expectU8(val) catch |err| {
+                        setDiag(diag, line_no, tok, "LDCOLD and LDWARM take 0 or 0xFF");
+                        return err;
+                    };
+                    scalar_count += 1;
+                },
+                .SVCFN, .COLDFN, .WARMFN => {
+                    const name = switch (key) {
+                        .COLDFN => &cfg.coldfn,
+                        .WARMFN => &cfg.warmfn,
+                        else => &cfg.svcfn,
+                    };
+                    setFileNamePart(name, scalar_count, val) catch |err| {
+                        setDiag(diag, line_no, tok, "a file name is drive,\"NAME    \",\"TYP\"");
                         return err;
                     };
                     scalar_count += 1;
@@ -644,6 +676,20 @@ test "SVCFN names the services file in FCB format" {
     try std.testing.expectError(error.InvalidNumber, parsePar("SVCFN = \"SERVICES\",\"SYS\"\n", binds, null));
     try std.testing.expectError(error.TooManyEntries, parsePar("SVCFN = 0,\"A\",\"B\",\"C\"\n", binds, null));
     try std.testing.expectError(error.InvalidNumber, parsePar("TPAMB = \"16\"\n", binds, null));
+}
+
+test "the files for automatic loading" {
+    const base = "CKTAST = (0x0100),(CKTDRA)\n";
+    const binds: GenDriverBindings = .{ .cktdra = .cktvio };
+    const normal = try parsePar(base, binds, null);
+    try std.testing.expect(normal.ldcold != 0 and normal.ldwarm != 0);
+    try std.testing.expectEqualStrings("\x00COLDSTRTAUT", &normal.coldfn);
+    try std.testing.expectEqualStrings("\x00WARMSTRTAUT", &normal.warmfn);
+    const cfg = try parsePar(base ++ "LDCOLD = 0\nWARMFN = 2,\"rv64\",\"aut\"\n", binds, null);
+    try std.testing.expect(cfg.isValid() and cfg.ldcold == 0 and cfg.ldwarm != 0);
+    try std.testing.expectEqualStrings("\x02RV64    AUT", &cfg.warmfn);
+    try std.testing.expectError(error.ValueOutOfRange, parsePar("COLDFN = 17,\"A\",\"B\"\n", binds, null));
+    try std.testing.expectError(error.TooManyEntries, parsePar("LDWARM = 0,1\n", binds, null));
 }
 
 test "reject unknown .PAR key" {

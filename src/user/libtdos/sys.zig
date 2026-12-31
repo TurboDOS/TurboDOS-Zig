@@ -427,6 +427,12 @@ pub fn tdosOpenLen(fcb: *[36]u8) u16 {
     return @truncate(ecall(236, @intFromPtr(fcb), 0, 0));
 }
 
+/// T-function 17 (function 269): `WARMSTRT.AUT` runs in this session when there is no
+/// other command, or not.
+pub fn tdosAutoload(on: bool) void {
+    _ = ecall(269, @intFromBool(on), 0, 0);
+}
+
 pub fn tdosMakeLen(fcb: *[36]u8) u16 {
     return @truncate(ecall(237, @intFromPtr(fcb), 0, 0));
 }

@@ -42,6 +42,14 @@ pub fn rewindFcb(fcb: *[36]u8) void {
     fcb[32] = 0; // CR
 }
 
+/// Does this look like a program for this kernel? The loader checks the rest.
+pub fn isForThisCpu(start: []const u8) bool {
+    if (start.len < @sizeOf(Ehdr)) return false;
+    const ehdr = std.mem.bytesToValue(Ehdr, start[0..@sizeOf(Ehdr)]);
+    return std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC) and
+        ehdr.ident.class == EXPECTED_CLASS and ehdr.machine == EXPECTED_MACHINE;
+}
+
 pub fn validateHeaderTyped(
     comptime HeaderT: type,
     comptime PhdrT: type,
