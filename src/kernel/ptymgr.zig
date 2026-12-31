@@ -49,6 +49,8 @@ pub const Operation = enum(u32) {
     end = 4,
     /// Sets the size of the screen.
     size = 5,
+    /// As `claim`, also for a session on the machine's own console, which keeps it.
+    share = 6,
     _,
 };
 
@@ -151,7 +153,7 @@ pub noinline fn call(func: usize, block: usize, mem: anytype) isize {
 fn control(ctl: *Control) Result {
     switch (ctl.op) {
         .status => return if (isNumber(ctl.number)) .ok else .bad_parameter,
-        .claim, .start => {
+        .claim, .start, .share => {
             const me = dspchr.currentProcess() orelse return .bad_parameter;
             if (!netreq.isPrivileged()) return .not_privileged;
             if (ctl.op == .start) return start(ctl, me);
@@ -160,7 +162,7 @@ fn control(ctl: *Control) Result {
             if (heldByCaller(s)) return .ok;
             if (s.console.holder != null) return .busy;
             if (s.exiting) return .ended;
-            return if (conmgr.hold(&s.console, me)) .ok else .busy;
+            return if (conmgr.hold(&s.console, me, ctl.op == .share)) .ok else .busy;
         },
         .release, .end, .size => {
             const s = held(ctl.number) orelse return .not_held;
@@ -198,6 +200,7 @@ fn start(ctl: *Control, me: *dspchr.Process) Result {
 }
 
 fn setSize(s: *session.SessionCtx, ctl: *const Control) void {
+    if (s.console.shared) return; // it has the size of its own screen
     if (ctl.cols != 0) s.console.vterm.cols = ctl.cols;
     if (ctl.rows != 0) s.console.vterm.rows = ctl.rows;
 }

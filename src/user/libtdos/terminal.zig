@@ -131,6 +131,14 @@ pub const Terminal = struct {
         return .{ .number = number };
     }
 
+    /// As `claim`, also for a session on the machine's own console. It stays there,
+    /// or can come there: both see all output, and both type.
+    pub fn share(number: u32) Error!Terminal {
+        var s: Status = .{ .op = 6, .number = number };
+        _ = try control(&s);
+        return .{ .number = number };
+    }
+
     fn command(self: Terminal, op: u32) void {
         var s: Status = .{ .op = op, .number = self.number };
         _ = control(&s) catch {};

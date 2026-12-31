@@ -58,6 +58,7 @@ t.release();
 - A session of the machine's own console can be claimed too, but only one that isn't on
   the screen. If the session on the screen ends and no other is left, the holder loses
   it (`NotHeld`).
+  `share` (`op` 6) takes also the one on the screen, together with the screen.
 - After `claim`, the first output is the line that the session was left at, such as the
   prompt. The screen of a full-screen program is not drawn again.
 
@@ -70,7 +71,7 @@ of a session in place of that of an AP.
 
 | Offset | Field | Meaning |
 |---|---|---|
-| 0 | `op`, 32 bits | 0 = status, 1 = claim, 2 = release, 3 = start a session, 4 = tell it to end, 5 = set the size |
+| 0 | `op`, 32 bits | 0 = status, 1 = claim, 2 = release, 3 = start a session, 4 = tell it to end, 5 = set the size, 6 = share |
 | 4 | `number`, 32 bits | The session: 1 to 4, or 11 to 18. `op` 3 returns it |
 | 8 | `owner`, 16 bits | The process that holds the terminal, or 0 |
 | 10 | `ready`, 16 bits | 1 = the caller holds it |
@@ -100,7 +101,12 @@ read or no room.
 | -13 | Only for privileged users |
 | -14 | Not enough memory |
 
-What differs from PC SMP: `op` 3 to 5 and the block from offset 16 on are new. The program
+`op` 6 is as `op` 1, but the session can be on the machine's own console, stay there, or come
+there with Ctrl-S and its number. Both sides see all output and type. `op` 5 does nothing for
+it. Everything else in this document holds for it as well, except that `D` at the machine's
+keyboard doesn't set `leave`.
+
+What differs from PC SMP: `op` 3 to 6 and the block from offset 16 on are new. The program
 needs no network card, but privileges. A claimed terminal is ready at once (PC SMP can
 return -7). `.386` programs can't use these calls yet: they get -1.
 

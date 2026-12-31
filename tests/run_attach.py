@@ -7,6 +7,7 @@
 ONLY=word runs the tests with that word in their name.
 """
 
+import concurrent.futures
 import importlib.machinery
 import importlib.util
 import os
@@ -289,6 +290,100 @@ def test_limits(m: Machine) -> None:
             c.kill()
 
 
+def test_console(m: Machine) -> None:
+    """Joining the session on the machine's own console."""
+    with Host(m) as h:
+        s = h.sess
+
+        def quiet() -> bytes:
+            """What has come to the machine's own screen."""
+            time.sleep(1)
+            s.proc.stdin.flush()
+            while select.select([s.proc.stdout.fileno()], [], [], 0)[0]:
+                s.buf += os.read(s.proc.stdout.fileno(), 65536)
+            out = bytes(s.buf)
+            s.buf.clear()
+            return out
+
+        def type_here(keys: bytes) -> None:
+            s.proc.stdin.write(keys)
+            s.proc.stdin.flush()
+
+        with Client(h, "-n", "1") as c:
+            expect(c.log_on("ann", "pw", "7A}"), "Session 1 is not there, not yours, or in use.")
+            c.send(b"LOGOFF\r")
+            c.rest()
+        type_here(b"VE")  # a line that is not finished
+        s.wait_for(b"VE")
+        with Client(h, "-n", "1") as c:
+            c.log_on("joe", None, "0A}VE")
+            c.send(b"R\r")
+            expect(c.wait("0A}"), "TurboDOS")
+            expect(s.wait_for(b"0A}").decode("latin1"), "R\r\n", "TurboDOS")
+            type_here(b"USER\r")
+            expect(c.wait("0A}"), "USER\r\n", "Current user: 0")
+            s.wait_for(b"0A}")
+            expect(h.tool("--status").stdout, "0120 session 1: in use", "0120 session 11: free")
+            expect(s.run_cmd("SERVICE LOG ATTACHD"), "JOE      joins session 1")
+            c.wait("0A}")
+            # All of a long file, on both.
+            c.send(b"TYPE LONG.TXT\r")
+            want = "".join(f"LINE {i:05d} OF A LONG FILE\r\n" for i in range(3000))
+            # Both must be read at the same time: else tdattach is late with its calls.
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                here = pool.submit(s.wait_for, b"LINE 02999 OF A LONG FILE\r\n", 90)
+                there = c.wait("0A}", 90)
+            assert want in here.result().decode("latin1"), "the file came wrong on the console"
+            assert want in there, "the file came wrong in tdattach"
+            quiet()
+            # The attention key on either side stops the program on both.
+            for typist in (c.send, type_here):
+                c.send(b"SPIN\r")
+                time.sleep(0.7)
+                typist(b"\x13\x03")
+                c.wait("0A}")
+                s.wait_for(b"0A}")
+            # D on the machine's keyboard means nobody there, and a digit from outside
+            # doesn't change the machine's screen.
+            s.run_cmd("SESSION NEW")
+            c.wait("0A}")
+            type_here(b"\x13D\x11")
+            c.send(b"\x132")
+            time.sleep(0.5)
+            c.send(b"\x11\r")
+            c.wait("0A}")
+            assert b"Session 2" not in quiet()
+            # The machine's screen goes to another session and comes back.
+            type_here(b"\x132")
+            s.wait_for(b"0A}")
+            expect(c.cmd("USER", "0A}"), "Current user: 0")
+            assert quiet() == b"", "output of session 1 on the screen of session 2"
+            c.send(b"VE")
+            c.wait("VE")
+            time.sleep(0.5)
+            type_here(b"\x131")
+            s.wait_for(b"[Session 1]")
+            expect(quiet().decode("latin1"), "0A}VE")
+            type_here(b"R\r")
+            expect(c.wait("0A}"), "TurboDOS")
+            s.wait_for(b"0A}")
+            # A client that sleeps holds up the console for 10 seconds at most.
+            os.kill(c.pid, signal.SIGSTOP)
+            type_here(b"TYPE LONG.TXT\r")
+            assert want in s.wait_for(b"LINE 02999 OF A LONG FILE\r\n", 60).decode("latin1")
+            os.kill(c.pid, signal.SIGCONT)
+            c.log_on("joe", None, "0A}")
+            c.send(b"\x13d")
+            expect(c.rest(), "The session goes on.")
+        quiet()
+        with Client(h, "-n", "1") as c:
+            c.log_on("joe", None, "0A}")
+            # The session ends, and session 2 gets the screen.
+            c.send(b"SESSION END 1\r")
+            c.rest()
+        expect(s.run_cmd("\rUSER") + quiet().decode("latin1"), "Current user: 0")
+
+
 def test_protocol(m: Machine) -> None:
     """What tdattach itself doesn't do."""
     with Host(m) as h:
@@ -310,7 +405,7 @@ def test_protocol(m: Machine) -> None:
             assert call(base + fn, 0, b"FROM")[0] == 0xFF, fn
         assert call(base, 0xFF, b"FROM\x30\x01\x05")[0] == 0xFD
         al, r = call(base, 0xFF, b"FROM\x30\x01\xff")
-        assert al == 0xFD and r[:7] == b"ATTACH\x03" and r[14] == 0 and r[16:18] == bytes([8, 11]), (al, r)
+        assert al == 0xFD and r[:7] == b"ATTACH\x03" and r[14] == 0 and r[16:18] == bytes([18, 1]), (al, r)
         # A client of version 1: no record, one character at a time.
         assert call(base, 0xFF)[0] == 0xFB
 
@@ -357,7 +452,7 @@ def test_protocol(m: Machine) -> None:
         assert call(0, 0, b"ATTACH")[0] == 0
 
 
-TESTS = tuple(t for t in (test_users, test_return, test_limits, test_protocol)
+TESTS = tuple(t for t in (test_users, test_return, test_limits, test_console, test_protocol)
               if os.environ.get("ONLY", "") in t.__name__)
 
 

@@ -18,8 +18,10 @@ const VERSION = 3;
 /// Who doesn't call for so many milliseconds has gone. `tdattach` calls 10 times a second.
 const CALL_TIME = 10_000;
 const NOBODY: u8 = 0xFF;
-const FIRST: u8 = terminal.FIRST_NUMBER;
-const COUNT: u8 = 1 + terminal.LAST_NUMBER - terminal.FIRST_NUMBER;
+/// The sessions of the machine's own console are 1 to 4. Privileged users can join them.
+const CONSOLES = 4;
+const LAST: u8 = terminal.LAST_NUMBER;
+const COUNT: u8 = 1 + LAST - terminal.FIRST_NUMBER;
 /// Places in the record.
 const TEXT_LEN = 16;
 
@@ -165,13 +167,17 @@ const NetworkDoor = struct {
     }
 };
 
+fn isNumber(n: u8) bool {
+    return (n >= 1 and n <= CONSOLES) or (n >= terminal.FIRST_NUMBER and n <= LAST);
+}
+
 /// A new connection. Null: the call has its answer.
 fn attach(call: *Call, old: ?*Line) ?*Line {
     const r = &call.record;
     const from = std.mem.eql(u8, r[0..4], "FROM");
     const number: u8 = if (from) r[6] else 0;
     const how: packed struct(u8) { new: bool, force: bool, reserved: u6 } = @bitCast(if (from) r[7] else 0);
-    if (number != 0 and (number < FIRST or number - FIRST >= COUNT)) {
+    if (number != 0 and !isNumber(number)) {
         describe(call, 0);
         call.answer(NO_SESSION);
         return null;
@@ -210,8 +216,8 @@ fn describe(call: *Call, number: u32) void {
     std.mem.writeInt(u16, r[10..12], ownNode(), .little);
     std.mem.writeInt(u16, r[12..14], CALL_TIME / 20, .little);
     r[14] = @intCast(number);
-    r[16] = COUNT;
-    r[17] = FIRST;
+    r[16] = LAST;
+    r[17] = 1;
 }
 
 fn ownNode() u16 {
@@ -263,7 +269,7 @@ fn attention(l: *Line) u8 {
 /// has just detached: the next one can have the same number in the network.
 fn state(call: *Call, line: ?*Line) void {
     const asked = call.argument;
-    if (asked < FIRST or asked - FIRST >= COUNT) return call.answer(GONE);
+    if (!isNumber(asked)) return call.answer(GONE);
     var number: u32 = asked;
     var mine = false;
     if (line == null) if (pastOf(.of(call))) |p| if (p.told == asked and calls.now() -% p.since < 1000) {
@@ -272,6 +278,7 @@ fn state(call: *Call, line: ?*Line) void {
         mine = true;
     };
     const st = terminal.status(number) catch return call.answer(GONE);
+    if (number <= CONSOLES and st.up == 0) return call.answer(GONE);
     describe(call, number);
     call.record[8..10].* = .{ 0, 0 };
     call.answer(if (st.up == 0) 0 else if (mine and st.owner == 0) 2 else 1);
@@ -281,6 +288,7 @@ const Link = struct {
     pub const NAME = "ATTACHD";
     pub const TITLE = "ATTACH";
     pub const Door = NetworkDoor;
+    pub const CONSOLES = true;
 
     line: *Line,
 
