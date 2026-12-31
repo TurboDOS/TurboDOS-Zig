@@ -558,6 +558,13 @@ pub fn build(b: *std.Build) void {
     const vterm_tests = b.addTest(.{
         .root_module = vterm_test_mod,
     });
+    const uart_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/uart16550.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const osntry_test_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/osntry.zig"),
         .target = b.graph.host,
@@ -756,6 +763,7 @@ pub fn build(b: *std.Build) void {
     const run_netreq_tests = b.addRunArtifact(netreq_tests);
     const run_vfs_tests = b.addRunArtifact(vfs_tests);
     const run_vterm_tests = b.addRunArtifact(vterm_tests);
+    const run_uart_tests = b.addRunArtifact(uart_tests);
     const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
     const run_domgr_tests = b.addRunArtifact(domgr_tests);
@@ -786,6 +794,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_netreq_tests.step);
     test_step.dependOn(&run_vfs_tests.step);
     test_step.dependOn(&run_vterm_tests.step);
+    test_step.dependOn(&run_uart_tests.step);
     test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
     test_step.dependOn(&run_domgr_tests.step);

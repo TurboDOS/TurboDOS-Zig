@@ -10,7 +10,9 @@ Tests on each architecture:
 3B. Local FAT32 (B:) open file & C-42 record lock survival across SESSION END and
     open-handle sequential write survival (SESTST FATWRITE).
 4. Hung raw-mode recovery via SESSION END and refusal to end the last active session.
-5. Clean SHUTDOWN + Linux `fsck.fat -n -v` verification on B:.
+5. Attention keys: Ctrl-S and a digit (switch) or L (list), at the prompt and
+   while a program computes, prints or waits for a server.
+6. Clean SHUTDOWN + Linux `fsck.fat -n -v` verification on B:.
 """
 
 import os
@@ -18,6 +20,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -270,6 +273,8 @@ def populate_remote_a(drive_a: str, bin_dir: str, ext: str) -> None:
         os.setxattr(dst, "user.turbodos.attr", b"\x10")
     with open(os.path.join(drive_a, "ONE.TXT"), "wb") as f:
         f.write(b"PR27 ONE.TXT 128-BYTE PAYLOAD\r\n".ljust(128, b"X"))
+    with open(os.path.join(drive_a, "LINES.TXT"), "wb") as f:
+        f.write(b"".join(b"LINE %05d OF THE LONG FILE\r\n" % i for i in range(20000)) + b"\x1a")
 
 
 def pty_read_once(sess: QemuSession, sid: int, ticks: int = 10) -> str:
@@ -318,6 +323,142 @@ def assert_session_absent(sess: QemuSession, sid: int, label: str) -> None:
         if row_id.isdigit():
             assert int(row_id) != sid, f"{label}: Session {sid} still listed in SESSION:\n{out}"
             assert "EXIT" not in parts, f"{label}: EXIT state found in SESSION:\n{out}"
+
+
+def run_attention_keys_test(sess: QemuSession, label: str) -> None:
+    """Ctrl-S and then a digit (switch), L (list) or another key."""
+
+    def send(data: bytes) -> None:
+        sess.proc.stdin.write(data)
+        sess.proc.stdin.flush()
+
+    def expect(needle: bytes, what: str, timeout: float = 5.0) -> str:
+        try:
+            return sess.wait_for(needle, timeout=timeout).decode("latin1", "replace")
+        except RuntimeError as err:
+            raise AssertionError(f"{label}: session keys, {what}: {err}") from None
+
+    def expect_quiet(what: str, seconds: float = 0.4) -> None:
+        time.sleep(seconds)
+        r, _, _ = select.select([sess.proc.stdout.fileno()], [], [], 0)
+        if r:
+            sess.buf.extend(os.read(sess.proc.stdout.fileno(), 4096))
+        assert not sess.buf, f"{label}: session keys, {what}: unexpected output {bytes(sess.buf)!r}"
+
+    assert spawn_session(sess, label) == 2, f"{label}: the lowest free session number is 2"
+    pty_wait(sess, 2, "0A}", label)
+
+    # Unused keys, a missing session and the session's own number only beep, and
+    # the request stays open. L lists. Ctrl-Q shows the prompt again.
+    send(b"VE")
+    expect(b"VE", "echo")
+    send(b"\x13")
+    expect(b"\x07", "bell")
+    for key in (b"D", b"x", b"9", b"3", b"1"):
+        send(key)
+        expect(b"\x07", f"bell for {key!r}")
+    expect_quiet("after unused keys")
+    for key in (b"L", b"l"):
+        send(key)
+        out = expect(b"   2    0   A:  CMD\r\n", "list")
+        assert "*  1    0   A:  CMD" in out, f"{label}: list does not mark session 1:\n{out}"
+    send(b"\x11")
+    expect(b"\r\n0A}VE", "prompt after Ctrl-Q")
+
+    # Switch at the prompt and back: the unfinished line is still there.
+    send(b"\x13")
+    expect(b"\x07", "bell")
+    send(b"2")
+    expect(b"[Session 2]\r\n", "switch to 2")
+    out = sess.run_cmd("SESSION")
+    assert re.search(r"\*\s+2 .*UART", out), f"{label}: session 2 not in front:\n{out}"
+    send(b"\x131")
+    expect(b"[Session 1]\r\n0A}VE", "back to 1 with its unfinished line")
+    send(b"R\r")
+    out = expect(b"0A}", "VER in 1")
+    assert "TurboDOS-Zig" in out, f"{label}: the line was not kept:\n{out}"
+
+    # A program that only computes runs on in the background.
+    send(b"SPIN\r")
+    expect(b"SPINNING", "SPIN")
+    send(b"\x132")
+    expect(b"[Session 2]\r\n0A}", "switch away from SPIN")
+    out = sess.run_cmd("SESSION")
+    assert re.search(r"\n\s+1 .*USER", out), f"{label}: SPIN does not run on:\n{out}"
+    send(b"\x131")
+    expect(b"[Session 1]\r\n", "back to SPIN")
+    send(b"\x13\x03")
+    expect(b"0A}", "abort SPIN")
+
+    # What was typed ahead stays with its session, and is not taken for the key.
+    send(b"SESTST MEMFP 1 40\r")
+    expect(b"40\r\n", "MEMFP echo")
+    time.sleep(0.3)
+    send(b"VER\r1\x132")
+    expect(b"[Session 2]\r\n", "switch with typed-ahead input")
+    send(b"USER\r")
+    out = expect(b"0A}USER\r\n", "session 2 usable")
+    assert "VER" not in out, f"{label}: typed-ahead input went to session 2:\n{out}"
+    expect(b"0A}", "USER in 2")
+    pty_done = time.monotonic() + 30
+    while True:
+        out = sess.run_cmd("SESSION")
+        if re.search(r"\n\s+1 .*CMD", out):
+            break
+        assert time.monotonic() < pty_done, f"{label}: MEMFP did not end:\n{out}"
+        time.sleep(0.3)
+    time.sleep(0.5)
+    send(b"\x131")
+    out = expect(b"0A}1", "typed-ahead commands ran in 1")
+    assert "TurboDOS-Zig" in out, f"{label}: typed-ahead VER did not run in session 1:\n{out}"
+    send(b"\x08")
+    expect(b"\x08 \x08", "erase")
+
+    # Leaving a program that prints: nothing of it shows in the other session.
+    send(b"TYPE LINES.TXT\r")
+    expect(b"LINE 00005", "TYPE")
+    send(b"\x132")
+    expect(b"[Session 2]\r\n", "switch away from TYPE")
+    out = expect(b"0A}", "prompt of 2")
+    out += sess.run_cmd("VER")
+    assert "LINE" not in out, f"{label}: output of session 1 in session 2:\n{out}"
+    send(b"\x131")
+    expect(b"[Session 1]\r\n", "back to TYPE")
+    send(b"\x13\x03")
+    expect(b"0A}", "TYPE ended")
+    send(b"\r")
+    expect(b"0A}", "prompt of 1")
+
+    # The key works while the session waits for a server that doesn't answer.
+    sess.tdfsd.send_signal(signal.SIGSTOP)
+    try:
+        send(b"DIR A:\r")
+        expect(b"DIR A:\r\n", "DIR echo")
+        time.sleep(0.3)
+        send(b"\x132")
+        expect(b"[Session 2]\r\n", "switch away from a waiting program", timeout=3.0)
+        send(b"\x131")
+        expect(b"[Session 1]\r\n", "back to the waiting program", timeout=3.0)
+    finally:
+        sess.tdfsd.send_signal(signal.SIGCONT)
+    expect(b"0A}", "DIR after the server is back", timeout=30.0)
+
+    # Ctrl-S Ctrl-C while a program is still loading: it doesn't start.
+    sess.tdfsd.send_signal(signal.SIGSTOP)
+    try:
+        send(b"SPIN\r")
+        expect(b"SPIN\r\n", "SPIN echo")
+        time.sleep(0.3)
+        send(b"\x13\x03")
+        expect(b"\x07", "bell while loading")
+        time.sleep(0.3)
+    finally:
+        sess.tdfsd.send_signal(signal.SIGCONT)
+    out = expect(b"0A}", "abort while loading", timeout=30.0)
+    assert "^C" in out and "SPINNING" not in out, f"{label}: abort while loading was lost:\n{out}"
+    out = sess.run_cmd("SESSION END 2")
+    assert "Session 2 ended" in out, f"{label}: SESSION END 2 failed:\n{out}"
+    sess.run_cmd("VER")
 
 
 def run_arch_suite(
@@ -440,20 +581,20 @@ def run_arch_suite(
         assert "LOCK TRY 8" in out, f"{label}: Session 2 lock lost after SESSION END 3:\n{out}"
 
         out = sess.run_cmd("SESSION NEW")
-        assert "Session 4 started" in out, f"{label}: SESSION NEW 4 failed:\n{out}"
-        out = sess.run_cmd("SESTST PTY 4 SESTST LOCK A:LOCK2.DAT 0 HOLDFAULT")
+        assert "Session 3 started" in out, f"{label}: second SESSION NEW failed:\n{out}"
+        out = sess.run_cmd("SESTST PTY 3 SESTST LOCK A:LOCK2.DAT 0 HOLDFAULT")
         assert "PTY SENT" in out
-        p4 = pty_wait(sess, 4, "Program fault:", label)
+        p4 = pty_wait(sess, 3, "Program fault:", label)
         if "0A}" not in p4:
-            pty_wait(sess, 4, "0A}", label)
+            pty_wait(sess, 3, "0A}", label)
 
         out = sess.run_cmd("SESTST LOCK A:LOCK2.DAT 0 TRY")
         assert "LOCK TRY 0" in out, f"{label}: fault cleanup did not release A:LOCK2.DAT:\n{out}"
         out = sess.run_cmd("SESTST LOCK A:LOCK1.DAT 0 TRY")
-        assert "LOCK TRY 8" in out, f"{label}: Session 2 lock lost after Session 4 fault:\n{out}"
+        assert "LOCK TRY 8" in out, f"{label}: Session 2 lock lost after Session 3 fault:\n{out}"
 
-        out = sess.run_cmd("SESSION END 4")
-        assert "Session 4 ended" in out
+        out = sess.run_cmd("SESSION END 3")
+        assert "Session 3 ended" in out
 
         out = sess.run_cmd("SESTST PTYRAW 2 Q")
         assert "PTY SENT" in out
@@ -473,19 +614,19 @@ def run_arch_suite(
         assert "LOCK TRY 8" in out, f"{label}: expected LOCK TRY 8 on B:FLOCK1.DAT:\n{out}"
 
         out = sess.run_cmd("SESSION NEW")
-        assert "Session 5 started" in out, f"{label}: SESSION NEW 5 failed:\n{out}"
-        out = sess.run_cmd("SESTST PTY 5 SESTST LOCK B:FLOCK2.DAT 0 HOLD")
+        assert "Session 3 started" in out, f"{label}: second SESSION NEW failed:\n{out}"
+        out = sess.run_cmd("SESTST PTY 3 SESTST LOCK B:FLOCK2.DAT 0 HOLD")
         assert "PTY SENT" in out
-        pty_wait(sess, 5, "LOCK HELD 0", label)
+        pty_wait(sess, 3, "LOCK HELD 0", label)
 
         out = sess.run_cmd("SESTST LOCK B:FLOCK2.DAT 0 TRY")
         assert "LOCK TRY 8" in out, f"{label}: expected LOCK TRY 8 on B:FLOCK2.DAT:\n{out}"
 
-        out = sess.run_cmd("SESSION END 5")
-        assert "Session 5 ended" in out
+        out = sess.run_cmd("SESSION END 3")
+        assert "Session 3 ended" in out
 
         out = sess.run_cmd("SESTST LOCK B:FLOCK2.DAT 0 TRY")
-        assert "LOCK TRY 0" in out, f"{label}: Session 5 lock not released on B:FLOCK2.DAT:\n{out}"
+        assert "LOCK TRY 0" in out, f"{label}: Session 3 lock not released on B:FLOCK2.DAT:\n{out}"
         out = sess.run_cmd("SESTST LOCK B:FLOCK1.DAT 0 TRY")
         assert "LOCK TRY 8" in out, f"{label}: Session 2 lock lost on B:FLOCK1.DAT:\n{out}"
 
@@ -503,13 +644,13 @@ def run_arch_suite(
         pty_wait(sess, 2, "FATWRITE READY", label)
 
         out = sess.run_cmd("SESSION NEW")
-        assert "Session 6 started" in out, f"{label}: SESSION NEW 6 failed:\n{out}"
-        out = sess.run_cmd("SESTST PTY 6 SESTST LOCK B:S1FILE.BIN 1 HOLD")
+        assert "Session 3 started" in out, f"{label}: second SESSION NEW failed:\n{out}"
+        out = sess.run_cmd("SESTST PTY 3 SESTST LOCK B:S1FILE.BIN 1 HOLD")
         assert "PTY SENT" in out
-        pty_wait(sess, 6, "LOCK HELD 0", label)
+        pty_wait(sess, 3, "LOCK HELD 0", label)
 
-        out = sess.run_cmd("SESSION END 6")
-        assert "Session 6 ended" in out
+        out = sess.run_cmd("SESSION END 3")
+        assert "Session 3 ended" in out
 
         out = sess.run_cmd("SESTST PTYRAW 2 G")
         assert "PTY SENT" in out
@@ -630,6 +771,9 @@ def run_arch_suite(
         assert f"Session {sid7} ended" in out, f"{label}: SESSION END {sid7} failed:\n{out}"
         assert_session_absent(sess, sid7, label)
 
+        # --- Test 8: Session keys after the attention character ---
+        run_attention_keys_test(sess, label)
+
         # Clean shutdown
         sess.proc.stdin.write(b"SHUTDOWN\r")
         sess.proc.stdin.flush()
@@ -639,7 +783,7 @@ def run_arch_suite(
 
     fsck_fat(fat32_img, label, "final B: FAT32 after SHUTDOWN", FAT32_PART_OFF)
     print(
-        f"{label} multi-session suite (Tests 1-7, VER={ver_sec:.3f}s, DIR B:={dir_sec:.3f}s, fsck.fat) PASS"
+        f"{label} multi-session suite (Tests 1-8, VER={ver_sec:.3f}s, DIR B:={dir_sec:.3f}s, fsck.fat) PASS"
     )
     return elf, bin_dir
 
@@ -714,6 +858,13 @@ def run_blkdebug_sessions_test(tmp: str, elf: str, bin_dir: str) -> None:
         sess.proc.stdin.flush()
         err_out = sess.wait_for(b"[Retry, Ignore, Abort] ", timeout=15.0).decode("latin1", "replace")
         assert "Write Error, Drive B" in err_out, f"Expected Write Error on B::\n{err_out}"
+        # The prompt has to be answered before the session can be left.
+        sess.proc.stdin.write(b"\x132")
+        sess.proc.stdin.flush()
+        kept = sess.wait_for(b"\x07\x07", timeout=5.0)
+        assert b"[Session" not in kept, f"Left a disk error prompt with Ctrl-S 2:\n{kept!r}"
+        sess.proc.stdin.write(b"\x11")
+        sess.proc.stdin.flush()
         sess.proc.stdin.write(b"A")
         sess.proc.stdin.flush()
         after = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
