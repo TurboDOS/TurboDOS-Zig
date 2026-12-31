@@ -19,6 +19,7 @@ pub const MAX_TPAMB_X64: u16 = 65535;
 pub const CircuitDriver = enum(u8) {
     none = 0,
     cktvio = 1,
+    cktpan = 2,
 };
 
 /// Symbolic circuit driver slot referenced in `.PAR` (`CKTDRA`..`CKTDRD`).
