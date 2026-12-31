@@ -19,6 +19,7 @@ const hal = if (builtin.is_test) struct {
 } else @import("hal");
 const dspchr = if (builtin.is_test) struct {
     pub fn delay(_: u16) void {}
+    pub fn yieldUser() void {}
 } else @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
@@ -585,6 +586,7 @@ pub fn pCode(val: u16) Error!u16 {
 }
 
 pub fn pDelay(ticks: u16) Error!u16 {
+    if (ticks == 0) return try pDispatch();
     try checkAbort();
     dspchr.delay(ticks);
     try checkAbort();
@@ -593,7 +595,9 @@ pub fn pDelay(ticks: u16) Error!u16 {
 
 pub fn pDispatch() Error!u16 {
     try checkAbort();
-    dspchr.delay(0);
+    // Not to the ready queue: a program that polls would always be there, and one
+    // that has been interrupted while it computed would never go on.
+    dspchr.yieldUser();
     try checkAbort();
     return 0;
 }
