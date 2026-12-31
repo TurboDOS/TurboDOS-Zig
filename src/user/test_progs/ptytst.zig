@@ -19,6 +19,7 @@ export fn main() callconv(.c) usize {
     }
     if (std.mem.eql(u8, mode, "ARGS")) args();
     if (std.mem.eql(u8, mode, "SERVICE")) return serve();
+    if (std.mem.eql(u8, mode, "AFTER")) afterLogOff();
     if (std.mem.eql(u8, mode, "SIZE")) {
         var st: tdos.tdos.ConCtlStatus = .{};
         _ = tdos.tdos.conctlGetStatus(&st);
@@ -83,14 +84,33 @@ fn hold() void {
     }
 }
 
+/// What a program can still do when it has logged its user off: not much.
+fn afterLogOff() void {
+    io.writeFmt("LOGOFF {} LOGON {}\r\n", .{ tdos.logon.logOff(), tdos.logon.logOn(.{ .name = @splat('X'), .number = 0, .privileged = true, .drive = null, .command = "" }) });
+    for ([_]*const [11]u8{ "USERID  SYS", "SYSLOG  SYS", "PUBLIC  TXT" }) |name| {
+        var fcb: [36]u8 = @splat(0);
+        fcb[0] = 1;
+        fcb[1..12].* = name.*;
+        const rc = sys.fOpen(&fcb);
+        if (rc <= 3) _ = sys.fClose(&fcb);
+        fcb = @splat(0);
+        fcb[0] = 1;
+        fcb[1..12].* = name.*;
+        io.writeFmt("{s} {d} {d} {d}\r\n", .{ name, rc, sys.tdosOpenLen(&fcb), sys.fDelete(&fcb) });
+    }
+    _ = sys.pCli("A:VER");
+}
+
 fn run(cmd: u8, rest: *[]const u8) !void {
     if (cmd == 'S') {
         var o: terminal.Options = .{};
-        if (tdos.args.nextToken(rest)) |u| {
+        if (tdos.args.nextToken(rest)) |u| if (u[0] == 'L') {
+            o.log_on = true;
+        } else {
             const priv = tdos.args.nextToken(rest) orelse "0";
             o.user = .{ .number = try std.fmt.parseInt(u5, u, 10), .privileged = priv[0] == '1' };
             o.name = tdos.args.nextToken(rest) orelse "";
-        }
+        };
         const t: Terminal = try .start(o);
         io.writeFmt("STARTED {d}\r\n", .{t.number});
         return;

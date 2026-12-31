@@ -176,7 +176,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 | Command | Scope |
 |---|---|
 | **`PRINT`, `PRINTER`, `QUEUE`** | Print spooling, printer assignment, and queue management (`T-28`, `SPOOLR`/`QUEMGR`) |
-| **`LOGON`, `LOGOFF`** | User authentication (`USERID.SYS`) |
+| **`LOGON`, `LOGOFF`** *(implemented)* | User authentication (`USERID.SYS`, `SYSLOG.SYS`) with T-14 (syscall `266`): `docs/TURBODOS_ZIG_LOGON.md` |
 | **`FIFO`, `SEND`, `RECEIVE`** | Inter-process FIFO channels and cross-node file/message transfer |
 | **`ATTACH`, `CAPTURE`, `RESET`** | Remote console attach (`CONRMU`), console output capture (`CONCCU`), and remote node reset (`RSTUSR`) via `T-41` and `NETID.SYS` |
 | **`BATCH`, `AUTOLOAD`, `BUFFERS`, `BOOT`** | Batch queue submission, cold/warm-start command lines, disk buffer sizing, and boot-track access |

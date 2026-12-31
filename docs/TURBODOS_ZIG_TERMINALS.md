@@ -46,7 +46,10 @@ t.release();
 
 - Only a privileged user can start or claim a session.
 - `start` without `user` begins as the user of `AUTUSR`, as on the machine's own console.
-  That can be a privileged one. **A server for the network has to check who it is first.**
+  That can be a privileged one. **A server for the network has to check who it is first,**
+  or start the session with `.log_on = true`. Then `LOGON` asks, and the session ends if
+  nobody logs on (`TURBODOS_ZIG_LOGON.md`).
+- A session of a terminal ends when its user logs off.
 - `name` is for the server: the kernel only keeps it. A server that was started again
   can see from it whose sessions are still there.
 - `release` leaves the session running. `end` tells it to end: then read until `Ended`,
@@ -74,11 +77,11 @@ of a session in place of that of an AP.
 | 12 | `up`, 16 bits | 1 = the session runs |
 | 14 | `self`, 16 bits | The caller's own session |
 | 16 | `user` | User number, 0 to 31 |
-| 17 | `flags` | For `op` 3: 1 = begin as `user`, 2 = privileged. Otherwise 2 = the user is privileged |
+| 17 | `flags` | For `op` 3: 1 = begin as `user`, 2 = privileged, 4 = begin with `LOGON`. Otherwise 2 = the user is privileged, 4 = nobody is logged on |
 | 18 | `cols`, 16 bits | For `op` 3 and 5, 0 = leave it. A program in the session gets the size from `CONCTL` |
 | 20 | `rows`, 16 bits | |
 | 22 | `leave` | 1 = the user has pressed Ctrl-S `D` |
-| 24 | `name`, 8 characters | For `op` 3 |
+| 24 | `name`, 8 characters | For `op` 3. After `LOGON`, the user id |
 
 `246` (read) and `247` (write) take the number (32 bits), an address and a length
 (32 bits). The address begins at offset 4 in 32-bit programs, and at offset 8 in 64-bit

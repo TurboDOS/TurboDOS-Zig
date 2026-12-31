@@ -55,6 +55,8 @@ pub const Operation = enum(u32) {
 /// `start`: begin as `user`, instead of the user of `AUTUSR`.
 const SET_USER: u8 = 1;
 const PRIVILEGED: u8 = 2;
+/// `start`: `LOGON` asks who it is. In the answer: nobody is logged on.
+const LOG_ON: u8 = 4;
 
 /// `tdos_con_t`
 pub const Control = extern struct {
@@ -178,11 +180,13 @@ fn isNumber(n: u32) bool {
 }
 
 fn start(ctl: *Control, me: *dspchr.Process) Result {
-    if (ctl.user > 31 or ctl.flags & ~(SET_USER | PRIVILEGED) != 0) return .bad_parameter;
-    const user: ?session.StartUser = if (ctl.flags & SET_USER == 0) null else .{
-        .number = ctl.user,
-        .privileged = ctl.flags & PRIVILEGED != 0,
-    };
+    if (ctl.user > 31 or ctl.flags & ~(SET_USER | PRIVILEGED | LOG_ON) != 0) return .bad_parameter;
+    const user: session.Start = if (ctl.flags & LOG_ON != 0)
+        .log_on
+    else if (ctl.flags & SET_USER == 0)
+        .automatic
+    else
+        .{ .user = .{ .number = ctl.user, .privileged = ctl.flags & PRIVILEGED != 0 } };
     const s = session.spawnTerminal(me, user, ctl.name) catch |err| return switch (err) {
         error.SessionTableFull => .too_many,
         error.OutOfMemory => .no_memory,
@@ -206,7 +210,7 @@ fn fillStatus(ctl: *Control) void {
     ctl.ready = @intFromBool(heldByCaller(s));
     ctl.up = @intFromBool(!s.exiting);
     ctl.user = s.net_session.user;
-    ctl.flags = if (s.net_session.privileged) PRIVILEGED else 0;
+    ctl.flags = if (!s.net_session.logged_on) LOG_ON else if (s.net_session.privileged) PRIVILEGED else 0;
     ctl.cols = con.vterm.cols;
     ctl.rows = con.vterm.rows;
     ctl.leave = @intFromBool(con.leave);

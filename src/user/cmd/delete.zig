@@ -267,8 +267,10 @@ fn runDelete(spec: []const u8, opt_n: bool, opt_y: bool) usize {
         return 1;
     };
 
-    if (target.user != orig_user) {
-        _ = tdos.sys.fUserNum(target.user);
+    if (target.user != orig_user and tdos.sys.fUserNum(target.user) != target.user) {
+        // Only privileged users can do that. Never go on with the wrong files.
+        tdos.io.writeLine("Invalid user number");
+        return 1;
     }
     defer if (target.user != orig_user) {
         _ = tdos.sys.fUserNum(orig_user);

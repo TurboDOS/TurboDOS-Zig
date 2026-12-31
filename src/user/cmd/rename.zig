@@ -343,6 +343,11 @@ fn runRenameCore(
 
     if (target_user != saved_user) {
         ops.setUser(ops.ctx, target_user);
+        if (ops.getUser(ops.ctx) != target_user) {
+            // Only privileged users can do that. Never go on with the wrong files.
+            ops.writeLine("Invalid user number usage");
+            return 1;
+        }
     }
     defer if (target_user != saved_user) {
         ops.setUser(ops.ctx, saved_user);

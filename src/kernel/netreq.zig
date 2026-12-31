@@ -89,6 +89,10 @@ pub const Session = struct {
     pid: u8 = 0,
     user: u8 = 0,
     logged_on: bool = true,
+    /// Since the last log-off no new command has begun (`logon`).
+    logged_off: bool = false,
+    /// Goes up with each log-on and log-off.
+    log_count: u32 = 0,
     privileged: bool = true,
     compat: u8 = 0x80,
     current_drive: u8 = 0,

@@ -66,7 +66,7 @@ pub const Status = extern struct {
     /// This program's own session.
     self: u16 = 0,
     user: u8 = 0,
-    /// 2: privileged.
+    /// 2: privileged. 4: nobody is logged on.
     flags: u8 = 0,
     cols: u16 = 0,
     rows: u16 = 0,
@@ -83,6 +83,9 @@ pub const Options = struct {
     /// The user to begin as. Without it, the user of `AUTUSR`, as on the
     /// machine's own console.
     user: ?struct { number: u5, privileged: bool } = null,
+    /// Nobody is logged on yet: `LOGON` asks who it is. When it ends without a
+    /// user, or when the user logs off, the session ends.
+    log_on: bool = false,
     /// Whose session it is, up to 8 characters. The kernel only keeps it.
     name: []const u8 = "",
     cols: u16 = 80,
@@ -106,7 +109,9 @@ pub const Terminal = struct {
     /// Starts a session. For privileged users.
     pub fn start(options: Options) Error!Terminal {
         var s: Status = .{ .op = 3, .cols = options.cols, .rows = options.rows };
-        if (options.user) |u| {
+        if (options.log_on) {
+            s.flags = 4;
+        } else if (options.user) |u| {
             s.user = u.number;
             s.flags = if (u.privileged) 3 else 1;
         }

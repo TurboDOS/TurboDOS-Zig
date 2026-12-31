@@ -105,6 +105,14 @@ With `SVCFN = 0,"SERVICES","SYS"` in the `.PAR` file, the system starts the prog
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_services.py
 ```
 
+## Logging on (`LOGON` / `LOGOFF`)
+
+With `AUTUSR = 0xFF` in the `.PAR` file, `LOGON` asks for a user id and a password from `USERID.SYS` before anybody can use the machine. Users without privileges stay in their own library. See `docs/TURBODOS_ZIG_LOGON.md`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_logon.py
+```
+
 ## TCP/IP (`NETFRM` / `TCPIP`)
 
 `TCPIP` runs as a service and gives the machine an IPv4 address on the card that it uses for tdfsd. It answers ping, and other programs have TCP connections through it; `ECHOD` is an example. Telnet and SSH come later; the terminals that they need are there (`PTYMGR`, see below). TCP/IP is a program outside the kernel, with zmoltcp (`third_party/zmoltcp`); the kernel module `NETFRM` hands it the frames, and `SOCMGR` connects it with the other programs. See `docs/TURBODOS_ZIG_TCPIP.md`.

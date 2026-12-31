@@ -490,6 +490,8 @@ pub fn build(b: *std.Build) void {
             .{ .name = "TDFDISK", .src = "src/user/cmd/tdfdisk.zig" },
             .{ .name = "FORMAT", .src = "src/user/cmd/format.zig" },
             .{ .name = "SERVICE", .src = "src/user/cmd/service.zig" },
+            .{ .name = "LOGON", .src = "src/user/cmd/logon.zig" },
+            .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
         };
 
@@ -720,6 +722,27 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const logon_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/logon.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const users_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/users.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const user_logon_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/logon.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const netfrm_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/netfrm.zig"),
@@ -938,6 +961,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(cpmsup_tests).step);
     test_step.dependOn(&b.addRunArtifact(emu86_tests).step);
     test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
+    test_step.dependOn(&b.addRunArtifact(logon_tests).step);
+    test_step.dependOn(&b.addRunArtifact(users_tests).step);
+    test_step.dependOn(&b.addRunArtifact(user_logon_tests).step);
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
     test_step.dependOn(&b.addRunArtifact(netfrm_tests).step);
     test_step.dependOn(&b.addRunArtifact(socmgr_tests).step);

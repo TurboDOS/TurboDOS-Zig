@@ -106,8 +106,8 @@ pub const SessionCtx = struct {
     ended: bool = false,
     /// Whose session it is, as the program that started it said (`ptymgr`).
     owner_user_id: [8]u8 = @splat(' '),
-    /// The user to start with, instead of the one of `AUTUSR`.
-    start_user: ?StartUser = null,
+    /// Whom it starts with.
+    start_user: Start = .automatic,
     os_state: osntry.ProcessState = .{},
     line_state: cmdint.LineState = .{},
     do_mgr: domgr.DoManager = domgr.initKernelManager(),
@@ -132,6 +132,14 @@ pub const SessionCtx = struct {
 };
 
 pub const StartUser = struct { number: u8, privileged: bool };
+pub const Start = union(enum) {
+    /// The user of `AUTUSR`, or `log_on` if there is none.
+    automatic,
+    /// Nobody: `LOGON` asks who it is.
+    log_on,
+    /// The program that started the session has checked the user.
+    user: StartUser,
+};
 
 /// First the sessions of users: those of the machine's own console, then those
 /// of `ptymgr`. Then one for each service.
@@ -157,7 +165,7 @@ fn initSessionSlot(s: *SessionCtx, id: SessionId) void {
     s.proc = null;
     s.exiting = false;
     s.owner_user_id = @splat(' ');
-    s.start_user = null;
+    s.start_user = .automatic;
     s.os_state = .{};
     s.do_mgr.ops = domgr.kernelOps();
     s.console.vterm = .{ .session_id = id };
@@ -442,12 +450,12 @@ pub fn spawn(make_foreground: bool) (Error || error{OutOfMemory})!*SessionCtx {
 }
 
 /// Starts a session whose terminal `holder` holds.
-pub fn spawnTerminal(holder: *dspchr.Process, user: ?StartUser, name_of_user: [8]u8) (Error || error{OutOfMemory})!*SessionCtx {
+pub fn spawnTerminal(holder: *dspchr.Process, start: Start, name_of_user: [8]u8) (Error || error{OutOfMemory})!*SessionCtx {
     const s, const i = for (sessions[MAX_SESSIONS..], 0..) |*s, i| {
         if (!s.in_use) break .{ s, i };
     } else return error.SessionTableFull;
     initSessionSlot(s, FIRST_TERMINAL_ID + @as(SessionId, @intCast(i)));
-    s.start_user = user;
+    s.start_user = start;
     s.owner_user_id = name_of_user;
     conmgr.initPty(&s.console, sysgen_par.readConfig().atnchr);
     _ = conmgr.hold(&s.console, holder);
