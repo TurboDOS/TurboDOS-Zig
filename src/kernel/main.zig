@@ -19,6 +19,7 @@ const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
 const svcmgr = @import("svcmgr.zig");
 const netfrm = @import("netfrm.zig");
+const usrsup = @import("usrsup.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -190,6 +191,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         if (netfrm.enabled) link_v3.other_frame_hook = netfrm.onFrame;
         link_v3.start();
         netmgr.init();
+        if (usrsup.enabled) netmgr.request_hook = usrsup.onRequest;
         netmgr.start();
         netreq.init();
         vfs.init();

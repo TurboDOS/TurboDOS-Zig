@@ -10,4 +10,5 @@ SVCMGR		; starts the services named in the file of SVCFN
 NETFRM		; IP frames for one program, such as TCPIP
 SOCMGR		; TCP connections for programs, through TCPIP
 PTYMGR		; terminals that a program holds, for Telnet and the like
+USRSUP		; calls from other machines to a program, for ATTACHD
 RNDMGR		; random numbers for keys

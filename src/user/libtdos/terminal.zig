@@ -72,7 +72,8 @@ pub const Status = extern struct {
     rows: u16 = 0,
     /// 1: the user wants to disconnect.
     leave: u8 = 0,
-    reserved: u8 = 0,
+    /// The attention character, or 0 while the session has none.
+    attention: u8 = 0,
     /// The name given to `start`, filled up with spaces.
     name: [8]u8 = @splat(' '),
 };
@@ -126,6 +127,14 @@ pub const Terminal = struct {
     /// privileged users.
     pub fn claim(number: u32) Error!Terminal {
         var s: Status = .{ .op = 1, .number = number };
+        _ = try control(&s);
+        return .{ .number = number };
+    }
+
+    /// As `claim`, also for a session on the machine's own console. It stays there,
+    /// or can come there: both see all output, and both type.
+    pub fn share(number: u32) Error!Terminal {
+        var s: Status = .{ .op = 6, .number = number };
         _ = try control(&s);
         return .{ .number = number };
     }

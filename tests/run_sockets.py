@@ -313,6 +313,17 @@ def test_programs(m: Machine) -> None:
                     pass
             sess.wait_for(b"0A}")
 
+        # The same port of the other side again, while the old connection waits for late packets.
+        for _ in range(3):
+            sess.run_cmd("SOCTST BYE 4000", expect_prompt=b"LISTENS")
+            start = time.monotonic()
+            with socket.create_connection((THERE, 4000), timeout=20, source_address=(HERE, 45678)) as s:
+                took = time.monotonic() - start
+                while s.recv(100):
+                    pass
+            sess.wait_for(b"0A}")
+            assert took < 3, f"a connection from the same port took {took:.1f} s"
+
         # However a program ends, its connection does too.
         for mode, how in (("BYE", b"GOOD BYE"), ("FAULT", b""), ("HOLD", b"")):
             sess.run_cmd(f"SOCTST {mode} 4000", expect_prompt=b"LISTENS")

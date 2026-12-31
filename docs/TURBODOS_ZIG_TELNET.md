@@ -5,7 +5,8 @@ of its own, which begins with `LOGON` (`TURBODOS_ZIG_LOGON.md`), also when `AUTU
 the machine's own console without a question.
 
 **Nothing is encrypted.** Anyone who can listen on the network sees the passwords and
-everything else. Use it only in a network that you trust.
+everything else. Use it only in a network that you trust. For others there is an SSH server,
+`SSHD`, in the repository TurboDOS86 (`tools/sshd`), because it contains GPL code.
 
 ## Setting it up
 
@@ -72,3 +73,9 @@ if it is there. It runs on all three CPUs: logging on, the size of the window, a
 file, going back to a session after a disconnection, a break and a restart of the services,
 all places taken, clients that don't read or send nonsense, and all 256 bytes in both directions.
 `src/user/cmd/telnetd/protocol.zig` has tests of its own in `zig build test`.
+
+## The source
+
+`src/user/cmd/telnetd` has only the Telnet protocol. Sessions, going back to them, and the
+limits are in `src/user/remote/server.zig`, for every server of this kind. Its first lines
+say what a protocol must offer. `SSHD` and `ATTACHD` use it too, so run their tests after a change there.
