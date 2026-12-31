@@ -420,9 +420,11 @@ pub fn attachUart(con: *ConsoleState, atnchr: u8) void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     const prev = uart_console;
-    const saved_sid = con.vterm.session_id;
+    const old = con.vterm;
     con.* = .{};
-    con.vterm.session_id = saved_sid;
+    con.vterm.session_id = old.session_id;
+    con.vterm.cols = old.cols;
+    con.vterm.rows = old.rows;
     con.vterm.atn_char = atnchr;
     con.vterm.transport_kind = .uart;
     if (prev) |p| {

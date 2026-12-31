@@ -8,7 +8,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const build_options = if (builtin.is_test) struct {} else @import("build_options");
-const hal = if (builtin.is_test) struct {} else @import("hal");
+const hal = if (builtin.is_test) struct {
+    const console_size = .{ .cols = 80, .rows = 24 };
+} else @import("hal");
 const dspchr = if (builtin.is_test) struct {
     pub const Process = struct {
         id: u8 = 0,
@@ -168,7 +170,7 @@ fn initSessionSlot(s: *SessionCtx, id: SessionId) void {
     s.start_user = .automatic;
     s.os_state = .{};
     s.do_mgr.ops = domgr.kernelOps();
-    s.console.vterm = .{ .session_id = id };
+    s.console.vterm = .{ .session_id = id, .cols = hal.console_size.cols, .rows = hal.console_size.rows };
     s.fs_state.session_id = id;
     s.fs_state.reset();
 }

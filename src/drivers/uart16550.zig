@@ -269,6 +269,24 @@ pub fn handleInterrupt() IrqEvents {
     return events;
 }
 
+/// Input from another device of this console, such as its keyboard. Returns
+/// false if the byte got lost because the ring is full.
+/// Caller must hold interrupts disabled, and call the receive handler after it.
+pub fn receiveLocked(b: u8) bool {
+    const head = rx_head;
+    const next = (head + 1) & RX_BUF_MASK;
+    if (atn_char != null and b == atn_char.? and (atn_mark == null or next == rx_tail)) {
+        if (atn_mark == null) atn_mark = head;
+        atn_seen = true;
+        return true;
+    }
+    // A stashed byte came first, and it is there only because the ring was full.
+    if (next == rx_tail or stashed_rx != null) return false;
+    rx_buf[head] = b;
+    rx_head = next;
+    return true;
+}
+
 /// Lowers the interrupt line and raises it again if a request is still open.
 /// For controllers that see only edges (8259), at the end of the ISR.
 pub fn rearmInterrupts() void {
@@ -414,6 +432,22 @@ test "the key after the attention character is found behind typed-ahead input" {
     try std.testing.expectEqual(@as(?u8, 0x13), tryReadLocked());
     beginAttentionLocked();
     try std.testing.expectEqual(@as(?u8, '2'), tryReadAttentionKeyLocked());
+}
+
+test "input from another device goes through the same ring" {
+    const std = @import("std");
+    FakeUart.start();
+    FakeUart.receive("1");
+    for ("2\x133") |b| try std.testing.expect(receiveLocked(b));
+    try std.testing.expect(takeAttentionFlagLocked());
+    try std.testing.expectEqual(@as(?u8, '3'), tryReadAttentionKeyLocked());
+    endAttentionLocked();
+    try std.testing.expectEqual(@as(?u8, '1'), tryReadLocked());
+    try std.testing.expectEqual(@as(?u8, '2'), tryReadLocked());
+    for (0..RX_BUF_SIZE - 1) |_| try std.testing.expect(receiveLocked('x'));
+    try std.testing.expect(!receiveLocked('y'));
+    try std.testing.expect(receiveLocked(0x13));
+    try std.testing.expect(takeAttentionFlagLocked());
 }
 
 test "the attention key is found when the receive ring is full" {

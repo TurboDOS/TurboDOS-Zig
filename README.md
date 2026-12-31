@@ -51,7 +51,7 @@ What differs from TurboDOS 86:
 .tools/zig build -Dgen=sys/PANOG1.GEN       # tdos-pano-g1.elf
 ```
 
-RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 16 MB of RAM. Timer, console (16550 registers) and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. It has run only in that simulator, not on a Pano. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
+RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it has started with its screen and USB keyboard, but without a network: the Ethernet chip is not connected in the FPGA yet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`: `src/drivers/usb_kbd.zig`, `isp1760.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
 
 ## Program memory (`TPAMB`)
 
