@@ -23,7 +23,9 @@ var waiting: [4]?*dspchr.Process = @splat(null);
 
 /// Before any program runs.
 pub fn init() void {
-    if (has_comm) hal.setInterruptHandler(.comm, changed);
+    if (!has_comm) return;
+    hal.setInterruptHandler(.comm, changed);
+    hal.commSetPlaces(@import("sysgen_par.zig").readConfig().usbcom);
 }
 
 fn changed() void {
@@ -201,6 +203,7 @@ const Fake = struct {
         s.rate = rate;
         s.settled = false;
     }
+    pub fn commSetPlaces(_: [2]u16) void {}
     pub fn commSetControls(_: usize, _: u8) void {}
     pub fn currentProcess() ?*Process {
         return &process;

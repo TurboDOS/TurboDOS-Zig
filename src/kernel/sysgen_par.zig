@@ -96,6 +96,9 @@ pub const SysConfig = extern struct {
     /// Drive and name of these files, in FCB format.
     coldfn: [12]u8,
     warmfn: [12]u8,
+    /// Where the adapters of `COMUSB` are, one for each of its ports: the ports of
+    /// the hubs that lead there, a hexadecimal digit each. 0: in any other place.
+    usbcom: [2]u16,
 
     pub fn defaultConfig() SysConfig {
         return .{
@@ -118,6 +121,7 @@ pub const SysConfig = extern struct {
             .ldwarm = 0xFF,
             .coldfn = "\x00COLDSTRTAUT".*,
             .warmfn = "\x00WARMSTRTAUT".*,
+            .usbcom = @splat(0),
         };
     }
 
@@ -149,7 +153,7 @@ comptime {
     if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
     if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
 
-    if (@sizeOf(SysConfig) != 264) @compileError("SysConfig size mismatch");
+    if (@sizeOf(SysConfig) != 268) @compileError("SysConfig size mismatch");
     if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
     if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
     if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
@@ -167,6 +171,7 @@ comptime {
     if (@offsetOf(SysConfig, "tpamb") != 236) @compileError("SysConfig.tpamb offset");
     if (@offsetOf(SysConfig, "ldcold") != 238) @compileError("SysConfig.ldcold offset");
     if (@offsetOf(SysConfig, "coldfn") != 240) @compileError("SysConfig.coldfn offset");
+    if (@offsetOf(SysConfig, "usbcom") != 264) @compileError("SysConfig.usbcom offset");
 }
 
 /// Live `.tdos_par` configuration embedded in the kernel ELF.
@@ -206,6 +211,7 @@ pub const ParKey = enum {
     LDWARM,
     COLDFN,
     WARMFN,
+    USBCOM,
 };
 
 pub const ParseError = error{
@@ -376,6 +382,7 @@ pub fn parsePar(
             current_key = parsed_key;
             scalar_count = 0;
             switch (parsed_key) {
+                .USBCOM => cfg.usbcom = @splat(0),
                 .CKTAST => ckt_tokens = 0,
                 .DSKAST => dsk_tokens = 0,
                 .PTRAST => ptr_tokens = 0,
@@ -516,6 +523,22 @@ pub fn parsePar(
                         setDiag(diag, line_no, tok, "LDCOLD and LDWARM take 0 or 0xFF");
                         return err;
                     };
+                    scalar_count += 1;
+                },
+                .USBCOM => {
+                    if (scalar_count >= cfg.usbcom.len) {
+                        setDiag(diag, line_no, tok, "USBCOM takes two places at most");
+                        return error.TooManyEntries;
+                    }
+                    const place = expectU16(val) catch |err| {
+                        setDiag(diag, line_no, tok, "USBCOM takes the ports of the hubs, such as 0x12");
+                        return err;
+                    };
+                    if (place != 0 and std.mem.indexOfScalar(u16, cfg.usbcom[0..scalar_count], place) != null) {
+                        setDiag(diag, line_no, tok, "USBCOM has the same place twice");
+                        return error.SyntaxError;
+                    }
+                    cfg.usbcom[scalar_count] = place;
                     scalar_count += 1;
                 },
                 .SVCFN, .COLDFN, .WARMFN => {
@@ -690,6 +713,17 @@ test "the files for automatic loading" {
     try std.testing.expectEqualStrings("\x02RV64    AUT", &cfg.warmfn);
     try std.testing.expectError(error.ValueOutOfRange, parsePar("COLDFN = 17,\"A\",\"B\"\n", binds, null));
     try std.testing.expectError(error.TooManyEntries, parsePar("LDWARM = 0,1\n", binds, null));
+}
+
+test "USBCOM has the places of the USB serial adapters" {
+    const base = "CKTAST = (0x0100),(CKTDRA)\n";
+    const binds: GenDriverBindings = .{ .cktdra = .cktvio };
+    try std.testing.expectEqual([2]u16{ 0, 0 }, (try parsePar(base, binds, null)).usbcom);
+    try std.testing.expectEqual([2]u16{ 0x12, 0x131 }, (try parsePar(base ++ "USBCOM = 0x12,0x131\n", binds, null)).usbcom);
+    try std.testing.expectEqual([2]u16{ 0, 0x11 }, (try parsePar(base ++ "USBCOM = 0,0x11\n", binds, null)).usbcom);
+    try std.testing.expectError(error.TooManyEntries, parsePar(base ++ "USBCOM = 1,2,3\n", binds, null));
+    try std.testing.expectError(error.SyntaxError, parsePar(base ++ "USBCOM = 0x12,0x12\n", binds, null));
+    try std.testing.expectError(error.ValueOutOfRange, parsePar(base ++ "USBCOM = 0x12345\n", binds, null));
 }
 
 test "reject unknown .PAR key" {

@@ -560,6 +560,7 @@ pub const commRead = usb_serial.read;
 pub const commWrite = usb_serial.write;
 pub const commSetRate = usb_serial.setRate;
 pub const commSetControls = usb_serial.setControls;
+pub const commSetPlaces = usb_serial.setPlaces;
 
 pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
     usb_msc.setWaitHandler(handler);
