@@ -166,6 +166,7 @@ pub fn unlockCurrentSessionDrives() void {
         defer unlockFatFs();
         fat_fs.unlockSessionDrives(fat_fs.currentSessionId());
     }
+    if (comptime has_disk) rawMedia().* = @splat(null);
 }
 
 pub fn setClockFn(f: ?ClockFn) void {
@@ -798,15 +799,38 @@ fn mapBlkErr(err: blkdev.Error) RawDiskErr {
     };
 }
 
+var raw_media_without_fat: if (has_disk and !has_vfs_fat32) [blkdev.MAX_DEVICES]?u32 else void = if (has_disk and !has_vfs_fat32) @splat(null) else {};
+
+fn rawMedia() *[blkdev.MAX_DEVICES]?u32 {
+    return if (comptime has_vfs_fat32) fat_fs.rawMedia() else &raw_media_without_fat;
+}
+
+/// What a program writes was made for the medium that it has read (or, if it has
+/// read none, on which it began to write), and must not end up on another one.
+/// When it reads again it knows the new one.
+fn checkRawMedia(dev_idx: u8) error{ InvalidDevice, NotReady }!void {
+    if (dev_idx >= blkdev.MAX_DEVICES) return error.InvalidDevice;
+    if (comptime has_vfs_fat32) {
+        if (fat_fs.hasLostLock(dev_idx)) return error.NotReady;
+    }
+    if (rawMedia()[dev_idx]) |media| {
+        if (media != blkdev.knownMedia(dev_idx)) return error.NotReady;
+    }
+}
+
 pub fn rawDiskRead(dev_idx: u8, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
     if (comptime !has_disk) return error.Unsupported;
     if (comptime has_vfs_fat32) {
         lockFatFs();
         defer unlockFatFs();
-        return blkdev.readSectors(dev_idx, lba, count, buf);
+        if (fat_fs.hasLostLock(dev_idx)) return error.NotReady;
+        try blkdev.readSectors(dev_idx, lba, count, buf);
+        rawMedia()[dev_idx] = blkdev.knownMedia(dev_idx);
+        return;
     }
     _ = blkdev.takeMediaChange(dev_idx);
-    return blkdev.readSectors(dev_idx, lba, count, buf);
+    try blkdev.readSectors(dev_idx, lba, count, buf);
+    rawMedia()[dev_idx] = blkdev.knownMedia(dev_idx);
 }
 
 fn isOverlappingDriveRo(drv_idx: u8) bool {
@@ -827,6 +851,7 @@ pub fn rawDiskWrite(dev_idx: u8, drv_idx: u8, lba: u64, count: usize, buf: []con
     if (comptime has_vfs_fat32) {
         lockFatFs();
         defer unlockFatFs();
+        try checkRawMedia(dev_idx);
         if (drv_idx < 16) {
             if (drive_table[drv_idx] != .local or drive_table[drv_idx].local.unit != dev_idx) {
                 return error.InvalidDevice;
@@ -845,6 +870,7 @@ pub fn rawDiskWrite(dev_idx: u8, drv_idx: u8, lba: u64, count: usize, buf: []con
             return error.InvalidDevice;
         }
         blkdev.writeSectors(dev_idx, lba, count, buf) catch |err| return mapBlkErr(err);
+        rawMedia()[dev_idx] = blkdev.knownMedia(dev_idx);
         return;
     }
     if (drv_idx < 16) {
@@ -858,7 +884,9 @@ pub fn rawDiskWrite(dev_idx: u8, drv_idx: u8, lba: u64, count: usize, buf: []con
         return error.InvalidDevice;
     }
     _ = blkdev.takeMediaChange(dev_idx);
+    try checkRawMedia(dev_idx);
     blkdev.writeSectors(dev_idx, lba, count, buf) catch |err| return mapBlkErr(err);
+    rawMedia()[dev_idx] = blkdev.knownMedia(dev_idx);
 }
 
 pub fn rawDiskFlushInvalidate(dev_idx: u8, drv_idx: u8) RawDiskErr!void {
@@ -867,6 +895,7 @@ pub fn rawDiskFlushInvalidate(dev_idx: u8, drv_idx: u8) RawDiskErr!void {
     if (comptime has_vfs_fat32) {
         lockFatFs();
         defer unlockFatFs();
+        try checkRawMedia(dev_idx);
         if (drv_idx < 16) {
             if (fat_fs.isDriveLockedByOther(drv_idx) or fat_fs.hasOpenFilesOnOverlappingDrives(drv_idx)) return error.Busy;
             blkdev.flush(dev_idx) catch |err| switch (err) {
@@ -885,6 +914,7 @@ pub fn rawDiskFlushInvalidate(dev_idx: u8, drv_idx: u8) RawDiskErr!void {
         return;
     }
     _ = blkdev.takeMediaChange(dev_idx);
+    try checkRawMedia(dev_idx);
     blkdev.flush(dev_idx) catch |err| switch (err) {
         error.Unsupported => {},
         else => return mapBlkErr(err),
@@ -1092,8 +1122,13 @@ test "vfs rawDiskWrite/FlushInvalidate overlap RO, open-file, and T-25 lock prot
         fn name(_: usize) []const u8 {
             return "vd0";
         }
+        var medium: u32 = 1;
+        fn media(_: usize) u32 {
+            return medium;
+        }
     };
     MockBlk.data = img;
+    MockBlk.medium = 1;
 
     const SessEnv = struct {
         var s1: SessionFsState = .{ .session_id = 1 };
@@ -1119,6 +1154,7 @@ test "vfs rawDiskWrite/FlushInvalidate overlap RO, open-file, and T-25 lock prot
         .sectorSize = MockBlk.sectorSize,
         .isReadOnly = MockBlk.isReadOnly,
         .name = MockBlk.name,
+        .media = MockBlk.media,
     }, 0);
     fat_fs.resetBlockOps();
     initFromConfig(cfg);
@@ -1160,4 +1196,39 @@ test "vfs rawDiskWrite/FlushInvalidate overlap RO, open-file, and T-25 lock prot
     try rawDiskWrite(0, 1, 10, 1, &sec);
     try rawDiskFlushInvalidate(0, 1);
     try std.testing.expectEqual(@as(u8, 0), try lockDrive(1, false));
+
+    // Another medium. What the program read from the first isn't written to it,
+    // also not after it has locked the drive on the new one (TDFDISK, FORMAT).
+    const second = try alloc.dupe(u8, img);
+    defer alloc.free(second);
+    try rawDiskRead(0, 0, 1, &sec);
+    MockBlk.data = second;
+    MockBlk.medium = 2;
+    try std.testing.expectError(error.NotReady, rawDiskWrite(0, 0xFF, 0, 1, &sec));
+    try std.testing.expectEqual(@as(u8, 0), try lockDrive(1, true));
+    try std.testing.expectError(error.NotReady, rawDiskWrite(0, 1, 10, 1, &sec));
+    try std.testing.expectError(error.NotReady, rawDiskFlushInvalidate(0, 1));
+    try std.testing.expectEqualSlices(u8, img, second);
+    // After it has read the new one it can.
+    try rawDiskRead(0, 0, 1, &sec);
+    try rawDiskWrite(0, 1, 10, 1, &sec);
+
+    // Changed under a lock: reading (FORMAT verifies) doesn't help either, and the
+    // lock doesn't keep others out.
+    const third = try alloc.dupe(u8, second);
+    defer alloc.free(third);
+    MockBlk.data = third;
+    MockBlk.medium = 3;
+    @memset(&sec, 0x77);
+    try std.testing.expectError(error.NotReady, rawDiskRead(0, 0, 1, &sec));
+    try std.testing.expectError(error.NotReady, rawDiskWrite(0, 1, 10, 1, &sec));
+    try std.testing.expectError(error.NotReady, rawDiskFlushInvalidate(0, 0xFF));
+    try std.testing.expectEqualSlices(u8, second, third);
+    SessEnv.cur = &SessEnv.s2;
+    try rawDiskRead(0, 0, 1, &sec);
+    try rawDiskWrite(0, 1, 10, 1, &sec);
+    SessEnv.cur = &SessEnv.s1;
+    // The next program of the session starts afresh.
+    unlockCurrentSessionDrives();
+    try rawDiskWrite(0, 1, 10, 1, &sec);
 }

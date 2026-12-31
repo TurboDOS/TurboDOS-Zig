@@ -215,8 +215,9 @@ fn resetDevice(u: *Unit) void {
 fn probe(u: *Unit) CommandError!void {
     const how: How = .{ .polled = true, .timeout = TIMEOUT_PROBE };
     _ = command(u, how, &.{ TEST_UNIT_READY, 0, 0, 0, 0, 0 }, .none) catch |err| {
+        if (err != error.Refused) return err;
         // The sense data has to be read, or a stick says "attention" forever.
-        if (err == error.Refused) _ = try sense(u, how);
+        _ = try sense(u, how);
         return;
     };
     var cap: [8]u8 = undefined;
@@ -325,6 +326,10 @@ fn command(u: *Unit, how: How, cdb: []const u8, data: Data) CommandError!usize {
     if (u.in.len != csw.len) return error.Broken;
     usb.host.readBulk(u.slot, &csw);
     if (!std.mem.eql(u8, csw[0..4], "USBS") or std.mem.readInt(u32, csw[4..8], .little) != u.tag) return error.Broken;
+    // What a stick didn't take of a write may show only here. Not for reads, where
+    // `moved` says it, and not more than there was: some sticks put nonsense here.
+    const residue = std.mem.readInt(u32, csw[8..12], .little);
+    if (data == .out and residue <= moved) moved -= residue;
     return switch (csw[12]) {
         0 => moved,
         1 => error.Refused,
@@ -440,7 +445,7 @@ pub fn flush(unit: usize) Error!void {
 // A stick for the tests, that answers at once. `faults` makes one command fail.
 const TestStick = struct {
     const config = [_]u8{ 9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 8, 6, 0x50, 0, 7, 5, 0x81, 2, 0, 2, 0, 7, 5, 0x02, 2, 0, 2, 0 };
-    const Fault = enum { none, stall_data, bad_tag, silent, refuse, unplug };
+    const Fault = enum { none, stall_data, bad_tag, silent, refuse, unplug, take_less, wedged };
 
     var disk: [32 * SECTOR]u8 = undefined;
     var fault: Fault = .none;
@@ -496,6 +501,7 @@ const TestStick = struct {
     fn control(_: usb.Target, s: [8]u8, _: []u8, _: usb.DelayFn) usb.Error!usize {
         if (s[1] == 0xFF) {
             resets += 1;
+            if (fault == .wedged) fault = .none;
             stage = .command;
         }
         if (s[1] == 1 and s[4] == 0x81) in_toggle = false;
@@ -523,6 +529,7 @@ const TestStick = struct {
     fn start(_: u8, b: *usb.Bulk, data: []const u8, len: usize) void {
         b.state = .busy;
         const hit = fault != .none and (if (stage == .command) data[15] else cbw[15]) == fault_op;
+        if (fault == .wedged) return finish(b, .stalled, 0);
         if (hit and fault == .silent) {
             fault = .none;
             return;
@@ -560,6 +567,7 @@ const TestStick = struct {
                     answer[4] ^= 1;
                 }
                 @memset(answer[8..12], 0);
+                if (hit and fault == .take_less) std.mem.writeInt(u32, answer[8..12], SECTOR, .little);
                 answer[12] = status;
                 finish(b, .done, 13);
             },
@@ -666,6 +674,26 @@ test "a stalled, garbled or silent command is done again after a reset" {
             try std.testing.expectEqual(@as(u32, 1), info(0).?.media);
         }
     }
+}
+
+test "a stick that takes less than it was sent" {
+    try TestStick.getReady();
+    TestStick.fault = .take_less;
+    TestStick.fault_op = WRITE;
+    const buf: [2 * SECTOR]u8 = @splat(0x77);
+    try std.testing.expectError(error.IoError, writeSectors(0, 1, 2, &buf));
+    // For a read it means nothing.
+    TestStick.fault_op = READ;
+    var in: [2 * SECTOR]u8 = undefined;
+    try readSectors(0, 1, 2, &in);
+}
+
+test "a stick that waits for a reset when it is plugged in" {
+    try TestStick.setUp();
+    TestStick.fault = .wedged;
+    for (0..4) |_| look();
+    try std.testing.expectEqual(@as(usize, 1), TestStick.resets);
+    try std.testing.expectEqual(@as(u64, 32), info(0).?.sector_count);
 }
 
 test "a stick that is pulled out during a read" {
