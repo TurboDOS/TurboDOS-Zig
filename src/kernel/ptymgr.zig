@@ -77,7 +77,8 @@ pub const Control = extern struct {
     rows: u16 = 0,
     /// 1: the user wants to disconnect (attention key `D`).
     leave: u8 = 0,
-    reserved: u8 = 0,
+    /// The attention character, or 0 while the session has none.
+    attention: u8 = 0,
     /// Whose session it is. The kernel only keeps it, for the next holder.
     name: [8]u8 = @splat(' '),
 };
@@ -214,6 +215,7 @@ fn fillStatus(ctl: *Control) void {
     ctl.cols = con.vterm.cols;
     ctl.rows = con.vterm.rows;
     ctl.leave = @intFromBool(con.leave);
+    ctl.attention = con.vterm.effectiveAttentionChar() orelse 0;
     ctl.name = s.owner_user_id;
 }
 

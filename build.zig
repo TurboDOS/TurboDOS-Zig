@@ -30,6 +30,7 @@ const GenConfig = struct {
     has_socmgr: bool = false,
     has_ptymgr: bool = false,
     has_rndmgr: bool = false,
+    has_usrsup: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -48,7 +49,6 @@ const planned_unbuilt_modules = [_][]const u8{
     "PLAT_VF2",
     "PLAT_DUOS",
     "PLAT_RP2350",
-    "USRSUP",
     "SPOOLR",
     "QUEMGR",
     "NETFWD",
@@ -151,6 +151,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_ptymgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "RNDMGR")) {
                 cfg.has_rndmgr = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "USRSUP")) {
+                cfg.has_usrsup = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -270,6 +272,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_socmgr", gen_cfg.has_socmgr);
     opts.addOption(bool, "has_ptymgr", gen_cfg.has_ptymgr);
     opts.addOption(bool, "has_rndmgr", gen_cfg.has_rndmgr);
+    opts.addOption(bool, "has_usrsup", gen_cfg.has_usrsup);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
@@ -501,6 +504,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
+            .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
         };
 
         // What the servers for sessions over the network share.
@@ -520,7 +524,9 @@ pub fn build(b: *std.Build) void {
                 .strip = true,
             });
             cmd_mod.addImport("libtdos", libtdos_mod);
-            if (std.mem.eql(u8, cmd_prog.name, "TELNETD")) cmd_mod.addImport("remote", remote_mod);
+            for ([_][]const u8{ "TELNETD", "ATTACHD" }) |name| {
+                if (std.mem.eql(u8, cmd_prog.name, name)) cmd_mod.addImport("remote", remote_mod);
+            }
             if (arch == .x86_64) {
                 cmd_mod.addAssemblyFile(b.path("src/user/x86_64/crt0.S"));
             } else {
@@ -782,6 +788,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const usrsup_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/usrsup.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const socmgr_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/socmgr.zig"),
@@ -1000,6 +1013,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
     test_step.dependOn(&b.addRunArtifact(netfrm_tests).step);
     test_step.dependOn(&b.addRunArtifact(random_tests).step);
+    test_step.dependOn(&b.addRunArtifact(usrsup_tests).step);
     test_step.dependOn(&b.addRunArtifact(socmgr_tests).step);
     test_step.dependOn(&b.addRunArtifact(tcpip_config_tests).step);
     test_step.dependOn(&run_par_tool_tests.step);

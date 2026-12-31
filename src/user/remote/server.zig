@@ -1,4 +1,5 @@
-//! The part that the servers for sessions over the network share (`TELNETD`, `SSHD`):
+//! The part that the servers for sessions over the network share (`TELNETD`, `SSHD`,
+//! `ATTACHD`):
 //! each connection gets a session of its own (`PTYMGR`). A session goes on when its
 //! connection ends, whatever the reason. Whoever logs on again under the same name can
 //! go back to it.
@@ -18,6 +19,14 @@
 //! - `wants(link, keys) wait.Events`: what to wait for. `keys`: there is room for some.
 //! - `stop(link)`, before the socket is closed.
 //! - `refuse(socket)`: a connection too many.
+//!
+//! Without TCP it also has a `Door`, which takes the place of `TcpDoor` here, and then
+//! `socket` above is a `Door.Handle`. It can have these as well:
+//!
+//! - `opened(link, number)`: the session that this connection has now.
+//! - `wanted(link) ?u32`: the session that the user has asked for, instead of the
+//!   question about old ones. 0: a new one.
+//! - `takeAttention(link) ?u8`: a key that goes before all others, which are dropped.
 
 const std = @import("std");
 const tdos = @import("libtdos");
@@ -52,6 +61,58 @@ const LOGON_TIME = 120_000;
 const KEYS_TIME = 10_000;
 /// How often to look for a request to stop, in ticks.
 const LOOK_TICKS = 25;
+
+/// How connections come over TCP. `Error` in any function of a door means that no more
+/// come, until `isBack`.
+pub const TcpDoor = struct {
+    pub const Handle = Socket;
+    pub const Conn = struct {
+        s: Socket,
+        peer: socket.Peer,
+
+        fn writeName(self: *const Conn) void {
+            const a = self.peer.addr;
+            io.writeFmt("{d}.{d}.{d}.{d}", .{ a[0], a[1], a[2], a[3] });
+        }
+    };
+    pub const describe = socket.describe;
+    /// What it needs, for the log.
+    pub const NEEDS = "TCPIP";
+    pub const now = tcpNow;
+
+    listener: Socket,
+
+    fn open(port: u16) socket.Error!TcpDoor {
+        const self: TcpDoor = .{ .listener = try Socket.listen(port, 8) };
+        return self;
+    }
+
+    fn close(self: TcpDoor) void {
+        self.listener.close();
+    }
+
+    fn item(self: TcpDoor) wait.Item {
+        return .ofSocket(self.listener, .{ .readable = true });
+    }
+
+    fn itemOf(s: Socket, want: wait.Events) ?wait.Item {
+        return .ofSocket(s, want);
+    }
+
+    /// The next connection, when `item` was ready. Null: there is none (any more).
+    fn accept(self: TcpDoor) socket.Error!?Conn {
+        var conn: Conn = undefined;
+        conn.s = self.listener.accept(0, &conn.peer) catch |err| return if (err == error.Again) null else err;
+        return conn;
+    }
+
+    fn isBack() bool {
+        _ = socket.localAddress() catch return false;
+        return true;
+    }
+};
+
+const tcpNow = now;
 
 /// Sessions that have been told to end, and still have output.
 var dying: [MAX_CLIENTS]?Terminal = @splat(null);
@@ -95,13 +156,17 @@ fn shouldStop(is_service: bool) bool {
 }
 
 pub fn Server(comptime Link: type) type {
+    const Door = if (@hasDecl(Link, "Door")) Link.Door else TcpDoor;
     return struct {
+        fn since(start: u32) u32 {
+            return Door.now() -% start;
+        }
+
         var clients: [MAX_CLIENTS]Client = @splat(.{});
 
         const Client = struct {
             used: bool = false,
-            s: Socket = undefined,
-            peer: socket.Peer = undefined,
+            conn: Door.Conn = undefined,
             term: Terminal = undefined,
             link: Link = undefined,
             state: union(enum) {
@@ -129,17 +194,20 @@ pub fn Server(comptime Link: type) type {
             text_len: usize = 0,
 
             fn items(self: *const Client, list: []wait.Item) usize {
-                list[0] = .ofSocket(self.s, self.link.wants(self.keys_len == 0 and self.state != .ending));
+                const n: usize = if (Door.itemOf(self.conn.s, self.link.wants(self.keys_len == 0 and self.state != .ending))) |item| blk: {
+                    list[0] = item;
+                    break :blk 1;
+                } else 0;
                 switch (self.state) {
-                    .opening, .ending, .question => return 1,
+                    .opening, .ending, .question => return n,
                     .log_on, .running => {},
                 }
                 const want: wait.Events = .{ .readable = self.link.canSay() and self.text_len == 0, .writable = self.keys_len > 0 };
                 // The end of a session is always reported. Who waits for the network alone
                 // can't do anything about it yet.
-                if (!want.any()) return 1;
-                list[1] = .ofTerminal(self.term, want);
-                return 2;
+                if (!want.any()) return n;
+                list[n] = .ofTerminal(self.term, want);
+                return n + 1;
             }
 
             /// Does what is possible without waiting. False when the connection is over.
@@ -147,7 +215,7 @@ pub fn Server(comptime Link: type) type {
                 // Not for ever: others want to be served too.
                 for (0..8) |_| {
                     var some = self.link.pump() catch return self.lost();
-                    if (self.state == .ending) return !self.link.finished() and passed(self.state.ending) < KEYS_TIME;
+                    if (self.state == .ending) return !self.link.finished() and since(self.state.ending) < KEYS_TIME;
                     if (self.state == .opening) {
                         some = self.open() or some;
                         if (self.state == .opening) {
@@ -166,7 +234,7 @@ pub fn Server(comptime Link: type) type {
             /// Starts the session, when the protocol says which.
             fn open(self: *Client) bool {
                 const new = self.link.newSession() orelse {
-                    if (passed(self.state.opening) < LOGON_TIME) return false;
+                    if (since(self.state.opening) < LOGON_TIME) return false;
                     self.leave("");
                     return true;
                 };
@@ -175,16 +243,28 @@ pub fn Server(comptime Link: type) type {
                     return true;
                 };
                 self.first_keys = new.first_keys;
-                self.state = .{ .log_on = now() };
+                self.opened();
+                self.state = .{ .log_on = Door.now() };
                 return true;
+            }
+
+            fn opened(self: *Client) void {
+                if (@hasDecl(Link, "opened")) self.link.opened(self.term.number);
             }
 
             fn takeInput(self: *Client) socket.Error!bool {
                 var some = false;
+                if (@hasDecl(Link, "takeAttention")) if (self.link.takeAttention()) |key| {
+                    self.keys[0] = key;
+                    self.keys_at = 0;
+                    self.keys_len = 1;
+                    self.keys_since = Door.now();
+                    some = true;
+                };
                 if (self.keys_len == 0) {
                     self.keys_len = try self.link.keys(&self.keys, &some);
                     if (self.link.takeSize()) |size| self.term.setSize(size.cols, size.rows);
-                    if (self.keys_len > 0) self.keys_since = now();
+                    if (self.keys_len > 0) self.keys_since = Door.now();
                 }
                 if (self.keys_len == 0) return some;
                 if (self.state == .question) {
@@ -196,10 +276,10 @@ pub fn Server(comptime Link: type) type {
                 const n = self.term.write(self.keys[self.keys_at..self.keys_len]) catch self.keys_len - self.keys_at;
                 self.usedKeys(n);
                 if (n > 0) {
-                    self.keys_since = now();
+                    self.keys_since = Door.now();
                     self.stuck = false;
                 }
-                if (self.keys_len == 0 or (!self.stuck and passed(self.keys_since) < KEYS_TIME)) return n > 0 or some;
+                if (self.keys_len == 0 or (!self.stuck and since(self.keys_since) < KEYS_TIME)) return n > 0 or some;
                 if (!self.stuck) self.link.say("\x07");
                 self.stuck = true;
                 // The key that ends the program can be among them.
@@ -241,7 +321,7 @@ pub fn Server(comptime Link: type) type {
 
             fn end(self: *Client) void {
                 self.link.finish();
-                self.state = .{ .ending = now() };
+                self.state = .{ .ending = Door.now() };
             }
 
             /// Does the user want to disconnect? Is somebody logged on now? True when that
@@ -258,20 +338,32 @@ pub fn Server(comptime Link: type) type {
                     self.loggedOn(&st);
                     return true;
                 }
-                if (passed(self.state.log_on) < LOGON_TIME) return false;
+                if (since(self.state.log_on) < LOGON_TIME) return false;
                 self.leave("\r\nToo late. Connect again.\r\n");
                 return true;
             }
 
             /// For the log: somebody may be guessing passwords.
             fn noteStranger(self: *const Client) void {
-                const a = self.peer.addr;
-                io.writeFmt("No log-on from {d}.{d}.{d}.{d}\r\n", .{ a[0], a[1], a[2], a[3] });
+                io.writeStr("No log-on from ");
+                self.conn.writeName();
+                io.writeStr("\r\n");
             }
 
             fn loggedOn(self: *Client, st: *const terminal.Status) void {
-                const a = self.peer.addr;
-                io.writeFmt("{s} from {d}.{d}.{d}.{d}, session {d}\r\n", .{ st.name, a[0], a[1], a[2], a[3], st.number });
+                io.writeFmt("{s} from ", .{st.name});
+                self.conn.writeName();
+                io.writeFmt(", session {d}\r\n", .{st.number});
+                if (@hasDecl(Link, "wanted")) if (self.link.wanted()) |n| {
+                    if (n == 0 or n == st.number) {
+                        self.state = .running;
+                        _ = self.term.write(self.first_keys) catch {};
+                        return;
+                    }
+                    if (mayHave(st, n) and self.goBack(st, n)) return;
+                    var buf: [60]u8 = undefined;
+                    self.link.say(std.fmt.bufPrint(&buf, "\r\nSession {d} is not there, not yours, or in use.\r\n", .{n}) catch "");
+                };
                 self.askAfter(st, terminal.FIRST_NUMBER);
             }
 
@@ -281,10 +373,7 @@ pub fn Server(comptime Link: type) type {
                 var n = first;
                 while (n <= terminal.LAST_NUMBER) : (n += 1) {
                     if (n == st.number) continue;
-                    const old = terminal.status(n) catch continue;
-                    if (old.up == 0 or old.owner != 0 or old.flags != st.flags or !std.mem.eql(u8, &old.name, &st.name)) continue;
-                    // Privileged users can have changed the number there.
-                    if (old.user != st.user and st.flags & 2 == 0) continue;
+                    if (!mayHave(st, n)) continue;
                     self.state = .{ .question = n };
                     var buf: [80]u8 = undefined;
                     self.link.say(std.fmt.bufPrint(&buf, "\r\nYour session {d} still runs. Go back to it (y/n)? ", .{n}) catch return);
@@ -294,21 +383,35 @@ pub fn Server(comptime Link: type) type {
                 _ = self.term.write(self.first_keys) catch {};
             }
 
+            /// Is session `n` one of this user, and free?
+            fn mayHave(st: *const terminal.Status, n: u32) bool {
+                const old = terminal.status(n) catch return false;
+                if (old.up == 0 or old.owner != 0 or old.flags != st.flags or !std.mem.eql(u8, &old.name, &st.name)) return false;
+                // Privileged users can have changed the number there.
+                return old.user == st.user or st.flags & 2 != 0;
+            }
+
+            /// Takes session `n` instead of the one that `LOGON` has run in.
+            fn goBack(self: *Client, st: *const terminal.Status, n: u32) bool {
+                const old = Terminal.claim(n) catch return false;
+                self.text_len = 0;
+                old.setSize(st.cols, st.rows);
+                endSession(self.term);
+                self.term = old;
+                self.state = .running;
+                self.opened();
+                return true;
+            }
+
             fn answerQuestion(self: *Client, key: u8) void {
                 const n = self.state.question;
                 switch (key) {
                     'y', 'Y' => {
                         self.link.say("Y\r\n");
                         const st = terminal.status(self.term.number) catch return self.leave("");
-                        const old = Terminal.claim(n) catch {
-                            self.link.say("It has ended.\r\n");
-                            return self.askAfter(&st, n + 1);
-                        };
-                        self.text_len = 0;
-                        old.setSize(st.cols, st.rows);
-                        endSession(self.term);
-                        self.term = old;
-                        self.state = .running;
+                        if (self.goBack(&st, n)) return;
+                        self.link.say("It has ended.\r\n");
+                        self.askAfter(&st, n + 1);
                     },
                     'n', 'N' => {
                         self.link.say("N\r\n");
@@ -348,7 +451,7 @@ pub fn Server(comptime Link: type) type {
 
             fn close(self: *Client) void {
                 self.link.stop();
-                self.s.close();
+                self.conn.s.close();
                 self.used = false;
             }
         };
@@ -361,42 +464,39 @@ pub fn Server(comptime Link: type) type {
             };
             const is_service = tdos.service.isService();
             while (true) {
-                const listener = Socket.listen(port, 8) catch |err| {
+                var door = Door.open(port) catch |err| {
                     // The service manager starts it again, when TCPIP is back.
-                    io.writeFmt(Link.NAME ++ ": {s}\r\n", .{socket.describe(err)});
+                    io.writeFmt(Link.NAME ++ ": {s}\r\n", .{Door.describe(err)});
                     return 1;
                 };
-                io.writeFmt(Link.NAME ++ ": port {d}\r\n", .{port});
+                if (port != 0) io.writeFmt(Link.NAME ++ ": port {d}\r\n", .{port});
                 if (is_service) tdos.service.reportReady() else io.writeLine("Q ends it");
-                const stop = serve(listener, is_service);
+                const stop = serve(&door, is_service);
                 for (&clients) |*c| if (c.used) {
                     c.leave("\r\nThe " ++ Link.TITLE ++ " server ends.\r\n");
                     for (0..8) |_| if (!(c.link.pump() catch false)) break;
                     c.close();
                 };
-                listener.close();
+                door.close();
                 sweep();
                 if (stop) return 0;
-                // TCPIP has ended. It may be back soon.
-                io.writeLine(Link.NAME ++ ": waits for TCPIP");
+                // `TCPIP` has ended. It may be back soon.
+                io.writeLine(Link.NAME ++ ": waits for " ++ Door.NEEDS);
                 while (true) {
                     if (shouldStop(is_service)) return 0;
                     sweep();
-                    _ = socket.localAddress() catch {
-                        _ = tdos.sys.pDelay(LOOK_TICKS);
-                        continue;
-                    };
-                    break;
+                    if (Door.isBack()) break;
+                    _ = tdos.sys.pDelay(LOOK_TICKS);
                 }
             }
         }
 
         /// True when it should stop, false when `TCPIP` is gone.
-        fn serve(listener: Socket, is_service: bool) bool {
+        fn serve(door: *Door, is_service: bool) bool {
             while (true) {
                 if (shouldStop(is_service)) return true;
                 var items: [2 * MAX_CLIENTS + 1 + MAX_CLIENTS]wait.Item = undefined;
-                items[0] = .ofSocket(listener, .{ .readable = true });
+                items[0] = door.item();
                 var n: usize = 1;
                 for (&clients) |*c| if (c.used) {
                     n += c.items(items[n..]);
@@ -412,13 +512,14 @@ pub fn Server(comptime Link: type) type {
                 for (&clients) |*c| if (c.used and !c.step()) c.close();
                 sweep();
                 if (!items[0].got.any()) continue;
-                var peer: socket.Peer = undefined;
-                const s = listener.accept(0, &peer) catch |err| if (err == error.Again) continue else return false;
-                welcome(s, peer);
+                const conn = door.accept() catch return false;
+                if (conn) |new| welcome(new);
+                // It can have brought something for the others too.
+                if (Door != TcpDoor) for (&clients) |*c| if (c.used and !c.step()) c.close();
             }
         }
 
-        fn welcome(s: Socket, peer: socket.Peer) void {
+        fn welcome(conn: Door.Conn) void {
             var strangers: usize = 0;
             var free: ?*Client = null;
             for (&clients) |*c| {
@@ -426,24 +527,23 @@ pub fn Server(comptime Link: type) type {
                     free = c;
                 } else if (c.state == .log_on or c.state == .opening) strangers += 1;
             }
-            const place = free orelse return refuse(s);
-            if (strangers >= MAX_STRANGERS) return refuse(s);
+            const place = free orelse return refuse(conn.s);
+            if (strangers >= MAX_STRANGERS) return refuse(conn.s);
             // One field at a time: a link can be too big for the stack.
-            place.s = s;
-            place.peer = peer;
-            place.state = .{ .opening = now() };
+            place.conn = conn;
+            place.state = .{ .opening = Door.now() };
             place.first_keys = "";
             place.keys_at = 0;
             place.keys_len = 0;
             place.stuck = false;
             place.text_len = 0;
-            place.link.start(s) catch return refuse(s);
+            place.link.start(conn.s) catch return refuse(conn.s);
             place.used = true;
             // Else it would wait for the other side, which may say nothing.
             if (!place.step()) place.close();
         }
 
-        fn refuse(s: Socket) void {
+        fn refuse(s: Door.Handle) void {
             Link.refuse(s);
             s.close();
         }
