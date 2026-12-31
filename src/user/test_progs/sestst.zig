@@ -445,17 +445,51 @@ fn cmdPtyRead(rest: *[]const u8) usize {
     return 0;
 }
 
+fn cmdLockdrv(rest: *[]const u8) usize {
+    const drv_tok = tdos.args.nextToken(rest) orelse {
+        tdos.io.writeLine("Usage: SESTST LOCKDRV <drv:>");
+        return 1;
+    };
+    if (tdos.args.nextToken(rest) != null) {
+        tdos.io.writeLine("Usage: SESTST LOCKDRV <drv:>");
+        return 1;
+    }
+    const split = tdos.path.splitDrive(drv_tok) catch {
+        tdos.io.writeLine("LOCKDRV INVALID DRIVE");
+        return 1;
+    };
+    const drv = split.drive orelse {
+        tdos.io.writeLine("LOCKDRV INVALID DRIVE");
+        return 1;
+    };
+    if (split.rest.len != 0) {
+        tdos.io.writeLine("LOCKDRV INVALID DRIVE");
+        return 1;
+    }
+
+    const lock_rc = tdos.tdos.tdosLockDrive(drv, true);
+    tdos.io.writeFmt("LOCKDRV HELD {d}\r\n", .{lock_rc});
+    if (lock_rc != 0) return 1;
+
+    waitForRawChar('q', 'Q');
+
+    const unlock_rc = tdos.tdos.tdosLockDrive(drv, false);
+    tdos.io.writeFmt("LOCKDRV RELEASED {d}\r\n", .{unlock_rc});
+    return if (unlock_rc == 0) 0 else 1;
+}
+
 export fn main() callconv(.c) usize {
     var tail_buf: [127]u8 = undefined;
     var rest = tdos.args.readTail(&tail_buf);
 
     const sub = tdos.args.nextToken(&rest) orelse {
-        tdos.io.writeLine("Usage: SESTST <MEMFP|LOCK|FATWRITE|OPENMODE|HANGRAW|PTY|PTYRAW|PTYREAD> ...");
+        tdos.io.writeLine("Usage: SESTST <MEMFP|LOCK|LOCKDRV|FATWRITE|OPENMODE|HANGRAW|PTY|PTYRAW|PTYREAD> ...");
         return 1;
     };
 
     if (std.ascii.eqlIgnoreCase(sub, "MEMFP")) return cmdMemfp(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "LOCK")) return cmdLock(&rest);
+    if (std.ascii.eqlIgnoreCase(sub, "LOCKDRV")) return cmdLockdrv(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "FATWRITE")) return cmdFatwrite(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "OPENMODE")) return cmdOpenmode(&rest);
     if (std.ascii.eqlIgnoreCase(sub, "HANGRAW")) return cmdHangraw(&rest);

@@ -17,7 +17,9 @@ const hal = if (builtin.is_test) struct {
         return 0;
     }
 } else @import("hal");
-const dspchr = @import("dspchr.zig");
+const dspchr = if (builtin.is_test) struct {
+    pub fn delay(_: u16) void {}
+} else @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
 const sysgen_par = @import("sysgen_par.zig");
@@ -143,6 +145,52 @@ comptime {
     if (@sizeOf(TdosNodeInfo) != 8) @compileError("TdosNodeInfo must be 8 bytes");
     if (@sizeOf(TdosAllocInfo) != 8) @compileError("TdosAllocInfo must be 8 bytes");
     if (@sizeOf(TdosCwd) != 128) @compileError("TdosCwd must be 128 bytes");
+}
+
+pub const DiskDevInfo = extern struct {
+    dev_idx: u8 = 0,
+    read_only: u8 = 0,
+    busy: u8 = 0,
+    name_len: u8 = 0,
+    sector_size: u32 align(1) = 512,
+    sector_count: u64 align(1) = 0,
+    name: [16]u8 = @splat(0),
+    pad: [96]u8 = @splat(0),
+};
+
+pub const LocalDriveInfo = extern struct {
+    drv_idx: u8 = 0,
+    dev_idx: u8 = 0,
+    is_mounted: u8 = 0,
+    hw_ro: u8 = 0,
+    sw_ro: u8 = 0,
+    busy: u8 = 0,
+    fat_type: u8 = 0,
+    sec_per_clus: u8 = 0,
+    part_sel: u16 align(1) = 0,
+    rsvd: u16 align(1) = 0,
+    sector_size: u32 align(1) = 512,
+    part_lba: u64 align(1) = 0,
+    part_sectors: u64 align(1) = 0,
+    dev_sectors: u64 align(1) = 0,
+    pad: [88]u8 = @splat(0),
+};
+
+pub const DiskIoSectorReq = extern struct {
+    lba: u64 align(1) = 0,
+    sector_count: u16 align(1) = 1, // 1..8
+    dev_idx: u8 = 0,
+    drv_idx: u8 = 0xFF, // 0..15 for drive-scoped op, 0xFF for device-scoped op
+    flags: u8 = 0,
+    rsvd: [3]u8 = @splat(0),
+    data_ptr: usize align(1) = 0,
+    pad: [128 - 16 - @sizeOf(usize)]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(DiskDevInfo) != 128) @compileError("DiskDevInfo must be 128 bytes");
+    if (@sizeOf(LocalDriveInfo) != 128) @compileError("LocalDriveInfo must be 128 bytes");
+    if (@sizeOf(DiskIoSectorReq) != 128) @compileError("DiskIoSectorReq must be 128 bytes");
 }
 
 pub const UserMem = struct {
@@ -338,6 +386,7 @@ pub fn endProgramCleanup() void {
     if (netfrm.enabled) netfrm.release();
     conmgr.clearProgramMode();
     vfs.closeProgramHandles();
+    vfs.unlockCurrentSessionDrives();
     vfs.flushAll();
     var regs: netreq.Regs = .{ .cl = 28 };
     netreq.callTFunction(&regs, null, null, null) catch {};
@@ -813,7 +862,138 @@ pub fn tdosGetLen(fcb: *[36]u8) Error!u16 {
     return try vfs.getLen((try netreq.currentSession()).current_drive, fcb);
 }
 
+pub fn tdosLockDrive(drv: u8, dh: u8) Error!u16 {
+    try checkAbort();
+    if (drv >= 16) return 0xFF;
+    const lock = switch (dh) {
+        0xFF => true,
+        0x00 => false,
+        else => return 0xFF,
+    };
+    return try vfs.lockDrive(drv, lock);
+}
+
 pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
+    return tdosUserFuncWithMem(req, buf, null);
+}
+
+const use_diskio_bounce_mutex = !builtin.is_test and vfs.has_disk_virtio;
+const DiskioBounce = if (vfs.has_disk_virtio) struct {
+    var buf: [8 * 512]u8 = undefined;
+    var mutex = if (use_diskio_bounce_mutex) dspchr.Semaphore.init(1) else struct {}{};
+} else struct {};
+
+fn lockDiskioBounce() void {
+    if (comptime use_diskio_bounce_mutex) {
+        DiskioBounce.mutex.wait();
+    }
+}
+
+fn unlockDiskioBounce() void {
+    if (comptime use_diskio_bounce_mutex) {
+        DiskioBounce.mutex.signal();
+    }
+}
+
+noinline fn diskioReadSectorsUser(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?UserMem) Error!u16 {
+    if (!(try netreq.currentSession()).privileged) {
+        req.ax_out = 6;
+        return 6;
+    }
+    const b = buf orelse {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    };
+    const mem = user_mem orelse {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    };
+    var sreq: DiskIoSectorReq = undefined;
+    @memcpy(std.mem.asBytes(&sreq), b);
+    if (sreq.sector_count < 1 or sreq.sector_count > 8) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
+    const count: usize = sreq.sector_count;
+    const byte_len: usize = count * 512;
+    if (sreq.data_ptr == 0 or !mem.isValidUserRange(sreq.data_ptr, byte_len)) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
+    _ = std.math.add(u64, sreq.lba, @as(u64, count)) catch {
+        req.ax_out = 5;
+        return 5;
+    };
+    lockDiskioBounce();
+    defer unlockDiskioBounce();
+    const slice = DiskioBounce.buf[0..byte_len];
+    vfs.rawDiskRead(sreq.dev_idx, sreq.lba, count, slice) catch |err| {
+        const rc: u16 = switch (err) {
+            error.InvalidDevice, error.InvalidBufferSize => 0xFF,
+            else => 5,
+        };
+        req.ax_out = rc;
+        return rc;
+    };
+    if (!mem.copyToUser(sreq.data_ptr, slice)) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
+    req.ax_out = 0;
+    return 0;
+}
+
+noinline fn diskioWriteSectorsUser(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?UserMem) u16 {
+    const b = buf orelse {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    };
+    const mem = user_mem orelse {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    };
+    var sreq: DiskIoSectorReq = undefined;
+    @memcpy(std.mem.asBytes(&sreq), b);
+    if (sreq.sector_count < 1 or sreq.sector_count > 8) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
+    if (sreq.drv_idx >= 16 and sreq.drv_idx != 0xFF) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
+    const count: usize = sreq.sector_count;
+    const byte_len: usize = count * 512;
+    if (sreq.data_ptr == 0 or !mem.isValidUserRange(sreq.data_ptr, byte_len)) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
+    _ = std.math.add(u64, sreq.lba, @as(u64, count)) catch {
+        req.ax_out = 5;
+        return 5;
+    };
+    lockDiskioBounce();
+    defer unlockDiskioBounce();
+    const slice = DiskioBounce.buf[0..byte_len];
+    if (!mem.copyFromUser(slice, sreq.data_ptr)) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
+    vfs.rawDiskWrite(sreq.dev_idx, sreq.drv_idx, sreq.lba, count, slice) catch |err| {
+        const rc: u16 = switch (err) {
+            error.Busy => 3,
+            error.ReadOnly => 4,
+            error.IoError, error.NotReady, error.OutOfBounds, error.Unsupported => 5,
+            error.InvalidDevice => 0xFF,
+        };
+        req.ax_out = rc;
+        return rc;
+    };
+    req.ax_out = 0;
+    return 0;
+}
+
+noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?UserMem) Error!u16 {
     try checkAbort();
     if (req.route_ch == 0x00) {
         req.bx_out = 0;
@@ -832,6 +1012,12 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 if (std.mem.eql(u8, b[0..8], "SESCTL  ")) {
                     req.ax_out = 32;
                     return 32;
+                }
+                if (comptime vfs.has_disk_virtio) {
+                    if (std.mem.eql(u8, b[0..8], "DISKIO  ")) {
+                        req.ax_out = 48;
+                        return 48;
+                    }
                 }
                 if (svcmgr.enabled and std.mem.eql(u8, b[0..8], "SVCCTL  ")) {
                     req.ax_out = svcmgr.MODULE_BASE;
@@ -954,6 +1140,129 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                     return 0xFF;
                 }
             },
+            48 => {
+                if (comptime !vfs.has_disk_virtio) {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                }
+                const b = buf orelse {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                };
+                req.bx_out = @intCast(vfs.diskCount());
+                const dev_idx: usize = req.dx;
+                if (vfs.diskInfo(dev_idx)) |info| {
+                    const dev_u8: u8 = @intCast(info.index);
+                    const out: DiskDevInfo = .{
+                        .dev_idx = dev_u8,
+                        .read_only = if (info.read_only) 1 else 0,
+                        .busy = if (vfs.diskHasOpenFiles(dev_u8)) 1 else 0,
+                        .name_len = info.name_len,
+                        .sector_size = info.sector_size,
+                        .sector_count = info.sector_count,
+                        .name = info.name,
+                    };
+                    @memcpy(b, std.mem.asBytes(&out));
+                    req.ax_out = 0;
+                    return 0;
+                }
+                req.ax_out = 0xFF;
+                return 0xFF;
+            },
+            49 => {
+                if (comptime !vfs.has_disk_virtio) {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                }
+                const b = buf orelse {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                };
+                const drv: u8 = @truncate(req.dx);
+                if (drv < 16 and vfs.isLocalDrive(drv)) {
+                    if (vfs.localDriveGeom(drv)) |geom| {
+                        const dinfo = vfs.diskInfo(geom.dev_idx);
+                        const out: LocalDriveInfo = .{
+                            .drv_idx = drv,
+                            .dev_idx = geom.dev_idx,
+                            .is_mounted = if (geom.is_mounted) 1 else 0,
+                            .hw_ro = if (dinfo != null and geom.hw_ro) 1 else 0,
+                            .sw_ro = if (vfs.isDriveRo(drv)) 1 else 0,
+                            .busy = if (geom.busy) 1 else 0,
+                            .fat_type = geom.fat_type,
+                            .sec_per_clus = geom.sec_per_clus,
+                            .part_sel = geom.part_sel,
+                            .sector_size = if (dinfo) |di| di.sector_size else 512,
+                            .part_lba = geom.part_lba,
+                            .part_sectors = geom.part_sectors,
+                            .dev_sectors = if (dinfo) |di| di.sector_count else 0,
+                        };
+                        @memcpy(b, std.mem.asBytes(&out));
+                        req.ax_out = 0;
+                        return 0;
+                    }
+                }
+                req.ax_out = 0xFF;
+                return 0xFF;
+            },
+            50 => {
+                if (comptime !vfs.has_disk_virtio) {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                } else {
+                    return try diskioReadSectorsUser(req, buf, user_mem);
+                }
+            },
+            51 => {
+                if (comptime !vfs.has_disk_virtio) {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                } else {
+                    if (!(try netreq.currentSession()).privileged) {
+                        req.ax_out = 6;
+                        return 6;
+                    }
+                    return diskioWriteSectorsUser(req, buf, user_mem);
+                }
+            },
+            52 => {
+                if (comptime !vfs.has_disk_virtio) {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                }
+                if (!(try netreq.currentSession()).privileged) {
+                    req.ax_out = 6;
+                    return 6;
+                }
+                var dev_idx: u8 = 0;
+                var drv_idx: u8 = 0xFF;
+                if (req.arg_bh == 0) {
+                    dev_idx = @truncate(req.dx);
+                    drv_idx = 0xFF;
+                } else if (req.arg_bh == 1) {
+                    drv_idx = @truncate(req.dx);
+                    const geom = vfs.localDriveGeom(drv_idx) orelse {
+                        req.ax_out = 0xFF;
+                        return 0xFF;
+                    };
+                    dev_idx = geom.dev_idx;
+                } else {
+                    req.ax_out = 0xFF;
+                    return 0xFF;
+                }
+                vfs.rawDiskFlushInvalidate(dev_idx, drv_idx) catch |err| {
+                    const rc: u16 = switch (err) {
+                        error.Busy => 3,
+                        error.ReadOnly => 4,
+                        error.IoError, error.NotReady, error.OutOfBounds, error.Unsupported => 5,
+                        error.InvalidDevice => 0xFF,
+                    };
+                    req.ax_out = rc;
+                    return rc;
+                };
+                req.ax_out = 0;
+                return 0;
+            },
             else => {
                 const rc = if (svcmgr.enabled) try serviceFunc(req, buf) else 0xFF;
                 req.ax_out = rc;
@@ -1070,7 +1379,79 @@ pub const DispatchOutcome = union(enum) {
     aborted,
 };
 
-pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
+noinline fn syscallReadStr(a0: usize, mem: UserMem) DispatchOutcome {
+    var hdr: [2]u8 = undefined;
+    if (!mem.copyFromUser(&hdr, a0)) return .{ .ok = 0xFFFF };
+    const addr_len = std.math.add(usize, a0, 1) catch return .{ .ok = 0xFFFF };
+    const addr_buf = std.math.add(usize, a0, 2) catch return .{ .ok = 0xFFFF };
+    const maxlen: usize = @min(@as(usize, hdr[0]), 254);
+    var line: [254]u8 = undefined;
+    const n = cReadStr(line[0..maxlen]) catch |err| {
+        return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+    };
+    const len_byte: [1]u8 = .{@intCast(n)};
+    if (!mem.copyToUser(addr_len, &len_byte)) return .{ .ok = 0xFFFF };
+    if (n > 0 and !mem.copyToUser(addr_buf, line[0..n])) return .{ .ok = 0xFFFF };
+    return .{ .ok = 0 };
+}
+
+noinline fn syscallFcb(fn_num: u8, a0: usize, mem: UserMem) DispatchOutcome {
+    const s = activeState();
+    var fcb: [36]u8 = undefined;
+    if (!mem.copyFromUser(&fcb, a0)) return .{ .ok = 0xFFFF };
+
+    const needs_dma_in = (fn_num == 21 or fn_num == 34 or fn_num == 40);
+    const sends_dma_out = (fn_num == 17 or fn_num == 18 or fn_num == 20 or fn_num == 33);
+
+    if (needs_dma_in) {
+        if (!mem.copyFromUser(&s.dma_buf, s.user_dma_addr)) return .{ .ok = 0xFFFF };
+    }
+
+    const ch: u8 = if (fn_num == 42 or fn_num == 43) s.last_lock_count_m1 else 0;
+    const al = callFcb(fn_num, &fcb, needs_dma_in, sends_dma_out, ch) catch |err| {
+        return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+    };
+
+    if (!mem.copyToUser(a0, &fcb)) return .{ .ok = 0xFFFF };
+    const should_copy_dma_out = switch (fn_num) {
+        17, 18 => al != 0xFF,
+        20, 33 => al == 0,
+        else => false,
+    };
+    if (should_copy_dma_out) {
+        if (!mem.copyToUser(s.user_dma_addr, &s.dma_buf)) return .{ .ok = 0xFFFF };
+    }
+    return .{ .ok = al };
+}
+
+noinline fn syscallPathOp(func: usize, a0: usize, mem: UserMem) DispatchOutcome {
+    var path_buf: [128]u8 = undefined;
+    if (!readUserCString(a0, &path_buf, mem)) return .{ .ok = 0xFFFF };
+    const path_len = std.mem.indexOfScalar(u8, &path_buf, 0) orelse path_buf.len;
+    const path = path_buf[0..path_len];
+    const res = switch (func) {
+        232 => tdosChdir(path),
+        234 => tdosMkdir(path),
+        else => tdosRmdir(path),
+    } catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+    return .{ .ok = @intCast(res) };
+}
+
+noinline fn syscallUserFunc(a0: usize, mem: UserMem) DispatchOutcome {
+    var req: TdosUserFunc = undefined;
+    if (!mem.copyFromUser(std.mem.asBytes(&req), a0)) return .{ .ok = 0xFFFF };
+    var buf: [128]u8 = @splat(0);
+    const has_buf = (req.buf_ptr != 0);
+    if (has_buf and !mem.copyFromUser(&buf, req.buf_ptr)) return .{ .ok = 0xFFFF };
+    const res = tdosUserFuncWithMem(&req, if (has_buf) &buf else null, mem) catch |err| {
+        return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
+    };
+    if (has_buf and !mem.copyToUser(req.buf_ptr, &buf)) return .{ .ok = 0xFFFF };
+    if (!mem.copyToUser(a0, std.mem.asBytes(&req))) return .{ .ok = 0xFFFF };
+    return .{ .ok = @intCast(res) };
+}
+
+pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
     _ = a2;
 
     if (func == 0) {
@@ -1109,54 +1490,12 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             }
             break :blk .{ .ok = 0 };
         },
-        10 => blk: {
-            var hdr: [2]u8 = undefined;
-            if (!mem.copyFromUser(&hdr, a0)) break :blk .{ .ok = 0xFFFF };
-            const addr_len = std.math.add(usize, a0, 1) catch break :blk .{ .ok = 0xFFFF };
-            const addr_buf = std.math.add(usize, a0, 2) catch break :blk .{ .ok = 0xFFFF };
-            const maxlen: usize = @min(@as(usize, hdr[0]), 254);
-            var line: [254]u8 = undefined;
-            const n = cReadStr(line[0..maxlen]) catch |err| {
-                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
-            };
-            const len_byte: [1]u8 = .{@intCast(n)};
-            if (!mem.copyToUser(addr_len, &len_byte)) break :blk .{ .ok = 0xFFFF };
-            if (n > 0 and !mem.copyToUser(addr_buf, line[0..n])) break :blk .{ .ok = 0xFFFF };
-            break :blk .{ .ok = 0 };
-        },
+        10 => syscallReadStr(a0, mem),
         11 => .{ .ok = cStat() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF } },
         12 => .{ .ok = @intCast(sBdosVer() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         13 => .{ .ok = @intCast(drvAllReset() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         14 => .{ .ok = @intCast(drvSet(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
-        15, 16, 17, 18, 19, 20, 21, 22, 23, 30, 33, 34, 35, 36, 40, 42, 43 => blk: {
-            const fn_num: u8 = @intCast(func);
-            const s = activeState();
-            var fcb: [36]u8 = undefined;
-            if (!mem.copyFromUser(&fcb, a0)) break :blk .{ .ok = 0xFFFF };
-
-            const needs_dma_in = (fn_num == 21 or fn_num == 34 or fn_num == 40);
-            const sends_dma_out = (fn_num == 17 or fn_num == 18 or fn_num == 20 or fn_num == 33);
-
-            if (needs_dma_in) {
-                if (!mem.copyFromUser(&s.dma_buf, s.user_dma_addr)) break :blk .{ .ok = 0xFFFF };
-            }
-
-            const ch: u8 = if (fn_num == 42 or fn_num == 43) s.last_lock_count_m1 else 0;
-            const al = callFcb(fn_num, &fcb, needs_dma_in, sends_dma_out, ch) catch |err| {
-                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
-            };
-
-            if (!mem.copyToUser(a0, &fcb)) break :blk .{ .ok = 0xFFFF };
-            const should_copy_dma_out = switch (fn_num) {
-                17, 18 => al != 0xFF,
-                20, 33 => al == 0,
-                else => false,
-            };
-            if (should_copy_dma_out) {
-                if (!mem.copyToUser(s.user_dma_addr, &s.dma_buf)) break :blk .{ .ok = 0xFFFF };
-            }
-            break :blk .{ .ok = al };
-        },
+        15, 16, 17, 18, 19, 20, 21, 22, 23, 30, 33, 34, 35, 36, 40, 42, 43 => syscallFcb(@intCast(func), a0, mem),
         24 => .{ .ok = @intCast(drvLoginVec() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         25 => .{ .ok = @intCast(drvGet() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         26 => blk: {
@@ -1237,18 +1576,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             if (!mem.copyToUser(a0, std.mem.asBytes(&ai))) break :blk .{ .ok = 0xFFFF };
             break :blk .{ .ok = @intCast(res) };
         },
-        232, 234, 235 => blk: {
-            var path_buf: [128]u8 = undefined;
-            if (!readUserCString(a0, &path_buf, mem)) break :blk .{ .ok = 0xFFFF };
-            const path_len = std.mem.indexOfScalar(u8, &path_buf, 0) orelse path_buf.len;
-            const path = path_buf[0..path_len];
-            const res = switch (func) {
-                232 => tdosChdir(path),
-                234 => tdosMkdir(path),
-                else => tdosRmdir(path),
-            } catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
-            break :blk .{ .ok = @intCast(res) };
-        },
+        232, 234, 235 => syscallPathOp(func, a0, mem),
         233 => blk: {
             var cwd: TdosCwd = .{};
             if (!mem.copyFromUser(std.mem.asBytes(&cwd)[0..1], a0)) break :blk .{ .ok = 0xFFFF };
@@ -1273,21 +1601,9 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             if (!mem.copyToUser(a0, &fcb)) break :blk .{ .ok = 0xFFFF };
             break :blk .{ .ok = @intCast(res) };
         },
-        241 => blk: {
-            var req: TdosUserFunc = undefined;
-            if (!mem.copyFromUser(std.mem.asBytes(&req), a0)) break :blk .{ .ok = 0xFFFF };
-            var buf: [128]u8 = @splat(0);
-            const has_buf = (req.buf_ptr != 0);
-            if (has_buf and !mem.copyFromUser(&buf, req.buf_ptr)) break :blk .{ .ok = 0xFFFF };
-            const res = tdosUserFunc(&req, if (has_buf) &buf else null) catch |err| {
-                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
-            };
-            if (has_buf and !mem.copyToUser(req.buf_ptr, &buf)) break :blk .{ .ok = 0xFFFF };
-            if (!mem.copyToUser(a0, std.mem.asBytes(&req))) break :blk .{ .ok = 0xFFFF };
-            break :blk .{ .ok = @intCast(res) };
-        },
+        241 => syscallUserFunc(a0, mem),
         242...244 => if (netfrm.enabled) frameCall(func, a0, mem) else .{ .ok = -1 },
-        245...248, 250...255 => .{ .ok = 0xFFFF },
+        245...248, 251...255 => .{ .ok = 0xFFFF },
         249 => blk: {
             if (a0 == 0) {
                 domgr.cancelAll();
@@ -1296,6 +1612,11 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             var fcb12: [12]u8 = undefined;
             if (!mem.copyFromUser(&fcb12, a0)) break :blk .{ .ok = 0xFFFF };
             break :blk .{ .ok = domgr.activate(&fcb12) };
+        },
+        250 => blk: {
+            const al = tdosLockDrive(@truncate(a0), @truncate(a1)) catch |err|
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            break :blk .{ .ok = al };
         },
         256...261 => .{ .ok = vfs.vfsNotSupported() },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
@@ -1513,4 +1834,344 @@ test "T-41 SESCTL module lookup, list, spawn, switch, and end" {
     try std.testing.expectEqual(@as(u16, 1), try tdosUserFunc(&req, null));
 
     session.destroy(s1);
+}
+
+test "T-41 DISKIO module lookup, dev/drive info, raw read/write, privilege check, and busy check" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    // Format minimal FAT12 superfloppy on img
+    img[0] = 0xEB;
+    img[1] = 0x58;
+    img[2] = 0x90;
+    std.mem.writeInt(u16, img[11..13], 512, .little);
+    img[13] = 1;
+    std.mem.writeInt(u16, img[14..16], 1, .little);
+    img[16] = 2;
+    std.mem.writeInt(u16, img[17..19], 64, .little);
+    std.mem.writeInt(u16, img[19..21], total_secs, .little);
+    img[21] = 0xF8;
+    std.mem.writeInt(u16, img[22..24], 2, .little);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[512 + 0] = 0xF8;
+    img[512 + 1] = 0xFF;
+    img[512 + 2] = 0xFF;
+    @memcpy(img[3 * 512 ..][0..512], img[512..1024]);
+
+    const MockBlk = struct {
+        var data: []u8 = &.{};
+        var read_only: bool = false;
+        var flush_calls: usize = 0;
+        fn readSectors(_: usize, lba: u64, count: usize, buf: []u8) vfs.blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(buf, data[off .. off + count * 512]);
+        }
+        fn writeSectors(_: usize, lba: u64, count: usize, buf: []const u8) vfs.blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(data[off .. off + count * 512], buf);
+        }
+        fn flush(_: usize) vfs.blkdev.Error!void {
+            flush_calls += 1;
+        }
+        fn sectorCount(_: usize) u64 {
+            return data.len / 512;
+        }
+        fn sectorSize(_: usize) u32 {
+            return 512;
+        }
+        fn isReadOnly(_: usize) bool {
+            return read_only;
+        }
+        fn name(_: usize) []const u8 {
+            return "vd0";
+        }
+    };
+    MockBlk.data = img;
+    MockBlk.read_only = false;
+    MockBlk.flush_calls = 0;
+
+    const HostUserMem = struct {
+        fn isValidUserRange(addr: usize, len: usize) bool {
+            return addr != 0 and len > 0;
+        }
+        fn copyFromUser(dst: []u8, addr: usize) bool {
+            const src: [*]const u8 = @ptrFromInt(addr);
+            @memcpy(dst, src[0..dst.len]);
+            return true;
+        }
+        fn copyToUser(addr: usize, src: []const u8) bool {
+            const dst: [*]u8 = @ptrFromInt(addr);
+            @memcpy(dst[0..src.len], src);
+            return true;
+        }
+    };
+    const mem: UserMem = .{
+        .isValidUserRange = HostUserMem.isValidUserRange,
+        .copyFromUser = HostUserMem.copyFromUser,
+        .copyToUser = HostUserMem.copyToUser,
+    };
+
+    var cfg = @import("sysgen_par.zig").SysConfig.defaultConfig();
+    cfg.dskast[0] = .{ .flag = 0x00, .target = 0x0000 }; // A: local vd0
+    vfs.blkdev.reset();
+    _ = try vfs.blkdev.register(.{
+        .readSectors = MockBlk.readSectors,
+        .writeSectors = MockBlk.writeSectors,
+        .flush = MockBlk.flush,
+        .sectorCount = MockBlk.sectorCount,
+        .sectorSize = MockBlk.sectorSize,
+        .isReadOnly = MockBlk.isReadOnly,
+        .name = MockBlk.name,
+    }, 0);
+    vfs.fat_fs.resetBlockOps();
+    vfs.initFromConfig(cfg);
+    vfs.resetRoVector();
+    netreq.init();
+    const sess = try netreq.currentSession();
+    sess.privileged = true;
+    defer {
+        vfs.fat_fs.reset();
+        vfs.blkdev.reset();
+        vfs.resetRoVector();
+        netreq.init();
+    }
+
+    // 1. Lookup "DISKIO  " -> base 48
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..8], "DISKIO  ");
+    var req: TdosUserFunc = .{ .route_ch = 0x00, .func_bl = 0 };
+    const base = try tdosUserFuncWithMem(&req, &buf, mem);
+    try std.testing.expectEqual(@as(u16, 48), base);
+    try std.testing.expectEqual(@as(u16, 48), req.ax_out);
+
+    // 2. Device info (48)
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = 48, .dx = 0 };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFuncWithMem(&req, &buf, mem));
+    try std.testing.expectEqual(@as(u16, 1), req.bx_out);
+    const dinfo = std.mem.bytesAsValue(DiskDevInfo, &buf);
+    try std.testing.expectEqual(@as(u8, 0), dinfo.dev_idx);
+    try std.testing.expectEqual(@as(u32, 512), dinfo.sector_size);
+    try std.testing.expectEqual(@as(u64, total_secs), dinfo.sector_count);
+    try std.testing.expectEqualStrings("vd0", dinfo.name[0..dinfo.name_len]);
+
+    // Invalid device -> 0xFF, bx_out still reports diskCount() = 1
+    req = .{ .route_ch = 0x00, .func_bl = 48, .dx = 5 };
+    try std.testing.expectEqual(@as(u16, 0xFF), try tdosUserFuncWithMem(&req, &buf, mem));
+    try std.testing.expectEqual(@as(u16, 1), req.bx_out);
+
+    // 3. Local drive info (49)
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = 49, .dx = 0 };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFuncWithMem(&req, &buf, mem));
+    const linfo = std.mem.bytesAsValue(LocalDriveInfo, &buf);
+    try std.testing.expectEqual(@as(u8, 0), linfo.drv_idx);
+    try std.testing.expectEqual(@as(u8, 0), linfo.dev_idx);
+    try std.testing.expectEqual(@as(u64, total_secs), linfo.dev_sectors);
+
+    // 4. Sector read (50): non-privileged rejected with 6
+    sess.privileged = false;
+    var sec_read: [8 * 512]u8 = @splat(0);
+    var sreq: DiskIoSectorReq = .{
+        .lba = 0,
+        .sector_count = 8,
+        .dev_idx = 0,
+        .drv_idx = 0xFF,
+        .data_ptr = @intFromPtr(&sec_read),
+    };
+    var ureq: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = 50,
+        .buf_ptr = @intFromPtr(&sreq),
+    };
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 6 }, dispatchSyscall(241, @intFromPtr(&ureq), 0, 0, mem));
+
+    // Privileged 8-sector batched read (50) via dispatchSyscall(241)
+    sess.privileged = true;
+    const r_out = dispatchSyscall(241, @intFromPtr(&ureq), 0, 0, mem);
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0 }, r_out);
+    try std.testing.expectEqual(@as(u8, 0x55), sec_read[510]);
+    try std.testing.expectEqual(@as(u8, 0xAA), sec_read[511]);
+    try std.testing.expectEqual(@as(u8, 0xF8), sec_read[512]);
+
+    // 5. Sector write (51): non-privileged rejected with 6
+    sess.privileged = false;
+    var sec_write: [8 * 512]u8 = @splat(0x5A);
+    sreq = .{
+        .lba = 10,
+        .sector_count = 8,
+        .dev_idx = 0,
+        .drv_idx = 0,
+        .data_ptr = @intFromPtr(&sec_write),
+    };
+    ureq = .{
+        .route_ch = 0x00,
+        .func_bl = 51,
+        .buf_ptr = @intFromPtr(&sreq),
+    };
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 6 }, dispatchSyscall(241, @intFromPtr(&ureq), 0, 0, mem));
+
+    // Flush (52): non-privileged rejected with 6
+    req = .{ .route_ch = 0x00, .func_bl = 52, .arg_bh = 0, .dx = 0 };
+    try std.testing.expectEqual(@as(u16, 6), try tdosUserFuncWithMem(&req, null, mem));
+
+    // Privileged 8-sector batched write succeeds
+    sess.privileged = true;
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0 }, dispatchSyscall(241, @intFromPtr(&ureq), 0, 0, mem));
+    try std.testing.expectEqualSlices(u8, &sec_write, img[10 * 512 ..][0 .. 8 * 512]);
+
+    // 6. Open file on A: -> busy check returns 3 on write (51) and flush (52)
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 1; // A:
+    @memcpy(fcb[1..12], "BUSY    TXT");
+    try std.testing.expectEqual(@as(u8, 0), try vfs.fat_fs.fMake(0, 0, 0x80, &fcb));
+
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 3 }, dispatchSyscall(241, @intFromPtr(&ureq), 0, 0, mem));
+    req = .{ .route_ch = 0x00, .func_bl = 52, .arg_bh = 1, .dx = 0 };
+    try std.testing.expectEqual(@as(u16, 3), try tdosUserFuncWithMem(&req, null, mem));
+
+    // Device info also shows busy = 1
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = 48, .dx = 0 };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFuncWithMem(&req, &buf, mem));
+    try std.testing.expectEqual(@as(u8, 1), std.mem.bytesAsValue(DiskDevInfo, &buf).busy);
+
+    // Close file -> flush & invalidate (52) succeeds
+    try std.testing.expectEqual(@as(u8, 0), try vfs.fat_fs.fClose(0, &fcb));
+    req = .{ .route_ch = 0x00, .func_bl = 52, .arg_bh = 1, .dx = 0 };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFuncWithMem(&req, null, mem));
+    try std.testing.expect(MockBlk.flush_calls >= 1);
+
+    // Missing disk on DISKIO 49 reports hw_ro = 0 and dev_sectors = 0
+    vfs.blkdev.reset();
+    @memset(&buf, 0);
+    req = .{ .route_ch = 0x00, .func_bl = 49, .dx = 0 };
+    try std.testing.expectEqual(@as(u16, 0), try tdosUserFuncWithMem(&req, &buf, mem));
+    const missing_info = std.mem.bytesAsValue(LocalDriveInfo, &buf);
+    try std.testing.expectEqual(@as(u8, 0), missing_info.hw_ro);
+    try std.testing.expectEqual(@as(u64, 0), missing_info.dev_sectors);
+}
+
+test "T-25 syscall 250 lock/unlock drive and endProgramCleanup auto-unlock" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    const MockBlk = struct {
+        var data: []u8 = &.{};
+        fn readSectors(_: usize, lba: u64, count: usize, buf: []u8) vfs.blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(buf, data[off .. off + count * 512]);
+        }
+        fn writeSectors(_: usize, lba: u64, count: usize, buf: []const u8) vfs.blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(data[off .. off + count * 512], buf);
+        }
+        fn flush(_: usize) vfs.blkdev.Error!void {}
+        fn sectorCount(_: usize) u64 {
+            return data.len / 512;
+        }
+        fn sectorSize(_: usize) u32 {
+            return 512;
+        }
+        fn isReadOnly(_: usize) bool {
+            return false;
+        }
+        fn name(_: usize) []const u8 {
+            return "vd0";
+        }
+    };
+    MockBlk.data = img;
+
+    const HostUserMem = struct {
+        fn isValidUserRange(addr: usize, len: usize) bool {
+            return addr != 0 and len > 0;
+        }
+        fn copyFromUser(dst: []u8, addr: usize) bool {
+            const src: [*]const u8 = @ptrFromInt(addr);
+            @memcpy(dst, src[0..dst.len]);
+            return true;
+        }
+        fn copyToUser(addr: usize, src: []const u8) bool {
+            const dst: [*]u8 = @ptrFromInt(addr);
+            @memcpy(dst[0..src.len], src);
+            return true;
+        }
+    };
+    const mem: UserMem = .{
+        .isValidUserRange = HostUserMem.isValidUserRange,
+        .copyFromUser = HostUserMem.copyFromUser,
+        .copyToUser = HostUserMem.copyToUser,
+    };
+
+    const SessEnv = struct {
+        var s1: vfs.SessionFsState = .{ .session_id = 1 };
+        var s2: vfs.SessionFsState = .{ .session_id = 2 };
+        var cur: *vfs.SessionFsState = undefined;
+        fn get() ?*vfs.SessionFsState {
+            return cur;
+        }
+    };
+    SessEnv.s1 = .{ .session_id = 1 };
+    SessEnv.s2 = .{ .session_id = 2 };
+    SessEnv.cur = &SessEnv.s1;
+
+    var cfg = @import("sysgen_par.zig").SysConfig.defaultConfig();
+    cfg.dskast[0] = .{ .flag = 0x00, .target = 0x0000 }; // A: local vd0
+    vfs.blkdev.reset();
+    _ = try vfs.blkdev.register(.{
+        .readSectors = MockBlk.readSectors,
+        .writeSectors = MockBlk.writeSectors,
+        .flush = MockBlk.flush,
+        .sectorCount = MockBlk.sectorCount,
+        .sectorSize = MockBlk.sectorSize,
+        .isReadOnly = MockBlk.isReadOnly,
+        .name = MockBlk.name,
+    }, 0);
+    vfs.fat_fs.resetBlockOps();
+    vfs.initFromConfig(cfg);
+    vfs.setSessionFsProvider(SessEnv.get);
+    netreq.init();
+    defer {
+        vfs.setSessionFsProvider(null);
+        vfs.fat_fs.reset();
+        vfs.blkdev.reset();
+        netreq.init();
+    }
+
+    // Invalid dh / unassigned drive -> 0xFF
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0xFF }, dispatchSyscall(250, 0, 1, 0, mem));
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0xFF }, dispatchSyscall(250, 2, 0xFF, 0, mem));
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0xFF }, dispatchSyscall(250, 16, 0xFF, 0, mem));
+
+    // Session 1 locks A: (0)
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0 }, dispatchSyscall(250, 0, 0xFF, 0, mem));
+    SessEnv.cur = &SessEnv.s2;
+    try std.testing.expect(vfs.fat_fs.isDriveLockedByOther(0));
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0xFF }, dispatchSyscall(250, 0, 0xFF, 0, mem));
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0xFF }, dispatchSyscall(250, 0, 0x00, 0, mem));
+
+    // Session 1 unlocks A: explicitly
+    SessEnv.cur = &SessEnv.s1;
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0 }, dispatchSyscall(250, 0, 0x00, 0, mem));
+    SessEnv.cur = &SessEnv.s2;
+    try std.testing.expect(!vfs.fat_fs.isDriveLockedByOther(0));
+
+    // Session 1 re-locks A:, then endProgramCleanup() auto-unlocks it
+    SessEnv.cur = &SessEnv.s1;
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0 }, dispatchSyscall(250, 0, 0xFF, 0, mem));
+    SessEnv.cur = &SessEnv.s2;
+    try std.testing.expect(vfs.fat_fs.isDriveLockedByOther(0));
+
+    SessEnv.cur = &SessEnv.s1;
+    endProgramCleanup();
+    SessEnv.cur = &SessEnv.s2;
+    try std.testing.expect(!vfs.fat_fs.isDriveLockedByOther(0));
+    try std.testing.expectEqual(DispatchOutcome{ .ok = 0 }, dispatchSyscall(250, 0, 0xFF, 0, mem));
 }

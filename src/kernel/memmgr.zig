@@ -21,6 +21,8 @@ pub const MSG_BUF_SIZE: usize = 256;
 pub const STACK_PAGES: usize = 4;
 pub const STACK_SIZE: usize = STACK_PAGES * PAGE_SIZE;
 pub const STACK_CANARY: usize = if (@bitSizeOf(usize) == 64) 0xDEAD_BEEF_CAFE_BABE else 0xDEAD_CAFE;
+pub const STACK_FILL_BYTE: u8 = 0xA5;
+pub const STACK_MIN_HEADROOM: usize = 2048;
 
 /// Pages that programs can't have, so that the kernel can still start and end
 /// sessions and send messages when programs have taken all other memory.
@@ -365,10 +367,11 @@ pub fn freeMsgBuf(buf: *MsgBuf) void {
     msg_pool.free(buf);
 }
 
-/// Allocates a 16 KB kernel stack with a bottom canary word.
+/// Allocates a 16 KB canary-guarded kernel stack painted with `STACK_FILL_BYTE`.
 pub fn allocStack() ?KernelStack {
     const pages = allocPages(STACK_PAGES) orelse return null;
     const base = @intFromPtr(pages);
+    @memset(pages[@sizeOf(usize)..STACK_SIZE], STACK_FILL_BYTE);
     const canary_ptr: *volatile usize = @ptrFromInt(base);
     canary_ptr.* = STACK_CANARY;
     return .{
@@ -390,6 +393,30 @@ pub fn checkStackCanary(stack_base: usize) bool {
     if (stack_base == 0 or (stack_base & (PAGE_SIZE - 1)) != 0) return false;
     const canary_ptr: *const volatile usize = @ptrFromInt(stack_base);
     return canary_ptr.* == STACK_CANARY;
+}
+
+/// Returns how many bytes above the bottom canary remain untouched (`STACK_FILL_BYTE`).
+pub fn stackFreeBytes(stack_base: usize) usize {
+    if (!checkStackCanary(stack_base)) return 0;
+    const ptr: [*]const u8 = @ptrFromInt(stack_base);
+    var i: usize = @sizeOf(usize);
+    while (i < STACK_SIZE) : (i += 1) {
+        if (ptr[i] != STACK_FILL_BYTE) break;
+    }
+    return i - @sizeOf(usize);
+}
+
+/// Checks that the stack canary is intact and at least `min_free` bytes above
+/// the canary remain untouched (detecting a nearly full stack before overflow).
+pub fn checkStackHeadroom(stack_base: usize, min_free: usize) bool {
+    if (!checkStackCanary(stack_base)) return false;
+    const limit = @min(@sizeOf(usize) + min_free, STACK_SIZE);
+    const ptr: [*]const u8 = @ptrFromInt(stack_base);
+    var i: usize = @sizeOf(usize);
+    while (i < limit) : (i += 1) {
+        if (ptr[i] != STACK_FILL_BYTE) return false;
+    }
+    return true;
 }
 
 pub fn freePageCount() usize {
@@ -582,8 +609,18 @@ test "memmgr msgbuf pool and stack canary" {
     const stk = allocStack().?;
     try std.testing.expectEqual(stk.base + STACK_SIZE, stk.top);
     try std.testing.expect(checkStackCanary(stk.base));
+    try std.testing.expectEqual(STACK_SIZE - @sizeOf(usize), stackFreeBytes(stk.base));
+    try std.testing.expect(checkStackHeadroom(stk.base, STACK_MIN_HEADROOM));
+    // Simulate stack growth leaving less than STACK_MIN_HEADROOM free bytes.
+    const stk_bytes: [*]u8 = @ptrFromInt(stk.base);
+    stk_bytes[@sizeOf(usize) + STACK_MIN_HEADROOM - 1] = 0x55;
+    try std.testing.expect(checkStackCanary(stk.base));
+    try std.testing.expectEqual(STACK_MIN_HEADROOM - 1, stackFreeBytes(stk.base));
+    try std.testing.expect(!checkStackHeadroom(stk.base, STACK_MIN_HEADROOM));
     // Corrupt canary word and verify detection.
     @as(*volatile usize, @ptrFromInt(stk.base)).* = 0;
     try std.testing.expect(!checkStackCanary(stk.base));
+    try std.testing.expectEqual(@as(usize, 0), stackFreeBytes(stk.base));
+    try std.testing.expect(!checkStackHeadroom(stk.base, STACK_MIN_HEADROOM));
     freeStack(stk.base);
 }

@@ -237,6 +237,7 @@ pub fn destroy(sess: *SessionCtx) void {
         }
         sess.do_mgr.cancelAll();
         vfs.closeSessionHandles(sess.id);
+        vfs.unlockSessionDrives(sess.id);
         if (sess.net_session.in_use and sess.net_session.server_count > 0) {
             netreq.resetSessionFor(&sess.net_session) catch {};
         }
@@ -261,6 +262,7 @@ pub fn destroy(sess: *SessionCtx) void {
     }
     sess.do_mgr.cancelAll();
     vfs.closeSessionHandles(sess.id);
+    vfs.unlockSessionDrives(sess.id);
     if (sess.net_session.in_use and sess.net_session.server_count > 0) {
         netreq.resetSessionFor(&sess.net_session) catch {};
     }
@@ -894,4 +896,36 @@ test "isCurrentExiting and requestEnd retry behavior" {
     try std.testing.expectEqual(EndResult.last_session, requestEnd(s1.id));
 
     destroy(s1);
+}
+
+test "session.destroy unlocks T-25 drive locks held by that session" {
+    init();
+    var cfg = @import("sysgen_par.zig").SysConfig.defaultConfig();
+    cfg.dskast[0] = .{ .flag = 0x00, .target = 0x0000 }; // A: local vd0
+    vfs.initFromConfig(cfg);
+    defer {
+        vfs.fat_fs.reset();
+        osntry.setStateProvider(null);
+        cmdint.setLineStateProvider(null);
+        domgr.setManagerProvider(null);
+        vfs.setSessionFsProvider(null);
+        vfs.setSessionFsIter(null);
+        netreq.setSessionProvider(null);
+        test_current = null;
+    }
+
+    const s1 = try create();
+    const s2 = try create();
+
+    test_current = s1;
+    try std.testing.expectEqual(@as(u8, 0), try vfs.lockDrive(0, true));
+
+    test_current = s2;
+    try std.testing.expect(vfs.fat_fs.isDriveLockedByOther(0));
+    try std.testing.expectEqual(@as(u8, 0xFF), try vfs.lockDrive(0, true));
+
+    destroy(s1);
+    try std.testing.expect(!vfs.fat_fs.isDriveLockedByOther(0));
+    try std.testing.expectEqual(@as(u8, 0), try vfs.lockDrive(0, true));
+    destroy(s2);
 }

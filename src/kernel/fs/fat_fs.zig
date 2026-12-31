@@ -49,6 +49,7 @@ pub const Error = error{
     PathTooLong,
     InvalidArgument,
     ServerAbort,
+    DriveLocked,
 } || blkdev.Error;
 
 pub const FatType = enum {
@@ -975,9 +976,15 @@ pub const SessionFsProvider = *const fn () ?*SessionFsState;
 pub const SessionFsVisitor = *const fn (ctx: *anyopaque, state: *SessionFsState) bool;
 pub const SessionFsIter = *const fn (ctx: *anyopaque, visit: SessionFsVisitor) void;
 
+const DriveLock = struct {
+    locked: bool = false,
+    owner_session: u16 = 0,
+};
+
 var block_ops: BlockOps = default_block_ops;
 var clock_fn: ?ClockFn = null;
 var drives: [MAX_DRIVES]DriveState = @splat(.{});
+var drive_locks: [MAX_DRIVES]DriveLock = @splat(.{});
 var shared_files: [MAX_OPEN_FILES]SharedFile = @splat(.{});
 var open_handles: [MAX_OPEN_FILES]OpenHandle = @splat(.{});
 var record_locks: [MAX_RECORD_LOCKS]RecordLock = @splat(.{});
@@ -999,6 +1006,10 @@ pub fn setSessionFsIter(it: ?SessionFsIter) void {
 
 fn currentFs() *SessionFsState {
     return if (session_fs_provider) |f| (f() orelse &default_fs_state) else &default_fs_state;
+}
+
+pub fn currentSessionId() u16 {
+    return currentFs().session_id;
 }
 
 fn visitAllFs(ctx: *anyopaque, visit: SessionFsVisitor) void {
@@ -1156,10 +1167,332 @@ pub fn openFileCount() usize {
     return n;
 }
 
+pub fn hasOpenFilesOnDrive(drv: u8) bool {
+    if (drv >= MAX_DRIVES) return false;
+    for (&open_handles) |*h| {
+        if (h.used and h.drv == drv) return true;
+    }
+    return false;
+}
+
+pub fn hasOpenFilesOnDevice(dev_idx: u8) bool {
+    for (&open_handles) |*h| {
+        if (h.used and driveUsesDevice(h.drv, dev_idx)) return true;
+    }
+    return false;
+}
+
+const DriveRange = struct {
+    dev_idx: u8,
+    start: u64,
+    end: u64,
+};
+
+fn parseMbrEntryBounds(entry: MbrPartEntry, dev_secs: u64, require_fat: bool) ?struct { start: u64, end: u64 } {
+    if (entry.boot_ind != 0x00 and entry.boot_ind != 0x80) return null;
+    if (require_fat) {
+        if (!isFatPartitionType(entry.part_type)) return null;
+    } else if (entry.part_type == 0) {
+        return null;
+    }
+    const start_lba = std.mem.littleToNative(u32, entry.start_lba);
+    const sec_cnt = std.mem.littleToNative(u32, entry.sector_count);
+    if (start_lba == 0 or sec_cnt == 0) return null;
+    const part_end = std.math.add(u64, start_lba, sec_cnt) catch return null;
+    if (part_end > dev_secs) return null;
+    return .{ .start = start_lba, .end = part_end };
+}
+
+fn resolveDriveRange(drv: u8) ?DriveRange {
+    if (drv >= MAX_DRIVES or !drives[drv].configured) return null;
+    return switch (drives[drv].mount) {
+        .mounted => |vol| .{
+            .dev_idx = vol.dev_idx,
+            .start = vol.part_lba,
+            .end = vol.part_lba + vol.total_sectors,
+        },
+        .unprobed => blk: {
+            const d = drives[drv];
+            if (d.dev_idx >= blkdev.MAX_DEVICES or d.part_sel > 4 or block_ops.sectorSize(d.dev_idx) != 512) {
+                break :blk null;
+            }
+            const dev_secs = block_ops.sectorCount(d.dev_idx);
+            if (dev_secs == 0) break :blk null;
+
+            const slot = loadCacheSlot(drv, d.dev_idx, 0, false) catch {
+                break :blk .{ .dev_idx = d.dev_idx, .start = 0, .end = dev_secs };
+            };
+            const mbr: *const MbrSector = @ptrCast(&slot.data);
+            const has_mbr = std.mem.littleToNative(u16, mbr.signature) == 0xAA55;
+
+            if (d.part_sel >= 1 and d.part_sel <= 4) {
+                if (!has_mbr) break :blk null;
+                const entry = mbr.partitions[d.part_sel - 1];
+                const bounds = parseMbrEntryBounds(entry, dev_secs, false) orelse break :blk null;
+                break :blk .{ .dev_idx = d.dev_idx, .start = bounds.start, .end = bounds.end };
+            }
+
+            if (has_mbr) {
+                for (mbr.partitions) |entry| {
+                    if (parseMbrEntryBounds(entry, dev_secs, true)) |bounds| {
+                        break :blk .{ .dev_idx = d.dev_idx, .start = bounds.start, .end = bounds.end };
+                    }
+                }
+            }
+            break :blk .{ .dev_idx = d.dev_idx, .start = 0, .end = dev_secs };
+        },
+    };
+}
+
+fn rangesOverlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) bool {
+    return a_start < b_end and b_start < a_end;
+}
+
+pub fn drivesOverlap(drv_a: u8, drv_b: u8) bool {
+    if (drv_a >= MAX_DRIVES or drv_b >= MAX_DRIVES) return false;
+    if (!drives[drv_a].configured or !drives[drv_b].configured) return false;
+    if (drv_a == drv_b) return true;
+    if (drives[drv_a].dev_idx != drives[drv_b].dev_idx) return false;
+
+    const ra = resolveDriveRange(drv_a);
+    const rb = resolveDriveRange(drv_b);
+    if (ra != null and rb != null) {
+        return rangesOverlap(ra.?.start, ra.?.end, rb.?.start, rb.?.end);
+    }
+    return drives[drv_a].part_sel == drives[drv_b].part_sel or
+        drives[drv_a].part_sel == 0 or
+        drives[drv_b].part_sel == 0;
+}
+
+pub fn hasOpenFilesOnOverlappingDrives(drv: u8) bool {
+    if (drv >= MAX_DRIVES or !drives[drv].configured) return false;
+    for (0..MAX_DRIVES) |d| {
+        if (drivesOverlap(drv, @intCast(d)) and hasOpenFilesOnDrive(@intCast(d))) return true;
+    }
+    return false;
+}
+
+pub fn hasOpenFilesOnRange(dev_idx: u8, start_lba: u64, sector_count: u64) bool {
+    if (start_lba == 0) return hasOpenFilesOnDevice(dev_idx);
+    const end_lba = start_lba +| sector_count;
+    for (&open_handles) |*h| {
+        if (h.used and driveUsesDevice(h.drv, dev_idx)) {
+            if (resolveDriveRange(h.drv)) |r| {
+                if (rangesOverlap(start_lba, end_lba, r.start, r.end)) return true;
+            } else {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn unmountDriveSlot(drv: u8) void {
+    drives[drv].mount = .unprobed;
+    last_mutating_session[drv] = 0;
+    resetDriveCwdAllSessions(drv);
+    for (&dir_ids) |*e| {
+        if (e.used and e.drv == drv) {
+            e.* = .{};
+        }
+    }
+}
+
+fn flushNonOverlappingAndInvalidateCache(dev_idx: u8, unmount_mask: *const [MAX_DRIVES]bool) void {
+    for (&sector_cache) |*slot| {
+        if (slot.valid and slot.dev_idx == dev_idx) {
+            if (slot.dirty and (slot.drv_idx >= MAX_DRIVES or !unmount_mask[slot.drv_idx])) {
+                block_ops.writeSectors(slot.dev_idx, slot.lba, 1, &slot.data) catch {};
+            }
+            slot.* = .{};
+        }
+    }
+}
+
+pub fn invalidateDrive(drv: u8) bool {
+    if (drv >= MAX_DRIVES) return false;
+    if (hasOpenFilesOnOverlappingDrives(drv)) return false;
+    var overlap: [MAX_DRIVES]bool = @splat(false);
+    for (0..MAX_DRIVES) |d| {
+        overlap[d] = drivesOverlap(drv, @intCast(d));
+    }
+    if (drives[drv].configured) {
+        const dev_idx = switch (drives[drv].mount) {
+            .mounted => |vol| vol.dev_idx,
+            .unprobed => drives[drv].dev_idx,
+        };
+        flushNonOverlappingAndInvalidateCache(dev_idx, &overlap);
+    }
+    for (0..MAX_DRIVES) |d| {
+        if (overlap[d]) {
+            unmountDriveSlot(@intCast(d));
+        }
+    }
+    return true;
+}
+
+pub fn invalidateRange(dev_idx: u8, start_lba: u64, sector_count: u64) bool {
+    if (start_lba == 0) return invalidateDevice(dev_idx);
+    if (hasOpenFilesOnRange(dev_idx, start_lba, sector_count)) return false;
+    const end_lba = start_lba +| sector_count;
+    var unmount_mask: [MAX_DRIVES]bool = @splat(false);
+    for (0..MAX_DRIVES) |d| {
+        if (driveUsesDevice(@intCast(d), dev_idx)) {
+            if (resolveDriveRange(@intCast(d))) |r| {
+                unmount_mask[d] = rangesOverlap(start_lba, end_lba, r.start, r.end);
+            } else {
+                unmount_mask[d] = true;
+            }
+        }
+    }
+    flushNonOverlappingAndInvalidateCache(dev_idx, &unmount_mask);
+    for (0..MAX_DRIVES) |d| {
+        if (unmount_mask[d]) {
+            unmountDriveSlot(@intCast(d));
+        }
+    }
+    return true;
+}
+
+pub fn invalidateDevice(dev_idx: u8) bool {
+    if (hasOpenFilesOnDevice(dev_idx)) return false;
+    for (&sector_cache) |*slot| {
+        if (slot.dev_idx == dev_idx) {
+            slot.* = .{};
+        }
+    }
+    for (0..MAX_DRIVES) |drv| {
+        if (driveUsesDevice(@intCast(drv), dev_idx)) {
+            unmountDriveSlot(@intCast(drv));
+        }
+    }
+    return true;
+}
+
+pub fn isDriveLockedByOther(drv: u8) bool {
+    const cur_sid = currentFs().session_id;
+    return drv < MAX_DRIVES and drive_locks[drv].locked and drive_locks[drv].owner_session != cur_sid;
+}
+
+pub fn isRangeLockedByOther(dev_idx: u8, start_lba: u64, sector_count: u64) bool {
+    const cur_sid = currentFs().session_id;
+    const end_lba = start_lba +| sector_count;
+    for (0..MAX_DRIVES) |d| {
+        if (drive_locks[d].locked and drive_locks[d].owner_session != cur_sid and driveUsesDevice(@intCast(d), dev_idx)) {
+            if (start_lba == 0) return true;
+            if (resolveDriveRange(@intCast(d))) |r| {
+                if (rangesOverlap(start_lba, end_lba, r.start, r.end)) return true;
+            } else {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn lockDrive(drv: u8, lock: bool) u8 {
+    if (drv >= MAX_DRIVES or !drives[drv].configured) return 0xFF;
+    const cur_sid = currentFs().session_id;
+    if (lock) {
+        var overlap: [MAX_DRIVES]bool = @splat(false);
+        for (0..MAX_DRIVES) |d| {
+            if (drivesOverlap(drv, @intCast(d))) {
+                if (drive_locks[d].locked and drive_locks[d].owner_session != cur_sid) return 0xFF;
+                if (hasOpenFilesOnDrive(@intCast(d))) return 0xFF;
+                overlap[d] = true;
+            }
+        }
+        for (0..MAX_DRIVES) |d| {
+            if (overlap[d]) {
+                flushAllOpenFilesOnDrive(@intCast(d)) catch {};
+                switch (drives[d].mount) {
+                    .mounted => |vol| {
+                        if (!vol.read_only) {
+                            flushDevice(@intCast(d), vol.dev_idx) catch {};
+                        }
+                    },
+                    .unprobed => {},
+                }
+            }
+        }
+        for (0..MAX_DRIVES) |d| {
+            if (overlap[d]) {
+                drive_locks[d] = .{ .locked = true, .owner_session = cur_sid };
+            }
+        }
+        return 0;
+    } else {
+        if (drive_locks[drv].locked and drive_locks[drv].owner_session != cur_sid) return 0xFF;
+        var overlap: [MAX_DRIVES]bool = @splat(false);
+        for (0..MAX_DRIVES) |d| {
+            if (drivesOverlap(drv, @intCast(d))) {
+                overlap[d] = true;
+            }
+        }
+        for (0..MAX_DRIVES) |d| {
+            if (overlap[d] and drive_locks[d].locked and drive_locks[d].owner_session == cur_sid) {
+                drive_locks[d] = .{};
+            }
+        }
+        return 0;
+    }
+}
+
+pub fn unlockSessionDrives(session_id: u16) void {
+    for (&drive_locks) |*l| {
+        if (l.locked and l.owner_session == session_id) {
+            l.* = .{};
+        }
+    }
+}
+
+pub const LocalDriveGeom = struct {
+    dev_idx: u8 = 0,
+    part_sel: u16 = 0,
+    is_mounted: bool = false,
+    hw_ro: bool = false,
+    busy: bool = false,
+    fat_type: u8 = 0, // 0=unmounted, 12=FAT12, 16=FAT16, 32=FAT32
+    sec_per_clus: u8 = 0,
+    part_lba: u64 = 0,
+    part_sectors: u64 = 0,
+};
+
+pub fn localDriveGeom(drv: u8) ?LocalDriveGeom {
+    if (drv >= MAX_DRIVES or !drives[drv].configured) return null;
+    const d = &drives[drv];
+    const busy = hasOpenFilesOnOverlappingDrives(drv) or isDriveLockedByOther(drv);
+    return switch (d.mount) {
+        .mounted => |vol| .{
+            .dev_idx = vol.dev_idx,
+            .part_sel = d.part_sel,
+            .is_mounted = true,
+            .hw_ro = vol.read_only,
+            .busy = busy,
+            .fat_type = switch (vol.fat_type) {
+                .fat12 => 12,
+                .fat16 => 16,
+                .fat32 => 32,
+            },
+            .sec_per_clus = vol.sec_per_clus,
+            .part_lba = vol.part_lba,
+            .part_sectors = vol.total_sectors,
+        },
+        .unprobed => .{
+            .dev_idx = d.dev_idx,
+            .part_sel = d.part_sel,
+            .is_mounted = false,
+            .hw_ro = if (block_ops.sectorCount(d.dev_idx) == 0) false else block_ops.isReadOnly(d.dev_idx),
+            .busy = busy,
+        },
+    };
+}
+
 pub fn unmountAll() void {
     for (&drives) |*d| {
         d.mount = .unprobed;
     }
+    drive_locks = @splat(.{});
     closeAllOpenFiles();
     record_locks = @splat(.{});
     last_mutating_session = @splat(0);
@@ -1171,6 +1504,7 @@ pub fn unmountAll() void {
 
 pub fn reset() void {
     drives = @splat(.{});
+    drive_locks = @splat(.{});
     record_locks = @splat(.{});
     last_mutating_session = @splat(0);
     next_gen = 1;
@@ -1361,7 +1695,7 @@ fn promptNotReady(drv_idx: u8, interactive: bool) Error!bool {
     };
 }
 
-fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
+noinline fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
     if (drv_idx >= MAX_DRIVES) return error.InvalidDrive;
     const d = &drives[drv_idx];
     if (!d.configured) return error.InvalidDrive;
@@ -1388,13 +1722,12 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
             }
         }
 
-        const sec0_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, 0, interactive)).*;
-        const sec0 = &sec0_copy;
+        var sec_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, 0, interactive)).*;
         var mounted_vol: ?FatVolume = null;
         var bpb_lba: u64 = 0;
 
         if (d.part_sel >= 1 and d.part_sel <= 4) {
-            const mbr: *const MbrSector = @ptrCast(sec0);
+            const mbr: *const MbrSector = @ptrCast(&sec_copy);
             if (std.mem.littleToNative(u16, mbr.signature) == 0xAA55) {
                 const entry = mbr.partitions[d.part_sel - 1];
                 if (try tryMountMbrPartition(entry, drv_idx, d.dev_idx, disk_sectors, interactive)) |v| {
@@ -1405,7 +1738,7 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
         } else {
             // Auto mode: check MBR FAT partitions first if valid MBR signature present,
             // so an MBR over a previously superfloppy-formatted disk doesn't shadow MBR.
-            const mbr: *const MbrSector = @ptrCast(sec0);
+            const mbr: *const MbrSector = @ptrCast(&sec_copy);
             if (std.mem.littleToNative(u16, mbr.signature) == 0xAA55) {
                 for (mbr.partitions) |entry| {
                     if (try tryMountMbrPartition(entry, drv_idx, d.dev_idx, disk_sectors, interactive)) |v| {
@@ -1416,7 +1749,7 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
                 }
             }
             if (mounted_vol == null) {
-                if (validateFatBpb(sec0, drv_idx, d.dev_idx, 0, disk_sectors, disk_sectors)) |v| {
+                if (validateFatBpb(&sec_copy, drv_idx, d.dev_idx, 0, disk_sectors, disk_sectors)) |v| {
                     mounted_vol = v;
                     bpb_lba = 0;
                 }
@@ -1431,8 +1764,8 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
             return error.NotReady;
         };
         vol.read_only = block_ops.isReadOnly(d.dev_idx);
-        const bpb_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, bpb_lba, interactive)).*;
-        try computeFreeClusters(&vol, &bpb_copy, interactive);
+        sec_copy = (try getSectorWithMode(drv_idx, d.dev_idx, bpb_lba, interactive)).*;
+        try computeFreeClusters(&vol, &sec_copy, interactive);
 
         d.mount = .{ .mounted = vol };
         resetDriveCwdAllSessions(drv_idx);
@@ -1704,6 +2037,7 @@ fn allocCluster(vol: *FatVolume, prev_cluster: ?u32) Error!?u32 {
     vol.free_clusters -|= 1;
     vol.next_free_hint = if (new_clus + 1 < end_c) new_clus + 1 else 2;
     vol.fs_info_dirty = true;
+    propagateVolumeFreeState(vol);
     return new_clus;
 }
 
@@ -1728,6 +2062,7 @@ fn freeClusterChain(vol: *FatVolume, start_cluster: u32) Error!void {
         clus = nxt;
         steps += 1;
     }
+    propagateVolumeFreeState(vol);
 }
 
 fn truncateClusterChain(vol: *FatVolume, first_cluster: u32, keep_clusters: u32) Error!u32 {
@@ -1751,6 +2086,24 @@ fn truncateClusterChain(vol: *FatVolume, first_cluster: u32, keep_clusters: u32)
     return first_cluster;
 }
 
+fn propagateVolumeFreeState(src: *const FatVolume) void {
+    for (&drives, 0..) |*d, i| {
+        if (i == src.drv_idx) continue;
+        switch (d.mount) {
+            .mounted => |*other| {
+                if (other.dev_idx == src.dev_idx and other.part_lba == src.part_lba) {
+                    other.free_clusters = src.free_clusters;
+                    other.next_free_hint = src.next_free_hint;
+                    if (!src.fs_info_dirty) {
+                        other.fs_info_dirty = false;
+                    }
+                }
+            },
+            .unprobed => {},
+        }
+    }
+}
+
 fn syncFsInfo(vol: *FatVolume) Error!void {
     if (vol.fat_type != .fat32 or vol.read_only) return;
     const fsi_lba = vol.fs_info_lba orelse return;
@@ -1759,6 +2112,7 @@ fn syncFsInfo(vol: *FatVolume) Error!void {
     std.mem.writeInt(u32, slot.data[492..496], vol.next_free_hint, .little);
     markDirty(slot, .fsinfo);
     vol.fs_info_dirty = false;
+    propagateVolumeFreeState(vol);
 }
 
 fn clusterToLba(vol: *const FatVolume, cluster: u32) u64 {
@@ -2427,6 +2781,7 @@ fn lookupOpenHandle(drv: u8, fcb: *const [36]u8) ?*OpenHandle {
 // --- FATDIR (`T-41`) Operations ---
 
 pub fn chdir(drv: u8, raw_path: []const u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMounted(drv);
 
     var path = raw_path;
@@ -2497,6 +2852,7 @@ pub fn chdir(drv: u8, raw_path: []const u8) Error!u8 {
 }
 
 pub fn getcwdInfo(drv: u8, out_path: *[124]u8) Error!tdfsd_fs.GetcwdInfo {
+    if (isDriveLockedByOther(drv)) return .{ .al = 0xFF, .is_fat = false };
     _ = try ensureMounted(drv);
     const cwd = &currentFs().cwds[drv];
     @memset(out_path, 0);
@@ -2509,6 +2865,7 @@ pub fn getcwdInfo(drv: u8, out_path: *[124]u8) Error!tdfsd_fs.GetcwdInfo {
 }
 
 pub fn fatdirTest(drv: u8, dh: u8, buf: ?*[128]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMounted(drv);
     if (dh == 1) {
         const out = buf orelse return 0xFF;
@@ -2523,6 +2880,7 @@ pub fn fatdirTest(drv: u8, dh: u8, buf: ?*[128]u8) Error!u8 {
 }
 
 pub fn fatdirFind(drv: u8, rec: *[128]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMounted(drv);
 
     const start_idx = std.mem.readInt(u16, rec[0..2], .little);
@@ -2563,6 +2921,7 @@ pub fn fatdirFind(drv: u8, rec: *[128]u8) Error!u8 {
 }
 
 pub fn fatdirAttr(drv: u8, dh: u8, rec: *[128]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMountedMut(drv);
 
     var name11: [11]u8 = undefined;
@@ -2596,6 +2955,7 @@ pub fn fatdirAttr(drv: u8, dh: u8, rec: *[128]u8) Error!u8 {
 }
 
 pub fn fatdirMkdir(drv: u8, raw_path: []const u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMountedMut(drv);
     if (vol.read_only) return 5;
     prepareSessionMutate(drv, vol.dev_idx);
@@ -2683,6 +3043,7 @@ fn resetMovedCwdAllSessions(vol: *const FatVolume, drv: u8, moved_dir_cl: u32) E
 }
 
 pub fn fatdirRmdir(drv: u8, raw_path: []const u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMountedMut(drv);
     if (vol.read_only) return 5;
     prepareSessionMutate(drv, vol.dev_idx);
@@ -2730,6 +3091,7 @@ pub fn fatdirRmdir(drv: u8, raw_path: []const u8) Error!u8 {
 }
 
 pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMountedMut(drv);
     if (vol.read_only) return 5;
     prepareSessionMutate(drv, vol.dev_idx);
@@ -2841,6 +3203,7 @@ fn shareMode(v: u8) u8 {
 }
 
 fn fOpenCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8, write_len: bool) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMounted(drv);
     if (current_user != 0 and (compat & 0x04) != 0) return 0xFF;
 
@@ -2909,6 +3272,7 @@ pub fn openLen(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
 }
 
 fn fMakeCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMountedMut(drv);
     if (current_user != 0 or vol.read_only) return 0xFF;
     prepareSessionMutate(drv, vol.dev_idx);
@@ -2992,6 +3356,10 @@ fn fSearchAt(
     var dir_cluster: u32 = 0;
 
     if (is_first) {
+        if (isDriveLockedByOther(target_drv)) {
+            fs.last_search = .{};
+            return 0xFF;
+        }
         _ = try ensureMounted(target_drv);
         const wild_user = (fcb[0] & 0x7F) == '?';
         if (!wild_user and current_user != 0) {
@@ -3033,7 +3401,10 @@ fn fSearchAt(
         }
     }
 
-    const vol = try ensureMounted(target_drv);
+    const vol = blk: {
+        if (isDriveLockedByOther(target_drv)) return 0xFF;
+        break :blk try ensureMounted(target_drv);
+    };
     var cur = (try DirCursor.initAt(vol, dir_cluster, start_idx)) orelse {
         fs.last_search.active = false;
         return 0xFF;
@@ -3111,6 +3482,7 @@ fn readRecordAt(vol: *const FatVolume, handle: *OpenHandle, rec: u32, dma_out: *
 }
 
 pub fn fReadSeq(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMounted(drv);
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
     if (handle.damaged) return 0xFF;
@@ -3140,6 +3512,7 @@ pub fn fReadSeq(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
 }
 
 pub fn fReadRand(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMounted(drv);
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
     if (handle.damaged) return 0xFF;
@@ -3159,6 +3532,7 @@ pub fn fReadRand(drv: u8, fcb: *[36]u8, dma_out: *[128]u8) Error!u8 {
 }
 
 pub fn fSize(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMounted(drv);
     if (current_user != 0 and (compat & 0x04) != 0) return 0xFF;
 
@@ -3193,6 +3567,7 @@ pub fn fRandRec(fcb: *[36]u8) u8 {
 }
 
 pub fn getLen(drv: u8, fcb: *[36]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     _ = try ensureMounted(drv);
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
     if (handle.damaged) return 0xFF;
@@ -3202,6 +3577,7 @@ pub fn getLen(drv: u8, fcb: *[36]u8) Error!u8 {
 }
 
 pub fn allocInfo(drv: u8) Error!tdfsd_fs.AllocInfo {
+    if (isDriveLockedByOther(drv)) return error.DriveLocked;
     const vol = try ensureMounted(drv);
     var total: u64 = vol.cluster_count;
     var free: u64 = vol.free_clusters;
@@ -3264,6 +3640,7 @@ fn extendClusterChain(
         }
         if (c >= end_c) {
             vol.free_clusters = free_cnt;
+            propagateVolumeFreeState(vol);
         }
         if (free_cnt < need) {
             return null;
@@ -3381,6 +3758,7 @@ fn writeRecordAt(vol: *FatVolume, handle: *OpenHandle, rec: u32, dma_in: *const 
 }
 
 pub fn fWriteSeq(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMountedMut(drv);
     prepareSessionMutate(drv, vol.dev_idx);
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
@@ -3410,6 +3788,7 @@ pub fn fWriteSeq(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
 }
 
 pub fn fWriteRand(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMountedMut(drv);
     prepareSessionMutate(drv, vol.dev_idx);
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
@@ -3430,6 +3809,7 @@ pub fn fWriteRand(drv: u8, fcb: *[36]u8, dma_in: *const [128]u8) Error!u8 {
 }
 
 pub fn setLen(drv: u8, fcb: *[36]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMountedMut(drv);
     prepareSessionMutate(drv, vol.dev_idx);
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
@@ -3515,6 +3895,7 @@ pub fn setLen(drv: u8, fcb: *[36]u8) Error!u8 {
 }
 
 pub fn fDelete(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMountedMut(drv);
     if (current_user != 0 or vol.read_only) return 0xFF;
     prepareSessionMutate(drv, vol.dev_idx);
@@ -3555,6 +3936,7 @@ pub fn fDelete(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
 }
 
 pub fn fRename(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMountedMut(drv);
     if (current_user != 0 or vol.read_only) return 0xFF;
     prepareSessionMutate(drv, vol.dev_idx);
@@ -3586,6 +3968,7 @@ pub fn fRename(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
 }
 
 pub fn fAttrib(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const vol = try ensureMountedMut(drv);
     if (current_user != 0 or vol.read_only) return 0xFF;
     prepareSessionMutate(drv, vol.dev_idx);
@@ -3619,6 +4002,7 @@ pub fn driveStatus(drv: u8) netreq.Regs {
 }
 
 pub fn fLock(drv: u8, compat: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
     if (handle.damaged) return 0xFF;
     if ((handle.mode & MODE_SHARED) == 0) return 0;
@@ -3705,6 +4089,7 @@ pub fn fLock(drv: u8, compat: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
 /// `T-46` (lock) and `T-47` (unlock) of `len` bytes from `start`. Unlocking
 /// takes the range of an earlier lock, as in tdfsd.
 pub fn lockRange(drv: u8, fcb: *[36]u8, start: u32, len: u32, unlock: bool) u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
     if (handle.damaged) return 0xFF;
     const handle_idx: u8 = @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
@@ -6468,4 +6853,283 @@ test "power-loss invariant: FAT16 >256-cluster writes never point to free cluste
     try std.testing.expect(fault_state.prompt_calls > 0);
     Verifier.fail_all_writes = false;
     try std.testing.expectEqual(@as(usize, 0), openFileCount());
+}
+
+test "hasOpenFilesOnDrive/Device, invalidateDrive/Device, and localDriveGeom" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    img[0] = 0xEB;
+    img[1] = 0x58;
+    img[2] = 0x90;
+    std.mem.writeInt(u16, img[11..13], 512, .little);
+    img[13] = 1;
+    std.mem.writeInt(u16, img[14..16], 1, .little);
+    img[16] = 2;
+    std.mem.writeInt(u16, img[17..19], 64, .little);
+    std.mem.writeInt(u16, img[19..21], total_secs, .little);
+    img[21] = 0xF8;
+    std.mem.writeInt(u16, img[22..24], 2, .little);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[512 + 0] = 0xF8;
+    img[512 + 1] = 0xFF;
+    img[512 + 2] = 0xFF;
+    @memcpy(img[3 * 512 ..][0..512], img[512..1024]);
+
+    const Mock = struct {
+        var data: []u8 = &.{};
+        fn read(_: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(buf, data[off .. off + count * 512]);
+        }
+        fn write(_: usize, lba: u64, count: usize, buf: []const u8) blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(data[off .. off + count * 512], buf);
+        }
+        fn flush(_: usize) blkdev.Error!void {}
+        fn secCount(_: usize) u64 {
+            return data.len / 512;
+        }
+        fn secSize(_: usize) u32 {
+            return 512;
+        }
+        fn isRo(_: usize) bool {
+            return false;
+        }
+    };
+    Mock.data = img;
+
+    reset();
+    setBlockOps(.{
+        .readSectors = Mock.read,
+        .writeSectors = Mock.write,
+        .flush = Mock.flush,
+        .sectorCount = Mock.secCount,
+        .sectorSize = Mock.secSize,
+        .isReadOnly = Mock.isRo,
+    });
+    defer {
+        reset();
+        resetBlockOps();
+    }
+
+    configureDrive(0, 0, 0);
+    configureDrive(1, 0, 0);
+    try std.testing.expect(localDriveGeom(2) == null);
+
+    const g0_unprobed = localDriveGeom(0).?;
+    try std.testing.expect(!g0_unprobed.is_mounted);
+    try std.testing.expect(!g0_unprobed.busy);
+
+    try std.testing.expectEqual(@as(u8, 0), try fatdirMkdir(0, "SUB"));
+    try std.testing.expectEqual(@as(u8, 0), try chdir(0, "SUB"));
+    var cwd_buf: [124]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u8, 0), (try getcwdInfo(0, &cwd_buf)).al);
+    try std.testing.expectEqualStrings("\\SUB", cwd_buf[0..4]);
+
+    const g0_mounted = localDriveGeom(0).?;
+    try std.testing.expect(g0_mounted.is_mounted);
+    try std.testing.expectEqual(@as(u8, 12), g0_mounted.fat_type);
+    try std.testing.expectEqual(@as(u64, total_secs), g0_mounted.part_sectors);
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 1; // A:
+    @memcpy(fcb[1..12], "TEST    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(0, 0, 0x80, &fcb));
+
+    try std.testing.expect(hasOpenFilesOnDrive(0));
+    try std.testing.expect(!hasOpenFilesOnDrive(1));
+    try std.testing.expect(hasOpenFilesOnDevice(0));
+    try std.testing.expect(!hasOpenFilesOnDevice(1));
+    try std.testing.expect(localDriveGeom(0).?.busy);
+
+    // Refuses invalidation while open
+    try std.testing.expect(!invalidateDrive(0));
+    try std.testing.expect(!invalidateDevice(0));
+
+    try std.testing.expectEqual(@as(u8, 0), try fClose(0, &fcb));
+    try std.testing.expect(!hasOpenFilesOnDrive(0));
+    try std.testing.expect(!hasOpenFilesOnDevice(0));
+
+    // Succeeds after close and resets CWD to root
+    try std.testing.expect(invalidateDrive(0));
+    try std.testing.expect(!localDriveGeom(0).?.is_mounted);
+    @memset(&cwd_buf, 0);
+    try std.testing.expectEqual(@as(u8, 0), (try getcwdInfo(0, &cwd_buf)).al);
+    try std.testing.expectEqualStrings("\\", cwd_buf[0..1]);
+
+    // invalidateDevice resets both drives on dev 0
+    _ = localDriveGeom(1);
+    try std.testing.expectEqual(@as(u8, 0), try chdir(1, "SUB"));
+    try std.testing.expect(invalidateDevice(0));
+    try std.testing.expect(!localDriveGeom(0).?.is_mounted);
+    try std.testing.expect(!localDriveGeom(1).?.is_mounted);
+    @memset(&cwd_buf, 0);
+    try std.testing.expectEqual(@as(u8, 0), (try getcwdInfo(1, &cwd_buf)).al);
+    try std.testing.expectEqualStrings("\\", cwd_buf[0..1]);
+}
+
+test "partition-overlap detection across drive aliases, missing-disk hw_ro, and T-25 drive locking" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 1220;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    // MBR at LBA 0 with Partition 1 [2..602) and Partition 2 [602..1202)
+    var mbr: MbrSector = std.mem.zeroes(MbrSector);
+    mbr.partitions[0] = .{
+        .boot_ind = 0x00,
+        .chs_start = .{ 0, 0, 0 },
+        .part_type = 0x01, // FAT12
+        .chs_end = .{ 0, 0, 0 },
+        .start_lba = std.mem.nativeToLittle(u32, 2),
+        .sector_count = std.mem.nativeToLittle(u32, 600),
+    };
+    mbr.partitions[1] = .{
+        .boot_ind = 0x00,
+        .chs_start = .{ 0, 0, 0 },
+        .part_type = 0x01, // FAT12
+        .chs_end = .{ 0, 0, 0 },
+        .start_lba = std.mem.nativeToLittle(u32, 602),
+        .sector_count = std.mem.nativeToLittle(u32, 600),
+    };
+    mbr.signature = std.mem.nativeToLittle(u16, 0xAA55);
+    @memcpy(img[0..512], std.mem.asBytes(&mbr));
+
+    const formatFat12Part = struct {
+        fn initPart(buf: []u8, base_lba: usize) void {
+            const p = buf[base_lba * 512 ..];
+            writeBpb(p[0..512], 1, 1, 2, 64, 600, 2, 0, 0, 0);
+            p[512 + 0] = 0xF8;
+            p[512 + 1] = 0xFF;
+            p[512 + 2] = 0xFF;
+            @memcpy(p[3 * 512 ..][0..512], p[512..1024]);
+        }
+    }.initPart;
+    formatFat12Part(img, 2);
+    formatFat12Part(img, 602);
+
+    var disk: TestDisk = .{ .data = img };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+
+    const SessEnv = struct {
+        var s1: SessionFsState = .{ .session_id = 1 };
+        var s2: SessionFsState = .{ .session_id = 2 };
+        var cur: *SessionFsState = undefined;
+        fn get() ?*SessionFsState {
+            return cur;
+        }
+    };
+    SessEnv.s1 = .{ .session_id = 1 };
+    SessEnv.s2 = .{ .session_id = 2 };
+    SessEnv.cur = &SessEnv.s1;
+
+    reset();
+    setBlockOps(test_block_ops);
+    setSessionFsProvider(SessEnv.get);
+    defer {
+        setSessionFsProvider(null);
+        reset();
+        resetBlockOps();
+        test_disks = @splat(null);
+    }
+
+    // B: (1) = dev 0 part_sel 0 (auto -> Partition 1), C: (2) = dev 0 part_sel 2, D: (3) = dev 0 part_sel 1
+    // E: (4) = missing dev 1
+    configureDrive(1, 0, 0);
+    configureDrive(2, 0, 2);
+    configureDrive(3, 0, 1);
+    configureDrive(4, 1, 0);
+
+    // Missing disk must report hw_ro = false (not true)
+    const g_missing = localDriveGeom(4).?;
+    try std.testing.expect(!g_missing.is_mounted);
+    try std.testing.expect(!g_missing.hw_ro);
+
+    // Overlap checks: B: (1) overlaps D: (3), neither overlaps C: (2)
+    try std.testing.expect(drivesOverlap(1, 3));
+    try std.testing.expect(drivesOverlap(3, 1));
+    try std.testing.expect(!drivesOverlap(1, 2));
+    try std.testing.expect(!drivesOverlap(3, 2));
+
+    // Open file on D: (3) -> B: (1) sees overlapping open file, refuses lock and invalidation
+    var d_fcb = makeFcb(4, "HOLD    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(3, 0, 0x80, &d_fcb));
+    try std.testing.expect(hasOpenFilesOnOverlappingDrives(1));
+    try std.testing.expect(!hasOpenFilesOnOverlappingDrives(2));
+    try std.testing.expectEqual(@as(u8, 0xFF), lockDrive(1, true));
+    try std.testing.expect(!invalidateDrive(1));
+
+    // Close D: -> lockDrive(B, true) locks BOTH B: and D:
+    try std.testing.expectEqual(@as(u8, 0), try fClose(3, &d_fcb));
+    try std.testing.expectEqual(@as(u8, 0), lockDrive(1, true));
+
+    // Session 2 is blocked on BOTH B: (1) and D: (3), but NOT C: (2)
+    SessEnv.cur = &SessEnv.s2;
+    try std.testing.expect(isDriveLockedByOther(1));
+    try std.testing.expect(isDriveLockedByOther(3));
+    try std.testing.expect(!isDriveLockedByOther(2));
+    try std.testing.expect(localDriveGeom(1).?.busy);
+    try std.testing.expect(localDriveGeom(3).?.busy);
+    try std.testing.expect(!localDriveGeom(2).?.busy);
+
+    var b_fcb = makeFcb(2, "FAIL    BIN");
+    var d_fcb2 = makeFcb(4, "FAIL2   BIN");
+    var dma: [128]u8 = @splat(0);
+    var rec: [128]u8 = @splat(0);
+    rec[2] = 0x17;
+    @memset(rec[3..14], '?');
+    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(1, 0, 0x80, &b_fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fMake(1, 0, 0x80, &b_fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fSearchAt(1, 0, &b_fcb, &dma, true));
+    try std.testing.expectEqual(@as(u8, 5), try fatdirFind(1, &rec));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(3, 0, 0x80, &d_fcb2));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fMake(3, 0, 0x80, &d_fcb2));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fSearchAt(3, 0, &d_fcb2, &dma, true));
+    try std.testing.expectEqual(@as(u8, 5), try fatdirFind(3, &rec));
+    try std.testing.expectError(error.DriveLocked, allocInfo(1));
+    try std.testing.expectError(error.DriveLocked, allocInfo(3));
+    try std.testing.expectEqual(@as(u8, 0xFF), lockDrive(3, true));
+    try std.testing.expectEqual(@as(u8, 0xFF), lockDrive(1, false));
+
+    // Non-overlapping C: (2) works in Session 2 while B:/D: is locked by Session 1
+    var c_fcb = makeFcb(3, "PART2   BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(2, 0, 0x80, &c_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(2, &c_fcb));
+    var rec_c: [128]u8 = @splat(0);
+    rec_c[2] = 0x17;
+    @memset(rec_c[3..14], '?');
+    try std.testing.expectEqual(@as(u8, 0), try fatdirFind(2, &rec_c));
+
+    // Session 1: invalidateDrive(B) unmounts BOTH B: and D:, leaving C: mounted
+    SessEnv.cur = &SessEnv.s1;
+    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(1, 0, 0x80, &b_fcb)); // mounts B:
+    try std.testing.expectEqual(@as(u8, 0xFF), try fOpen(3, 0, 0x80, &d_fcb2)); // mounts D:
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(2, 0, 0x80, &c_fcb)); // mounts C:
+    try std.testing.expectEqual(@as(u8, 0), try fClose(2, &c_fcb));
+    try std.testing.expect(localDriveGeom(1).?.is_mounted);
+    try std.testing.expect(localDriveGeom(3).?.is_mounted);
+    try std.testing.expect(localDriveGeom(2).?.is_mounted);
+    try std.testing.expect(invalidateDrive(1));
+    try std.testing.expect(!localDriveGeom(1).?.is_mounted);
+    try std.testing.expect(!localDriveGeom(3).?.is_mounted);
+    try std.testing.expect(localDriveGeom(2).?.is_mounted);
+
+    // unlockSessionDrives(1) releases both B: and D:
+    unlockSessionDrives(1);
+    SessEnv.cur = &SessEnv.s2;
+    try std.testing.expect(!isDriveLockedByOther(1));
+    try std.testing.expect(!isDriveLockedByOther(3));
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, 0x80, &b_fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &b_fcb));
+    var rec_d: [128]u8 = @splat(0);
+    rec_d[2] = 0x17;
+    @memset(rec_d[3..14], '?');
+    try std.testing.expectEqual(@as(u8, 0), try fatdirFind(3, &rec_d));
 }

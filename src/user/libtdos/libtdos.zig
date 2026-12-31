@@ -9,4 +9,5 @@ pub const args = @import("args.zig");
 pub const date = @import("date.zig");
 pub const io = @import("io.zig");
 pub const prompt = @import("prompt.zig");
+pub const mbr = @import("mbr.zig");
 pub const service = @import("service.zig");

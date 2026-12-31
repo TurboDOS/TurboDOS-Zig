@@ -16,10 +16,36 @@ const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 
+pub const has_disk_virtio: bool = if (builtin.is_test)
+    true
+else
+    @import("build_options").has_disk_virtio;
+
 pub const has_vfs_fat32: bool = if (builtin.is_test)
     true
 else
     @import("build_options").has_vfs_fat32;
+
+pub const blkdev = if (has_disk_virtio) @import("blkdev.zig") else struct {
+    pub const Error = error{
+        InvalidDevice,
+        OutOfBounds,
+        InvalidBufferSize,
+        ReadOnly,
+        IoError,
+        NotReady,
+        RegistryFull,
+        Unsupported,
+    };
+    pub const DeviceInfo = struct {
+        index: usize = 0,
+        sector_count: u64 = 0,
+        sector_size: u32 = 512,
+        read_only: bool = false,
+        name: [16]u8 = @splat(0),
+        name_len: u8 = 0,
+    };
+};
 
 pub const fat_fs = if (has_vfs_fat32) @import("fs/fat_fs.zig") else struct {};
 const use_fat_mutex = !builtin.is_test and has_vfs_fat32;
@@ -71,6 +97,28 @@ pub const GetcwdInfo = tdfsd_fs.GetcwdInfo;
 pub const DosDateTime = if (has_vfs_fat32) fat_fs.DosDateTime else struct { date: u16, time: u16 };
 pub const ClockFn = *const fn () DosDateTime;
 
+pub const LocalDriveGeom = if (has_vfs_fat32) fat_fs.LocalDriveGeom else struct {
+    dev_idx: u8 = 0,
+    part_sel: u16 = 0,
+    is_mounted: bool = false,
+    hw_ro: bool = false,
+    busy: bool = false,
+    fat_type: u8 = 0,
+    sec_per_clus: u8 = 0,
+    part_lba: u64 = 0,
+    part_sectors: u64 = 0,
+};
+
+pub const RawDiskErr = error{
+    Busy,
+    ReadOnly,
+    InvalidDevice,
+    IoError,
+    OutOfBounds,
+    NotReady,
+    Unsupported,
+};
+
 pub const SessionFsState = if (has_vfs_fat32) fat_fs.SessionFsState else struct {
     session_id: u16 = 0,
     pub fn reset(_: *@This()) void {}
@@ -96,6 +144,22 @@ pub fn closeSessionHandles(session_id: u16) void {
         lockFatFs();
         defer unlockFatFs();
         fat_fs.closeSessionOpenFiles(session_id);
+    }
+}
+
+pub fn unlockSessionDrives(session_id: u16) void {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        fat_fs.unlockSessionDrives(session_id);
+    }
+}
+
+pub fn unlockCurrentSessionDrives() void {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        fat_fs.unlockSessionDrives(fat_fs.currentSessionId());
     }
 }
 
@@ -397,6 +461,19 @@ pub fn allocInfo(drv_idx: u8) Error!AllocInfo {
     return try tdfsd_fs.allocInfo(drv);
 }
 
+pub fn lockDrive(drv_idx: u8, lock: bool) Error!u8 {
+    const drv = try resolveDriveIndex(drv_idx);
+    if (drive_table[drv] == .local) {
+        if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
+            return fat_fs.lockDrive(drv, lock);
+        }
+        return error.LocalDriveNotImplemented;
+    }
+    return try tdfsd_fs.lockDrive(drv, lock);
+}
+
 pub fn chdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
     if (drive_table[resolved.drv] == .local) {
@@ -606,6 +683,192 @@ pub fn localUserFunc(
     return regs;
 }
 
+pub fn diskCount() usize {
+    if (comptime has_disk_virtio) return blkdev.deviceCount();
+    return 0;
+}
+
+pub fn diskInfo(dev_idx: usize) ?blkdev.DeviceInfo {
+    if (comptime has_disk_virtio) return blkdev.deviceInfo(dev_idx);
+    return null;
+}
+
+pub fn diskHasOpenFiles(dev_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.hasOpenFilesOnDevice(dev_idx);
+    }
+    return false;
+}
+
+pub fn driveHasOpenFiles(drv_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.hasOpenFilesOnDrive(drv_idx);
+    }
+    return false;
+}
+
+pub fn localDriveGeom(drv_idx: u8) ?LocalDriveGeom {
+    if (drv_idx >= 16) return null;
+    return switch (drive_table[drv_idx]) {
+        .local => |loc| blk: {
+            if (comptime has_vfs_fat32) {
+                lockFatFs();
+                defer unlockFatFs();
+                break :blk fat_fs.localDriveGeom(drv_idx);
+            }
+            const hw_ro = if (comptime has_disk_virtio)
+                (if (blkdev.deviceInfo(loc.unit)) |info| info.read_only else false)
+            else
+                false;
+            break :blk .{
+                .dev_idx = loc.unit,
+                .part_sel = loc.partition,
+                .hw_ro = hw_ro,
+            };
+        },
+        else => null,
+    };
+}
+
+pub fn isDeviceRo(dev_idx: u8) bool {
+    if (comptime !has_disk_virtio) return false;
+    if (blkdev.deviceInfo(dev_idx)) |info| {
+        if (info.read_only) return true;
+    }
+    for (0..16) |drv| {
+        switch (drive_table[drv]) {
+            .local => |loc| {
+                if (loc.unit == dev_idx and isDriveRo(@intCast(drv))) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+pub fn invalidateLocalDrive(drv_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.invalidateDrive(drv_idx);
+    }
+    return drv_idx < 16 and isLocalDrive(drv_idx);
+}
+
+pub fn invalidateLocalDevice(dev_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.invalidateDevice(dev_idx);
+    }
+    return true;
+}
+
+fn mapBlkErr(err: blkdev.Error) RawDiskErr {
+    return switch (err) {
+        error.InvalidDevice, error.InvalidBufferSize, error.RegistryFull => error.InvalidDevice,
+        error.OutOfBounds => error.OutOfBounds,
+        error.ReadOnly => error.ReadOnly,
+        error.IoError => error.IoError,
+        error.NotReady => error.NotReady,
+        error.Unsupported => error.Unsupported,
+    };
+}
+
+pub fn rawDiskRead(dev_idx: u8, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+    if (comptime !has_disk_virtio) return error.Unsupported;
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return blkdev.readSectors(dev_idx, lba, count, buf);
+    }
+    return blkdev.readSectors(dev_idx, lba, count, buf);
+}
+
+fn isOverlappingDriveRo(drv_idx: u8) bool {
+    if (isDriveRo(drv_idx)) return true;
+    if (comptime has_vfs_fat32) {
+        for (0..16) |d| {
+            if (fat_fs.drivesOverlap(drv_idx, @intCast(d)) and isDriveRo(@intCast(d))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn rawDiskWrite(dev_idx: u8, drv_idx: u8, lba: u64, count: usize, buf: []const u8) RawDiskErr!void {
+    if (comptime !has_disk_virtio) return error.Unsupported;
+    const info = blkdev.deviceInfo(dev_idx) orelse return error.InvalidDevice;
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        if (drv_idx < 16) {
+            if (drive_table[drv_idx] != .local or drive_table[drv_idx].local.unit != dev_idx) {
+                return error.InvalidDevice;
+            }
+            if (info.read_only or isOverlappingDriveRo(drv_idx) or (lba == 0 and isDeviceRo(dev_idx))) return error.ReadOnly;
+            if (fat_fs.isDriveLockedByOther(drv_idx) or fat_fs.isRangeLockedByOther(dev_idx, lba, count)) return error.Busy;
+            if (fat_fs.hasOpenFilesOnOverlappingDrives(drv_idx) or fat_fs.hasOpenFilesOnRange(dev_idx, lba, count)) return error.Busy;
+            if (!fat_fs.invalidateRange(dev_idx, lba, count)) return error.Busy;
+            if (!fat_fs.invalidateDrive(drv_idx)) return error.Busy;
+        } else if (drv_idx == 0xFF) {
+            if (isDeviceRo(dev_idx)) return error.ReadOnly;
+            if (fat_fs.isRangeLockedByOther(dev_idx, 0, 1)) return error.Busy;
+            if (fat_fs.hasOpenFilesOnDevice(dev_idx)) return error.Busy;
+            if (!fat_fs.invalidateDevice(dev_idx)) return error.Busy;
+        } else {
+            return error.InvalidDevice;
+        }
+        blkdev.writeSectors(dev_idx, lba, count, buf) catch |err| return mapBlkErr(err);
+        return;
+    }
+    if (drv_idx < 16) {
+        if (drive_table[drv_idx] != .local or drive_table[drv_idx].local.unit != dev_idx) {
+            return error.InvalidDevice;
+        }
+        if (isDriveRo(drv_idx) or info.read_only) return error.ReadOnly;
+    } else if (drv_idx == 0xFF) {
+        if (isDeviceRo(dev_idx)) return error.ReadOnly;
+    } else {
+        return error.InvalidDevice;
+    }
+    blkdev.writeSectors(dev_idx, lba, count, buf) catch |err| return mapBlkErr(err);
+}
+
+pub fn rawDiskFlushInvalidate(dev_idx: u8, drv_idx: u8) RawDiskErr!void {
+    if (comptime !has_disk_virtio) return error.Unsupported;
+    if (blkdev.deviceInfo(dev_idx) == null) return error.InvalidDevice;
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        if (drv_idx < 16) {
+            if (fat_fs.isDriveLockedByOther(drv_idx) or fat_fs.hasOpenFilesOnOverlappingDrives(drv_idx)) return error.Busy;
+            blkdev.flush(dev_idx) catch |err| switch (err) {
+                error.Unsupported => {},
+                else => return mapBlkErr(err),
+            };
+            if (!fat_fs.invalidateDrive(drv_idx)) return error.Busy;
+        } else {
+            if (fat_fs.isRangeLockedByOther(dev_idx, 0, 1) or fat_fs.hasOpenFilesOnDevice(dev_idx)) return error.Busy;
+            blkdev.flush(dev_idx) catch |err| switch (err) {
+                error.Unsupported => {},
+                else => return mapBlkErr(err),
+            };
+            if (!fat_fs.invalidateDevice(dev_idx)) return error.Busy;
+        }
+        return;
+    }
+    blkdev.flush(dev_idx) catch |err| switch (err) {
+        error.Unsupported => {},
+        else => return mapBlkErr(err),
+    };
+}
+
 comptime {
     if (builtin.is_test and has_vfs_fat32) {
         _ = fat_fs;
@@ -744,4 +1007,135 @@ test "vfs local FAT write routing (makeLen, setLen, mkdir, rmdir, T-41 BL=3,4,6,
     try std.testing.expectEqual(@as(u8, 5), try mkdir(1, "B:RODIR"));
     try std.testing.expectEqual(@as(u8, 5), (try localUserFunc(1, 4, 1, &buf)).al);
     try std.testing.expectEqual(@as(u8, 0xFF), try makeLen(1, 0, 0x80, &fcb));
+}
+
+test "vfs rawDiskWrite/FlushInvalidate overlap RO, open-file, and T-25 lock protection" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 1220;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    var mbr: fat_fs.MbrSector = std.mem.zeroes(fat_fs.MbrSector);
+    mbr.partitions[0] = .{
+        .boot_ind = 0x00,
+        .chs_start = .{ 0, 0, 0 },
+        .part_type = 0x01,
+        .chs_end = .{ 0, 0, 0 },
+        .start_lba = std.mem.nativeToLittle(u32, 2),
+        .sector_count = std.mem.nativeToLittle(u32, 600),
+    };
+    mbr.signature = std.mem.nativeToLittle(u16, 0xAA55);
+    @memcpy(img[0..512], std.mem.asBytes(&mbr));
+
+    const p = img[2 * 512 ..];
+    p[0] = 0xEB;
+    p[1] = 0x58;
+    p[2] = 0x90;
+    std.mem.writeInt(u16, p[11..13], 512, .little);
+    p[13] = 1;
+    std.mem.writeInt(u16, p[14..16], 1, .little);
+    p[16] = 2;
+    std.mem.writeInt(u16, p[17..19], 64, .little);
+    std.mem.writeInt(u16, p[19..21], 600, .little);
+    p[21] = 0xF8;
+    std.mem.writeInt(u16, p[22..24], 2, .little);
+    p[510] = 0x55;
+    p[511] = 0xAA;
+    p[512 + 0] = 0xF8;
+    p[512 + 1] = 0xFF;
+    p[512 + 2] = 0xFF;
+    @memcpy(p[3 * 512 ..][0..512], p[512..1024]);
+
+    const MockBlk = struct {
+        var data: []u8 = &.{};
+        fn readSectors(_: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(buf, data[off .. off + count * 512]);
+        }
+        fn writeSectors(_: usize, lba: u64, count: usize, buf: []const u8) blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(data[off .. off + count * 512], buf);
+        }
+        fn flush(_: usize) blkdev.Error!void {}
+        fn sectorCount(_: usize) u64 {
+            return data.len / 512;
+        }
+        fn sectorSize(_: usize) u32 {
+            return 512;
+        }
+        fn isReadOnly(_: usize) bool {
+            return false;
+        }
+        fn name(_: usize) []const u8 {
+            return "vd0";
+        }
+    };
+    MockBlk.data = img;
+
+    const SessEnv = struct {
+        var s1: SessionFsState = .{ .session_id = 1 };
+        var s2: SessionFsState = .{ .session_id = 2 };
+        var cur: *SessionFsState = undefined;
+        fn get() ?*SessionFsState {
+            return cur;
+        }
+    };
+    SessEnv.s1 = .{ .session_id = 1 };
+    SessEnv.s2 = .{ .session_id = 2 };
+    SessEnv.cur = &SessEnv.s1;
+
+    var cfg = sysgen_par.SysConfig.defaultConfig();
+    cfg.dskast[1] = .{ .flag = 0x00, .target = 0x0000 }; // B: auto -> Partition 1
+    cfg.dskast[3] = .{ .flag = 0x00, .target = 0x0001 }; // D: explicit Partition 1
+    blkdev.reset();
+    _ = try blkdev.register(.{
+        .readSectors = MockBlk.readSectors,
+        .writeSectors = MockBlk.writeSectors,
+        .flush = MockBlk.flush,
+        .sectorCount = MockBlk.sectorCount,
+        .sectorSize = MockBlk.sectorSize,
+        .isReadOnly = MockBlk.isReadOnly,
+        .name = MockBlk.name,
+    }, 0);
+    fat_fs.resetBlockOps();
+    initFromConfig(cfg);
+    resetRoVector();
+    setSessionFsProvider(SessEnv.get);
+    defer {
+        setSessionFsProvider(null);
+        fat_fs.reset();
+        blkdev.reset();
+        resetRoVector();
+    }
+
+    var sec: [512]u8 = @splat(0xAB);
+
+    // Software R/O on D: (3) blocks rawDiskWrite on overlapping alias B: (1)
+    try setDriveRo(3);
+    try std.testing.expectError(error.ReadOnly, rawDiskWrite(0, 1, 10, 1, &sec));
+    resetRoVector();
+
+    // Open file on D: (3) blocks rawDiskWrite and rawDiskFlushInvalidate on B: (1)
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 4; // D:
+    @memcpy(fcb[1..12], "OVERLAP BIN");
+    try std.testing.expectEqual(@as(u8, 0), try makeLen(3, 0, 0x80, &fcb));
+    try std.testing.expectError(error.Busy, rawDiskWrite(0, 1, 10, 1, &sec));
+    try std.testing.expectError(error.Busy, rawDiskFlushInvalidate(0, 1));
+    try std.testing.expectEqual(@as(u8, 0), try fat_fs.fClose(3, &fcb));
+
+    // Session 1 locks B: (1) -> Session 2 rawDiskWrite/FlushInvalidate on D: (3) or 0xFF returns Busy
+    try std.testing.expectEqual(@as(u8, 0), try lockDrive(1, true));
+    SessEnv.cur = &SessEnv.s2;
+    try std.testing.expectError(error.Busy, rawDiskWrite(0, 3, 10, 1, &sec));
+    try std.testing.expectError(error.Busy, rawDiskWrite(0, 0xFF, 10, 1, &sec));
+    try std.testing.expectError(error.Busy, rawDiskFlushInvalidate(0, 3));
+    try std.testing.expectError(error.Busy, rawDiskFlushInvalidate(0, 0xFF));
+
+    // Session 1 (lock owner) is allowed to write and flush/invalidate
+    SessEnv.cur = &SessEnv.s1;
+    try rawDiskWrite(0, 1, 10, 1, &sec);
+    try rawDiskFlushInvalidate(0, 1);
+    try std.testing.expectEqual(@as(u8, 0), try lockDrive(1, false));
 }
