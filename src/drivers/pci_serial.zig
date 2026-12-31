@@ -46,7 +46,8 @@ pub fn find(cfg: ConfigOps, window: ?*Window, out: []Found) usize {
         if (class >> 16 != CLASS_SERIAL or class >> 8 & 0xFF > 6) continue;
         const irq = cfg.read(df, 0x3C);
         const command = cfg.read(df, 0x04) & 0xFFFF;
-        cfg.write(df, 0x04, command & ~@as(u32, 1)); // no I/O while the addresses change
+        // The card answers nowhere while the addresses change.
+        cfg.write(df, 0x04, command & ~@as(u32, 3));
         const first = count;
         for (0..6) |n| {
             const reg: u8 = @intCast(0x10 + 4 * n);
@@ -83,6 +84,7 @@ const Fake = struct {
     fn begin(bars: [3]u32) ConfigOps {
         regs = @splat(0);
         regs[0] = 0x0003_1B36;
+        regs[1] = 2;
         regs[2] = 0x0700_0201;
         regs[4..7].* = bars;
         regs[15] = 0x0000_010B;
@@ -94,6 +96,7 @@ const Fake = struct {
     fn write(df: u8, offset: u8, val: u32) void {
         if (df != 3 << 3) return;
         const i = offset / 4;
+        if (i >= 4 and i < 10) std.debug.assert(regs[1] & 3 == 0);
         // Bar 0: 8 I/O addresses. Bar 1: 16. Bar 2: memory.
         regs[i] = switch (i) {
             4 => val & 0xFFFF_FFF8 | 1,
@@ -113,7 +116,7 @@ test "the ports of a card, with and without firmware" {
     try std.testing.expectEqual(3, find(Fake.begin(.{ 0xC009, 0xC011, 0xFEBF_0000 }), null, &found));
     try std.testing.expectEqual(Found{ .port = 0xC018, .devfn = 24, .line = 11, .pin = 1 }, found[2]);
     try std.testing.expectEqual([_]u32{ 0xC009, 0xC011, 0xFEBF_0000 }, Fake.regs[4..7].*);
-    try std.testing.expectEqual(1, Fake.regs[1]);
+    try std.testing.expectEqual(3, Fake.regs[1]);
 
     var window: Window = .{ .next = 0x1000, .end = 0x1020 };
     try std.testing.expectEqual(3, find(Fake.begin(.{ 1, 1, 0 }), &window, &found));

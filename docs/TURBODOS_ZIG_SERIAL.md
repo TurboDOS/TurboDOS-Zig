@@ -40,7 +40,10 @@ characters.
 
 - When a USB adapter is taken out, or when the carrier (DCD) of a port goes off after it was
   on, the user has gone: the session goes on, and the next one has to log on. With a cable
-  of three wires there is no carrier, so a terminal that is only switched off stays logged on.
+  of three wires, or an adapter that doesn't report it, there is no carrier, so a terminal that is
+  only switched off stays logged on. Use `LOGOFF` there.
+- RETURN counts from about half a second after the line has gone out. What comes before that can
+  be its echo, from a modem or a test plug.
 - An adapter can be plugged in later. `SERIALD` sees it within a second.
 - Two minutes to log on. Four ports at a time can be where nobody has logged on.
 - 8 sessions, together with those of Telnet, SSH and `ATTACHD`.
@@ -84,7 +87,8 @@ Channels" of `README.md`.
 On PCI it takes cards of class 7, subclass 0, with registers in I/O space, up to 8 ports in one window
 (`src/drivers/pci_serial.zig`). The address and the interrupt come from the card, as the
 firmware has set them; for QEMU's `virt` machine the driver sets them itself. Cards with
-registers in memory, and those behind a PCI bridge, aren't found.
+registers in memory, and those behind a PCI bridge, aren't found. Every PCI Express card is behind
+one, so on a newer PC there are COM ports, a port of the chipset (Intel AMT) and USB adapters.
 
 All chips are taken to have the clock of the PC, 1.8432 MHz. A card with a faster one, for more
 than 115200 baud, has all rates too fast by the same factor.
@@ -93,7 +97,8 @@ ISA ports that share an interrupt line, such as COM3 with the console on COM1, c
 other's requests. The driver looks at them 50 times a second as well, so nothing hangs, but at a
 high rate characters can be lost. Better give each its own line.
 
-With `/CTS`, RTS goes off when less than 256 of the 1024 characters for input are free.
+With `/CTS`, RTS goes off when less than 256 of the 1024 characters for input are free, and if the
+other end goes on until all are full, the rest stays in the chip. Without it, the rest is lost.
 A break is dropped.
 
 ## Function 270: a channel for one program
@@ -103,11 +108,12 @@ None of the operations waits.
 
 | Operation | |
 |---|---|
-| 0 | Give the channel back. The end of the program does it too |
-| 1 | Claim it: until then, T-functions 34 to 40 of all others find no such channel. The port doesn't have to be there yet. For privileged users |
+| 0 | Give the channel back. Input that nobody has read is dropped. The end of the program does it too |
+| 1 | Claim it: until then, T-functions 34 to 40 of all others find no such channel. The port doesn't have to be there yet. Older input is dropped. For privileged users |
 | 2 | Read what has come, up to the length. Returns how much |
 | 3 | Write as much as there is room for. Returns how much |
 | 4 | Milliseconds since the start of the system, 32 bits |
+| 5 | How many characters are not on the line yet |
 
 | Result | Meaning |
 |---|---|

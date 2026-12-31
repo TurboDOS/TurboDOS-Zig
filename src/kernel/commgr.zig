@@ -55,6 +55,8 @@ const Operation = enum(u8) {
     write = 3,
     /// Milliseconds since the start of the system, 32 bits. They begin again after 49 days.
     clock = 4,
+    /// How many characters are not on the line yet.
+    unsent = 5,
     _,
 };
 
@@ -180,9 +182,18 @@ fn isMine(channel: usize) bool {
 pub fn endProgram() void {
     if (!has_comm) return;
     const me = dspchr.currentProcess() orelse return;
-    for (&owners) |*owner| if (owner.* == me) {
-        owner.* = null;
-    };
+    for (owners, 0..) |owner, i| if (owner == me) giveBack(i);
+}
+
+fn giveBack(channel: usize) void {
+    dropInput(channel);
+    owners[channel] = null;
+}
+
+/// What was typed for one program is not for the next. It can be a password.
+fn dropInput(channel: usize) void {
+    // More can come in meanwhile, but not for ever.
+    for (0..4096) |_| if (hal.commRead(portOf(channel)) == null) return;
 }
 
 /// Function 270: `what` is the operation, and the channel in the lowest byte. `read` and
@@ -198,14 +209,19 @@ pub noinline fn control(what: usize, buf: usize, len: usize, privileged: bool, m
             if (!privileged) return Result.not_privileged.value();
             if (isOthers(channel)) return Result.busy.value();
             owners[channel] = dspchr.currentProcess();
+            dropInput(channel);
             return 0;
         },
-        .release, .read, .write => if (!isMine(channel)) return Result.not_owner.value(),
+        .release, .read, .write, .unsent => if (!isMine(channel)) return Result.not_owner.value(),
         else => return Result.bad_parameter.value(),
     }
     if (op == .release) {
-        owners[channel] = null;
+        giveBack(channel);
         return 0;
+    }
+    if (op == .unsent) {
+        const s = hal.commState(portOf(channel));
+        return if (s.present) @intCast(s.unsent) else Result.gone.value();
     }
     var part: [128]u8 = undefined;
     var done: usize = 0;
@@ -461,7 +477,11 @@ test "a claimed channel is there for its owner only" {
     const mem: Fake = .{};
     try std.testing.expectEqual(-13, control(0x100, 0, 0, false, mem));
     try std.testing.expectEqual(-3, control(0x200, 0, 10, true, mem));
+    Fake.s.input = true;
     try std.testing.expectEqual(0, control(0x100, 0, 0, true, mem));
+    try std.testing.expect(!Fake.s.input);
+    Fake.s.unsent = 7;
+    try std.testing.expectEqual(7, control(0x500, 0, 0, true, mem));
     Fake.memory[0] = 'z';
     try std.testing.expectEqual(200, control(0x300, 0, 200, true, mem));
     try std.testing.expectEqual(2, ready(1).?);
@@ -480,8 +500,11 @@ test "a claimed channel is there for its owner only" {
     endProgram();
     try std.testing.expectEqual(-2, control(0x100, 0, 0, true, mem));
     Fake.current = &Fake.process;
+    Fake.s.input = true;
     endProgram();
+    try std.testing.expect(!Fake.s.input);
     Fake.current = &Fake.other;
+    Fake.s.input = true;
     try std.testing.expectEqual('r', (try call(35, 0, 0)).?);
     try std.testing.expectEqual(-4, control(0x110, 0, 0, true, mem));
 }

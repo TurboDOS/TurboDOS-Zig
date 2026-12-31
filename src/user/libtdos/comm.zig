@@ -117,6 +117,11 @@ pub fn writeBlock(channel: u8, bytes: []const u8) Error!usize {
     return control(3, channel, @intFromPtr(bytes.ptr), bytes.len);
 }
 
+/// How many characters are not on the line yet. The channel is claimed.
+pub fn unsent(channel: u8) Error!usize {
+    return control(5, channel, 0, 0);
+}
+
 /// Milliseconds since the start of the system. They begin again after 49 days.
 pub fn now() u32 {
     return @truncate(sys.ecall(270, 4 << 8, 0, 0));

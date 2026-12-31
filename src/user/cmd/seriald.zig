@@ -12,6 +12,8 @@ const wait = tdos.wait;
 
 const HELLO = "\r\nPress RETURN to log on\r\n";
 const CR = 0x0D;
+/// After the greeting. What comes until then can be its echo, with a CR in it.
+const DEAF_MS = 500;
 
 const Port = struct {
     ours: bool = false,
@@ -22,6 +24,10 @@ const Port = struct {
     connected: bool = false,
     /// The invitation, as far as the port has not taken it.
     greeting: []const u8 = "",
+    /// It is on its way, or was a moment ago: input doesn't count.
+    deaf: bool = false,
+    /// When all of it was on the line.
+    greeted: ?u32 = null,
     /// Its carrier has been seen in this connection, so its end means something.
     carrier: bool = false,
     over: bool = false,
@@ -29,6 +35,12 @@ const Port = struct {
     in_len: usize = 0,
     out: [1024]u8 = undefined,
     out_len: usize = 0,
+
+    fn greet(p: *Port) void {
+        p.greeting = HELLO;
+        p.deaf = true;
+        p.greeted = null;
+    }
 };
 
 const MAX_PORTS = 16;
@@ -46,12 +58,16 @@ fn look(channel: u8, p: *Port) void {
             if (comm.rate(channel)) |now| {
                 if (p.rate != null and now != p.rate.?) io.writeFmt("Port {d} can't do this rate or CTS\r\n", .{channel});
             }
-            p.greeting = HELLO;
+            p.greet();
         }
     }
-    if (!there or p.connected or p.greeting.len == 0) return;
+    if (!there or p.connected or !p.deaf) return;
     const n = comm.writeBlock(channel, p.greeting) catch 0;
     p.greeting = p.greeting[n..];
+    if (p.greeting.len > 0 or (comm.unsent(channel) catch 0) > 0) return;
+    if (p.greeted) |at| {
+        if (comm.now() -% at >= DEAF_MS) p.deaf = false;
+    } else p.greeted = comm.now();
 }
 
 const SerialDoor = struct {
@@ -72,7 +88,7 @@ const SerialDoor = struct {
             p.in_len = 0;
             p.out_len = 0;
             p.connected = false;
-            p.greeting = HELLO;
+            p.greet();
         }
     };
 
@@ -125,6 +141,7 @@ const SerialDoor = struct {
                 error.Gone => continue,
                 else => return err,
             };
+            if (p.deaf) continue;
             const at = std.mem.indexOfScalar(u8, p.in[0..n], CR) orelse continue;
             // Typed ahead: the user id, perhaps. The line feed belongs to the RETURN.
             var rest = p.in[at + 1 .. n];

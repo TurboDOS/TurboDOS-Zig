@@ -26,6 +26,8 @@ from run_sessions import QemuSession  # noqa: E402
 run_tcpip.PROGRAMS += ["SERIALD", "COMTST", "SESSION", "LOGON", "LOGOFF", "VER", "USER", "TYPE", "SPIN", "SHUTDOWN"]
 USERS = "BARBARA,SHAZAM,5\nJOE,,0P\nANN,PW,7\n"
 HELLO = "Press RETURN to log on\r\n"
+# SERIALD doesn't listen just after it has said that.
+DEAF = 1.5
 # By architecture: the devices of QEMU, and the channel of each.
 PORTS = {
     "x64": ([["isa-serial", "chardev"], ["isa-serial", "chardev"], ["pci-serial-2x", "chardev1", "chardev2"]], [0, 1, 3, 4]),
@@ -68,6 +70,10 @@ class Line:
         self.send(keys.encode() + b"\r")
         return self.wait(until, timeout)
 
+    def hello(self) -> None:
+        self.wait(HELLO)
+        time.sleep(DEAF)
+
     def log_on(self, name: str, password: str, until: str) -> str:
         self.cmd("", "Enter user id: ")
         self.cmd(name, "Enter password: ")
@@ -103,7 +109,7 @@ class Host:
             time.sleep(0.05)
         self.lines = [Line(p) for p in self.paths]
         self.sess.wait_for(b"0A}")
-        if services:
+        if services and "OFF" not in services:
             wait_state(self.sess, "SERIAL", "running", 15)
 
     def __enter__(self) -> "Host":
@@ -134,6 +140,7 @@ def test_users(m) -> None:
     with Host(m, service(channels, "=115200"), {"LONG.TXT": long}) as h:
         for line in h.lines:
             line.wait(HELLO)
+        time.sleep(DEAF)
         first = h.lines[0]
         first.send(b"\x00\xffnoise")
         time.sleep(1)
@@ -169,6 +176,7 @@ def test_users(m) -> None:
         # Off, and on again as somebody else.
         out = first.cmd("LOGOFF", HELLO)
         assert "}" not in out, out
+        time.sleep(DEAF)
         first.log_on("ann", "pw", "7A}")
         expect(h.sess.run_cmd("SERVICE LOG SERIAL"), f"BARBARA  from port {channels[0]}, session 11")
 
@@ -178,15 +186,17 @@ def test_return(m) -> None:
     channel = PORTS[m.arch][1][0]
     with Host(m, service([channel])) as h:
         line = h.lines[0]
-        line.wait(HELLO)
+        line.hello()
         line.log_on("ann", "pw", "7A}")
         line.cmd("VER", "7A}")
         line.send(b"\x13D")
         expect(line.wait(HELLO), "The session goes on.")
+        time.sleep(DEAF)
         h.wait_listed([11])
         # Another user isn't asked.
         line.log_on("barbara", "shazam", "5A}")
         line.cmd("LOGOFF", HELLO)
+        time.sleep(DEAF)
         line.log_on("ann", "pw", "Your session 11 still runs. Go back to it (y/n)? ")
         line.send(b"y")
         line.wait("Y\r\n")
@@ -198,7 +208,7 @@ def test_return(m) -> None:
         h.sess.run_cmd("SERVICE STOP SERIAL")
         line.wait("The serial port server ends.")
         h.sess.run_cmd("SERVICE START SERIAL")
-        line.wait(HELLO)
+        line.hello()
         line.log_on("ann", "pw", "(y/n)? ")
         line.send(b"y")
         line.wait("Y\r\n")
@@ -207,6 +217,24 @@ def test_return(m) -> None:
         # The console ends it.
         h.sess.run_cmd("SESSION END 11")
         line.wait(HELLO)
+
+
+def test_noise(m) -> None:
+    """What was typed before SERIALD had the port, and a line that sends all back."""
+    channel = PORTS[m.arch][1][0]
+    with Host(m, service([channel]).replace("READY,", "OFF READY,")) as h:
+        line = h.lines[0]
+        line.send(b"before\r")
+        time.sleep(0.5)
+        h.sess.run_cmd("SERVICE START SERIAL")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if part := line.more(0.2):
+                line.send(part)
+        assert line.buf.endswith(HELLO.encode()) and b"Enter" not in line.buf, line.buf
+        assert h.listed() == [], h.listed()
+        line.buf = b""
+        line.log_on("ann", "pw", "7A}")
 
 
 def test_channels(m) -> None:
@@ -248,7 +276,7 @@ def test_channels(m) -> None:
         shutdown(h.sess)
 
 
-TESTS = [t for t in (test_users, test_return, test_channels) if os.environ.get("ONLY", "") in t.__name__]
+TESTS = [t for t in (test_users, test_return, test_noise, test_channels) if os.environ.get("ONLY", "") in t.__name__]
 
 
 def run_arch(arch: str, tmp: str) -> int:

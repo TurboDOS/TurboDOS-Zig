@@ -150,18 +150,25 @@ const Port = struct {
         for (0..1024) |_| {
             const lsr = p.get(REG_LSR);
             if (lsr & LSR_DATA == 0) break;
+            if (lsr == 0xFF) break; // the card has gone
+            if (p.stopped()) break;
             const byte = p.get(REG_DATA);
-            // A break comes as a 0 that nobody has sent. 0xFF: the card has gone.
-            if (lsr & LSR_BREAK != 0 or lsr == 0xFF) continue;
+            // A break comes as a 0 that nobody has sent.
+            if (lsr & LSR_BREAK != 0) continue;
             if (p.rate & comm.RATE_NO_INPUT != 0 or p.rx.room() == 0) continue;
             p.rx.put(byte);
             changed = true;
-        }
-        if (p.handshake() and !p.rx_full and p.rx.room() < ROOM_LOW) {
-            p.rx_full = true;
-            p.setControls();
+            if (p.handshake() and !p.rx_full and p.rx.room() < ROOM_LOW) {
+                p.rx_full = true;
+                p.setControls();
+            }
         }
         return p.fill() or changed;
+    }
+
+    /// What comes now stays in the chip, until somebody reads. RTS is off.
+    fn stopped(p: *const Port) bool {
+        return p.rx_full and p.rx.room() == 0 and p.rate & comm.RATE_NO_INPUT == 0;
     }
 
     /// Gives the chip what it has room for.
@@ -178,7 +185,7 @@ const Port = struct {
             some = true;
             p.sending = true;
         }
-        const ier: u8 = IER_RX | IER_MODEM | if (p.tx.len() > 0 and !p.held()) @as(u8, IER_TX) else 0;
+        const ier: u8 = (if (p.stopped()) @as(u8, 0) else IER_RX) | IER_MODEM | if (p.tx.len() > 0 and !p.held()) @as(u8, IER_TX) else 0;
         if (ier != p.ier) {
             p.ier = ier;
             p.set(REG_IER, ier);
@@ -195,6 +202,7 @@ const Port = struct {
             const blocked = p.handshake() and p.signals & CTS == 0;
             if (blocked or (p.tx.len() == 0 and !p.sending)) {
                 p.setRate(rate);
+                _ = p.fill(); // without the handshake, CTS holds nothing back
                 return true;
             }
         }
@@ -237,7 +245,12 @@ fn identify(place: *const Place) ?Kind {
         regWrite(place, REG_FCR, 0);
         return .@"16450";
     }
-    // Without an EFR this is IIR, with its two bits for the FIFO.
+    // Without an EFR this is IIR, with its two bits for the FIFO. Another system can have
+    // set the EFR; without one, the 0 goes to FCR.
+    regWrite(place, REG_LCR, LCR_EFR);
+    regWrite(place, REG_EFR, 0);
+    regWrite(place, REG_LCR, LCR_8N1);
+    regWrite(place, REG_FCR, FCR_ON);
     regWrite(place, REG_LCR, LCR_EFR);
     const efr = regRead(place, REG_EFR);
     regWrite(place, REG_LCR, LCR_8N1);
@@ -297,6 +310,8 @@ pub fn tick() bool {
     var changed = false;
     for (&ports) |*port| if (port.*) |*p| {
         changed = p.lookIfSent() or changed;
+        // If an interrupt of the transmitter got lost.
+        if (p.tx.len() > 0) changed = p.fill() or changed;
         // Of two ISA ports on one line, one can hide the request of the other.
         if (p.place.edge and shared(p)) changed = p.serve() or changed;
     };
@@ -341,6 +356,7 @@ pub fn read(channel: usize) ?u8 {
     if (p.rx_full and p.rx.room() >= ROOM_HIGH) {
         p.rx_full = false;
         p.setControls();
+        _ = p.fill();
     }
     return byte;
 }
@@ -558,4 +574,48 @@ test "two ISA ports on one line both get served" {
     try std.testing.expect(tick());
     try std.testing.expectEqual('b', read(1).?);
     try std.testing.expectEqual(0x80 | 0x40 | 0x20, state(1).signals);
+}
+
+test "with the handshake, no input is lost when nobody reads" {
+    const c = Fake.begin(.@"16550A");
+    _ = add(0, Fake.placeOf(0));
+    setRate(0, comm.RATE_CTS | 14);
+    var text: [1100]u8 = undefined;
+    for (&text, 0..) |*b, i| b.* = @truncate(i *% 7);
+    c.input = &text;
+    _ = handleInterrupt(3);
+    try std.testing.expectEqual(text.len - 1024, c.input.len);
+    try std.testing.expectEqual(0, c.ier & IER_RX);
+    for (text) |b| {
+        if (c.ier & IER_RX != 0) _ = handleInterrupt(3);
+        try std.testing.expectEqual(b, read(0) orelse return error.Lost);
+    }
+    try std.testing.expect(c.mcr & MCR_RTS != 0);
+    // Input that is switched off doesn't stop anything.
+    c.input = &text;
+    _ = handleInterrupt(3);
+    setRate(0, comm.RATE_CTS | comm.RATE_NO_INPUT | 14);
+    _ = handleInterrupt(3);
+    try std.testing.expectEqual(0, c.input.len);
+}
+
+test "output held by CTS goes out when a new rate has no handshake" {
+    const c = Fake.begin(.@"16550A");
+    _ = add(0, Fake.placeOf(0));
+    setRate(0, comm.RATE_CTS | 14);
+    c.msr = 0;
+    c.input = "x";
+    _ = handleInterrupt(3);
+    _ = write(0, 'a');
+    setRate(0, 14);
+    _ = tick();
+    _ = handleInterrupt(3);
+    try std.testing.expectEqual(1, c.out.len());
+}
+
+test "a 16650 whose EFR is in use is known" {
+    const c = Fake.begin(.@"16650");
+    c.efr = EFR_ENHANCED;
+    _ = add(0, Fake.placeOf(0));
+    try std.testing.expectEqual(Kind.@"16650", ports[0].?.kind);
 }
