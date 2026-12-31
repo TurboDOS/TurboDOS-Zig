@@ -97,7 +97,7 @@ grep -q "PLAT_PANO_G1 doesn't support NETFRM" "${TMP_DIR}/pano_netfrm.log" || {
 }
 echo "Negative test PASS: NETFRM rejected for PLAT_PANO_G1."
 
-grep -v '^USB' "${ROOT}/sys/PANOG1.GEN" > "${TMP_DIR}/PANO_NOBUS.GEN"
+grep -vE '^(USB|DSKUSB|COMUSB|VFS_FAT32)' "${ROOT}/sys/PANOG1.GEN" > "${TMP_DIR}/PANO_NOBUS.GEN"
 if (cd "${ROOT}" && "${ZIG}" build -Dgen="${TMP_DIR}/PANO_NOBUS.GEN" >"${TMP_DIR}/pano_nobus.log" 2>&1); then
     echo "ERROR: Expected build to fail on KBDUSB without USBMGR, but it succeeded!" >&2
     exit 1

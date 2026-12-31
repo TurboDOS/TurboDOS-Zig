@@ -20,6 +20,8 @@ const vga = @import("../../drivers/vga_text.zig");
 const kbd = @import("../../drivers/i8042.zig");
 const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
 const virtio_pci = @import("../../drivers/virtio_pci.zig");
+const uart_comm = @import("../../drivers/uart_comm.zig");
+const pci_serial = @import("../../drivers/pci_serial.zig");
 const virtio_rng = @import("../../drivers/virtio_rng.zig");
 const hal = @import("../../hal.zig");
 const pvh = @import("pvh.zig");
@@ -59,6 +61,13 @@ const COM1: u16 = 0x3F8;
 const COM1_IRQ: usize = 4;
 const TIMER_IRQ: usize = 0;
 const KEYBOARD_IRQ: usize = 1;
+/// COM2 to COM4: comm channels 0 to 2, also when one is missing. Ports on PCI cards
+/// come after them.
+const isa_ports = [_]struct { base: u16, irq: u32 }{
+    .{ .base = 0x2F8, .irq = 3 },
+    .{ .base = 0x3E8, .irq = 4 },
+    .{ .base = 0x2E8, .irq = 3 },
+};
 const TICK_HZ: u32 = 50;
 const LOW_RAM_END: usize = 0x10_0000; // memory below 1 MiB is not used
 
@@ -76,6 +85,7 @@ var console_tx_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
 var disk_handler: ?hal.InterruptHandler = null;
+var comm_handler: ?hal.InterruptHandler = null;
 var tx_wait_handler: ?hal.TxWaitHandler = null;
 var syscall_handler: ?hal.SyscallHandler = null;
 var user_tick_handler: ?hal.UserTickHandler = null;
@@ -238,6 +248,7 @@ pub fn init(_: usize, start_info: usize) void {
     if (build_options.has_ckte1k) initIntelEthernet();
     if (build_options.has_disk_virtio) initDisks();
     if (build_options.has_rndmgr) initRandom();
+    if (build_options.has_comuart) initSerialPorts();
 
     pic.startTimer(TICK_HZ);
     pic.enableIrq(TIMER_IRQ);
@@ -306,6 +317,23 @@ fn initIntelEthernet() void {
     if (intel_eth.irq() != 0) pic.enableIrq(intel_eth.irq());
 }
 
+fn initSerialPorts() void {
+    uart_comm.init(.{ .disable = irqDisable, .restore = irqRestore });
+    uart_comm.console_irq = COM1_IRQ;
+    for (isa_ports, 0..) |p, i| {
+        if (uart_comm.add(i, .{ .base = p.base, .irq = p.irq, .read = uartRead, .write = uartWrite, .edge = true })) pic.enableIrq(p.irq);
+    }
+    var found: [uart_comm.PORTS - isa_ports.len]pci_serial.Found = undefined;
+    const cfg: pci_serial.ConfigOps = .{ .read = pciRead, .write = pciWrite, .mapMmio = mmu.mapDevice };
+    var channel: usize = isa_ports.len;
+    for (found[0..pci_serial.find(cfg, null, &found)]) |f| {
+        if (f.line < 3 or f.line > 15) continue;
+        if (!uart_comm.add(channel, .{ .base = f.port, .irq = f.line, .read = uartRead, .write = uartWrite })) continue;
+        pic.enableIrq(f.line);
+        channel += 1;
+    }
+}
+
 /// The entropy device is optional, and so is one that works.
 fn initRandom() void {
     const found = virtio_pci.probeKind(.{
@@ -352,6 +380,28 @@ fn initDisks() void {
     }) catch |err| fail("virtio-blk init failed: {s}", .{@errorName(err)});
 }
 
+/// Tells whether a process has been woken.
+fn serveConsole() bool {
+    var woke = false;
+    const ev = uart.handleInterrupt();
+    // The PIC sees only edges: drop the line so that a request that came
+    // in meanwhile raises it again.
+    uart.rearmInterrupts();
+    if (ev.rx_ready) {
+        if (console_rx_handler) |h| {
+            h();
+            woke = true;
+        }
+    }
+    if (ev.tx_drained) {
+        if (console_tx_handler) |h| {
+            h();
+            woke = true;
+        }
+    }
+    return woke;
+}
+
 fn handleIrq(irq: usize, from_user: bool) usize {
     if (pic.isSpurious(irq)) return 0;
 
@@ -362,6 +412,11 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         // Also here, for a PC whose firmware gave the card no interrupt.
         if (build_options.has_ckte1k and intel_eth.handleInterrupt()) {
             if (link_handler) |h| h();
+        }
+        if (build_options.has_comuart) {
+            if (uart_comm.tick()) if (comm_handler) |h| h();
+            // Another port on the line can have hidden a request of the console.
+            if (uart_comm.usesIrq(COM1_IRQ)) _ = serveConsole();
         }
         if (timer_handler) |h| h();
         if (from_user) {
@@ -379,22 +434,11 @@ fn handleIrq(irq: usize, from_user: bool) usize {
     }
 
     var woke = false;
-    if (irq == COM1_IRQ) {
-        const ev = uart.handleInterrupt();
-        // The PIC sees only edges: drop the line so that a request that came
-        // in meanwhile raises it again.
-        uart.rearmInterrupts();
-        if (ev.rx_ready) {
-            if (console_rx_handler) |h| {
-                h();
-                woke = true;
-            }
-        }
-        if (ev.tx_drained) {
-            if (console_tx_handler) |h| {
-                h();
-                woke = true;
-            }
+    if (irq == COM1_IRQ) woke = serveConsole();
+    if (build_options.has_comuart and uart_comm.handleInterrupt(@intCast(irq))) {
+        if (comm_handler) |h| {
+            h();
+            woke = true;
         }
     }
     if (build_options.has_kbdps2 and irq == KEYBOARD_IRQ and kbd.handleInterrupt()) woke = true;
@@ -501,6 +545,8 @@ comptime {
     _ = &trapDispatch;
 }
 
+pub const comm = @import("../../drivers/comm_channels.zig");
+
 pub fn consoleWrite(bytes: []const u8) void {
     const waiter = if (initialized and cpu.interruptsEnabled()) tx_wait_handler else null;
     const wait_fn = waiter orelse {
@@ -587,6 +633,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
         .timer => timer_handler = handler,
         .link => link_handler = handler,
         .disk => disk_handler = handler,
+        .comm => comm_handler = handler,
     }
 }
 

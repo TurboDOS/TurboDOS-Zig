@@ -3,6 +3,7 @@ ARCH_RV32
 PLAT_QEMU_VIRT
 STDSLAVE
 CONUART
+COMUART		; serial ports besides the console: comm channels 0 to 7
 CKTVIO
 EMU86		; runs .CMD programs through EMU86.R32
 SVCMGR		; starts the services named in the file of SVCFN

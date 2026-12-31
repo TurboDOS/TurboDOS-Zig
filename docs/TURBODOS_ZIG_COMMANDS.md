@@ -159,6 +159,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 | **`TCPIP`** *(addition)* | `TCPIP [d:filename]` | Gives the machine an IPv4 address, from `A:TCPIP.CFG` or the file given, answers ping, and has the TCP connections of other programs. Made to run as a service. Syscalls `242..244` (module `NETFRM`), `263..265` (`SOCMGR`). See `docs/TURBODOS_ZIG_TCPIP.md`. |
 | **`ECHOD`** *(addition)* | `ECHOD [port]` | Sends back what it receives on a TCP port. Example and test for network services. |
 | **`ATTACHD`** *(addition)* | `ATTACHD` | The module `ATTACH` for other machines: `tdattach` on Linux gets a session that begins with `LOGON`, through tdfsd. Made to run as a service. Syscall `268` (module `USRSUP`). See `docs/TURBODOS_ZIG_ATTACH.md`. |
+| **`SERIALD`** *(addition)* | `SERIALD port{=rate{/CTS}} ...` | Gives serial ports sessions that begin with `LOGON`. Made to run as a service. Syscall `270` (modules `COMUART`, `COMUSB`). See `docs/TURBODOS_ZIG_SERIAL.md`. |
 
 ### Wave 3 — Phase 2 Local Disk & FAT32/exFAT Utilities
 *Lands alongside `virtio_blk.zig` and `src/kernel/fs/fat_fs.zig`.*

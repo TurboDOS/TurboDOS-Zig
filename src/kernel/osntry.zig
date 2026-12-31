@@ -100,6 +100,7 @@ const waitmgr = if (builtin.is_test) struct {
 } else @import("waitmgr.zig");
 const lod386 = @import("lod386.zig");
 const emu86 = @import("emu86.zig");
+const commgr = @import("commgr.zig");
 
 pub const Error = error{
     Aborted,
@@ -405,6 +406,7 @@ pub fn endProgramCleanup() void {
     if (socmgr.enabled) socmgr.endProgram();
     if (ptymgr.enabled) ptymgr.endProgram();
     if (usrsup.enabled) usrsup.endProgram();
+    commgr.endProgram();
     if (netfrm.enabled) netfrm.release();
     conmgr.clearProgramMode();
     vfs.closeProgramHandles();
@@ -920,8 +922,8 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
     return tdosUserFuncWithMem(req, buf, null);
 }
 
-const use_diskio_bounce_mutex = !builtin.is_test and vfs.has_disk_virtio;
-const DiskioBounce = if (vfs.has_disk_virtio) struct {
+const use_diskio_bounce_mutex = !builtin.is_test and vfs.has_disk;
+const DiskioBounce = if (vfs.has_disk) struct {
     var buf: [8 * 512]u8 = undefined;
     var mutex = if (use_diskio_bounce_mutex) dspchr.Semaphore.init(1) else struct {}{};
 } else struct {};
@@ -1060,7 +1062,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                     req.ax_out = 32;
                     return 32;
                 }
-                if (comptime vfs.has_disk_virtio) {
+                if (comptime vfs.has_disk) {
                     if (std.mem.eql(u8, b[0..8], "DISKIO  ")) {
                         req.ax_out = 48;
                         return 48;
@@ -1202,7 +1204,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
             },
             48 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 }
@@ -1231,7 +1233,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return 0xFF;
             },
             49 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 }
@@ -1267,7 +1269,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return 0xFF;
             },
             50 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 } else {
@@ -1275,7 +1277,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
             },
             51 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 } else {
@@ -1287,7 +1289,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
             },
             52 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 }
@@ -1699,7 +1701,9 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
         241 => syscallUserFunc(a0, mem),
         242...244 => if (netfrm.enabled) frameCall(func, a0, mem) else .{ .ok = -1 },
         245...247 => .{ .ok = if (ptymgr.enabled) ptymgr.call(func, a0, mem) else -1 },
-        248, 251...255 => .{ .ok = 0xFFFF },
+        248 => .{ .ok = (commgr.call(@truncate(a0 >> 16), @truncate(a0 >> 8), @truncate(a0)) catch |err|
+            return if (isAbortError(err)) abortWithCleanup() else .{ .ok = if (a0 >> 16 & 0xFF == 38) 0xFF else 0 }) orelse 0xFFFF },
+        251...255 => .{ .ok = 0xFFFF },
         249 => blk: {
             if (a0 == 0) {
                 domgr.cancelAll();
@@ -1728,6 +1732,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             break :blk .{ .ok = 0 };
         },
         267 => if (random.enabled) randomCall(a0, a1, mem) else .{ .ok = 0xFFFF },
+        270 => .{ .ok = commgr.control(a0, a1, a2, netreq.isPrivileged(), mem) },
         268 => .{ .ok = if (usrsup.enabled) usrsup.call(a0, a1, netreq.isPrivileged(), mem) else -1 },
         265 => if (waitmgr.enabled) waitCall(a0, a1, a2, mem) else .{ .ok = -1 },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },

@@ -24,6 +24,9 @@ const GenConfig = struct {
     has_usbmgr: bool = false,
     has_kbdusb: bool = false,
     has_kbdps2: bool = false,
+    has_dskusb: bool = false,
+    has_comusb: bool = false,
+    has_comuart: bool = false,
     has_cktvio: bool = false,
     has_cktpan: bool = false,
     has_ckte1k: bool = false,
@@ -95,6 +98,17 @@ fn deriveParPath(allocator: std.mem.Allocator, gen_path: []const u8) []const u8 
     std.process.fatal("-Dgen path '{s}' must end with .GEN", .{gen_path});
 }
 
+/// `COMDRA` is the first comm driver in the file, `COMDRB` the second.
+fn bindComm(bindings: *sysgen_par.GenDriverBindings, driver: sysgen_par.ComDriver) void {
+    for (&bindings.comdr) |*slot| {
+        if (slot.* == driver) return;
+        if (slot.* == .none) {
+            slot.* = driver;
+            return;
+        }
+    }
+}
+
 fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     var cfg: GenConfig = .{};
 
@@ -143,6 +157,14 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_kbdusb = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "KBDPS2")) {
                 cfg.has_kbdps2 = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "DSKUSB")) {
+                cfg.has_dskusb = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "COMUSB")) {
+                cfg.has_comusb = true;
+                bindComm(&cfg.bindings, .comusb);
+            } else if (std.ascii.eqlIgnoreCase(tok, "COMUART")) {
+                cfg.has_comuart = true;
+                bindComm(&cfg.bindings, .comuart);
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
                 cfg.has_cktvio = true;
                 cfg.bindings.cktdra = .cktvio;
@@ -186,6 +208,9 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.has_lod386 and cfg.arch.? != .x86_64) std.process.fatal("{s}: LOD386 needs ARCH_X86_64", .{gen_path});
     if (cfg.has_socmgr and !cfg.has_netfrm) std.process.fatal("{s}: SOCMGR needs NETFRM", .{gen_path});
     if (cfg.has_usbmgr != cfg.has_usbisp) std.process.fatal("{s}: USBMGR and its host controller USBISP go together", .{gen_path});
+    if (cfg.has_comusb and !cfg.has_usbmgr) std.process.fatal("{s}: COMUSB needs USBMGR", .{gen_path});
+    if (cfg.has_comuart and cfg.platform.? == .pano_g1) std.process.fatal("{s}: COMUART needs PLAT_PC or PLAT_QEMU_VIRT", .{gen_path});
+    if (cfg.has_dskusb and !cfg.has_usbmgr) std.process.fatal("{s}: DSKUSB needs USBMGR", .{gen_path});
     if (cfg.has_kbdusb and !cfg.has_usbmgr) std.process.fatal("{s}: KBDUSB needs USBMGR", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
@@ -248,8 +273,8 @@ pub fn build(b: *std.Build) void {
     if (test_blk and !gen_cfg.has_disk_virtio) {
         std.process.fatal("{s}: -Dtest_blk=true requires DISK_VIRTIO in .GEN", .{gen_path});
     }
-    if (gen_cfg.has_vfs_fat32 and !gen_cfg.has_disk_virtio) {
-        std.process.fatal("{s}: VFS_FAT32 requires DISK_VIRTIO in .GEN", .{gen_path});
+    if (gen_cfg.has_vfs_fat32 and !gen_cfg.has_disk_virtio and !gen_cfg.has_dskusb) {
+        std.process.fatal("{s}: VFS_FAT32 requires DISK_VIRTIO or DSKUSB in .GEN", .{gen_path});
     }
 
     const par_path = deriveParPath(b.allocator, gen_path);
@@ -321,6 +346,11 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k);
     opts.addOption(bool, "has_ckte1k", gen_cfg.has_ckte1k);
+    opts.addOption(bool, "has_comusb", gen_cfg.has_comusb);
+    opts.addOption(bool, "has_comuart", gen_cfg.has_comuart);
+    opts.addOption(bool, "has_comm", gen_cfg.has_comusb or gen_cfg.has_comuart);
+    opts.addOption(bool, "has_dskusb", gen_cfg.has_dskusb);
+    opts.addOption(bool, "has_disk", gen_cfg.has_disk_virtio or gen_cfg.has_dskusb);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
     opts.addOption(bool, "has_vfs_fat32", gen_cfg.has_vfs_fat32);
     opts.addOption(bool, "has_lod386", gen_cfg.has_lod386);
@@ -457,6 +487,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "NETTST", .src = "src/user/test_progs/nettst.zig" },
             .{ .name = "SOCTST", .src = "src/user/test_progs/soctst.zig" },
             .{ .name = "RNDTST", .src = "src/user/test_progs/rndtst.zig" },
+            .{ .name = "COMTST", .src = "src/user/test_progs/comtst.zig" },
             .{ .name = "PTYTST", .src = "src/user/test_progs/ptytst.zig" },
         };
 
@@ -566,6 +597,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
+            .{ .name = "SERIALD", .src = "src/user/cmd/seriald.zig" },
         };
 
         // What the servers for sessions over the network share.
@@ -585,7 +617,7 @@ pub fn build(b: *std.Build) void {
                 .strip = true,
             });
             cmd_mod.addImport("libtdos", libtdos_mod);
-            for ([_][]const u8{ "TELNETD", "ATTACHD" }) |name| {
+            for ([_][]const u8{ "TELNETD", "ATTACHD", "SERIALD" }) |name| {
                 if (std.mem.eql(u8, cmd_prog.name, name)) cmd_mod.addImport("remote", remote_mod);
             }
             if (arch == .x86_64) {
@@ -745,9 +777,44 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const usb_msc_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/usb_msc.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const i8042_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/i8042.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const usb_serial_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/usb_serial.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const uart_comm_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/uart_comm.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const pci_serial_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/pci_serial.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const commgr_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/commgr.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
@@ -1066,6 +1133,7 @@ pub fn build(b: *std.Build) void {
     const run_uart_tests = b.addRunArtifact(uart_tests);
     const run_vt100_tests = b.addRunArtifact(vt100_tests);
     const run_isp1760_tests = b.addRunArtifact(isp1760_tests);
+    const run_usb_msc_tests = b.addRunArtifact(usb_msc_tests);
     const run_usb_kbd_tests = b.addRunArtifact(usb_kbd_tests);
     const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
@@ -1104,6 +1172,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(vga_text_tests).step);
     test_step.dependOn(&b.addRunArtifact(i8042_tests).step);
     test_step.dependOn(&run_isp1760_tests.step);
+    test_step.dependOn(&run_usb_msc_tests.step);
+    test_step.dependOn(&b.addRunArtifact(usb_serial_tests).step);
+    test_step.dependOn(&b.addRunArtifact(uart_comm_tests).step);
+    test_step.dependOn(&b.addRunArtifact(pci_serial_tests).step);
+    test_step.dependOn(&b.addRunArtifact(commgr_tests).step);
     test_step.dependOn(&run_usb_kbd_tests.step);
     test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);

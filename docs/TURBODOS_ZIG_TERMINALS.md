@@ -118,20 +118,21 @@ An entry has 8 bytes:
 
 | Offset | Field | Meaning |
 |---|---|---|
-| 0 | `handle`, 32 bits | The handle of a socket, or the number of a session |
-| 4 | `kind` | 1 = socket (`TURBODOS_ZIG_TCPIP.md`), 2 = terminal, 3 = the request to stop a service (no handle), 4 = a call from another machine (no handle, `TURBODOS_ZIG_ATTACH.md`) |
+| 0 | `handle`, 32 bits | The handle of a socket, the number of a session, or for comm channels a bit for each: bit n is channel n |
+| 4 | `kind` | 1 = socket (`TURBODOS_ZIG_TCPIP.md`), 2 = terminal, 3 = the request to stop a service (no handle), 4 = a call from another machine (no handle, `TURBODOS_ZIG_ATTACH.md`), 5 = comm channels that the caller has claimed (`TURBODOS_ZIG_SERIAL.md`) |
 | 5 | `want` | 1 = something to read, 2 = room to write |
 | 6 | `got` | What is ready. Also 4 = failed or ended, and 8 = Ctrl-S `D`, even if not wanted |
 
 - For a socket, "something to read" is also the end of the data, or a connection to accept.
 - 4 comes after the last output of a session has been read.
 - A stopped service notices it within a second.
+- For comm channels, one that is ready is enough. An adapter that is taken out is not reported.
 - 8 stays set until the terminal is released.
 
 | Result | Meaning |
 |---|---|
-| -1 | A system with neither `SOCMGR` nor `PTYMGR` |
-| -3 | A handle or terminal that isn't the caller's, or kind 4 without a module |
+| -1 | A system without `SOCMGR`, `PTYMGR`, `COMUART` and `COMUSB` |
+| -3 | A handle or terminal that isn't the caller's, or kind 4 without a module, or a channel it hasn't claimed |
 | -4 | Bad address, number of entries or kind |
 
 ## `SESCTL`, changed

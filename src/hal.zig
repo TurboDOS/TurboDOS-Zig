@@ -11,6 +11,7 @@ pub const InterruptSource = enum {
     timer,
     link,
     disk,
+    comm,
 };
 
 pub const InterruptHandler = *const fn () void;
@@ -26,6 +27,8 @@ pub const DiskInfo = struct {
     sector_size: u32 = 512,
     read_only: bool = false,
     flush_supported: bool = false,
+    /// Another number: another medium, or none.
+    media: u32 = 0,
     name: [16]u8 = @splat(0),
     name_len: u8 = 0,
 
@@ -282,38 +285,71 @@ pub fn linkTryReceive(buf: []u8) ?usize {
     return impl.linkTryReceive(buf);
 }
 
+/// Ports for comm channels. `port` is an entry of `COMAST` in the `.PAR` file: the driver
+/// in the upper 4 bits, and which of its ports in the lower. One that isn't there is not
+/// `present`.
+pub const CommState = if (build_options.has_comm) impl.comm.State else struct {};
+
+pub fn commState(port: u8) CommState {
+    return impl.comm.state(port);
+}
+
+pub fn commRead(port: u8) ?u8 {
+    return impl.comm.read(port);
+}
+
+/// False: there is no room.
+pub fn commWrite(port: u8, byte: u8) bool {
+    return impl.comm.write(port, byte);
+}
+
+/// The value of T-37. It is in force when the channel is `settled`.
+pub fn commSetRate(port: u8, rate: u8) void {
+    impl.comm.setRate(port, rate);
+}
+
+/// The value of T-39, in the same way.
+pub fn commSetControls(port: u8, controls: u8) void {
+    impl.comm.setControls(port, controls);
+}
+
+/// `USBCOM` of the `.PAR` file, before the driver runs.
+pub fn commSetPlaces(places: [2]u16) void {
+    impl.comm.setPlaces(places);
+}
+
 pub fn setDiskWaitHandler(handler: ?DiskWaitHandler) void {
-    if (!build_options.has_disk_virtio) return;
+    if (!build_options.has_disk) return;
     impl.setDiskWaitHandler(handler);
 }
 
 pub fn diskCount() usize {
-    if (!build_options.has_disk_virtio) return 0;
+    if (!build_options.has_disk) return 0;
     return impl.diskCount();
 }
 
 pub fn diskInfo(idx: usize) ?DiskInfo {
-    if (!build_options.has_disk_virtio) return null;
+    if (!build_options.has_disk) return null;
     return impl.diskInfo(idx);
 }
 
 pub fn diskIsComplete(idx: usize) bool {
-    if (!build_options.has_disk_virtio) return true;
+    if (!build_options.has_disk) return true;
     return impl.diskIsComplete(idx);
 }
 
 pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) DiskError!void {
-    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    if (!build_options.has_disk) return error.InvalidDevice;
     return impl.diskReadSectors(idx, lba, count, buf);
 }
 
 pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) DiskError!void {
-    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    if (!build_options.has_disk) return error.InvalidDevice;
     return impl.diskWriteSectors(idx, lba, count, buf);
 }
 
 pub fn diskFlush(idx: usize) DiskError!void {
-    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    if (!build_options.has_disk) return error.InvalidDevice;
     return impl.diskFlush(idx);
 }
 

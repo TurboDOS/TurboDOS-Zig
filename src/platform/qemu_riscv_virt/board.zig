@@ -12,6 +12,8 @@ const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
 const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
 const virtio_rng = @import("../../drivers/virtio_rng.zig");
+const uart_comm = @import("../../drivers/uart_comm.zig");
+const pci_serial = @import("../../drivers/pci_serial.zig");
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
 const mmu = switch (build_options.arch) {
@@ -60,6 +62,7 @@ var console_tx_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
 var disk_handler: ?hal.InterruptHandler = null;
+var comm_handler: ?hal.InterruptHandler = null;
 var tx_wait_handler: ?hal.TxWaitHandler = null;
 var syscall_handler: ?hal.SyscallHandler = null;
 var user_tick_handler: ?hal.UserTickHandler = null;
@@ -180,6 +183,7 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
     }
 
     if (build_options.has_rndmgr) _ = virtio_rng.init(&devices, .{ .fenceIo = fenceIo });
+    if (build_options.has_comuart) initSerialPorts();
 
     // Direct trap vector mode (lower 2 bits = 0), with sscratch == 0 in S-mode.
     csr.writeSscratch(0);
@@ -197,6 +201,66 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
     initialized = true;
 }
 
+fn pciRegister(devfn: u8, offset: u8) *volatile u32 {
+    return @ptrFromInt(mmu.mmio(info.pci.?.config + (@as(usize, devfn) << 12) + (offset & 0xFC)));
+}
+
+fn pciRead(devfn: u8, offset: u8) u32 {
+    return pciRegister(devfn, offset).*;
+}
+
+fn pciWrite(devfn: u8, offset: u8, val: u32) void {
+    pciRegister(devfn, offset).* = val;
+    csr.fenceIo();
+}
+
+/// On RV32 a program's memory lies over the I/O space of the PCI bus. The kernel is where
+/// it is without paging, so paging is off for the access.
+const pci_io = struct {
+    fn read(base: usize, offset: usize) u8 {
+        const irq = csr.disableInterrupts();
+        defer csr.restoreInterrupts(irq);
+        const satp = csr.readSatp();
+        csr.writeSatp(0);
+        defer csr.writeSatp(satp);
+        return @as(*volatile u8, @ptrFromInt(base + offset)).*;
+    }
+
+    fn write(base: usize, offset: usize, val: u8) void {
+        const irq = csr.disableInterrupts();
+        defer csr.restoreInterrupts(irq);
+        const satp = csr.readSatp();
+        csr.writeSatp(0);
+        defer csr.writeSatp(satp);
+        @as(*volatile u8, @ptrFromInt(base + offset)).* = val;
+    }
+};
+
+fn noMemory(_: u64, _: u32) ?usize {
+    return null;
+}
+
+/// Serial ports on PCI cards. The firmware gives the cards no addresses.
+fn initSerialPorts() void {
+    uart_comm.init(.{ .disable = irqDisable, .restore = irqRestore });
+    const pci = info.pci orelse return;
+    if (pci.io_size == 0) return;
+    var window: pci_serial.Window = .{ .next = 0x1000, .end = @min(pci.io_size, 0x1_0000) };
+    var found: [uart_comm.PORTS]pci_serial.Found = undefined;
+    var channel: usize = 0;
+    for (found[0..pci_serial.find(.{ .read = pciRead, .write = pciWrite, .mapMmio = noMemory }, &window, &found)]) |f| {
+        if (f.pin < 1 or f.pin > 4) continue;
+        const irq = pci.irqs[((f.devfn >> 3) + f.pin - 1) % 4];
+        const place: uart_comm.Place = if (build_options.arch == .rv32)
+            .{ .base = pci.io + f.port, .irq = irq, .read = pci_io.read, .write = pci_io.write }
+        else
+            .{ .base = mmu.mmio(pci.io + f.port), .irq = irq };
+        if (irq == 0 or !uart_comm.add(channel, place)) continue;
+        plic.enableIrq(irq, 1);
+        channel += 1;
+    }
+}
+
 export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
     const is_irq = (tf.scause & csr.CAUSE_INTERRUPT_BIT) != 0;
     const code = tf.scause & ~csr.CAUSE_INTERRUPT_BIT;
@@ -212,6 +276,7 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
                     next_tick_deadline +%= tick_interval;
                 }
                 csr.sbiSetTimer(next_tick_deadline);
+                if (build_options.has_comuart and uart_comm.tick()) if (comm_handler) |h| h();
                 if (timer_handler) |h| h();
                 if (from_user) {
                     if (user_tick_handler) |uh| {
@@ -252,6 +317,11 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
                         }
                     } else if (build_options.has_disk_virtio and virtio_blk.handleIrq(irq)) {
                         if (disk_handler) |h| {
+                            h();
+                            woke = true;
+                        }
+                    } else if (build_options.has_comuart and uart_comm.handleInterrupt(irq)) {
+                        if (comm_handler) |h| {
                             h();
                             woke = true;
                         }
@@ -350,6 +420,8 @@ fn consoleWritePolled(bytes: []const u8) void {
     uart.write(bytes);
 }
 
+pub const comm = @import("../../drivers/comm_channels.zig");
+
 pub fn consoleWrite(bytes: []const u8) void {
     const interrupts_on = (csr.readSstatus() & csr.SSTATUS_SIE) != 0;
     const waiter = if (initialized and interrupts_on) tx_wait_handler else null;
@@ -438,6 +510,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
         .timer => timer_handler = handler,
         .link => link_handler = handler,
         .disk => disk_handler = handler,
+        .comm => comm_handler = handler,
     }
 }
 

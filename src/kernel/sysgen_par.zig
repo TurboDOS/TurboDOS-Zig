@@ -32,12 +32,32 @@ pub const CircuitSlot = enum(u8) {
     cktdrd = 4,
 };
 
+/// Comm channel driver bound to a `.GEN` slot (`COMDRA`, `COMDRB`).
+pub const ComDriver = enum(u4) {
+    none = 0,
+    comuart = 1,
+    comusb = 2,
+};
+
+/// Channels 0 to 15 of T-functions 34 to 40.
+pub const COM_CHANNELS = 16;
+/// Units that each driver gets without a `COMAST`.
+const COM_UNITS = COM_CHANNELS / 2;
+
+/// An entry of `COMAST`, as the HAL gets it: the driver in the upper half, and which of
+/// its ports in the lower.
+fn comEntry(driver: ComDriver, unit: u4) u8 {
+    return @as(u8, @backingInt(driver)) << 4 | unit;
+}
+
 /// Selected drivers from `.GEN` used to resolve symbolic driver names in `.PAR`.
 pub const GenDriverBindings = struct {
     cktdra: CircuitDriver = .none,
     cktdrb: CircuitDriver = .none,
     cktdrc: CircuitDriver = .none,
     cktdrd: CircuitDriver = .none,
+    /// In the order of the `.GEN` file.
+    comdr: [2]ComDriver = @splat(.none),
     /// Not a driver, but also set by the `.GEN` file: the limit of its CPU.
     max_tpamb: u16 = MAX_TPAMB_RV32,
 };
@@ -97,6 +117,11 @@ pub const SysConfig = extern struct {
     /// Drive and name of these files, in FCB format.
     coldfn: [12]u8,
     warmfn: [12]u8,
+    /// Which port each comm channel is (`comEntry`), or 0.
+    comast: [COM_CHANNELS]u8,
+    /// Where the adapters of `COMUSB` are, one for each of its ports: the ports of
+    /// the hubs that lead there, a hexadecimal digit each. 0: in any other place.
+    usbcom: [2]u16,
 
     pub fn defaultConfig() SysConfig {
         return .{
@@ -119,6 +144,8 @@ pub const SysConfig = extern struct {
             .ldwarm = 0xFF,
             .coldfn = "\x00COLDSTRTAUT".*,
             .warmfn = "\x00WARMSTRTAUT".*,
+            .comast = @splat(0),
+            .usbcom = @splat(0),
         };
     }
 
@@ -150,7 +177,7 @@ comptime {
     if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
     if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
 
-    if (@sizeOf(SysConfig) != 264) @compileError("SysConfig size mismatch");
+    if (@sizeOf(SysConfig) != 284) @compileError("SysConfig size mismatch");
     if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
     if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
     if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
@@ -168,6 +195,8 @@ comptime {
     if (@offsetOf(SysConfig, "tpamb") != 236) @compileError("SysConfig.tpamb offset");
     if (@offsetOf(SysConfig, "ldcold") != 238) @compileError("SysConfig.ldcold offset");
     if (@offsetOf(SysConfig, "coldfn") != 240) @compileError("SysConfig.coldfn offset");
+    if (@offsetOf(SysConfig, "comast") != 264) @compileError("SysConfig.comast offset");
+    if (@offsetOf(SysConfig, "usbcom") != 280) @compileError("SysConfig.usbcom offset");
 }
 
 /// Live `.tdos_par` configuration embedded in the kernel ELF.
@@ -201,12 +230,14 @@ pub const ParKey = enum {
     DSKAST,
     PTRAST,
     QUEAST,
+    COMAST,
     TPAMB,
     SVCFN,
     LDCOLD,
     LDWARM,
     COLDFN,
     WARMFN,
+    USBCOM,
 };
 
 pub const ParseError = error{
@@ -232,6 +263,8 @@ pub const ParseDiagnostic = struct {
 const ParsedValue = union(enum) {
     number: u32,
     driver: CircuitSlot,
+    /// `COMDRA` is 0.
+    com_driver: u1,
     /// A quoted string.
     text: []const u8,
 };
@@ -296,6 +329,9 @@ fn parseValueToken(raw_in: []const u8) ParseError!ParsedValue {
     if (std.ascii.eqlIgnoreCase(s, "CKTDRC")) return .{ .driver = .cktdrc };
     if (std.ascii.eqlIgnoreCase(s, "CKTDRD")) return .{ .driver = .cktdrd };
 
+    if (std.ascii.eqlIgnoreCase(s, "COMDRA")) return .{ .com_driver = 0 };
+    if (std.ascii.eqlIgnoreCase(s, "COMDRB")) return .{ .com_driver = 1 };
+
     if (s[0] >= '0' and s[0] <= '9') {
         return .{ .number = try parseIntLiteral(s) };
     }
@@ -320,7 +356,7 @@ fn expectU8(val: ParsedValue) ParseError!u8 {
             if (n > 0xFF) return error.ValueOutOfRange;
             return @intCast(n);
         },
-        .driver => return error.UnexpectedDriverName,
+        .driver, .com_driver => return error.UnexpectedDriverName,
         .text => return error.InvalidNumber,
     }
 }
@@ -331,7 +367,7 @@ fn expectU16(val: ParsedValue) ParseError!u16 {
             if (n > 0xFFFF) return error.ValueOutOfRange;
             return @intCast(n);
         },
-        .driver => return error.UnexpectedDriverName,
+        .driver, .com_driver => return error.UnexpectedDriverName,
         .text => return error.InvalidNumber,
     }
 }
@@ -351,6 +387,7 @@ pub fn parsePar(
     var dsk_tokens: usize = 0;
     var ptr_tokens: usize = 0;
     var que_tokens: usize = 0;
+    var com_tokens: usize = 0;
 
     var lines = std.mem.splitScalar(u8, source, '\n');
     var line_no: usize = 0;
@@ -361,7 +398,7 @@ pub fn parsePar(
 
         var rhs: []const u8 = clean;
         if (std.mem.indexOfScalar(u8, clean, '=')) |eq_idx| {
-            if (ckt_tokens % 2 != 0 or dsk_tokens % 2 != 0 or ptr_tokens % 2 != 0 or que_tokens % 2 != 0) {
+            if (ckt_tokens % 2 != 0 or dsk_tokens % 2 != 0 or ptr_tokens % 2 != 0 or que_tokens % 2 != 0 or com_tokens % 2 != 0) {
                 setDiag(diag, line_no, clean, "incomplete table entry pair before new key");
                 return error.SyntaxError;
             }
@@ -377,10 +414,12 @@ pub fn parsePar(
             current_key = parsed_key;
             scalar_count = 0;
             switch (parsed_key) {
+                .USBCOM => cfg.usbcom = @splat(0),
                 .CKTAST => ckt_tokens = 0,
                 .DSKAST => dsk_tokens = 0,
                 .PTRAST => ptr_tokens = 0,
                 .QUEAST => que_tokens = 0,
+                .COMAST => com_tokens = 0,
                 else => {},
             }
             rhs = trimWs(clean[eq_idx + 1 ..]);
@@ -492,7 +531,7 @@ pub fn parsePar(
                     }
                     const mb = switch (val) {
                         .number => |n| n,
-                        .driver => {
+                        .driver, .com_driver => {
                             setDiag(diag, line_no, tok, "unexpected driver name for TPAMB");
                             return error.UnexpectedDriverName;
                         },
@@ -517,6 +556,22 @@ pub fn parsePar(
                         setDiag(diag, line_no, tok, "LDCOLD and LDWARM take 0 or 0xFF");
                         return err;
                     };
+                    scalar_count += 1;
+                },
+                .USBCOM => {
+                    if (scalar_count >= cfg.usbcom.len) {
+                        setDiag(diag, line_no, tok, "USBCOM takes two places at most");
+                        return error.TooManyEntries;
+                    }
+                    const place = expectU16(val) catch |err| {
+                        setDiag(diag, line_no, tok, "USBCOM takes the ports of the hubs, such as 0x12");
+                        return err;
+                    };
+                    if (place != 0 and std.mem.indexOfScalar(u16, cfg.usbcom[0..scalar_count], place) != null) {
+                        setDiag(diag, line_no, tok, "USBCOM has the same place twice");
+                        return error.SyntaxError;
+                    }
+                    cfg.usbcom[scalar_count] = place;
                     scalar_count += 1;
                 },
                 .SVCFN, .COLDFN, .WARMFN => {
@@ -551,7 +606,7 @@ pub fn parsePar(
                                     return err;
                                 };
                             },
-                            .number, .text => {
+                            .number, .text, .com_driver => {
                                 setDiag(diag, line_no, tok, "CKTAST driver must be CKTDRA..CKTDRD");
                                 return error.SyntaxError;
                             },
@@ -562,13 +617,28 @@ pub fn parsePar(
                 .DSKAST => try parseDevEntry(&cfg.dskast, &dsk_tokens, val, line_no, tok, diag),
                 .PTRAST => try parseDevEntry(&cfg.ptrast, &ptr_tokens, val, line_no, tok, diag),
                 .QUEAST => try parseDevEntry(&cfg.queast, &que_tokens, val, line_no, tok, diag),
+                .COMAST => {
+                    parseComEntry(&cfg.comast, com_tokens, val, bindings) catch |err| {
+                        setDiag(diag, line_no, tok, "COMAST is unit,(COMDRA) or unit,(COMDRB), for up to 16 channels, with a driver of the .GEN file");
+                        return err;
+                    };
+                    com_tokens += 1;
+                },
             }
         }
     }
 
-    if (ckt_tokens % 2 != 0 or dsk_tokens % 2 != 0 or ptr_tokens % 2 != 0 or que_tokens % 2 != 0) {
+    if (ckt_tokens % 2 != 0 or dsk_tokens % 2 != 0 or ptr_tokens % 2 != 0 or que_tokens % 2 != 0 or com_tokens % 2 != 0) {
         setDiag(diag, line_no, "", "incomplete table entry pair");
         return error.SyntaxError;
+    }
+
+    if (com_tokens == 0) {
+        var channel: usize = 0;
+        for (bindings.comdr) |driver| if (driver != .none) {
+            for (0..COM_UNITS) |unit| cfg.comast[channel + unit] = comEntry(driver, @intCast(unit));
+            channel += COM_UNITS;
+        };
     }
 
     for (0..cfg.nmbckt) |i| {
@@ -579,6 +649,21 @@ pub fn parsePar(
     }
 
     return cfg;
+}
+
+fn parseComEntry(table: *[COM_CHANNELS]u8, token: usize, val: ParsedValue, bindings: GenDriverBindings) ParseError!void {
+    if (token / 2 >= table.len) return error.TooManyEntries;
+    const entry = &table[token / 2];
+    if (token % 2 == 0) {
+        entry.* = std.math.cast(u4, try expectU8(val)) orelse return error.ValueOutOfRange;
+        return;
+    }
+    const driver = switch (val) {
+        .com_driver => |i| bindings.comdr[i],
+        else => return error.SyntaxError,
+    };
+    if (driver == .none) return error.UnboundDriver;
+    entry.* = comEntry(driver, @truncate(entry.*));
 }
 
 /// One of the three parts of a file name in FCB format: drive (0 for the
@@ -659,6 +744,36 @@ test "parse valid RV64SLV.PAR" {
     try std.testing.expectEqual(@as(u16, 16), cfg.tpamb);
 }
 
+test "COMAST, and the channels without it" {
+    const base = "CKTAST = (0x0100),(CKTDRA)\n";
+    const both: GenDriverBindings = .{ .cktdra = .cktvio, .comdr = .{ .comuart, .comusb } };
+    const cfg = try parsePar(base ++ "COMAST = 1,(COMDRA)\n 0,(COMDRB)\n", both, null);
+    try std.testing.expectEqual([4]u8{ 0x11, 0x20, 0, 0 }, cfg.comast[0..4].*);
+    const all = try parsePar(base, both, null);
+    try std.testing.expectEqual(0x10, all.comast[0]);
+    try std.testing.expectEqual(0x17, all.comast[7]);
+    try std.testing.expectEqual(0x20, all.comast[8]);
+    const usb = try parsePar(base, .{ .cktdra = .cktvio, .comdr = .{ .comusb, .none } }, null);
+    try std.testing.expectEqual(0x21, usb.comast[1]);
+    try std.testing.expectEqual(0, usb.comast[8]);
+    const none = try parsePar(base, .{ .cktdra = .cktvio }, null);
+    try std.testing.expectEqual(@as([COM_CHANNELS]u8, @splat(0)), none.comast);
+
+    const Bad = struct { []const u8, ParseError };
+    for ([_]Bad{
+        .{ "COMAST = 16,(COMDRA)", error.ValueOutOfRange },
+        .{ "COMAST = 0,(CKTDRA)", error.SyntaxError },
+        .{ "COMAST = 0", error.SyntaxError },
+        .{ "COMAST = (COMDRA),0", error.UnexpectedDriverName },
+        .{ "DSKAST = 0x80,(COMDRA)", error.UnexpectedDriverName },
+    }) |bad| {
+        var buf: [100]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{s}{s}\n", .{ base, bad[0] });
+        try std.testing.expectError(bad[1], parsePar(text, both, null));
+    }
+    try std.testing.expectError(error.UnboundDriver, parsePar(base ++ "COMAST = 0,(COMDRB)", .{ .cktdra = .cktvio, .comdr = .{ .comuart, .none } }, null));
+}
+
 test "SVCFN names the services file in FCB format" {
     const base = "CKTAST = (0x0100),(CKTDRA)\n";
     const binds: GenDriverBindings = .{ .cktdra = .cktvio };
@@ -691,6 +806,17 @@ test "the files for automatic loading" {
     try std.testing.expectEqualStrings("\x02RV64    AUT", &cfg.warmfn);
     try std.testing.expectError(error.ValueOutOfRange, parsePar("COLDFN = 17,\"A\",\"B\"\n", binds, null));
     try std.testing.expectError(error.TooManyEntries, parsePar("LDWARM = 0,1\n", binds, null));
+}
+
+test "USBCOM has the places of the USB serial adapters" {
+    const base = "CKTAST = (0x0100),(CKTDRA)\n";
+    const binds: GenDriverBindings = .{ .cktdra = .cktvio };
+    try std.testing.expectEqual([2]u16{ 0, 0 }, (try parsePar(base, binds, null)).usbcom);
+    try std.testing.expectEqual([2]u16{ 0x12, 0x131 }, (try parsePar(base ++ "USBCOM = 0x12,0x131\n", binds, null)).usbcom);
+    try std.testing.expectEqual([2]u16{ 0, 0x11 }, (try parsePar(base ++ "USBCOM = 0,0x11\n", binds, null)).usbcom);
+    try std.testing.expectError(error.TooManyEntries, parsePar(base ++ "USBCOM = 1,2,3\n", binds, null));
+    try std.testing.expectError(error.SyntaxError, parsePar(base ++ "USBCOM = 0x12,0x12\n", binds, null));
+    try std.testing.expectError(error.ValueOutOfRange, parsePar(base ++ "USBCOM = 0x12345\n", binds, null));
 }
 
 test "reject unknown .PAR key" {

@@ -26,6 +26,16 @@ pub const ReservedRange = struct {
     size: u64 = 0,
 };
 
+/// `pci-host-ecam-generic`
+pub const PciHost = struct {
+    config: usize,
+    /// I/O space: where the CPU sees address 0 of it, and how much there is.
+    io: usize = 0,
+    io_size: u32 = 0,
+    /// Interrupts of the pins A to D of slot 0. Each next slot begins one further.
+    irqs: [4]u32 = @splat(0),
+};
+
 pub const DtbInfo = struct {
     dtb_start: usize = 0,
     dtb_size: usize = 0,
@@ -34,6 +44,7 @@ pub const DtbInfo = struct {
     uart_base: usize = 0,
     uart_irq: u32 = 0,
     plic_base: usize = 0,
+    pci: ?PciHost = null,
     timebase_freq: u64 = 0,
     virtio_mmio: [MAX_VIRTIO_MMIO]VirtioMmioDevice = @splat(.{}),
     virtio_mmio_count: usize = 0,
@@ -125,6 +136,8 @@ const NodeAccum = struct {
     is_uart: bool = false,
     is_plic: bool = false,
     is_virtio_mmio: bool = false,
+    is_pci: bool = false,
+    pci: PciHost = .{ .config = 0 },
     is_reserved_root: bool = false,
     is_reserved_child: bool = false,
     is_chosen: bool = false,
@@ -154,12 +167,42 @@ fn commitNode(acc: *NodeAccum, info: *DtbInfo) void {
         info.plic_base = @intCast(acc.reg_base);
         info.has_plic = true;
     }
+    if (acc.is_pci and acc.has_reg and info.pci == null) {
+        info.pci = acc.pci;
+        info.pci.?.config = @intCast(acc.reg_base);
+    }
     if (acc.is_virtio_mmio and acc.has_reg and info.virtio_mmio_count < MAX_VIRTIO_MMIO) {
         info.virtio_mmio[info.virtio_mmio_count] = .{
             .base = @intCast(acc.reg_base),
             .irq = acc.irq,
         };
         info.virtio_mmio_count += 1;
+    }
+}
+
+/// Of the ranges of a PCI bus: 3 cells for the address there, `cells` for that of the
+/// CPU, and 2 for the size.
+fn pciIoSpace(val: []const u8, cells: u32, pci: *PciHost) DtbError!void {
+    const IO = 0x0100_0000;
+    const len = (5 + @as(usize, cells)) * 4;
+    var at: usize = 0;
+    while (at + len <= val.len) : (at += len) {
+        if (try readBe32(val, at) & 0x0300_0000 != IO) continue;
+        if (try readCells(val, at + 4, 2) != 0) continue;
+        pci.io = std.math.cast(usize, try readCells(val, at + 12, cells)) orelse continue;
+        pci.io_size = std.math.cast(u32, try readCells(val, at + len - 8, 2)) orelse continue;
+        return;
+    }
+}
+
+/// Slot 0 of the map, with a PLIC as the only controller: each entry has 3 cells for the
+/// device, the pin, the controller and its interrupt.
+fn pciInterrupts(val: []const u8, pci: *PciHost) DtbError!void {
+    var at: usize = 0;
+    while (at + 24 <= val.len) : (at += 24) {
+        const pin = try readBe32(val, at + 12);
+        if (try readBe32(val, at) != 0 or pin < 1 or pin > 4) continue;
+        pci.irqs[pin - 1] = try readBe32(val, at + 20);
     }
 }
 
@@ -260,7 +303,13 @@ pub fn parse(dtb_phys: usize) DtbError!DtbInfo {
                         cur.is_plic = true;
                     } else if (compatibleContains(prop_val, "virtio,mmio")) {
                         cur.is_virtio_mmio = true;
+                    } else if (compatibleContains(prop_val, "pci-host-ecam-generic")) {
+                        cur.is_pci = true;
                     }
+                } else if (std.mem.eql(u8, prop_name, "ranges") and depth >= 2) {
+                    pciIoSpace(prop_val, addr_cells[depth - 2], &cur.pci) catch {};
+                } else if (std.mem.eql(u8, prop_name, "interrupt-map")) {
+                    pciInterrupts(prop_val, &cur.pci) catch {};
                 } else if (std.mem.eql(u8, prop_name, "reg") and depth >= 2) {
                     const ac = addr_cells[depth - 2];
                     const sc = size_cells[depth - 2];

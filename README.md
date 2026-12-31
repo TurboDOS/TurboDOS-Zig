@@ -62,7 +62,7 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_386.py    # T386_DIR=... also runs ST
 
 What differs from TurboDOS 86:
 
-- `.386` programs get no network interface (functions 242-244; programs for this kernel do, see "TCP/IP"), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
+- `.386` programs get no network interface (functions 242-244; programs for this kernel do, see "TCP/IP") and no console of another processor (245-247) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
 - 16-bit `.CMD` programs run in another way, see below: a 64-bit kernel has no virtual 8086 mode.
 
 ## Pano Logic G1 (`PLAT_PANO_G1`)
@@ -71,7 +71,7 @@ What differs from TurboDOS 86:
 .tools/zig build -Dgen=sys/PANOG1.GEN       # tdos-pano-g1.elf
 ```
 
-RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller chip (`USBISP`, `src/drivers/isp1760.zig`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device, such as `KBDUSB`. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
+RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller chip (`USBISP`, `src/drivers/isp1760.zig`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors, and `COMUSB` (`src/drivers/usb_serial.zig`) for serial adapters, see "Comm Channels". The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. `FORMAT` and `TDFDISK` stop with a disk error if the stick is changed while they run. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
 
 ## Program memory (`TPAMB`)
 
@@ -106,7 +106,7 @@ The test needs `nasm`. `CMD_DIR=...` also runs TASM and TLINK of TurboDOS 86 and
 
 ## Local FAT Drives (`VFS_FAT32`)
 
-Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives), along with `TDFDISK` (Microsoft-compliant MBR partitioning) and `FORMAT` (strict FAT12/16/32 formatting; `;S` selects superfloppy mode rather than classic UG5 floppy single density) backed by IPG5 `T-25` Lock/Unlock Drive (syscall `250`) and privileged local `T-41 "DISKIO  "` (base `48`, used instead of `T-22` because `T-22` is drive-letter-scoped and uses a 16-bit 8086 `segment:offset` packet rather than whole-disk LBA access with a `usize` pointer):
+Adding `DISK_VIRTIO` (or `DSKUSB` for USB sticks, see above) and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives), along with `TDFDISK` (Microsoft-compliant MBR partitioning) and `FORMAT` (strict FAT12/16/32 formatting; `;S` selects superfloppy mode rather than classic UG5 floppy single density) backed by IPG5 `T-25` Lock/Unlock Drive (syscall `250`) and privileged local `T-41 "DISKIO  "` (base `48`, used instead of `T-22` because `T-22` is drive-letter-scoped and uses a 16-bit 8086 `segment:offset` packet rather than whole-disk LBA access with a `usize` pointer):
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
@@ -116,6 +116,30 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 
 - Partitioning: `TDFDISK` and `VFS_FAT32` follow Microsoft MBR rules (1 MiB / 2048-sector alignment on disks `>= 4 MiB`, 63-sector track alignment on `< 4 MiB`, 255×63 CHS with `FE FF FF` saturation, at most one active partition, strict non-overlap/32-bit LBA bounds) and unpartitioned superfloppy volumes; GPT protective disks (`0xEE`) are detected and refused without modification.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
+
+## Comm Channels (`COMUART`, `COMUSB`)
+
+Programs use serial ports through T-functions 34 to 40 (8086 Programmer's Guide, section 5): function 248, as in the 32-bit Programmer's Guide, or `comm` in `libtdos`. The ports are those of `COMUART`, for chips of the 16450 family on the board or on PCI cards, and of `COMUSB`, for USB adapters: 0 is the first one that was found and 1 the second, unless `USBCOM` in the `.PAR` file says where each of them is plugged in (see below). `COMAST` in the `.PAR` file says which port is which channel. A channel with 0x80 added is one of the server. On a system without these modules only the server's can be used. 16-bit `.CMD` programs don't reach the channels yet: `EMU86` answers them itself that there are none.
+
+The service `SERIALD` gives channels sessions, which begin with `LOGON`. See `docs/TURBODOS_ZIG_SERIAL.md`, also for `COMAST` and the chips.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_serial.py
+```
+
+USB adapters:
+
+| Adapter | Rates (T-37) | CTS handshake |
+|---|---|---|
+| CDC-ACM (modems, many microcontroller boards, CH343, CH9102) | what the device takes | no; CTS always reads as on |
+| FTDI FT232, FT2232, FT4232H, FT230X | 300 to 115200 | yes |
+| Silicon Labs CP210x | what the chip takes | yes |
+| WCH CH340, CH341 | all | no |
+| Prolific PL2303 | 150 to 115200, not 2000; the types with a G all | yes |
+
+A line has 8 data bits, no parity and 1 stop bit, and 9600 baud, RTS and DTR on until a program changes them. The rate codes are those of the Programmer's Guide, except for the first three, which are faster rates here: 0 is 38400 (was 50), 1 is 57600 (was 75) and 2 is 115200 (was 110). The three slow rates are not available, and a program that asks for one of them gets the fast one. A channel of the server goes by the server's own table. If an adapter can't do a rate or the handshake, T-38 shows what is in force. The first port of an adapter with several is used. A change of the rate, RTS or DTR waits until the characters before it are on the line; as most chips don't tell, that is reckoned from the rate. Rate, handshake and signals stay when an adapter is unplugged, and the next one on the channel gets them. A program that waits for input (T-35) then gets 0. Attention detection (bit 7 of the rate) is only kept.
+
+Two adapters can change channels at the next start, when one of them is missing or slow. `USBCOM = 0x11,0x12` prevents that: port 0 of `COMUSB` is always the adapter in the first place, and port 1 the one in the second. A place has a hexadecimal digit for the port of each hub on the way. On a Pano the first is always 1 (the hub in the USB chip) and the second is the port of the Pano's own hub, 1 to 3; an adapter in port 4 of a hub that is plugged in there has 0x114. With 0 for a port, it takes an adapter from any place that isn't in the list. An adapter in another place gets no port when both are given. An adapter is known by its place, because many have no serial number.
 
 ## Services (`SVCMGR` / `SERVICE`)
 
