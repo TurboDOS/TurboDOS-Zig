@@ -199,6 +199,11 @@ fn cpuid1Ecx() u32 {
     );
 }
 
+/// Under QEMU or another hypervisor.
+pub fn isVirtual() bool {
+    return cpuid1Ecx() & (1 << 31) != 0;
+}
+
 /// RDSEED, or RDRAND where the CPU has only that. False: neither, or it doesn't work.
 pub fn hardwareRandom(out: *[4]u64) bool {
     const seed = cpuidEax(0) >= 7 and cpuid7Ebx() & (1 << 18) != 0;

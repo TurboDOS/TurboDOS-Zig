@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Starts the kernel for a real PC (sys/PCSLV.GEN) in QEMU as a laptop would.
+
+    tests/run_pc.py [--no-build] [MACHINE ...]      MACHINE: xhci ehci disk com1
+
+The image of `zig build stick` is a USB stick, which the PC's BIOS starts. There
+is no COM1 (but in `com1`), so commands are typed on the PS/2 keyboard and the
+answers are read from the text screen. The network card is an e1000e (82574L);
+QEMU has no 82579. Environment: TDFSD_BIN, and SHOTS=DIR keeps the pictures of
+the screen.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ZIG = os.path.join(ROOT, ".tools", "zig")
+TDFSD = os.environ.get("TDFSD_BIN", os.path.join(ROOT, "..", "tdfsd", "tdfsd"))
+
+STICK = ["-drive", "if=none,id=s,format=raw,file={img}"]
+NO_COM1 = ["-serial", "none"]
+MACHINES = {
+    "xhci": ["-machine", "q35", "-m", "6144", "-device", "qemu-xhci", *STICK, "-device", "usb-storage,drive=s", *NO_COM1],
+    "ehci": ["-machine", "pc", "-m", "512", "-device", "usb-ehci", *STICK, "-device", "usb-storage,drive=s", *NO_COM1],
+    "disk": ["-machine", "pc", "-m", "128", "-drive", "format=raw,file={img}", *NO_COM1],
+    "com1": ["-machine", "q35", "-m", "256", "-drive", "format=raw,file={img}", "-serial", "file:{work}/com1"],
+}
+
+PORTS = threading.Lock()
+USED = set()
+
+KEYS = {" ": "spc", "\n": "ret", ".": "dot", ":": "shift-semicolon", ";": "semicolon", "/": "slash",
+        "*": "shift-8", "-": "minus", "=": "equal", "_": "shift-minus", "\x13": "ctrl-s", "\x03": "ctrl-c"}
+
+
+def free_ports(n):
+    """Numbers that are free for TCP and UDP, all different."""
+    with PORTS:
+        found = []
+        while len(found) < n:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                t.bind(("127.0.0.1", 0))
+                port = t.getsockname()[1]
+                try:
+                    u.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+            if port not in USED:
+                USED.add(port)
+                found.append(port)
+        return found
+
+
+class Machine:
+    def __init__(self, name, work, image):
+        self.name, self.work = name, work
+        img = os.path.join(work, "stick.img")
+        shutil.copy(image, img)
+        with open(img, "rb") as f:
+            self.before = f.read()
+        self.img = img
+        ports = free_ports(3)
+        self.drive = os.path.join(work, "A")
+        os.makedirs(self.drive)
+        os.makedirs(os.path.join(work, "sys"))
+        bindir = os.path.dirname(image)
+        for f in os.listdir(bindir):
+            if f.endswith(".X64"):
+                shutil.copy2(os.path.join(bindir, f), self.drive)
+        with open(os.path.join(work, "conf"), "w") as f:
+            f.write(f"listen = 127.0.0.1:{ports[2]}\nnode = 0x0101\nsysdir = {work}/sys\ndrive A = {self.drive}\n"
+                    f"ether = udp:127.0.0.1:{ports[0]}\nmac = 02:00:54:44:46:53\n"
+                    f"assign = 0x0120-0x01FE\nnodefile = {work}/nodes\n")
+        self.log = open(os.path.join(work, "tdfsd.log"), "wb")
+        self.tdfsd = subprocess.Popen([TDFSD, "-v", "-c", os.path.join(work, "conf")], stdout=self.log, stderr=self.log)
+        qmp = os.path.join(work, "qmp")
+        args = [a.format(img=img, work=work) for a in MACHINES[name]]
+        self.qemu = subprocess.Popen(
+            ["qemu-system-x86_64", "-no-reboot", "-display", "none", "-vga", "std", *args,
+             "-qmp", f"unix:{qmp},server=on,wait=off",
+             "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={ports[1]},"
+                        f"remote.type=inet,remote.host=127.0.0.1,remote.port={ports[0]}",
+             "-device", "e1000e,netdev=n0,mac=52:54:00:00:15:02"])
+        for _ in range(100):
+            if os.path.exists(qmp):
+                break
+            time.sleep(0.05)
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(qmp)
+        self.file = self.sock.makefile("rw")
+        self.file.readline()
+        self.command("qmp_capabilities")
+
+    def command(self, execute, **arguments):
+        self.file.write(json.dumps({"execute": execute, "arguments": arguments}) + "\n")
+        self.file.flush()
+        while True:
+            answer = json.loads(self.file.readline())
+            if "error" in answer:
+                raise RuntimeError(f"{self.name}: {execute}: {answer['error']}")
+            if "return" in answer:
+                return answer["return"]
+
+    def monitor(self, line):
+        return self.command("human-monitor-command", **{"command-line": line})
+
+    def screen(self):
+        path = os.path.join(self.work, "text")
+        self.command("pmemsave", val=0xB8000, size=4000, filename=path)
+        with open(path, "rb") as f:
+            cells = f.read()
+        return [cells[r * 160:r * 160 + 160:2].decode("cp437").rstrip(" \0") for r in range(25)]
+
+    def type(self, text):
+        for ch in text:
+            key = KEYS.get(ch) or (f"shift-{ch.lower()}" if ch.isupper() else ch)
+            self.monitor(f"sendkey {key} 10")
+            time.sleep(0.03)
+
+    def wait(self, what, limit=30):
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            if self.qemu.poll() is not None:
+                raise RuntimeError(f"{self.name}: QEMU has ended, waiting for {what}")
+            lines = self.screen()
+            if what(lines) if callable(what) else any(what in l for l in lines):
+                return lines
+            time.sleep(0.1)
+        raise RuntimeError(f"{self.name}: no {what!r} on the screen:\n" + "\n".join(self.screen()))
+
+    def run(self, command, limit=30):
+        """Types a command on a cleared part of the screen, and waits for the next prompt."""
+        self.type(command + "\n")
+
+        def done(lines):
+            text = [l for l in lines if l]
+            at = [i for i, l in enumerate(text) if l.endswith("}" + command) or l.endswith("}" + command.upper())]
+            return bool(at) and text[-1].endswith("A}") and len(text) - 1 > at[-1]
+        return self.wait(done, limit)
+
+    def shot(self, name):
+        folder = os.environ.get("SHOTS")
+        if folder:
+            self.monitor(f"screendump {os.path.abspath(folder)}/{self.name}-{name}.ppm")
+
+    def close(self):
+        for p in (self.qemu, self.tdfsd):
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        self.log.close()
+
+
+def check(name, image, tmp):
+    work = os.path.join(tmp, name)
+    os.makedirs(work)
+    m = Machine(name, work, image)
+    try:
+        if name == "disk":  # the cable is put in late
+            m.command("set_link", name="n0", up=False)
+            m.wait("No network link: check the cable")
+            m.command("set_link", name="n0", up=True)
+        m.wait("0A}", 60)
+        m.shot("start")
+        lines = m.screen()
+        assert any("Intel 82574L, address 52:54:00:00:15:02, IRQ" in l for l in lines), lines
+        # Small and capital letters, digits, and a program that is loaded over the network.
+        m.run("ver")
+        assert any("TurboDOS" in l for l in m.screen()), m.screen()
+        m.run("HELLO")
+        # A file written and read back through the card.
+        data = bytes(i * 7 & 0xFF for i in range(300_000))
+        with open(os.path.join(m.drive, "BIG.DAT"), "wb") as f:
+            f.write(data)
+        t = time.monotonic()
+        m.run("copy big.dat new.dat", 60)
+        took = time.monotonic() - t
+        with open(os.path.join(m.drive, "NEW.DAT"), "rb") as f:
+            assert f.read(len(data)) == data, "the copy differs"
+        m.run("dir")
+        m.shot("dir")
+        # Ctrl-S, Ctrl-C end a program.
+        m.type("spin\n")
+        time.sleep(1)
+        m.type("\x13")
+        time.sleep(0.3)
+        m.type("\x03")
+        m.wait(lambda l: [x for x in l if x][-1].endswith("0A}"), 10)
+        if name == "com1":
+            with open(os.path.join(work, "com1"), "rb") as f:
+                out = f.read()
+            assert b"0A}" in out and b"Intel 82574L" in out, out[-500:]
+        m.type("shutdown\n")
+        m.qemu.wait(timeout=20)
+        with open(m.img, "rb") as f:
+            assert f.read() == m.before, "the stick has changed"
+        return f"  [{name}] start, keyboard, screen, network, COPY 300 KB ({took:.1f} s), Ctrl-S Ctrl-C, shutdown PASS"
+    finally:
+        m.close()
+
+
+def main():
+    args = sys.argv[1:]
+    build = "--no-build" not in args
+    names = [a for a in args if a != "--no-build"] or list(MACHINES)
+    if any(n not in MACHINES for n in names):
+        raise SystemExit(__doc__)
+    if build:
+        subprocess.run([ZIG, "build", "install", "stick", "-Dgen=sys/PCSLV.GEN"], cwd=ROOT, check=True)
+    image = os.path.join(ROOT, "zig-out", "bin", "tdos-pc.img")
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="tdos-pc-") as tmp, ThreadPoolExecutor(4) as pool:
+        for name, job in [(n, pool.submit(check, n, image, tmp)) for n in names]:
+            try:
+                print(job.result(), flush=True)
+            except Exception as e:  # report every machine
+                failed = True
+                print(f"  [{name}] FAILED: {type(e).__name__}: {e}", flush=True)
+    if failed:
+        raise SystemExit("PC: some checks FAILED")
+    print("=== PC: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

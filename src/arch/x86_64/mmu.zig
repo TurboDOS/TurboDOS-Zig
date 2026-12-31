@@ -96,13 +96,13 @@ var device_pd: Table align(PAGE_SIZE) = @splat(0);
 var device_pages: usize = 0;
 
 /// Kernel address of the registers of a device at any physical address: with
-/// much RAM, the firmware puts PCI devices far above 4 GiB. Null if the
-/// address is not possible or the window is full.
+/// much RAM, the firmware puts PCI devices far above 4 GiB, and with little RAM
+/// below 3 GiB. Null if the address is not possible or the window is full.
 pub fn mapDevice(phys: u64, len: u32) ?usize {
     if (phys >= MMIO_PHYS_BASE and phys + len <= 0x1_0000_0000) {
         return MMIO_WINDOW + (@as(usize, @intCast(phys)) - MMIO_PHYS_BASE);
     }
-    if (phys < 0x1_0000_0000 or len == 0 or phys > ADDR_MASK - len) return null;
+    if (phys < 0x10_0000 or len == 0 or phys > ADDR_MASK - len) return null;
     const first = phys & ~@as(u64, TWO_MIB - 1);
     const count: usize = @intCast((phys + len - 1 - first) / TWO_MIB + 1);
     const flags = P | W | PWT | PCD | PS | NX;

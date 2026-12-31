@@ -851,13 +851,32 @@ fn warmStart(s: *session.SessionCtx, privileged: bool, buf: *[MAX_LINE_LEN]u8) b
     return runAutoload(found);
 }
 
+/// Until a server answers. `tell`: says why it takes long, where the network
+/// card can tell a missing cable from a missing server.
+fn waitForLink(tell: bool) void {
+    const TELL_AFTER = 5 * 50; // ticks: a new link takes up to 3 seconds
+    var ticks: usize = 0;
+    var told: ?bool = null;
+    while (!link_v3.isUp() and !session.isCurrentExiting()) {
+        dspchr.delay(1);
+        ticks += 1;
+        if (!tell or ticks < TELL_AFTER) continue;
+        const cable = hal.linkCable() orelse continue;
+        if (told == cable) continue;
+        told = cable;
+        ticks = 0;
+        conmgr.writeStr(if (cable)
+            "The network cable is connected, but no tdfsd answers yet\r\n"
+        else
+            "No network link: check the cable\r\n");
+    }
+}
+
 /// Runs the current session: commands from its console, or the one command line
 /// of a service.
 pub fn shellProc(_: usize) callconv(.c) void {
     const service = if (session.current()) |s| s.service else null;
-    while (!link_v3.isUp() and !session.isCurrentExiting()) {
-        dspchr.delay(1);
-    }
+    waitForLink(service == null and session.currentId() <= 1);
 
     osntry.initSession();
     vfs.resetDirectories(); // of a process that had this number before

@@ -1,5 +1,8 @@
-//! PC platform wiring (x86-64): PVH boot, 8259 PIC, 8254 timer, COM1 and a
-//! virtio-net PCI card. QEMU: `-machine pc` or `q35`.
+//! PC platform wiring (x86-64): PVH boot, 8259 PIC, 8254 timer, COM1 and an
+//! Ethernet card: virtio-net (`CKTVIO`, QEMU's `-machine pc` or `q35`) or one of
+//! Intel's (`CKTE1K`). A real PC starts from a stick (`stickboot.S`), and has the
+//! console on its screen (`CONVGA`) and keyboard (`KBDPS2`) too. COM1 may be
+//! missing then.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -12,6 +15,9 @@ const user_mem = @import("../../arch/x86_64/user_mem.zig");
 const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
+const intel_eth = @import("../../drivers/intel_eth.zig");
+const vga = @import("../../drivers/vga_text.zig");
+const kbd = @import("../../drivers/i8042.zig");
 const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
 const virtio_pci = @import("../../drivers/virtio_pci.zig");
 const virtio_rng = @import("../../drivers/virtio_rng.zig");
@@ -43,13 +49,20 @@ comptime {
 pub const hw_info_name = "PVH";
 pub const fault_names = [3][]const u8{ "vector", "rip", "cr2" };
 
+pub const console_size = if (build_options.has_convga) .{ vga.COLS, vga.ROWS } else .{ 80, 24 };
+
+/// The driver behind the network circuit.
+const nic = if (build_options.has_ckte1k) intel_eth else virtio_net;
+
+const VGA_TEXT: usize = 0xB_8000;
 const COM1: u16 = 0x3F8;
 const COM1_IRQ: usize = 4;
 const TIMER_IRQ: usize = 0;
+const KEYBOARD_IRQ: usize = 1;
 const TICK_HZ: u32 = 50;
 const LOW_RAM_END: usize = 0x10_0000; // memory below 1 MiB is not used
 
-var ram_buf: [16]mmu.PhysRange = undefined;
+var ram_buf: [32]mmu.PhysRange = undefined;
 /// RAM above 1 MiB, sorted. On a PC with more than about 3 GiB it has a hole.
 var ram_ranges: []mmu.PhysRange = &.{};
 var hole_buf: [ram_buf.len]hal.PhysRange = undefined;
@@ -75,30 +88,71 @@ var blk_pci_devs: [dtb.MAX_VIRTIO_MMIO]virtio_pci.PciDevice = @splat(.{});
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     var buf: [160]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "\r\nFATAL: " ++ fmt ++ "\r\n", args) catch "\r\nFATAL\r\n";
-    uart.write(msg);
+    writePolled(msg);
     powerOff();
 }
 
 /// ACPI S5 through the PM1a control register, where QEMU's `pc` (0x604) and
-/// `q35` (0x604 too, since 2.x) put it. A real PC stays halted.
+/// `q35` (0x604 too, since 2.x) put it. A real PC has something else there, so
+/// it only stops.
 fn powerOff() noreturn {
     _ = cpu.disableInterrupts();
-    port.out16(0x604, 0x2000);
+    if (cpu.isVirtual()) port.out16(0x604, 0x2000);
     cpu.haltForever();
 }
 
-fn pciAddress(devfn: u8, offset: u8) u32 {
-    return 0x8000_0000 | (@as(u32, devfn) << 8) | (offset & 0xFC);
+fn pciSelect(bus: u8, devfn: u8, offset: u8) void {
+    port.out32(0xCF8, 0x8000_0000 | @as(u32, bus) << 16 | @as(u32, devfn) << 8 | (offset & 0xFC));
 }
 
-fn pciRead(devfn: u8, offset: u8) u32 {
-    port.out32(0xCF8, pciAddress(devfn, offset));
+fn pciReadOn(bus: u8, devfn: u8, offset: u8) u32 {
+    pciSelect(bus, devfn, offset);
     return port.in32(0xCFC);
 }
 
-fn pciWrite(devfn: u8, offset: u8, val: u32) void {
-    port.out32(0xCF8, pciAddress(devfn, offset));
+fn pciRead(devfn: u8, offset: u8) u32 {
+    return pciReadOn(0, devfn, offset);
+}
+
+fn pciWriteOn(bus: u8, devfn: u8, offset: u8, val: u32) void {
+    pciSelect(bus, devfn, offset);
     port.out32(0xCFC, val);
+}
+
+fn pciWrite(devfn: u8, offset: u8, val: u32) void {
+    pciWriteOn(0, devfn, offset, val);
+}
+
+/// Calls `visit` for each PCI function of the machine.
+fn eachPciDevice(visit: *const fn (bus: u8, devfn: u8, id: u32) void) void {
+    for (0..256) |bus| for (0..32) |dev| {
+        for (0..8) |func| {
+            const devfn: u8 = @intCast(dev << 3 | func);
+            const id = pciReadOn(@intCast(bus), devfn, 0);
+            if (id & 0xFFFF == 0xFFFF) {
+                if (func == 0) break;
+                continue;
+            }
+            visit(@intCast(bus), devfn, id);
+            // Has it more functions than this one?
+            if (func == 0 and pciReadOn(@intCast(bus), devfn, 0x0C) & 0x80_0000 == 0) break;
+        }
+    };
+}
+
+/// PCI interrupt lines are shared and stay up until the device is served. The
+/// firmware may have left one up that no driver here knows. A driver turns its
+/// own device's interrupt on again.
+fn silencePciDevice(bus: u8, devfn: u8, id: u32) void {
+    if (id & 0xFFFF == 0x1AF4) return; // virtio: serves itself
+    const command = pciReadOn(bus, devfn, 0x04) & 0xFFFF;
+    pciWriteOn(bus, devfn, 0x04, command | 0x0400);
+}
+
+fn reportEthernet(bus: u8, devfn: u8, id: u32) void {
+    if (pciReadOn(bus, devfn, 0x08) >> 16 != 0x0200) return;
+    var buf: [80]u8 = undefined;
+    writePolled(std.fmt.bufPrint(&buf, "  this PC has {x:0>4}:{x:0>4}\r\n", .{ id & 0xFFFF, id >> 16 }) catch return);
 }
 
 fn uartRead(base: usize, offset: usize) u8 {
@@ -125,9 +179,36 @@ fn virtToPhys(virt: usize) u64 {
     return mmu.virtToPhys(virt);
 }
 
+/// Laptops have no COM1. All bits read as 1 there, which looks like input that
+/// never ends. The scratch register of a 16550 keeps what is written.
+fn hasCom1() bool {
+    for ([_]u8{ 0x5A, 0xA5 }) |val| {
+        port.out8(COM1 + 7, val);
+        if (port.in8(COM1 + 7) != val) return false;
+    }
+    return true;
+}
+
+/// Without waiting for an interrupt.
+fn writePolled(bytes: []const u8) void {
+    const prev = cpu.disableInterrupts();
+    defer cpu.restoreInterrupts(prev);
+    if (build_options.has_convga) vga.write(bytes);
+    uart.write(bytes);
+}
+
+/// Input that doesn't come through COM1: keys, and what the terminal answers a
+/// program that asked for its state. Interrupts are off.
+fn deviceTyped(bytes: []const u8) void {
+    for (bytes) |b| _ = uart.receiveLocked(b);
+    if (console_rx_handler) |h| h();
+}
+
 pub fn init(_: usize, start_info: usize) void {
     cpu.init();
-    uart.init(COM1, .{ .read = uartRead, .write = uartWrite });
+    const has_com1 = hasCom1();
+    if (has_com1) uart.init(COM1, .{ .read = uartRead, .write = uartWrite });
+    if (build_options.has_convga) vga.init(mmu.KERNEL_OFFSET + VGA_TEXT, .{ .in8 = readPort, .out8 = writePort }, deviceTyped);
 
     ram_ranges = pvh.ramRanges(start_info, mmu.KERNEL_OFFSET, LOW_RAM_END, mmu.MAX_RAM, &ram_buf) catch |err|
         fail("no memory map from the PVH loader: {s}", .{@errorName(err)});
@@ -142,10 +223,19 @@ pub fn init(_: usize, start_info: usize) void {
         fail("can't map the memory: {s}", .{@errorName(err)});
 
     pic.init(@intCast(cpu.VEC_IRQ0));
-    pic.enableIrq(COM1_IRQ);
-    uart.enableRxInterrupt();
+    if (has_com1) {
+        pic.enableIrq(COM1_IRQ);
+        uart.enableRxInterrupt();
+    }
 
+    if (build_options.has_ckte1k) eachPciDevice(silencePciDevice);
+    if (build_options.has_kbdps2) {
+        if (kbd.init(.{ .in8 = readPort, .out8 = writePort, .delayUs = pic.delayUs, .typed = deviceTyped })) {
+            pic.enableIrq(KEYBOARD_IRQ);
+        } else writePolled("No keyboard controller (8042) in this PC\r\n");
+    }
     if (build_options.has_cktvio) initLink();
+    if (build_options.has_ckte1k) initIntelEthernet();
     if (build_options.has_disk_virtio) initDisks();
     if (build_options.has_rndmgr) initRandom();
 
@@ -178,6 +268,42 @@ fn initLink() void {
         .readConfigByte = virtio_pci.readConfigByte,
         .virtToPhys = virtToPhys,
     }) catch |err| fail("virtio-net init failed: {s}", .{@errorName(err)});
+}
+
+fn readPort(number: u16) u8 {
+    return port.in8(number);
+}
+
+fn writePort(number: u16, val: u8) void {
+    port.out8(number, val);
+}
+
+fn initIntelEthernet() void {
+    const found = intel_eth.init(.{
+        .pciRead = pciRead,
+        .pciWrite = pciWrite,
+        .mapMmio = mmu.mapDevice,
+        .virtToPhys = virtToPhys,
+        .delayUs = pic.delayUs,
+        .disableInterrupts = irqDisable,
+        .restoreInterrupts = irqRestore,
+    }) catch |err| {
+        var buf: [80]u8 = undefined;
+        writePolled(std.fmt.bufPrint(&buf, "The Ethernet chip doesn't start: {s}\r\n", .{@errorName(err)}) catch "");
+        return;
+    };
+    const model = found orelse {
+        writePolled("No Ethernet chip that CKTE1K knows\r\n");
+        eachPciDevice(reportEthernet);
+        return;
+    };
+    var buf: [120]u8 = undefined;
+    const m = intel_eth.macAddress();
+    writePolled(std.fmt.bufPrint(&buf, "Ethernet: Intel {s}, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, IRQ {d}, {s}\r\n", .{
+        model.name,               m[0], m[1], m[2], m[3], m[4], m[5],
+        intel_eth.irq(),          if (intel_eth.linkUp()) "link up" else "no link yet",
+    }) catch "");
+    if (intel_eth.irq() != 0) pic.enableIrq(intel_eth.irq());
 }
 
 /// The entropy device is optional, and so is one that works.
@@ -233,6 +359,10 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         const tc: *volatile u64 = &tick_counter;
         tc.* = tc.* + 1;
         pic.endOfInterrupt(irq);
+        // Also here, for a PC whose firmware gave the card no interrupt.
+        if (build_options.has_ckte1k and intel_eth.handleInterrupt()) {
+            if (link_handler) |h| h();
+        }
         if (timer_handler) |h| h();
         if (from_user) {
             if (user_tick_handler) |uh| {
@@ -265,6 +395,13 @@ fn handleIrq(irq: usize, from_user: bool) usize {
                 h();
                 woke = true;
             }
+        }
+    }
+    if (build_options.has_kbdps2 and irq == KEYBOARD_IRQ and kbd.handleInterrupt()) woke = true;
+    if (build_options.has_ckte1k and irq != 0 and irq == intel_eth.irq() and intel_eth.handleInterrupt()) {
+        if (link_handler) |h| {
+            h();
+            woke = true;
         }
     }
     // PCI IRQs can be shared on the 8259 PIC: check all matching VirtIO devices.
@@ -356,7 +493,7 @@ export fn trapDispatch(tf: *cpu.TrapFrame) callconv(.c) usize {
         "\r\n[TRAP] unhandled exception vector={d} err=0x{x} rip=0x{x} cr2=0x{x}\r\n",
         .{ tf.vector, tf.err, tf.rip, cpu.readCr2() },
     ) catch "\r\n[TRAP] unhandled exception\r\n";
-    uart.write(msg);
+    writePolled(msg);
     powerOff();
 }
 
@@ -367,7 +504,7 @@ comptime {
 pub fn consoleWrite(bytes: []const u8) void {
     const waiter = if (initialized and cpu.interruptsEnabled()) tx_wait_handler else null;
     const wait_fn = waiter orelse {
-        uart.write(bytes);
+        writePolled(bytes);
         return;
     };
     for (bytes) |ch| {
@@ -424,7 +561,9 @@ pub fn consoleWaitTx() void {
 pub fn consoleTryWrite(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
-    return uart.tryWriteByteLocked(ch);
+    if (!uart.tryWriteByteLocked(ch)) return false;
+    if (build_options.has_convga) vga.write(&.{ch});
+    return true;
 }
 
 pub fn consoleTxReady() bool {
@@ -532,26 +671,30 @@ pub fn timebaseFrequency() u64 {
 }
 
 pub fn linkAvailable() bool {
-    return build_options.has_cktvio and virtio_net.isAvailable();
+    return build_options.has_circuit and nic.isAvailable();
 }
 
 pub fn linkMac() [6]u8 {
     if (!linkAvailable()) return @splat(0);
-    return virtio_net.macAddress();
+    return nic.macAddress();
+}
+
+pub fn linkCable() ?bool {
+    return if (build_options.has_ckte1k) intel_eth.linkUp() else null;
 }
 
 pub fn linkSend(frame: []const u8) bool {
     if (!linkAvailable()) return false;
-    return virtio_net.sendFrame(frame);
+    return nic.sendFrame(frame);
 }
 
 pub fn linkTransmitRoom() usize {
-    return if (linkAvailable()) virtio_net.transmitRoom() else 0;
+    return if (linkAvailable()) nic.transmitRoom() else 0;
 }
 
 pub fn linkTryReceive(buf: []u8) ?usize {
     if (!linkAvailable()) return null;
-    return virtio_net.tryReceiveFrame(buf);
+    return nic.tryReceiveFrame(buf);
 }
 
 fn mapDiskError(err: anytype) hal.DiskError {
@@ -636,18 +779,19 @@ pub fn bootEntropy() u32 {
 pub fn shutdown() noreturn {
     _ = disableInterrupts();
     uart.flushPolled();
+    if (!cpu.isVirtual()) writePolled("\r\nThe computer can be switched off now.\r\n");
     powerOff();
 }
 
 pub fn panicHalt(msg: []const u8, ret_addr: ?usize) noreturn {
     _ = disableInterrupts();
-    uart.write("\r\n*** KERNEL PANIC ***\r\n");
-    uart.write(msg);
+    writePolled("\r\n*** KERNEL PANIC ***\r\n");
+    writePolled(msg);
     if (ret_addr) |ra| {
         var buf: [48]u8 = undefined;
-        uart.write(std.fmt.bufPrint(&buf, " (ra=0x{x})", .{ra}) catch "");
+        writePolled(std.fmt.bufPrint(&buf, " (ra=0x{x})", .{ra}) catch "");
     }
-    uart.write("\r\n");
+    writePolled("\r\n");
     powerOff();
 }
 

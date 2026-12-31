@@ -1,0 +1,145 @@
+//! Text screen of a PC (`CONVGA` with `PLAT_PC`): the 80 x 25 characters of VGA
+//! mode 3, which the firmware or the boot loader has set. The terminal is
+//! `vt100.zig`. Callers hold interrupts disabled.
+
+const vt100 = @import("vt100.zig");
+
+pub const COLS = 80;
+pub const ROWS = 25;
+const CELLS = ROWS * COLS;
+
+pub const PortOps = struct {
+    in8: *const fn (port: u16) u8,
+    out8: *const fn (port: u16, val: u8) void,
+};
+
+const CRTC: u16 = 0x3D4;
+const ATTRIBUTES: u16 = 0x3C0;
+const STATUS: u16 = 0x3DA;
+const CURSOR_START: u8 = 0x0A;
+const CURSOR_HIGH: u8 = 0x0E;
+const CURSOR_LOW: u8 = 0x0F;
+const CURSOR_OFF: u8 = 1 << 5;
+
+var video: ?*align(8) volatile [CELLS]u16 = null;
+var ports: PortOps = undefined;
+/// The screen as it is, because the video memory is slow to read.
+var shadow: [CELLS]u16 align(8) = @splat(0);
+var cursor_start: u8 = 0;
+var cursor_at: ?u16 = null;
+var cursor_shown: bool = true;
+var replies: ?*const fn (bytes: []const u8) void = null;
+var terminal: vt100.Vt100(Device) = .{};
+
+/// Swaps red and blue in both colours: bit 0 is red for the terminal and blue
+/// for the VGA. Doing it twice changes nothing.
+fn swapColours(cell: u16) u16 {
+    return (cell & 0xAAFF) | (cell & 0x1100) << 2 | (cell & 0x4400) >> 2;
+}
+
+fn crtc(index: u8, val: u8) void {
+    ports.out8(CRTC, index);
+    ports.out8(CRTC + 1, val);
+}
+
+const Device = struct {
+    pub const cols = COLS;
+    pub const rows = ROWS;
+
+    pub fn put(row: u8, col: u8, cell: u16) void {
+        const i = @as(usize, row) * COLS + col;
+        shadow[i] = swapColours(cell);
+        video.?[i] = shadow[i];
+    }
+    pub fn get(row: u8, col: u8) u16 {
+        return swapColours(shadow[@as(usize, row) * COLS + col]);
+    }
+    pub fn roll(up: bool) void {
+        const kept = CELLS - COLS;
+        if (up) {
+            @memmove(shadow[0..kept], shadow[COLS..]);
+        } else {
+            @memmove(shadow[COLS..], shadow[0..kept]);
+        }
+        // Four characters at a time: each access takes the same time.
+        const from: *const [CELLS / 4]u64 = @ptrCast(&shadow);
+        const to: *volatile [CELLS / 4]u64 = @ptrCast(video.?);
+        for (from, to) |f, *t| t.* = f;
+    }
+    pub fn cursor(row: u8, col: u8, on: bool) void {
+        const at = @as(u16, row) * COLS + col;
+        if (cursor_at != at) {
+            cursor_at = at;
+            crtc(CURSOR_HIGH, @truncate(at >> 8));
+            crtc(CURSOR_LOW, @truncate(at));
+        }
+        if (cursor_shown != on) {
+            cursor_shown = on;
+            crtc(CURSOR_START, if (on) cursor_start else cursor_start | CURSOR_OFF);
+        }
+    }
+    pub fn reply(bytes: []const u8) void {
+        if (replies) |f| f(bytes);
+    }
+};
+
+/// `memory` is the kernel address of the text at 0xB8000. `on_reply` gets the
+/// terminal's answers to programs that ask for its state.
+pub fn init(memory: usize, port_ops: PortOps, on_reply: *const fn (bytes: []const u8) void) void {
+    ports = port_ops;
+    video = @ptrFromInt(memory);
+    replies = on_reply;
+    // Bit 7 of the attribute is a bright background, not blinking. Reading the
+    // status makes the next write to the attribute port an index.
+    _ = ports.in8(STATUS);
+    ports.out8(ATTRIBUTES, 0x30); // register 0x10; 0x20 keeps the picture on
+    const mode = ports.in8(ATTRIBUTES + 1);
+    ports.out8(ATTRIBUTES, mode & ~@as(u8, 1 << 3));
+    ports.out8(CRTC, CURSOR_START);
+    cursor_start = ports.in8(CRTC + 1) & ~CURSOR_OFF;
+    crtc(CURSOR_START, cursor_start);
+    cursor_shown = true;
+    cursor_at = null;
+    terminal.reset();
+}
+
+/// Never has to wait.
+pub fn write(bytes: []const u8) void {
+    if (video != null) terminal.write(bytes);
+}
+
+// --- Host unit tests ---
+
+const std = @import("std");
+
+const Fake = struct {
+    var memory: [CELLS]u16 align(8) = undefined;
+    var crtc_regs: [32]u8 = @splat(0);
+    var index: u8 = 0;
+
+    fn in8(port: u16) u8 {
+        return if (port == CRTC + 1) crtc_regs[index] else 0;
+    }
+    fn out8(port: u16, val: u8) void {
+        if (port == CRTC) index = val;
+        if (port == CRTC + 1) crtc_regs[index] = val;
+    }
+    fn reply(_: []const u8) void {}
+};
+
+test "characters, colours, scrolling and the cursor reach the video memory" {
+    Fake.memory = @splat(0xCDCD);
+    init(@intFromPtr(&Fake.memory), .{ .in8 = Fake.in8, .out8 = Fake.out8 }, Fake.reply);
+    write("one\r\n\x1b[31;44mred on blue\x1b[m\r\n\x1b[1;34;43mX\x1b[m");
+    try std.testing.expectEqual(@as(u16, 0x0700 | 'o'), Fake.memory[0]);
+    try std.testing.expectEqual(@as(u16, 0x1400 | 'r'), Fake.memory[80]);
+    try std.testing.expectEqual(@as(u16, 0x6900 | 'X'), Fake.memory[160]);
+    try std.testing.expectEqual(@as(u8, 161), Fake.crtc_regs[CURSOR_LOW]);
+    write("\x1b[25;1Hlast\n");
+    try std.testing.expectEqual(@as(u16, 0x1400 | 'r'), Fake.memory[0]);
+    try std.testing.expectEqual(@as(u16, 'l'), Fake.memory[23 * 80] & 0xFF);
+    try std.testing.expectEqual(@as(u16, 0x0700 | ' '), Fake.memory[24 * 80]);
+    write("\x1b[H\x1bM\x1b[?25l");
+    try std.testing.expectEqual(@as(u16, 0x1400 | 'r'), Fake.memory[80]);
+    try std.testing.expect(Fake.crtc_regs[CURSOR_START] & CURSOR_OFF != 0);
+}

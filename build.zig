@@ -23,8 +23,10 @@ const GenConfig = struct {
     has_usbisp: bool = false,
     has_usbmgr: bool = false,
     has_kbdusb: bool = false,
+    has_kbdps2: bool = false,
     has_cktvio: bool = false,
     has_cktpan: bool = false,
+    has_ckte1k: bool = false,
     has_disk_virtio: bool = false,
     has_vfs_fat32: bool = false,
     has_lod386: bool = false,
@@ -139,12 +141,17 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_usbmgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "KBDUSB")) {
                 cfg.has_kbdusb = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "KBDPS2")) {
+                cfg.has_kbdps2 = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
                 cfg.has_cktvio = true;
                 cfg.bindings.cktdra = .cktvio;
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTPAN")) {
                 cfg.has_cktpan = true;
                 cfg.bindings.cktdra = .cktpan;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CKTE1K")) {
+                cfg.has_ckte1k = true;
+                cfg.bindings.cktdra = .ckte1k;
             } else if (std.ascii.eqlIgnoreCase(tok, "DISK_VIRTIO")) {
                 cfg.has_disk_virtio = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "VFS_FAT32")) {
@@ -189,13 +196,43 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         if (cfg.has_netfrm) std.process.fatal("{s}: PLAT_PANO_G1 doesn't support NETFRM yet", .{gen_path});
         if (cfg.has_rndmgr) std.process.fatal("{s}: PLAT_PANO_G1 has no source for RNDMGR yet", .{gen_path});
     } else {
-        if (cfg.has_convga) std.process.fatal("{s}: CONVGA needs PLAT_PANO_G1", .{gen_path});
         if (cfg.has_usbisp) std.process.fatal("{s}: USBISP needs PLAT_PANO_G1", .{gen_path});
         if (cfg.has_cktpan) std.process.fatal("{s}: CKTPAN needs PLAT_PANO_G1", .{gen_path});
-        if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
+        if (cfg.platform.? != .pc) {
+            if (cfg.has_convga) std.process.fatal("{s}: CONVGA needs PLAT_PC or PLAT_PANO_G1", .{gen_path});
+            if (cfg.has_ckte1k) std.process.fatal("{s}: CKTE1K needs PLAT_PC", .{gen_path});
+        }
+        if (cfg.has_cktvio == cfg.has_ckte1k) std.process.fatal("{s}: needs one circuit driver, CKTVIO or CKTE1K (PC)", .{gen_path});
     }
+    if (cfg.has_kbdps2 and cfg.platform.? != .pc) std.process.fatal("{s}: KBDPS2 needs PLAT_PC", .{gen_path});
 
     return cfg;
+}
+
+/// `zig build stick`: the image of a USB stick that starts this kernel on a PC
+/// with a BIOS.
+fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
+    const loader_mod = b.createModule(.{
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86, .os_tag = .freestanding, .abi = .none }),
+        .optimize = .ReleaseSmall,
+    });
+    loader_mod.addAssemblyFile(b.path("src/platform/pc/stickboot.S"));
+    const loader = b.addExecutable(.{ .name = "stickboot.elf", .root_module = loader_mod });
+    loader.setLinkerScript(b.path("src/platform/pc/stickboot.ld"));
+    const mkstick = b.addExecutable(.{
+        .name = "mkstick",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/mkstick.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const run = b.addRunArtifact(mkstick);
+    run.addArtifactArg(loader);
+    run.addArtifactArg(kernel);
+    const image = run.addOutputFileArg("tdos-pc.img");
+    const step = b.step("stick", "Make tdos-pc.img, a USB stick that starts the PC kernel");
+    step.dependOn(&b.addInstallBinFile(image, "tdos-pc.img").step);
 }
 
 pub fn build(b: *std.Build) void {
@@ -280,8 +317,10 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_convga", gen_cfg.has_convga);
     opts.addOption(bool, "has_usbmgr", gen_cfg.has_usbmgr);
     opts.addOption(bool, "has_kbdusb", gen_cfg.has_kbdusb);
+    opts.addOption(bool, "has_kbdps2", gen_cfg.has_kbdps2);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
-    opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan);
+    opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k);
+    opts.addOption(bool, "has_ckte1k", gen_cfg.has_ckte1k);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
     opts.addOption(bool, "has_vfs_fat32", gen_cfg.has_vfs_fat32);
     opts.addOption(bool, "has_lod386", gen_cfg.has_lod386);
@@ -348,6 +387,8 @@ pub fn build(b: *std.Build) void {
     });
     exe.setLinkerScript(linker_script);
     b.installArtifact(exe);
+
+    if (gen_cfg.platform.? == .pc) addStick(b, exe);
 
     const cmds_step = b.step("cmds", "Build Wave 1 external pure-Zig commands (.R64/.R32/.X64)");
 
@@ -693,6 +734,20 @@ pub fn build(b: *std.Build) void {
     const vt100_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/vt100.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const vga_text_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/vga_text.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const i8042_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/i8042.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
@@ -1046,6 +1101,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_vterm_tests.step);
     test_step.dependOn(&run_uart_tests.step);
     test_step.dependOn(&run_vt100_tests.step);
+    test_step.dependOn(&b.addRunArtifact(vga_text_tests).step);
+    test_step.dependOn(&b.addRunArtifact(i8042_tests).step);
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_kbd_tests.step);
     test_step.dependOn(&run_osntry_tests.step);

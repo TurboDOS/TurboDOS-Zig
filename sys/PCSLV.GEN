@@ -1,0 +1,16 @@
+; PCSLV.GEN - TurboDOS-Zig slave on a real PC: starts from a USB stick (zig build stick)
+ARCH_X86_64
+PLAT_PC
+STDSLAVE
+CONUART		; console on COM1, if the PC has one
+CONVGA		; the same console on the screen, a VT100 with 80 x 25 characters
+KBDPS2		; PS/2 or built-in laptop keyboard (US keys), types on the same console
+CKTE1K		; Intel gigabit Ethernet: 82579 and 82574
+LOD386		; runs .386 programs too
+EMU86		; and .CMD programs, through EMU86.X64
+SVCMGR		; starts the services named in the file of SVCFN
+NETFRM		; IP frames for one program, such as TCPIP
+SOCMGR		; TCP connections for programs, through TCPIP
+PTYMGR		; terminals that a program holds, for Telnet and the like
+USRSUP		; calls from other machines to a program, for ATTACHD
+RNDMGR		; random numbers for keys
