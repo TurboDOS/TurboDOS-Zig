@@ -3,7 +3,8 @@
 //! The design has fixed addresses, so there is no device tree. The console is
 //! two devices that show the same: the screen (`CONVGA`), and registers that
 //! look like a 16550 (`CONUART`), which are read and typed on over JTAG; the USB
-//! keyboard (`KBDUSB`) types on both. The timer
+//! keyboard (`KBDUSB`) types on both. The USB bus (`USBMGR`) is on an ISP1760
+//! (`USBISP`). The timer
 //! and the devices reach the CPU through VexRiscv's own interrupt mask and
 //! pending registers, so there is no PLIC, and the machine-mode monitor is
 //! only used to start the kernel. Registers: `docs/registers.md` of the FPGA
@@ -15,6 +16,8 @@ const csr = @import("../../arch/riscv/csr.zig");
 const ctx_mod = @import("../../arch/riscv/context.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const vga = @import("../../drivers/pano_vga.zig");
+const isp1760 = @import("../../drivers/isp1760.zig");
+const usb_bus = @import("../../drivers/usb_bus.zig");
 const usb_kbd = @import("../../drivers/usb_kbd.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
 const hal = @import("../../hal.zig");
@@ -189,7 +192,7 @@ fn handleTimer() void {
         next_tick_deadline +%= tick_interval;
     }
     setTimer(next_tick_deadline);
-    if (build_options.has_kbdusb) usb_kbd.tick();
+    if (build_options.has_usbmgr) usb_bus.tick();
     if (timer_handler) |h| h();
 }
 
@@ -232,8 +235,8 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
                 woke = true;
             }
         }
-        if (build_options.has_kbdusb and (pending & IRQ_USB) != 0) {
-            usb_kbd.handleInterrupt();
+        if (build_options.has_usbmgr and (pending & IRQ_USB) != 0) {
+            isp1760.handleInterrupt();
             woke = true;
         }
         if (from_user and woke) {
@@ -332,16 +335,16 @@ fn usbEnableInterrupt(on: bool) void {
     setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH | if (on) IRQ_USB else 0);
 }
 
+const usb_drivers = if (build_options.has_kbdusb) [_]*const usb_bus.Driver{&usb_kbd.driver} else [_]*const usb_bus.Driver{};
+
 fn usbProcess(delay: hal.DelayFn) void {
-    usb_kbd.run(USB_BASE, .{
-        .irq = .{ .disable = irqDisable, .restore = irqRestore },
-        .reset = usbReset,
-        .enableInterrupt = usbEnableInterrupt,
-        .typed = deviceTyped,
-    }, delay);
+    const irq: usb_bus.IrqOps = .{ .disable = irqDisable, .restore = irqRestore };
+    isp1760.init(USB_BASE, .{ .irq = irq, .reset = usbReset, .enableInterrupt = usbEnableInterrupt });
+    if (build_options.has_kbdusb) usb_kbd.init(.{ .irq = irq, .typed = deviceTyped });
+    usb_bus.run(&isp1760.host, &usb_drivers, delay);
 }
 
-pub const driver_process: ?hal.DriverProcess = if (build_options.has_kbdusb) usbProcess else null;
+pub const driver_process: ?hal.DriverProcess = if (build_options.has_usbmgr) usbProcess else null;
 
 fn consoleWritePolled(bytes: []const u8) void {
     const prev = disableInterrupts();

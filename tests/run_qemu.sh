@@ -97,6 +97,18 @@ grep -q "PLAT_PANO_G1 doesn't support NETFRM" "${TMP_DIR}/pano_netfrm.log" || {
 }
 echo "Negative test PASS: NETFRM rejected for PLAT_PANO_G1."
 
+grep -v '^USB' "${ROOT}/sys/PANOG1.GEN" > "${TMP_DIR}/PANO_NOBUS.GEN"
+if (cd "${ROOT}" && "${ZIG}" build -Dgen="${TMP_DIR}/PANO_NOBUS.GEN" >"${TMP_DIR}/pano_nobus.log" 2>&1); then
+    echo "ERROR: Expected build to fail on KBDUSB without USBMGR, but it succeeded!" >&2
+    exit 1
+fi
+grep -q "KBDUSB needs USBMGR" "${TMP_DIR}/pano_nobus.log" || {
+    echo "ERROR: Unexpected error output for KBDUSB without USBMGR:" >&2
+    cat "${TMP_DIR}/pano_nobus.log" >&2
+    exit 1
+}
+echo "Negative test PASS: KBDUSB without USBMGR rejected."
+
 echo "=== [3/12] Building normal RV64 and RV32 kernels & verifying .tdos_par / sizes ==="
 # Only built: the Pano Logic G1 has no emulator here.
 (cd "${ROOT}" && "${ZIG}" build -Dgen=sys/PANOG1.GEN)

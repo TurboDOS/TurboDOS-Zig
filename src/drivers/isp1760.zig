@@ -1,5 +1,6 @@
-//! NXP ISP1760 USB host controller, as far as a keyboard needs it: one control
-//! transfer at a time, and interrupt endpoints that are read all the time.
+//! NXP ISP1760 USB host controller (`USBISP`), the `Host` of `usb_bus.zig`: one
+//! control transfer at a time, and interrupt endpoints that are read all the
+//! time.
 //! Written from the data sheet (ISP1760_4, 2008; the numbers in brackets are
 //! its sections) and application note AN10037.
 //!
@@ -8,6 +9,11 @@
 //! The one root port leads to a hub inside the chip.
 
 const std = @import("std");
+const usb = @import("usb_bus.zig");
+
+const Target = usb.Target;
+const Error = usb.Error;
+const DelayFn = usb.DelayFn;
 
 const REG_USBCMD: usize = 0x020;
 const REG_CONFIGFLAG: usize = 0x060;
@@ -62,38 +68,35 @@ const DW3_TOGGLE: u32 = 1 << 25;
 const DW3_RETRIES: u32 = 3 << 23;
 const DW3_NAKS: u32 = 15 << 19;
 
-pub const MAX_DATA = 256;
 /// Interrupt endpoints that can be read at the same time.
-pub const REPORT_SLOTS = 4;
-pub const MAX_REPORT = 64;
+const REPORT_SLOTS = 4;
 
-pub const Speed = enum { low, full, high };
+comptime {
+    std.debug.assert(DATA_BUF + usb.MAX_CONTROL <= REPORT_BUFS);
+    std.debug.assert(REPORT_STRIDE >= usb.MAX_INTERRUPT);
+}
 
-/// A device on the bus. A low or full speed device is reached through the
-/// nearest high speed hub: `tt_hub` is its address, `tt_port` the port there.
-pub const Target = struct {
-    addr: u7 = 0,
-    speed: Speed = .high,
-    max_packet: u11 = 64,
-    tt_hub: u7 = 0,
-    tt_port: u7 = 0,
+pub const Ops = struct {
+    irq: usb.IrqOps,
+    /// Drives the reset pins of the chip and of the hub on the board.
+    reset: *const fn (on: bool) void,
+    /// Lets the interrupt of the chip through.
+    enableInterrupt: *const fn (on: bool) void,
 };
 
-pub const Error = error{ NoChip, NoPort, Stalled, Failed, TimedOut };
-
-/// A driver that has to wait does so in a process of its own; this is DELAY#.
-pub const DelayFn = *const fn (ticks: u64) void;
-/// Turns interrupts off, and back to what they were.
-pub const IrqOps = struct {
-    disable: *const fn () usize,
-    restore: *const fn (state: usize) void,
+pub const host: usb.Host = .{
+    .start = start,
+    .stop = stop,
+    .control = control,
+    .openInterrupt = openInterrupt,
+    .closeInterrupt = closeInterrupt,
 };
 
 const Token = enum(u2) { out = 0, in = 1, setup = 2 };
 const Stage = enum { idle, setup, data, status, done, stalled, failed };
 
 var base: usize = 0;
-var irq_ops: IrqOps = undefined;
+var ops: Ops = undefined;
 
 var stage: Stage = .idle;
 var ctl_target: Target = .{};
@@ -105,7 +108,7 @@ const Report = struct {
     target: Target = .{},
     endpoint: u4 = 0,
     len: u15 = 0,
-    on: bool = false,
+    on_data: ?usb.DataFn = null,
 };
 var reports: [REPORT_SLOTS]Report = @splat(.{});
 var int_skip: u32 = 0xFFFF_FFFF;
@@ -177,10 +180,19 @@ fn writePtd(addr: usize, p: Ptd) void {
     }
 }
 
-/// Starts the chip and the port to its own hub, after a reset by its pin.
-pub fn start(base_addr: usize, ops: IrqOps, delay: DelayFn) Error!void {
+/// Before the bus runs.
+pub fn init(base_addr: usize, platform_ops: Ops) void {
     base = base_addr;
-    irq_ops = ops;
+    ops = platform_ops;
+}
+
+/// From the reset pins to the port that leads to the chip's own hub.
+fn start(delay: DelayFn) Error!void {
+    ops.enableInterrupt(false);
+    ops.reset(true);
+    delay(2);
+    ops.reset(false);
+    delay(3);
     stage = .idle;
     reports = @splat(.{});
     int_skip = 0xFFFF_FFFF;
@@ -235,6 +247,11 @@ pub fn start(base_addr: usize, ops: IrqOps, delay: DelayFn) Error!void {
     reg(REG_IRQ).* = reg(REG_IRQ).*;
     reg(REG_IRQ_ENABLE).* = IRQ_INT | IRQ_ATL;
     reg(REG_HW_MODE).* = MODE;
+    ops.enableInterrupt(true);
+}
+
+fn stop() void {
+    ops.enableInterrupt(false);
 }
 
 fn startStage(next: Stage) void {
@@ -250,10 +267,8 @@ fn startStage(next: Stage) void {
     reg(REG_ATL_SKIP).* = 0xFFFF_FFFE;
 }
 
-/// A control transfer with endpoint 0. An IN transfer (`request[0]` bit 7)
-/// fills `data` and returns how much came.
-pub fn control(t: Target, request: [8]u8, data: []u8, delay: DelayFn) Error!usize {
-    const irq = irq_ops.disable();
+fn control(t: Target, request: [8]u8, data: []u8, delay: DelayFn) Error!usize {
+    const irq = ops.irq.disable();
     writeBytes(SETUP_BUF, &request);
     ctl_target = t;
     ctl_in = request[0] & 0x80 != 0;
@@ -261,13 +276,13 @@ pub fn control(t: Target, request: [8]u8, data: []u8, delay: DelayFn) Error!usiz
     ctl_got = 0;
     if (!ctl_in) writeBytes(DATA_BUF, data);
     startStage(.setup);
-    irq_ops.restore(irq);
+    ops.irq.restore(irq);
 
     var ticks: usize = 0;
     while (true) : (ticks += 1) {
         delay(1);
-        const prev = irq_ops.disable();
-        defer irq_ops.restore(prev);
+        const prev = ops.irq.disable();
+        defer ops.irq.restore(prev);
         switch (stage) {
             .done => {
                 const got = @min(ctl_got, data.len);
@@ -313,13 +328,12 @@ fn controlDone() void {
     reg(REG_ATL_SKIP).* = 0xFFFF_FFFF;
 }
 
-/// Reads an interrupt endpoint until `stopReports`: `handleInterrupt` hands
-/// over what comes. Returns the slot, or null if all are in use.
-pub fn startReports(t: Target, endpoint: u4, len: usize) ?u8 {
-    const irq = irq_ops.disable();
-    defer irq_ops.restore(irq);
-    for (&reports, 0..) |*r, i| if (!r.on) {
-        r.* = .{ .target = t, .endpoint = endpoint, .len = @intCast(@min(len, MAX_REPORT)), .on = true };
+/// `handleInterrupt` hands over what comes.
+fn openInterrupt(t: Target, endpoint: u4, on_data: usb.DataFn) ?u8 {
+    const irq = ops.irq.disable();
+    defer ops.irq.restore(irq);
+    for (&reports, 0..) |*r, i| if (r.on_data == null) {
+        r.* = .{ .target = t, .endpoint = endpoint, .len = @min(t.max_packet, usb.MAX_INTERRUPT), .on_data = on_data };
         armReport(i, false);
         int_skip &= ~(@as(u32, 1) << @intCast(i));
         reg(REG_INT_SKIP).* = int_skip;
@@ -333,37 +347,39 @@ fn armReport(i: usize, toggle: bool) void {
     writePtd(INT_PTDS + i * PTD_BYTES, makePtd(r.target, r.endpoint, 3, .in, r.len, REPORT_BUFS + i * REPORT_STRIDE, toggle));
 }
 
-pub fn stopReports(slot: u8) void {
-    const irq = irq_ops.disable();
-    defer irq_ops.restore(irq);
-    reports[slot].on = false;
+fn closeInterrupt(slot: u8) void {
+    const irq = ops.irq.disable();
+    defer ops.irq.restore(irq);
+    reports[slot].on_data = null;
     int_skip |= @as(u32, 1) << @intCast(slot);
     reg(REG_INT_SKIP).* = int_skip;
     reg(INT_PTDS + @as(usize, slot) * PTD_BYTES).* = 0;
 }
 
-fn reportDone(i: usize, on_report: *const fn (slot: u8, data: []const u8) void) void {
+fn reportDone(i: usize) void {
     var p: [4]u32 = undefined;
     readMem(INT_PTDS + i * PTD_BYTES, &p);
-    if (!reports[i].on or p[0] & DW0_VALID != 0) return;
+    const on_data = reports[i].on_data orelse return;
+    if (p[0] & DW0_VALID != 0) return;
     // After an error the packet comes again with the same toggle. When the
     // device is gone, its hub says so.
     const bad = p[3] & (DW3_HALTED | DW3_BABBLE | DW3_ERROR | DW3_ACTIVE) != 0;
     const got = @min(@as(u12, @truncate(p[3])), reports[i].len);
-    var data: [MAX_REPORT]u8 = undefined;
+    var data: [usb.MAX_INTERRUPT]u8 = undefined;
     if (!bad) readBytes(REPORT_BUFS + i * REPORT_STRIDE, data[0..got]);
     armReport(i, p[3] & DW3_TOGGLE != 0);
-    if (!bad and got > 0) on_report(@intCast(i), data[0..got]);
+    if (!bad and got > 0) on_data(data[0..got]);
 }
 
-pub fn handleInterrupt(on_report: *const fn (slot: u8, data: []const u8) void) void {
+/// Interrupts are off.
+pub fn handleInterrupt() void {
     const causes = reg(REG_IRQ).*;
     reg(REG_IRQ).* = causes;
     if (causes & IRQ_ATL != 0 and reg(REG_ATL_DONE).* & 1 != 0) controlDone();
     if (causes & IRQ_INT != 0) {
         const done = reg(REG_INT_DONE).*;
         for (0..REPORT_SLOTS) |i| {
-            if (done >> @intCast(i) & 1 != 0) reportDone(i, on_report);
+            if (done >> @intCast(i) & 1 != 0) reportDone(i);
         }
     }
 }
