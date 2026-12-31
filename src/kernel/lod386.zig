@@ -208,12 +208,6 @@ pub fn dispatchSyscall(eax: u32, info: u32) osntry.DispatchOutcome {
         // Network interface and consoles of other processors: MON32 answers
         // these with 32-bit numbers, and -1 (NET_ENONE) without an interface.
         242...247 => return .{ .ok = 0xFFFF_FFFF },
-        // T-34 to T-40, comm channels: there are none. T-38 says so with 0xFF.
-        248 => return .{ .ok = switch ((info >> 16) & 0xFF) {
-            38 => 0xFF,
-            34...37, 39, 40 => 0,
-            else => UNSUPPORTED,
-        } },
         249...0xFFFF => return .{ .ok = UNSUPPORTED },
         else => {},
     }

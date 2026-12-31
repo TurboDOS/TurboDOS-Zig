@@ -72,9 +72,9 @@ const DW3_NAKS: u32 = 15 << 19;
 
 /// Interrupt endpoints that can be read at the same time.
 const REPORT_SLOTS = 4;
-/// Bulk transfers at the same time. Their descriptors follow that of the
+/// Bulk transfers at the same time: one for a disk, two for a serial adapter. Their descriptors follow that of the
 /// control transfer.
-const BULK_SLOTS = 2;
+const BULK_SLOTS = 6;
 const ATL_CONTROL: u5 = 0;
 const ATL_BULK: u5 = 1;
 

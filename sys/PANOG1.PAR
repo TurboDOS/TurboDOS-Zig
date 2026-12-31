@@ -20,5 +20,6 @@ DSKAST = 0x80,(0x0101)	; A: = remote drive 0 on 0x0101
 	 0x01,(0)	; L: = the same of a second stick
 PTRAST = 0x80,(0x0101)	; A: = remote printer 0 on 0x0101
 QUEAST = 0x80,(0x0101)	; A: = remote queue 0 on 0x0101
+; USBCOM = 0x11,0x12	; USB serial adapters: channel 0 in port 1 of the Pano's hub, 1 in port 2
 TPAMB = 64		; a program may use up to 64 MB, and takes only what it touches
 ; SVCFN = 0,"SERVICES","SYS"	; starts the services in SERVICES.SYS (docs/TURBODOS_ZIG_SERVICES.md)

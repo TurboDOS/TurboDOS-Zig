@@ -100,6 +100,7 @@ const waitmgr = if (builtin.is_test) struct {
 } else @import("waitmgr.zig");
 const lod386 = @import("lod386.zig");
 const emu86 = @import("emu86.zig");
+const commgr = @import("commgr.zig");
 
 pub const Error = error{
     Aborted,
@@ -1699,7 +1700,9 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
         241 => syscallUserFunc(a0, mem),
         242...244 => if (netfrm.enabled) frameCall(func, a0, mem) else .{ .ok = -1 },
         245...247 => .{ .ok = if (ptymgr.enabled) ptymgr.call(func, a0, mem) else -1 },
-        248, 251...255 => .{ .ok = 0xFFFF },
+        248 => .{ .ok = (commgr.call(@truncate(a0 >> 16), @truncate(a0 >> 8), @truncate(a0)) catch |err|
+            return if (isAbortError(err)) abortWithCleanup() else .{ .ok = if (a0 >> 16 & 0xFF == 38) 0xFF else 0 }) orelse 0xFFFF },
+        251...255 => .{ .ok = 0xFFFF },
         249 => blk: {
             if (a0 == 0) {
                 domgr.cancelAll();

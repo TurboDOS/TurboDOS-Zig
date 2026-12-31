@@ -19,6 +19,7 @@ const hal = if (builtin.is_test) struct {
         return 7;
     }
 } else @import("hal");
+const commgr = @import("commgr.zig");
 const cpmsup = @import("cpmsup.zig");
 const logon = @import("logon.zig");
 const netreq = @import("netreq.zig");
@@ -141,6 +142,7 @@ fn call(t: *TFunc, fcb: *[36]u8, rec: *[128]u8) osntry.Error!bool {
             }
         },
         23, 24 => try remote(t, null, null, null), // the server's buffers
+        34...40 => t.al = (try commgr.call(func, t.dh, t.dl)).?, // comm channels
         44...49 => {
             if (!logon.mayUseFile(func, fcb)) {
                 t.al = 0xFF;

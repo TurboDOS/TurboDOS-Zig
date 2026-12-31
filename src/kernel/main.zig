@@ -159,6 +159,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     memmgr.init();
     hal.mmuSetPageAllocator(memmgr.allocUserPages, memmgr.freePages);
     dspchr.init();
+    @import("commgr.zig").init();
     if (build_options.has_disk) {
         const blkdev = @import("blkdev.zig");
         blkdev.init();

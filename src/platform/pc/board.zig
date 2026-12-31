@@ -448,6 +448,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
         .timer => timer_handler = handler,
         .link => link_handler = handler,
         .disk => disk_handler = handler,
+        .comm => {},
     }
 }
 

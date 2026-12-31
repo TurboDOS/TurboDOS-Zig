@@ -4,7 +4,8 @@
 //! two devices that show the same: the screen (`CONVGA`), and registers that
 //! look like a 16550 (`CONUART`), which are read and typed on over JTAG; the USB
 //! keyboard (`KBDUSB`) types on both. The USB bus (`USBMGR`) is on an ISP1760
-//! (`USBISP`), with USB sticks (`DSKUSB`) as the disks 0 and 1. The timer
+//! (`USBISP`), with USB sticks (`DSKUSB`) as the disks 0 and 1, and USB serial
+//! adapters (`COMUSB`) as the comm channels 0 and 1. The timer
 //! and the devices reach the CPU through VexRiscv's own interrupt mask and
 //! pending registers, so there is no PLIC, and the machine-mode monitor is
 //! only used to start the kernel. Registers: `docs/registers.md` of the FPGA
@@ -19,6 +20,7 @@ const vga = @import("../../drivers/pano_vga.zig");
 const isp1760 = @import("../../drivers/isp1760.zig");
 const usb_bus = @import("../../drivers/usb_bus.zig");
 const usb_msc = @import("../../drivers/usb_msc.zig");
+const usb_serial = @import("../../drivers/usb_serial.zig");
 const usb_kbd = @import("../../drivers/usb_kbd.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
 const hal = @import("../../hal.zig");
@@ -84,6 +86,7 @@ var tick_counter: u64 = 0;
 var console_rx_handler: ?hal.InterruptHandler = null;
 var console_tx_handler: ?hal.InterruptHandler = null;
 var disk_handler: ?hal.InterruptHandler = null;
+var comm_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
 var tx_wait_handler: ?hal.TxWaitHandler = null;
@@ -338,10 +341,15 @@ fn usbEnableInterrupt(on: bool) void {
 }
 
 const usb_drivers = (if (build_options.has_kbdusb) [_]*const usb_bus.Driver{&usb_kbd.driver} else [_]*const usb_bus.Driver{}) ++
-    (if (build_options.has_dskusb) [_]*const usb_bus.Driver{&usb_msc.driver} else [_]*const usb_bus.Driver{});
+    (if (build_options.has_dskusb) [_]*const usb_bus.Driver{&usb_msc.driver} else [_]*const usb_bus.Driver{}) ++
+    (if (build_options.has_comusb) [_]*const usb_bus.Driver{&usb_serial.driver} else [_]*const usb_bus.Driver{});
 
 fn wakeDisk() void {
     if (disk_handler) |h| h();
+}
+
+fn wakeComm() void {
+    if (comm_handler) |h| h();
 }
 
 fn usbProcess(delay: hal.DelayFn) void {
@@ -349,6 +357,7 @@ fn usbProcess(delay: hal.DelayFn) void {
     isp1760.init(USB_BASE, .{ .irq = irq, .reset = usbReset, .enableInterrupt = usbEnableInterrupt });
     if (build_options.has_kbdusb) usb_kbd.init(.{ .irq = irq, .typed = deviceTyped });
     if (build_options.has_dskusb) usb_msc.init(.{ .irq = irq, .wake = wakeDisk });
+    if (build_options.has_comusb) usb_serial.init(.{ .irq = irq, .wake = wakeComm });
     const state = irqDisable();
     usb_bus.init(&isp1760.host, &usb_drivers, delay);
     irqRestore(state);
@@ -457,6 +466,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
             if (build_options.has_circuit and handler != null) pano_eth.enableInterrupt();
         },
         .disk => disk_handler = handler,
+        .comm => comm_handler = handler,
     }
 }
 
@@ -543,6 +553,14 @@ pub fn linkSend(frame: []const u8) bool {
 pub fn linkTryReceive(buf: []u8) ?usize {
     return pano_eth.tryReceiveFrame(buf);
 }
+
+pub const CommState = usb_serial.State;
+pub const commState = usb_serial.state;
+pub const commRead = usb_serial.read;
+pub const commWrite = usb_serial.write;
+pub const commSetRate = usb_serial.setRate;
+pub const commSetControls = usb_serial.setControls;
+pub const commSetPlaces = usb_serial.setPlaces;
 
 pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
     usb_msc.setWaitHandler(handler);
