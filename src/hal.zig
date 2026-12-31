@@ -11,6 +11,7 @@ pub const InterruptSource = enum {
     timer,
     link,
     disk,
+    comm,
 };
 
 pub const InterruptHandler = *const fn () void;
@@ -277,6 +278,32 @@ pub fn linkTransmitRoom() usize {
 
 pub fn linkTryReceive(buf: []u8) ?usize {
     return impl.linkTryReceive(buf);
+}
+
+/// Comm channels. A channel that nobody has is not `present`.
+pub const CommState = if (build_options.has_comm) impl.CommState else struct {};
+
+pub fn commState(channel: usize) CommState {
+    return impl.commState(channel);
+}
+
+pub fn commRead(channel: usize) ?u8 {
+    return impl.commRead(channel);
+}
+
+/// False: there is no room.
+pub fn commWrite(channel: usize, byte: u8) bool {
+    return impl.commWrite(channel, byte);
+}
+
+/// The value of T-37. It is in force when the channel is `settled`.
+pub fn commSetRate(channel: usize, rate: u8) void {
+    impl.commSetRate(channel, rate);
+}
+
+/// The value of T-39, in the same way.
+pub fn commSetControls(channel: usize, controls: u8) void {
+    impl.commSetControls(channel, controls);
 }
 
 pub fn setDiskWaitHandler(handler: ?DiskWaitHandler) void {

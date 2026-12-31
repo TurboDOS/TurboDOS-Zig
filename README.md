@@ -42,7 +42,7 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_386.py    # T386_DIR=... also runs ST
 
 What differs from TurboDOS 86:
 
-- `.386` programs get no network interface (functions 242-244; programs for this kernel do, see "TCP/IP"), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
+- `.386` programs get no network interface (functions 242-244; programs for this kernel do, see "TCP/IP") and no console of another processor (245-247) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
 - 16-bit `.CMD` programs run in another way, see below: a 64-bit kernel has no virtual 8086 mode.
 
 ## Pano Logic G1 (`PLAT_PANO_G1`)
@@ -51,7 +51,7 @@ What differs from TurboDOS 86:
 .tools/zig build -Dgen=sys/PANOG1.GEN       # tdos-pano-g1.elf
 ```
 
-RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller chip (`USBISP`, `src/drivers/isp1760.zig`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, and `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors. The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
+RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller chip (`USBISP`, `src/drivers/isp1760.zig`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors, and `COMUSB` (`src/drivers/usb_serial.zig`) for serial adapters, see "Comm Channels". The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
 
 ## Program memory (`TPAMB`)
 
@@ -96,6 +96,20 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 
 - Partitioning: `TDFDISK` and `VFS_FAT32` follow Microsoft MBR rules (1 MiB / 2048-sector alignment on disks `>= 4 MiB`, 63-sector track alignment on `< 4 MiB`, 255×63 CHS with `FE FF FF` saturation, at most one active partition, strict non-overlap/32-bit LBA bounds) and unpartitioned superfloppy volumes; GPT protective disks (`0xEE`) are detected and refused without modification.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
+
+## Comm Channels (`COMUSB`)
+
+Programs use serial ports through T-functions 34 to 40 (8086 Programmer's Guide, section 5): function 248, as in the 32-bit Programmer's Guide, or `comm` in `libtdos`. Channel 0 is the first USB serial adapter that was plugged in and channel 1 the second; with 0x80 added, it is a channel of the server. On a system without `COMUSB` only the server's can be used.
+
+| Adapter | Rates (T-37) | CTS handshake |
+|---|---|---|
+| CDC-ACM (modems, many microcontroller boards, CH343, CH9102) | what the device takes | no; CTS always reads as on |
+| FTDI FT232, FT2232, FT4232H, FT230X | 300 to 19200 | yes |
+| Silicon Labs CP210x | what the chip takes | yes |
+| WCH CH340, CH341 | all | no |
+| Prolific PL2303 | 75 to 19200, not 110, 134.5 and 2000; the types with a G all | yes |
+
+A line has 8 data bits, no parity and 1 stop bit, and 9600 baud, RTS and DTR on until a program changes them. If an adapter can't do a rate or the handshake, T-38 shows what is in force. The first port of an adapter with several is used. Rate and signals stay when an adapter is unplugged, and the next one on the channel gets them. A program that waits for input (T-35) then gets 0. Attention detection (bit 7 of the rate) is only kept.
 
 ## Services (`SVCMGR` / `SERVICE`)
 

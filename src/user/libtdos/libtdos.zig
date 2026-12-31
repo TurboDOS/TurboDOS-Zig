@@ -5,6 +5,7 @@ pub const tdos = @import("tdos.zig");
 pub const fs_cap = @import("fs_cap.zig");
 pub const net = @import("net.zig");
 pub const socket = @import("socket.zig");
+pub const comm = @import("comm.zig");
 pub const terminal = @import("terminal.zig");
 pub const wait = @import("wait.zig");
 pub const random = @import("random.zig");
