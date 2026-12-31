@@ -8,7 +8,7 @@
 //!   carving out OpenSBI, kernel image, and DTB.
 //! - Generic `Pool(T)` fixed-size slab allocator backed by 4 KB pages.
 //! - 256-byte TurboDOS message buffer pool (`allocMsgBuf` / `freeMsgBuf`).
-//! - 8 KB canary-guarded kernel stack allocator (`allocStack` / `freeStack` /
+//! - 16 KB canary-guarded kernel stack allocator (`allocStack` / `freeStack` /
 //!   `checkStackCanary`).
 
 const std = @import("std");
@@ -18,7 +18,7 @@ const hal = if (builtin.is_test) TestHal else @import("hal");
 
 pub const PAGE_SIZE: usize = 4096;
 pub const MSG_BUF_SIZE: usize = 256;
-pub const STACK_PAGES: usize = 2;
+pub const STACK_PAGES: usize = 4;
 pub const STACK_SIZE: usize = STACK_PAGES * PAGE_SIZE;
 pub const STACK_CANARY: usize = if (@bitSizeOf(usize) == 64) 0xDEAD_BEEF_CAFE_BABE else 0xDEAD_CAFE;
 
@@ -345,7 +345,7 @@ pub fn freeMsgBuf(buf: *MsgBuf) void {
     msg_pool.free(buf);
 }
 
-/// Allocates an 8 KB kernel stack with a bottom canary word.
+/// Allocates a 16 KB kernel stack with a bottom canary word.
 pub fn allocStack() ?KernelStack {
     const pages = allocPages(STACK_PAGES) orelse return null;
     const base = @intFromPtr(pages);
