@@ -10,9 +10,20 @@ const VECTORS: usize = 49;
 
 const SEL_KCODE: u16 = 0x08;
 const SEL_TSS: u16 = 0x28;
+// Selectors of programs, with their privilege level 3
+pub const SEL_UDATA: u16 = 0x1B;
+pub const SEL_UCODE: u16 = 0x23;
+pub const SEL_UCODE32: u16 = 0x3B; // .386 programs; also in trap.S
+pub const SEL_UDATA32: u16 = 0x43;
 
 /// Layout matching `trap.S`.
 pub const TrapFrame = extern struct {
+    /// Data segments, saved and restored for `.386` programs only.
+    ds: u16,
+    es: u16,
+    fs: u16,
+    gs: u16,
+    pad: usize,
     r15: usize,
     r14: usize,
     r13: usize,
@@ -65,7 +76,7 @@ const TablePtr = extern struct {
 };
 
 comptime {
-    if (@sizeOf(TrapFrame) != 22 * 8) @compileError("TrapFrame size mismatch with trap.S");
+    if (@sizeOf(TrapFrame) != 24 * 8) @compileError("TrapFrame size mismatch with trap.S");
     if (@sizeOf(Tss) != 104) @compileError("TSS must be 104 bytes");
     if (@sizeOf(Gate) != 16) @compileError("IDT gate must be 16 bytes");
     if (@sizeOf(TablePtr) != 10) @compileError("GDTR/IDTR image must be 10 bytes");
@@ -74,13 +85,16 @@ comptime {
 extern const trap_stubs: u8;
 
 /// The selectors are fixed in boot.S, trap.S and here.
-var gdt: [7]u64 = .{
+var gdt: [9]u64 = .{
     0,
     0x00AF9A000000FFFF, // 0x08 kernel code
     0x00CF92000000FFFF, // 0x10 kernel data
     0x00CFF2000000FFFF, // 0x18 user data
     0x00AFFA000000FFFF, // 0x20 user code
     0, 0, // 0x28 TSS
+    // As in MON32: base 0x400000 (the program area), limit 2 MB
+    0x00C0FA40000001FF, // 0x38 .386 code
+    0x00C0F240000001FF, // 0x40 .386 data
 };
 var tss: Tss = .{};
 var idt: [VECTORS]Gate = @splat(.{});

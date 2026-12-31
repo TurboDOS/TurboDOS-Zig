@@ -2,8 +2,12 @@
  * Interrupt, exception and system call entry, and entry to user mode.
  *
  * Vectors: 0..31 CPU exceptions, 32..47 the two 8259 PICs, 48 (INT 0x30)
- * system calls. The frame built here matches cpu.TrapFrame (22 quadwords).
+ * system calls. The frame built here matches cpu.TrapFrame (24 quadwords).
  */
+#define UCODE32     0x3B            /* cpu.SEL_UCODE32 */
+#define FRAME_SIZE  (24 * 8)
+#define FRAME_CS    (20 * 8)
+
 .text
 
 /* One 16-byte stub per vector. Some exceptions push an error code themselves. */
@@ -36,7 +40,17 @@ trap_common:
     pushq   %r13
     pushq   %r14
     pushq   %r15
+    subq    $16, %rsp
     cld
+    /* 64-bit code ignores DS and ES, but a .386 program needs its own back:
+       another session's program may run before this trap returns. */
+    cmpw    $UCODE32, FRAME_CS(%rsp)
+    jne     1f
+    movw    %ds, 0(%rsp)
+    movw    %es, 2(%rsp)
+    movw    %fs, 4(%rsp)
+    movw    %gs, 6(%rsp)
+1:
     movq    %rsp, %rdi
     call    trapDispatch
 
@@ -44,6 +58,14 @@ trap_common:
     testq   %rax, %rax
     jnz     user_exit_return
 
+    cmpw    $UCODE32, FRAME_CS(%rsp)
+    jne     2f
+    movw    0(%rsp), %ds
+    movw    2(%rsp), %es
+    movw    4(%rsp), %fs
+    movw    6(%rsp), %gs
+2:
+    addq    $16, %rsp
     popq    %r15
     popq    %r14
     popq    %r13
@@ -64,10 +86,10 @@ trap_common:
 .size trap_common, . - trap_common
 
 /*
- * void enter_user_asm(entry, user_sp, *tss_rsp0)
+ * void enter_user_asm(entry, user_sp, *tss_rsp0, cs, ss, data_sel)
  * Saves the callee-saved registers, makes this stack the one that traps from
  * the program use, resets x87/SSE state and starts the program at `entry`.
- * Called with interrupts off.
+ * DS, ES, FS and GS get data_sel. Called with interrupts off.
  */
 .global enter_user_asm
 .type enter_user_asm, @function
@@ -83,10 +105,15 @@ enter_user_asm:
 
     fxrstor64 initial_fp_state(%rip)
 
-    pushq   $0x1B                   /* user data */
+    movl    %r9d, %ds
+    movl    %r9d, %es
+    movl    %r9d, %fs
+    movl    %r9d, %gs
+
+    pushq   %r8                     /* SS */
     pushq   %rsi
     pushq   $0x202                  /* interrupts on, IOPL 0 */
-    pushq   $0x23                   /* user code */
+    pushq   %rcx                    /* CS */
     pushq   %rdi
 
     xorl    %eax, %eax
@@ -110,7 +137,7 @@ enter_user_asm:
 /* %rsp = the program's trap frame, right below what enter_user_asm saved. */
 .type user_exit_return, @function
 user_exit_return:
-    addq    $(22 * 8 + 8), %rsp
+    addq    $(FRAME_SIZE + 8), %rsp
     popq    %r15
     popq    %r14
     popq    %r13

@@ -13,6 +13,7 @@ const netmgr = @import("netmgr.zig");
 const netreq = @import("netreq.zig");
 const vfs = @import("vfs.zig");
 const conmgr = @import("conmgr.zig");
+const lod386 = @import("lod386.zig");
 const osntry = @import("osntry.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
@@ -86,7 +87,11 @@ const user_hal_mem: osntry.UserMem = .{
 };
 
 fn onUserSyscall(func: usize, a0: usize, a1: usize, a2: usize) hal.SyscallResult {
-    switch (osntry.dispatchSyscall(func, a0, a1, a2, user_hal_mem)) {
+    const outcome = if (lod386.enabled and lod386.isRunning())
+        lod386.dispatchSyscall(@truncate(func), @truncate(a0))
+    else
+        osntry.dispatchSyscall(func, a0, a1, a2, user_hal_mem);
+    switch (outcome) {
         .ok => |val| {
             conmgr.checkAttention() catch return .aborted;
             return .{ .continue_with_result = @bitCast(val) };

@@ -21,6 +21,7 @@ const GenConfig = struct {
     has_cktvio: bool = false,
     has_disk_virtio: bool = false,
     has_vfs_fat32: bool = false,
+    has_lod386: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -123,6 +124,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_disk_virtio = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "VFS_FAT32")) {
                 cfg.has_vfs_fat32 = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "LOD386")) {
+                cfg.has_lod386 = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -134,6 +137,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.arch == null) std.process.fatal("{s}: missing ARCH_RV64, ARCH_RV32 or ARCH_X86_64", .{gen_path});
     if (cfg.platform == null) std.process.fatal("{s}: missing PLAT_QEMU_VIRT or PLAT_PC", .{gen_path});
     if ((cfg.arch.? == .x86_64) != (cfg.platform.? == .pc)) std.process.fatal("{s}: ARCH_X86_64 and PLAT_PC go together", .{gen_path});
+    if (cfg.has_lod386 and cfg.arch.? != .x86_64) std.process.fatal("{s}: LOD386 needs ARCH_X86_64", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
     if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
@@ -217,6 +221,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
     opts.addOption(bool, "has_vfs_fat32", gen_cfg.has_vfs_fat32);
+    opts.addOption(bool, "has_lod386", gen_cfg.has_lod386);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
@@ -604,6 +609,13 @@ pub fn build(b: *std.Build) void {
     const elf_load_tests = b.addTest(.{
         .root_module = elf_load_test_mod,
     });
+    const lod386_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/lod386.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const par_tool_test_mod = b.createModule(.{
         .root_source_file = b.path("tools/par_tool.zig"),
         .target = b.graph.host,
@@ -765,6 +777,7 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(user_mem_x64_tests).step);
     }
     test_step.dependOn(&run_elf_load_tests.step);
+    test_step.dependOn(&b.addRunArtifact(lod386_tests).step);
     test_step.dependOn(&run_par_tool_tests.step);
     test_step.dependOn(&run_path_tests.step);
     test_step.dependOn(&run_args_tests.step);

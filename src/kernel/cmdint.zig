@@ -4,9 +4,9 @@
 //! - Drive-aware `QRYDRV`/`PRPATH` prompt (`0A}`, `A}`, `A/SUB}`, `0A/SUB}`)
 //! - Bare drive/user switch (`B:`, `3:`, `3B:`, `B3:`)
 //! - `\` (`CLSCHR`) command chaining
-//! - External program lookup & load (`.R64`/`.R32`/`.X64`, `SRHDRV` + root
-//!   fallback, `FCD_FIRST` `T-0` reset after `elf_load`, `USRSAV` restore,
-//!   `T-28` + `T-0` cleanup)
+//! - External program lookup & load (`.R64`/`.R32`/`.X64`, then `.386` with
+//!   `LOD386`; `SRHDRV` + root fallback, `FCD_FIRST` `T-0` reset after
+//!   loading, `USRSAV` restore, `T-28` + `T-0` cleanup)
 //! - Pending `BDOS 150` (`P_CLI`) command execution.
 
 const std = @import("std");
@@ -21,6 +21,7 @@ const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
 const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 const vfs = if (builtin.is_test) struct {} else @import("vfs.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
+const lod386 = if (builtin.is_test) struct {} else @import("lod386.zig");
 const domgr = if (builtin.is_test) struct {} else @import("domgr.zig");
 const session = if (builtin.is_test) struct {} else @import("session.zig");
 
@@ -448,7 +449,7 @@ fn printPrompt() void {
     conmgr.writeStr(formatPromptWithDir(user, drv, false, null, &out));
 }
 
-fn populateBasePage(args: []const u8) !void {
+fn populateBasePage(base_addr: usize, args: []const u8) !void {
     var bp: [256]u8 = @splat(0);
     @memset(bp[0x5D..0x68], ' ');
     @memset(bp[0x6D..0x78], ' ');
@@ -472,7 +473,7 @@ fn populateBasePage(args: []const u8) !void {
         @memcpy(bp[0x82 .. 0x82 + max_copy], args[0..max_copy]);
     }
 
-    if (!hal.copyToUser(elf_load.BASE_PAGE_ADDR, &bp)) {
+    if (!hal.copyToUser(base_addr, &bp)) {
         return error.UserCopyFailed;
     }
 }
@@ -517,6 +518,38 @@ fn cancelDoAndLines() void {
     activeLineState().clear();
 }
 
+/// File types to try for a command without one, on each drive in turn.
+const default_types = blk: {
+    const native: [3]u8 = hal.arch_ext[1..4].*;
+    break :blk if (lod386.enabled) [_][3]u8{ native, "386".* } else [_][3]u8{native};
+};
+
+fn isType386(fcb: *const [36]u8) bool {
+    for (fcb[9..12], "386") |c, want| {
+        if (c & 0x7F != want) return false; // bit 7 holds a file attribute
+    }
+    return true;
+}
+
+/// Opens the command file with the first of `types` that exists: on the drive
+/// of the FCB, or on `search_drv` with its root directory as fallback.
+fn openCommandFile(fcb: *[36]u8, types: []const [3]u8, search_drv: ?u8, cur_drv: u8) !u8 {
+    const name = fcb.*;
+    for (types) |t| {
+        fcb.* = name;
+        @memcpy(fcb[9..12], &t);
+        // Per OPENCM in TurboDOS86/CMDINT.A, open command file read-only (f6' = bit 7 of byte 6).
+        fcb[6] |= 0x80;
+        const rc = if (search_drv) |drv|
+            try tryOpenOnDriveWithRootFallback(fcb, drv, cur_drv, drv != cur_drv)
+        else
+            try osntry.fOpen(fcb);
+        if (rc == 0) return 0;
+    }
+    fcb.* = name;
+    return 0xFF;
+}
+
 noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     var parsed = parseFcb(cmd) catch {
         conmgr.writeStr(cmd);
@@ -531,10 +564,6 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         return;
     }
 
-    if (std.mem.eql(u8, parsed.fcb[9..12], "   ")) {
-        @memcpy(parsed.fcb[9..12], hal.arch_ext[1..4]);
-    }
-
     const saved_user = osntry.currentUser() catch 0;
     const cur_drv = osntry.currentDrive() catch 0;
     const cfg = sysgen_par.readConfig();
@@ -545,14 +574,12 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     else
         0;
 
-    // Per OPENCM in TurboDOS86/CMDINT.A, open command file read-only (f6' = bit 7 of byte 6).
-    parsed.fcb[6] |= 0x80;
-    var open_rc = try osntry.fOpen(&parsed.fcb);
-    if (open_rc != 0 and !parsed.has_drive) {
-        if (srh_1based != 0) {
-            const srh_drv = srh_1based - 1;
-            open_rc = try tryOpenOnDriveWithRootFallback(&parsed.fcb, srh_drv, cur_drv, srh_drv != cur_drv);
-        }
+    var types: []const [3]u8 = &default_types;
+    if (!std.mem.eql(u8, parsed.fcb[9..12], "   ")) types = &.{parsed.fcb[9..12].*};
+
+    var open_rc = try openCommandFile(&parsed.fcb, types, null, cur_drv);
+    if (open_rc != 0 and !parsed.has_drive and srh_1based != 0) {
+        open_rc = try openCommandFile(&parsed.fcb, types, srh_1based - 1, cur_drv);
     }
 
     if (open_rc != 0) {
@@ -566,7 +593,8 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     // while preserving any drive change made via C-14.
     defer netreq.setUser(saved_user) catch {};
 
-    const tpa_size: usize = @as(usize, cfg.tpamb) * 1024 * 1024;
+    const is_386 = lod386.enabled and isType386(&parsed.fcb);
+    const tpa_size: usize = if (is_386) lod386.TPA_SIZE else @as(usize, cfg.tpamb) * 1024 * 1024;
 
     var ummu = hal.mmuCreateUser(tpa_size) catch |err| {
         _ = osntry.fClose(&parsed.fcb) catch {};
@@ -582,7 +610,11 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     }
     defer osntry.endProgramCleanup();
 
-    const entry = elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size) catch |err| {
+    const loaded = if (is_386)
+        lod386.loadFromOpenFcb(&parsed.fcb)
+    else
+        elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size);
+    const entry = loaded catch |err| {
         if (err == error.Aborted) return error.Aborted;
         writeFmt("Program load unsuccessful ({s})\r\n", .{@errorName(err)});
         cancelDoAndLines();
@@ -593,17 +625,26 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     // Reset loader session so the loaded program starts with FCD_FIRST (0x29).
     netreq.resetSession() catch {};
 
-    try populateBasePage(args);
+    if (is_386) {
+        // The base page is at offset 0, and .386 programs expect capitals.
+        var upper: [MAX_LINE_LEN]u8 = undefined;
+        try populateBasePage(lod386.TPA_BASE, std.ascii.upperString(&upper, args));
+    } else {
+        try populateBasePage(elf_load.BASE_PAGE_ADDR, args);
+    }
 
     osntry.resetProgramState();
     conmgr.clearAbort();
     if (session.isCurrentExiting()) return error.Aborted;
 
-    const user_sp = elf_load.TPA_BASE + tpa_size;
     const fp_ptr = session.currentFpState();
     if (fp_ptr) |fp| fp.initialized = false;
     dspchr.setCurrentUserMode(true, fp_ptr);
-    const exit = hal.enterUser(entry, user_sp);
+    const exit = if (is_386) blk: {
+        lod386.begin();
+        defer lod386.end();
+        break :blk hal.enterUser386(entry, lod386.INITIAL_SP);
+    } else hal.enterUser(entry, elf_load.TPA_BASE + tpa_size);
     dspchr.setCurrentUserMode(false, null);
     switch (exit) {
         .exited => |code| {
