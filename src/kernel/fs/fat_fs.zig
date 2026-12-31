@@ -1153,6 +1153,113 @@ pub fn openFileCount() usize {
     return n;
 }
 
+pub fn hasOpenFilesOnDrive(drv: u8) bool {
+    if (drv >= MAX_DRIVES) return false;
+    for (&open_handles) |*h| {
+        if (h.used and h.drv == drv) return true;
+    }
+    return false;
+}
+
+pub fn hasOpenFilesOnDevice(dev_idx: u8) bool {
+    for (&open_handles) |*h| {
+        if (h.used and driveUsesDevice(h.drv, dev_idx)) return true;
+    }
+    return false;
+}
+
+pub fn invalidateDrive(drv: u8) bool {
+    if (drv >= MAX_DRIVES) return false;
+    if (hasOpenFilesOnDrive(drv)) return false;
+    if (drives[drv].configured) {
+        const dev_idx = switch (drives[drv].mount) {
+            .mounted => |vol| vol.dev_idx,
+            .unprobed => drives[drv].dev_idx,
+        };
+        for (&sector_cache) |*slot| {
+            if (slot.valid and slot.dev_idx == dev_idx) {
+                if (slot.dirty and slot.drv_idx != drv) {
+                    block_ops.writeSectors(slot.dev_idx, slot.lba, 1, &slot.data) catch {};
+                }
+                slot.* = .{};
+            }
+        }
+    }
+    drives[drv].mount = .unprobed;
+    last_mutating_session[drv] = 0;
+    resetDriveCwdAllSessions(drv);
+    for (&dir_ids) |*e| {
+        if (e.used and e.drv == drv) {
+            e.* = .{};
+        }
+    }
+    return true;
+}
+
+pub fn invalidateDevice(dev_idx: u8) bool {
+    if (hasOpenFilesOnDevice(dev_idx)) return false;
+    for (&sector_cache) |*slot| {
+        if (slot.dev_idx == dev_idx) {
+            slot.* = .{};
+        }
+    }
+    for (0..MAX_DRIVES) |drv| {
+        if (driveUsesDevice(@intCast(drv), dev_idx)) {
+            drives[drv].mount = .unprobed;
+            last_mutating_session[drv] = 0;
+            resetDriveCwdAllSessions(@intCast(drv));
+            for (&dir_ids) |*e| {
+                if (e.used and e.drv == drv) {
+                    e.* = .{};
+                }
+            }
+        }
+    }
+    return true;
+}
+
+pub const LocalDriveGeom = struct {
+    dev_idx: u8 = 0,
+    part_sel: u16 = 0,
+    is_mounted: bool = false,
+    hw_ro: bool = false,
+    busy: bool = false,
+    fat_type: u8 = 0, // 0=unmounted, 12=FAT12, 16=FAT16, 32=FAT32
+    sec_per_clus: u8 = 0,
+    part_lba: u64 = 0,
+    part_sectors: u64 = 0,
+};
+
+pub fn localDriveGeom(drv: u8) ?LocalDriveGeom {
+    if (drv >= MAX_DRIVES or !drives[drv].configured) return null;
+    const d = &drives[drv];
+    const busy = hasOpenFilesOnDrive(drv);
+    return switch (d.mount) {
+        .mounted => |vol| .{
+            .dev_idx = vol.dev_idx,
+            .part_sel = d.part_sel,
+            .is_mounted = true,
+            .hw_ro = vol.read_only,
+            .busy = busy,
+            .fat_type = switch (vol.fat_type) {
+                .fat12 => 12,
+                .fat16 => 16,
+                .fat32 => 32,
+            },
+            .sec_per_clus = vol.sec_per_clus,
+            .part_lba = vol.part_lba,
+            .part_sectors = vol.total_sectors,
+        },
+        .unprobed => .{
+            .dev_idx = d.dev_idx,
+            .part_sel = d.part_sel,
+            .is_mounted = false,
+            .hw_ro = block_ops.isReadOnly(d.dev_idx),
+            .busy = busy,
+        },
+    };
+}
+
 pub fn unmountAll() void {
     for (&drives) |*d| {
         d.mount = .unprobed;
@@ -1358,7 +1465,7 @@ fn promptNotReady(drv_idx: u8, interactive: bool) Error!bool {
     };
 }
 
-fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
+noinline fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
     if (drv_idx >= MAX_DRIVES) return error.InvalidDrive;
     const d = &drives[drv_idx];
     if (!d.configured) return error.InvalidDrive;
@@ -1385,13 +1492,12 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
             }
         }
 
-        const sec0_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, 0, interactive)).*;
-        const sec0 = &sec0_copy;
+        var sec_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, 0, interactive)).*;
         var mounted_vol: ?FatVolume = null;
         var bpb_lba: u64 = 0;
 
         if (d.part_sel >= 1 and d.part_sel <= 4) {
-            const mbr: *const MbrSector = @ptrCast(sec0);
+            const mbr: *const MbrSector = @ptrCast(&sec_copy);
             if (std.mem.littleToNative(u16, mbr.signature) == 0xAA55) {
                 const entry = mbr.partitions[d.part_sel - 1];
                 if (try tryMountMbrPartition(entry, drv_idx, d.dev_idx, disk_sectors, interactive)) |v| {
@@ -1402,7 +1508,7 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
         } else {
             // Auto mode: check MBR FAT partitions first if valid MBR signature present,
             // so an MBR over a previously superfloppy-formatted disk doesn't shadow MBR.
-            const mbr: *const MbrSector = @ptrCast(sec0);
+            const mbr: *const MbrSector = @ptrCast(&sec_copy);
             if (std.mem.littleToNative(u16, mbr.signature) == 0xAA55) {
                 for (mbr.partitions) |entry| {
                     if (try tryMountMbrPartition(entry, drv_idx, d.dev_idx, disk_sectors, interactive)) |v| {
@@ -1413,7 +1519,7 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
                 }
             }
             if (mounted_vol == null) {
-                if (validateFatBpb(sec0, drv_idx, d.dev_idx, 0, disk_sectors, disk_sectors)) |v| {
+                if (validateFatBpb(&sec_copy, drv_idx, d.dev_idx, 0, disk_sectors, disk_sectors)) |v| {
                     mounted_vol = v;
                     bpb_lba = 0;
                 }
@@ -1428,8 +1534,8 @@ fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolume {
             return error.NotReady;
         };
         vol.read_only = block_ops.isReadOnly(d.dev_idx);
-        const bpb_copy: [512]u8 = (try getSectorWithMode(drv_idx, d.dev_idx, bpb_lba, interactive)).*;
-        try computeFreeClusters(&vol, &bpb_copy, interactive);
+        sec_copy = (try getSectorWithMode(drv_idx, d.dev_idx, bpb_lba, interactive)).*;
+        try computeFreeClusters(&vol, &sec_copy, interactive);
 
         d.mount = .{ .mounted = vol };
         resetDriveCwdAllSessions(drv_idx);
@@ -6430,4 +6536,122 @@ test "power-loss invariant: FAT16 >256-cluster writes never point to free cluste
     try std.testing.expect(fault_state.prompt_calls > 0);
     Verifier.fail_all_writes = false;
     try std.testing.expectEqual(@as(usize, 0), openFileCount());
+}
+
+test "hasOpenFilesOnDrive/Device, invalidateDrive/Device, and localDriveGeom" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+
+    img[0] = 0xEB;
+    img[1] = 0x58;
+    img[2] = 0x90;
+    std.mem.writeInt(u16, img[11..13], 512, .little);
+    img[13] = 1;
+    std.mem.writeInt(u16, img[14..16], 1, .little);
+    img[16] = 2;
+    std.mem.writeInt(u16, img[17..19], 64, .little);
+    std.mem.writeInt(u16, img[19..21], total_secs, .little);
+    img[21] = 0xF8;
+    std.mem.writeInt(u16, img[22..24], 2, .little);
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img[512 + 0] = 0xF8;
+    img[512 + 1] = 0xFF;
+    img[512 + 2] = 0xFF;
+    @memcpy(img[3 * 512 ..][0..512], img[512..1024]);
+
+    const Mock = struct {
+        var data: []u8 = &.{};
+        fn read(_: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(buf, data[off .. off + count * 512]);
+        }
+        fn write(_: usize, lba: u64, count: usize, buf: []const u8) blkdev.Error!void {
+            const off: usize = @intCast(lba * 512);
+            @memcpy(data[off .. off + count * 512], buf);
+        }
+        fn flush(_: usize) blkdev.Error!void {}
+        fn secCount(_: usize) u64 {
+            return data.len / 512;
+        }
+        fn secSize(_: usize) u32 {
+            return 512;
+        }
+        fn isRo(_: usize) bool {
+            return false;
+        }
+    };
+    Mock.data = img;
+
+    reset();
+    setBlockOps(.{
+        .readSectors = Mock.read,
+        .writeSectors = Mock.write,
+        .flush = Mock.flush,
+        .sectorCount = Mock.secCount,
+        .sectorSize = Mock.secSize,
+        .isReadOnly = Mock.isRo,
+    });
+    defer {
+        reset();
+        resetBlockOps();
+    }
+
+    configureDrive(0, 0, 0);
+    configureDrive(1, 0, 0);
+    try std.testing.expect(localDriveGeom(2) == null);
+
+    const g0_unprobed = localDriveGeom(0).?;
+    try std.testing.expect(!g0_unprobed.is_mounted);
+    try std.testing.expect(!g0_unprobed.busy);
+
+    try std.testing.expectEqual(@as(u8, 0), try fatdirMkdir(0, "SUB"));
+    try std.testing.expectEqual(@as(u8, 0), try chdir(0, "SUB"));
+    var cwd_buf: [124]u8 = @splat(0);
+    try std.testing.expectEqual(@as(u8, 0), (try getcwdInfo(0, &cwd_buf)).al);
+    try std.testing.expectEqualStrings("\\SUB", cwd_buf[0..4]);
+
+    const g0_mounted = localDriveGeom(0).?;
+    try std.testing.expect(g0_mounted.is_mounted);
+    try std.testing.expectEqual(@as(u8, 12), g0_mounted.fat_type);
+    try std.testing.expectEqual(@as(u64, total_secs), g0_mounted.part_sectors);
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 1; // A:
+    @memcpy(fcb[1..12], "TEST    BIN");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(0, 0, 0x80, &fcb));
+
+    try std.testing.expect(hasOpenFilesOnDrive(0));
+    try std.testing.expect(!hasOpenFilesOnDrive(1));
+    try std.testing.expect(hasOpenFilesOnDevice(0));
+    try std.testing.expect(!hasOpenFilesOnDevice(1));
+    try std.testing.expect(localDriveGeom(0).?.busy);
+
+    // Refuses invalidation while open
+    try std.testing.expect(!invalidateDrive(0));
+    try std.testing.expect(!invalidateDevice(0));
+
+    try std.testing.expectEqual(@as(u8, 0), try fClose(0, &fcb));
+    try std.testing.expect(!hasOpenFilesOnDrive(0));
+    try std.testing.expect(!hasOpenFilesOnDevice(0));
+
+    // Succeeds after close and resets CWD to root
+    try std.testing.expect(invalidateDrive(0));
+    try std.testing.expect(!localDriveGeom(0).?.is_mounted);
+    @memset(&cwd_buf, 0);
+    try std.testing.expectEqual(@as(u8, 0), (try getcwdInfo(0, &cwd_buf)).al);
+    try std.testing.expectEqualStrings("\\", cwd_buf[0..1]);
+
+    // invalidateDevice resets both drives on dev 0
+    _ = localDriveGeom(1);
+    try std.testing.expectEqual(@as(u8, 0), try chdir(1, "SUB"));
+    try std.testing.expect(invalidateDevice(0));
+    try std.testing.expect(!localDriveGeom(0).?.is_mounted);
+    try std.testing.expect(!localDriveGeom(1).?.is_mounted);
+    @memset(&cwd_buf, 0);
+    try std.testing.expectEqual(@as(u8, 0), (try getcwdInfo(1, &cwd_buf)).al);
+    try std.testing.expectEqualStrings("\\", cwd_buf[0..1]);
 }

@@ -91,11 +91,61 @@ pub const SesCtlList = extern struct {
     pad: [128 - 8 - SES_MAX_SESSIONS * @sizeOf(SessionEntryInfo)]u8 = @splat(0),
 };
 
+pub const DISKIO_OK: u8 = 0;
+pub const DISKIO_BUSY: u8 = 3;
+pub const DISKIO_RO: u8 = 4;
+pub const DISKIO_IOERR: u8 = 5;
+pub const DISKIO_NOPERM: u8 = 6;
+pub const DISKIO_ERR: u8 = 0xFF;
+
+pub const DiskDevInfo = extern struct {
+    dev_idx: u8 = 0,
+    read_only: u8 = 0,
+    busy: u8 = 0,
+    name_len: u8 = 0,
+    sector_size: u32 align(1) = 512,
+    sector_count: u64 align(1) = 0,
+    name: [16]u8 = @splat(0),
+    pad: [96]u8 = @splat(0),
+};
+
+pub const LocalDriveInfo = extern struct {
+    drv_idx: u8 = 0,
+    dev_idx: u8 = 0,
+    is_mounted: u8 = 0,
+    hw_ro: u8 = 0,
+    sw_ro: u8 = 0,
+    busy: u8 = 0,
+    fat_type: u8 = 0,
+    sec_per_clus: u8 = 0,
+    part_sel: u16 align(1) = 0,
+    rsvd: u16 align(1) = 0,
+    sector_size: u32 align(1) = 512,
+    part_lba: u64 align(1) = 0,
+    part_sectors: u64 align(1) = 0,
+    dev_sectors: u64 align(1) = 0,
+    pad: [88]u8 = @splat(0),
+};
+
+pub const DiskIoSectorReq = extern struct {
+    lba: u64 align(1) = 0,
+    sector_count: u16 align(1) = 1, // 1..8
+    dev_idx: u8 = 0,
+    drv_idx: u8 = 0xFF, // 0..15 for drive-scoped op, 0xFF for device-scoped op
+    flags: u8 = 0,
+    rsvd: [3]u8 = @splat(0),
+    data_ptr: usize align(1) = 0,
+    pad: [128 - 16 - @sizeOf(usize)]u8 = @splat(0),
+};
+
 comptime {
     if (@sizeOf(FatDirEntry) != 128) @compileError("FatDirEntry must be 128 bytes");
     if (@sizeOf(ConCtlStatus) != 128) @compileError("ConCtlStatus must be 128 bytes");
     if (@sizeOf(SessionEntryInfo) != 16) @compileError("SessionEntryInfo must be 16 bytes");
     if (@sizeOf(SesCtlList) != 128) @compileError("SesCtlList must be 128 bytes");
+    if (@sizeOf(DiskDevInfo) != 128) @compileError("DiskDevInfo must be 128 bytes");
+    if (@sizeOf(LocalDriveInfo) != 128) @compileError("LocalDriveInfo must be 128 bytes");
+    if (@sizeOf(DiskIoSectorReq) != 128) @compileError("DiskIoSectorReq must be 128 bytes");
 }
 
 var fatdir_base_cache: [16]u8 = @splat(0);
@@ -484,6 +534,149 @@ pub fn sesctlPtyReadTx(id: u16, out: []u8) ?usize {
     const got: usize = @min(@as(usize, buf[0]), max_n);
     if (got > 0) @memcpy(out[0..got], buf[1 .. 1 + got]);
     return got;
+}
+
+var diskio_base_cache: u8 = 0;
+
+pub fn diskioLookup() ?u8 {
+    if (diskio_base_cache != 0) return diskio_base_cache;
+    var buf: [128]u8 = @splat(0);
+    @memcpy(buf[0..8], "DISKIO  ");
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = 0,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc == 0 or rc >= 0xFF) return null;
+    const base: u8 = @truncate(req.ax_out);
+    diskio_base_cache = base;
+    return base;
+}
+
+pub fn diskioDevInfo(dev_idx: u8, out: *DiskDevInfo, out_count: ?*u16) u8 {
+    const base = diskioLookup() orelse return DISKIO_ERR;
+    var buf: [128]u8 = @splat(0);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base,
+        .dx = dev_idx,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return DISKIO_ERR;
+    if (out_count) |c| c.* = req.bx_out;
+    const al: u8 = @truncate(req.ax_out);
+    if (al == 0) {
+        @memcpy(std.mem.asBytes(out), &buf);
+    }
+    return al;
+}
+
+pub fn diskioDriveInfo(drv_idx: u8, out: *LocalDriveInfo) u8 {
+    const base = diskioLookup() orelse return DISKIO_ERR;
+    var buf: [128]u8 = @splat(0);
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 1,
+        .dx = drv_idx,
+        .buf_ptr = @intFromPtr(&buf),
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return DISKIO_ERR;
+    const al: u8 = @truncate(req.ax_out);
+    if (al == 0) {
+        @memcpy(std.mem.asBytes(out), &buf);
+    }
+    return al;
+}
+
+pub fn diskioReadSectors(dev_idx: u8, lba: u64, buf: []u8) u8 {
+    if (buf.len % 512 != 0) return DISKIO_ERR;
+    if (buf.len == 0) return DISKIO_OK;
+    const base = diskioLookup() orelse return DISKIO_ERR;
+    var offset: usize = 0;
+    var cur_lba = lba;
+    while (offset < buf.len) {
+        const rem_secs = (buf.len - offset) / 512;
+        const chunk_secs: usize = @min(rem_secs, 8);
+        var sreq: DiskIoSectorReq = .{
+            .lba = cur_lba,
+            .sector_count = @intCast(chunk_secs),
+            .dev_idx = dev_idx,
+            .drv_idx = 0xFF,
+            .data_ptr = @intFromPtr(buf.ptr + offset),
+        };
+        var req: TdosUserFunc = .{
+            .route_ch = 0x00,
+            .func_bl = base +% 2,
+            .buf_ptr = @intFromPtr(&sreq),
+        };
+        const rc = sys.tdosUserFunc(&req);
+        if (rc >= 0xFFFF) return DISKIO_ERR;
+        const al: u8 = @truncate(req.ax_out);
+        if (al != 0) return al;
+        offset += chunk_secs * 512;
+        cur_lba += chunk_secs;
+    }
+    return DISKIO_OK;
+}
+
+pub fn diskioWriteSectors(dev_idx: u8, drv_idx: u8, lba: u64, buf: []const u8) u8 {
+    if (buf.len % 512 != 0) return DISKIO_ERR;
+    if (buf.len == 0) return DISKIO_OK;
+    const base = diskioLookup() orelse return DISKIO_ERR;
+    var offset: usize = 0;
+    var cur_lba = lba;
+    while (offset < buf.len) {
+        const rem_secs = (buf.len - offset) / 512;
+        const chunk_secs: usize = @min(rem_secs, 8);
+        var sreq: DiskIoSectorReq = .{
+            .lba = cur_lba,
+            .sector_count = @intCast(chunk_secs),
+            .dev_idx = dev_idx,
+            .drv_idx = drv_idx,
+            .data_ptr = @intFromPtr(buf.ptr + offset),
+        };
+        var req: TdosUserFunc = .{
+            .route_ch = 0x00,
+            .func_bl = base +% 3,
+            .buf_ptr = @intFromPtr(&sreq),
+        };
+        const rc = sys.tdosUserFunc(&req);
+        if (rc >= 0xFFFF) return DISKIO_ERR;
+        const al: u8 = @truncate(req.ax_out);
+        if (al != 0) return al;
+        offset += chunk_secs * 512;
+        cur_lba += chunk_secs;
+    }
+    return DISKIO_OK;
+}
+
+pub fn diskioFlushDevice(dev_idx: u8) u8 {
+    const base = diskioLookup() orelse return DISKIO_ERR;
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 4,
+        .arg_bh = 0,
+        .dx = dev_idx,
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return DISKIO_ERR;
+    return @truncate(req.ax_out);
+}
+
+pub fn diskioFlushDrive(drv_idx: u8) u8 {
+    const base = diskioLookup() orelse return DISKIO_ERR;
+    var req: TdosUserFunc = .{
+        .route_ch = 0x00,
+        .func_bl = base +% 4,
+        .arg_bh = 1,
+        .dx = drv_idx,
+    };
+    const rc = sys.tdosUserFunc(&req);
+    if (rc >= 0xFFFF) return DISKIO_ERR;
+    return @truncate(req.ax_out);
 }
 
 pub fn pCli(cmd: ?[*:0]const u8) usize {

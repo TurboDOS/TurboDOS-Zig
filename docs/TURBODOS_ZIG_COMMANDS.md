@@ -159,8 +159,8 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 
 | Command | Scope |
 |---|---|
-| **`TDFDISK`** | Partition table inspection & creation (MBR / GPT) for local block devices |
-| **`FORMAT`** | Formats local drives as FAT16 or FAT32 (and later exFAT), checked with host `fsck.fat` |
+| **`TDFDISK`** *(implemented)* | Microsoft-compliant MBR partition table inspection & editing (`LIST`, `PRINT`, `INIT`, `ADD`, `DEL`, `TYPE`, `ACTIVE`, plus interactive menu) for local block devices via `T-41 "DISKIO  "` (base `48`); enforces 1 MiB (`2048`-sector) alignment on disks `>= 4 MiB` (`63`-sector on `< 4 MiB`), 255×63 CHS encoding/saturation, at most one active partition, strict non-overlap/bounds, open-file busy & read-only checks, and GPT (`0xEE`) refusal |
+| **`FORMAT`** *(implemented)* | Formats local MBR partitions or superfloppies as strict Microsoft-spec FAT12, FAT16, or FAT32 (`FORMAT d: {;N} {;V} {;R} {;Q} {;S} {;FAT12\|;FAT16\|;FAT32} {;L=label}`) via `T-41 "DISKIO  "` with backup boot sector/FSInfo sync, `BPB_HiddSec` matching MBR `start_lba`, MBR-type auto-selection, optional read-verify pass, immediate remount, and `fsck.fat -n -v` validation |
 | **`VERIFY`** | `VERIFY d: {;R}` per UG5: reads every block of a disk, reports bad blocks, and optionally records them in `BLOCKS.BAD` |
 | **`CHANGE`** | `CHANGE {drivelist}` per UG5: flushes/releases drives before removing removable media on a multi-user system |
 | **`FIXDIR` / `FIXMAP`** | Filesystem integrity check & repair for local volumes |

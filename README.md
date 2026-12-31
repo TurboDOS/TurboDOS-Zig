@@ -34,14 +34,15 @@ It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 1 GB of R
 
 ## Local FAT Drives (`VFS_FAT32`)
 
-Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives):
+Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives), along with `TDFDISK` (Microsoft-compliant MBR partitioning) and `FORMAT` (strict FAT12/16/32 formatting) backed by local `T-41 "DISKIO  "` (base `48`):
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 ```
 
-- Partitioning: recognises MBR partition tables (`1..4` or auto-selected first FAT partition) and unpartitioned superfloppy volumes; GPT partition tables are not yet recognised.
+- Partitioning: `TDFDISK` and `VFS_FAT32` follow Microsoft MBR rules (1 MiB / 2048-sector alignment on disks `>= 4 MiB`, 63-sector track alignment on `< 4 MiB`, 255×63 CHS with `FE FF FF` saturation, at most one active partition, strict non-overlap/32-bit LBA bounds) and unpartitioned superfloppy volumes; GPT protective disks (`0xEE`) are detected and refused without modification.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
 
 ## 8-Bit Console Passthrough & Concurrent Multi-Sessions (`SETATTN` / `SESSION`)

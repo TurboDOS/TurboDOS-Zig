@@ -16,10 +16,36 @@ const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 
+pub const has_disk_virtio: bool = if (builtin.is_test)
+    true
+else
+    @import("build_options").has_disk_virtio;
+
 pub const has_vfs_fat32: bool = if (builtin.is_test)
     true
 else
     @import("build_options").has_vfs_fat32;
+
+pub const blkdev = if (has_disk_virtio) @import("blkdev.zig") else struct {
+    pub const Error = error{
+        InvalidDevice,
+        OutOfBounds,
+        InvalidBufferSize,
+        ReadOnly,
+        IoError,
+        NotReady,
+        RegistryFull,
+        Unsupported,
+    };
+    pub const DeviceInfo = struct {
+        index: usize = 0,
+        sector_count: u64 = 0,
+        sector_size: u32 = 512,
+        read_only: bool = false,
+        name: [16]u8 = @splat(0),
+        name_len: u8 = 0,
+    };
+};
 
 pub const fat_fs = if (has_vfs_fat32) @import("fs/fat_fs.zig") else struct {};
 const use_fat_mutex = !builtin.is_test and has_vfs_fat32;
@@ -70,6 +96,28 @@ pub const AllocInfo = tdfsd_fs.AllocInfo;
 pub const GetcwdInfo = tdfsd_fs.GetcwdInfo;
 pub const DosDateTime = if (has_vfs_fat32) fat_fs.DosDateTime else struct { date: u16, time: u16 };
 pub const ClockFn = *const fn () DosDateTime;
+
+pub const LocalDriveGeom = if (has_vfs_fat32) fat_fs.LocalDriveGeom else struct {
+    dev_idx: u8 = 0,
+    part_sel: u16 = 0,
+    is_mounted: bool = false,
+    hw_ro: bool = false,
+    busy: bool = false,
+    fat_type: u8 = 0,
+    sec_per_clus: u8 = 0,
+    part_lba: u64 = 0,
+    part_sectors: u64 = 0,
+};
+
+pub const RawDiskErr = error{
+    Busy,
+    ReadOnly,
+    InvalidDevice,
+    IoError,
+    OutOfBounds,
+    NotReady,
+    Unsupported,
+};
 
 pub const SessionFsState = if (has_vfs_fat32) fat_fs.SessionFsState else struct {
     session_id: u16 = 0,
@@ -577,6 +625,179 @@ pub fn localUserFunc(
         },
     }
     return regs;
+}
+
+pub fn diskCount() usize {
+    if (comptime has_disk_virtio) return blkdev.deviceCount();
+    return 0;
+}
+
+pub fn diskInfo(dev_idx: usize) ?blkdev.DeviceInfo {
+    if (comptime has_disk_virtio) return blkdev.deviceInfo(dev_idx);
+    return null;
+}
+
+pub fn diskHasOpenFiles(dev_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.hasOpenFilesOnDevice(dev_idx);
+    }
+    return false;
+}
+
+pub fn driveHasOpenFiles(drv_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.hasOpenFilesOnDrive(drv_idx);
+    }
+    return false;
+}
+
+pub fn localDriveGeom(drv_idx: u8) ?LocalDriveGeom {
+    if (drv_idx >= 16) return null;
+    return switch (drive_table[drv_idx]) {
+        .local => |loc| blk: {
+            if (comptime has_vfs_fat32) {
+                lockFatFs();
+                defer unlockFatFs();
+                break :blk fat_fs.localDriveGeom(drv_idx);
+            }
+            const hw_ro = if (comptime has_disk_virtio)
+                (if (blkdev.deviceInfo(loc.unit)) |info| info.read_only else false)
+            else
+                false;
+            break :blk .{
+                .dev_idx = loc.unit,
+                .part_sel = loc.partition,
+                .hw_ro = hw_ro,
+            };
+        },
+        else => null,
+    };
+}
+
+pub fn isDeviceRo(dev_idx: u8) bool {
+    if (comptime !has_disk_virtio) return false;
+    if (blkdev.deviceInfo(dev_idx)) |info| {
+        if (info.read_only) return true;
+    }
+    for (0..16) |drv| {
+        switch (drive_table[drv]) {
+            .local => |loc| {
+                if (loc.unit == dev_idx and isDriveRo(@intCast(drv))) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+pub fn invalidateLocalDrive(drv_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.invalidateDrive(drv_idx);
+    }
+    return drv_idx < 16 and isLocalDrive(drv_idx);
+}
+
+pub fn invalidateLocalDevice(dev_idx: u8) bool {
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return fat_fs.invalidateDevice(dev_idx);
+    }
+    return true;
+}
+
+fn mapBlkErr(err: blkdev.Error) RawDiskErr {
+    return switch (err) {
+        error.InvalidDevice, error.InvalidBufferSize, error.RegistryFull => error.InvalidDevice,
+        error.OutOfBounds => error.OutOfBounds,
+        error.ReadOnly => error.ReadOnly,
+        error.IoError => error.IoError,
+        error.NotReady => error.NotReady,
+        error.Unsupported => error.Unsupported,
+    };
+}
+
+pub fn rawDiskRead(dev_idx: u8, lba: u64, count: usize, buf: []u8) blkdev.Error!void {
+    if (comptime !has_disk_virtio) return error.Unsupported;
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        return blkdev.readSectors(dev_idx, lba, count, buf);
+    }
+    return blkdev.readSectors(dev_idx, lba, count, buf);
+}
+
+pub fn rawDiskWrite(dev_idx: u8, drv_idx: u8, lba: u64, count: usize, buf: []const u8) RawDiskErr!void {
+    if (comptime !has_disk_virtio) return error.Unsupported;
+    const info = blkdev.deviceInfo(dev_idx) orelse return error.InvalidDevice;
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        if (drv_idx < 16) {
+            if (drive_table[drv_idx] != .local or drive_table[drv_idx].local.unit != dev_idx) {
+                return error.InvalidDevice;
+            }
+            if (isDriveRo(drv_idx) or info.read_only) return error.ReadOnly;
+            if (fat_fs.hasOpenFilesOnDrive(drv_idx)) return error.Busy;
+            if (lba == 0 and fat_fs.hasOpenFilesOnDevice(dev_idx)) return error.Busy;
+            const ok = if (lba == 0) fat_fs.invalidateDevice(dev_idx) else fat_fs.invalidateDrive(drv_idx);
+            if (!ok) return error.Busy;
+        } else if (drv_idx == 0xFF) {
+            if (isDeviceRo(dev_idx)) return error.ReadOnly;
+            if (fat_fs.hasOpenFilesOnDevice(dev_idx)) return error.Busy;
+            if (!fat_fs.invalidateDevice(dev_idx)) return error.Busy;
+        } else {
+            return error.InvalidDevice;
+        }
+        blkdev.writeSectors(dev_idx, lba, count, buf) catch |err| return mapBlkErr(err);
+        return;
+    }
+    if (drv_idx < 16) {
+        if (drive_table[drv_idx] != .local or drive_table[drv_idx].local.unit != dev_idx) {
+            return error.InvalidDevice;
+        }
+        if (isDriveRo(drv_idx) or info.read_only) return error.ReadOnly;
+    } else if (drv_idx == 0xFF) {
+        if (isDeviceRo(dev_idx)) return error.ReadOnly;
+    } else {
+        return error.InvalidDevice;
+    }
+    blkdev.writeSectors(dev_idx, lba, count, buf) catch |err| return mapBlkErr(err);
+}
+
+pub fn rawDiskFlushInvalidate(dev_idx: u8, drv_idx: u8) RawDiskErr!void {
+    if (comptime !has_disk_virtio) return error.Unsupported;
+    if (blkdev.deviceInfo(dev_idx) == null) return error.InvalidDevice;
+    if (comptime has_vfs_fat32) {
+        lockFatFs();
+        defer unlockFatFs();
+        if (drv_idx < 16) {
+            if (fat_fs.hasOpenFilesOnDrive(drv_idx)) return error.Busy;
+            blkdev.flush(dev_idx) catch |err| switch (err) {
+                error.Unsupported => {},
+                else => return mapBlkErr(err),
+            };
+            if (!fat_fs.invalidateDrive(drv_idx)) return error.Busy;
+        } else {
+            if (fat_fs.hasOpenFilesOnDevice(dev_idx)) return error.Busy;
+            blkdev.flush(dev_idx) catch |err| switch (err) {
+                error.Unsupported => {},
+                else => return mapBlkErr(err),
+            };
+            if (!fat_fs.invalidateDevice(dev_idx)) return error.Busy;
+        }
+        return;
+    }
+    blkdev.flush(dev_idx) catch |err| switch (err) {
+        error.Unsupported => {},
+        else => return mapBlkErr(err),
+    };
 }
 
 comptime {
