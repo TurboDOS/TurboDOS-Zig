@@ -18,10 +18,7 @@ const ctx_mod = @import("../../arch/riscv/context.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const vga = @import("../../drivers/pano_vga.zig");
 const isp1760 = @import("../../drivers/isp1760.zig");
-const usb_bus = @import("../../drivers/usb_bus.zig");
-const usb_msc = @import("../../drivers/usb_msc.zig");
-const usb_serial = @import("../../drivers/usb_serial.zig");
-const usb_kbd = @import("../../drivers/usb_kbd.zig");
+const usb = @import("../usb_system.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
@@ -197,7 +194,7 @@ fn handleTimer() void {
         next_tick_deadline +%= tick_interval;
     }
     setTimer(next_tick_deadline);
-    if (build_options.has_usbmgr) usb_bus.tick();
+    if (build_options.has_usbmgr) usb.tick();
     if (timer_handler) |h| h();
 }
 
@@ -340,10 +337,6 @@ fn usbEnableInterrupt(on: bool) void {
     setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH | if (on) IRQ_USB else 0);
 }
 
-const usb_drivers = (if (build_options.has_kbdusb) [_]*const usb_bus.Driver{&usb_kbd.driver} else [_]*const usb_bus.Driver{}) ++
-    (if (build_options.has_dskusb) [_]*const usb_bus.Driver{&usb_msc.driver} else [_]*const usb_bus.Driver{}) ++
-    (if (build_options.has_comusb) [_]*const usb_bus.Driver{&usb_serial.driver} else [_]*const usb_bus.Driver{});
-
 fn wakeDisk() void {
     if (disk_handler) |h| h();
 }
@@ -353,15 +346,14 @@ fn wakeComm() void {
 }
 
 fn usbProcess(delay: hal.DelayFn) void {
-    const irq: usb_bus.IrqOps = .{ .disable = irqDisable, .restore = irqRestore };
-    isp1760.init(USB_BASE, .{ .irq = irq, .reset = usbReset, .enableInterrupt = usbEnableInterrupt });
-    if (build_options.has_kbdusb) usb_kbd.init(.{ .irq = irq, .typed = deviceTyped });
-    if (build_options.has_dskusb) usb_msc.init(.{ .irq = irq, .wake = wakeDisk });
-    if (build_options.has_comusb) usb_serial.init(.{ .irq = irq, .wake = wakeComm });
-    const state = irqDisable();
-    usb_bus.init(&isp1760.host, &usb_drivers, delay);
-    irqRestore(state);
-    usb_bus.run();
+    const ops: usb.Ops = .{
+        .irq = .{ .disable = irqDisable, .restore = irqRestore },
+        .typed = deviceTyped,
+        .wakeDisk = wakeDisk,
+        .wakeComm = wakeComm,
+    };
+    isp1760.init(USB_BASE, .{ .irq = ops.irq, .reset = usbReset, .enableInterrupt = usbEnableInterrupt });
+    usb.run(&isp1760.host, ops, delay);
 }
 
 pub const driver_process: ?hal.DriverProcess = if (build_options.has_usbmgr) usbProcess else null;
@@ -556,44 +548,13 @@ pub fn linkTryReceive(buf: []u8) ?usize {
 
 pub const comm = @import("../../drivers/comm_channels.zig");
 
-pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
-    usb_msc.setWaitHandler(handler);
-}
-
-pub fn diskCount() usize {
-    return usb_msc.UNITS;
-}
-
-pub fn diskInfo(idx: usize) ?hal.DiskInfo {
-    const i = usb_msc.info(idx) orelse return null;
-    var out: hal.DiskInfo = .{
-        .sector_count = i.sector_count,
-        .sector_size = usb_msc.SECTOR,
-        .read_only = i.read_only,
-        .flush_supported = true,
-        .media = i.media,
-        .name_len = 4,
-    };
-    out.name[0..4].* = "usb0".*;
-    out.name[3] += @intCast(idx);
-    return out;
-}
-
-pub fn diskIsComplete(idx: usize) bool {
-    return usb_msc.isComplete(idx);
-}
-
-pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) hal.DiskError!void {
-    return usb_msc.readSectors(idx, lba, count, buf);
-}
-
-pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) hal.DiskError!void {
-    return usb_msc.writeSectors(idx, lba, count, buf);
-}
-
-pub fn diskFlush(idx: usize) hal.DiskError!void {
-    return usb_msc.flush(idx);
-}
+pub const setDiskWaitHandler = usb.setDiskWaitHandler;
+pub const diskCount = usb.diskCount;
+pub const diskInfo = usb.diskInfo;
+pub const diskIsComplete = usb.diskIsComplete;
+pub const diskReadSectors = usb.diskReadSectors;
+pub const diskWriteSectors = usb.diskWriteSectors;
+pub const diskFlush = usb.diskFlush;
 
 /// tdfsd tells a restarted machine by a new number, and this board has no clock
 /// to make one from, so the design supplies a random one.

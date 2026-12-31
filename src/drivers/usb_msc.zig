@@ -124,7 +124,7 @@ fn findStorage(config: []const u8) ?Endpoints {
             have_out = false;
         } else if (found and d[1] == 5 and d.len >= 7 and d[3] & 3 == 2) {
             const size = std.mem.readInt(u16, d[4..6], .little) & 0x7FF;
-            if (size < 8 or size > 512) continue;
+            if (size < 8 or size > 1024) continue;
             if (d[2] & 0x80 != 0) {
                 e.in = @truncate(d[2]);
                 e.in_packet = @intCast(size);
@@ -145,7 +145,6 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
     const u = for (&units) |*u| {
         if (u.place == null) break u;
     } else return false;
-    const slot = usb.host.openBulk() orelse return false;
     var in_target = t;
     in_target.max_packet = e.in_packet;
     var out_target = t;
@@ -155,9 +154,12 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
         .media = u.media,
         .target = t,
         .interface = e.interface,
-        .slot = slot,
         .in = .{ .target = in_target, .endpoint = e.in, .in = true, .on_done = onDone },
         .out = .{ .target = out_target, .endpoint = e.out, .in = false, .on_done = onDone },
+    };
+    u.slot = usb.openBulk(&.{ &u.in, &u.out }) orelse {
+        u.place = null;
+        return false;
     };
     return true;
 }
@@ -203,12 +205,8 @@ fn look() void {
 /// Reset Recovery (Bulk-Only Transport, 5.3.4).
 fn resetDevice(u: *Unit) void {
     _ = usb.request(u.target, 0x21, 0xFF, 0, u.interface, &.{}) catch return;
-    _ = usb.request(u.target, 0x02, 1, 0, 0x80 | @as(u16, u.in.endpoint), &.{}) catch return;
-    _ = usb.request(u.target, 0x02, 1, 0, u.out.endpoint, &.{}) catch return;
-    for ([_]*usb.Bulk{ &u.in, &u.out }) |b| {
-        b.toggle = false;
-        b.ping = false;
-    }
+    usb.clearHalt(u.slot, &u.in) catch return;
+    usb.clearHalt(u.slot, &u.out) catch return;
 }
 
 /// One attempt to get a new stick ready. Only the process of the bus uses it now.
@@ -509,7 +507,7 @@ const TestStick = struct {
         return 0;
     }
 
-    fn openBulk() ?u8 {
+    fn openBulk(_: []const *const usb.Bulk, _: usb.DelayFn) ?u8 {
         return 0;
     }
     fn closeBulk(_: u8) void {}
@@ -614,7 +612,7 @@ const TestStick = struct {
     }
 
     fn startHost(_: usb.DelayFn) usb.Error!void {}
-    fn openInterrupt(_: usb.Target, _: u4, _: usb.DataFn) ?u8 {
+    fn openInterrupt(_: usb.Target, _: u4, _: u8, _: usb.DataFn, _: usb.DelayFn) ?u8 {
         return null;
     }
 

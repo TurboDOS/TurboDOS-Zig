@@ -38,6 +38,7 @@ pub const Endpoints = struct {
     /// Modem signals; 0 is none.
     status: u4 = 0,
     status_packet: u11 = 0,
+    status_interval: u8 = 0,
 };
 
 pub const Port = struct {
@@ -133,6 +134,7 @@ fn findPort(config: []const u8, is_cdc: bool) ?Endpoints {
             } else if (d[3] & 3 == 3 and in and e.status == 0) {
                 e.status = number;
                 e.status_packet = @intCast(size);
+                e.status_interval = d[6];
             }
         }
     }
@@ -377,7 +379,7 @@ test "the ports of a CDC-ACM device and of an FTDI chip" {
     };
     const chip, const e = find(0x1234, 0x5678, &acm).?;
     try std.testing.expectEqual(&cdc, chip);
-    try std.testing.expectEqual(Endpoints{ .interface = 0, .in = 1, .in_packet = 64, .out = 2, .out_packet = 64, .status = 3, .status_packet = 10 }, e);
+    try std.testing.expectEqual(Endpoints{ .interface = 0, .in = 1, .in_packet = 64, .out = 2, .out_packet = 64, .status = 3, .status_packet = 10, .status_interval = 16 }, e);
 
     const two = [_]u8{
         9,  2,    55,   0,    2,  1,    0,    0x80, 50,

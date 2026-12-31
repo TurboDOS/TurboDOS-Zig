@@ -14,24 +14,28 @@ const std = @import("std");
 const PORT_CONNECTED = 1 << 0;
 const PORT_ENABLED = 1 << 1;
 const PORT_RESET = 1 << 4;
-const PORT_LOW_SPEED = 1 << 9;
-const PORT_HIGH_SPEED = 1 << 10;
-const FEATURE_ENABLE = 1;
-const FEATURE_RESET = 4;
-const FEATURE_POWER = 8;
-const FEATURE_C_CONNECTION = 16;
-const FEATURE_C_ENABLE = 17;
-const FEATURE_C_RESET = 20;
+pub const PORT_LOW_SPEED = 1 << 9;
+pub const PORT_HIGH_SPEED = 1 << 10;
+/// Only a controller whose root ports are of USB 2 and USB 3 says it, in a bit
+/// that a hub doesn't use.
+pub const PORT_SUPER_SPEED = 1 << 13;
+pub const FEATURE_ENABLE = 1;
+pub const FEATURE_RESET = 4;
+pub const FEATURE_POWER = 8;
+pub const FEATURE_C_CONNECTION = 16;
+pub const FEATURE_C_ENABLE = 17;
+pub const FEATURE_C_RESET = 20;
 
 const CLASS_HUB = 9;
-const MAX_PORTS = 7;
+/// The root of a PC has more than a hub can have.
+pub const MAX_PORTS = 31;
 const MAX_DRIVERS = 8;
 /// Failed attempts to start a device before it is left alone until it is replugged.
 const MAX_TRIES = 3;
 const LOOK_EVERY = 5; // ticks
 const SCAN_EVERY = 5; // looks
 
-pub const MAX_DEVICES = 8;
+pub const MAX_DEVICES = 16;
 /// The most data of a control transfer, and so of a configuration.
 pub const MAX_CONTROL = 256;
 /// The most data of a bulk transfer.
@@ -39,7 +43,7 @@ pub const MAX_BULK = 8192;
 /// The largest packet of an interrupt endpoint.
 pub const MAX_INTERRUPT = 64;
 
-pub const Speed = enum { low, full, high };
+pub const Speed = enum { low, full, high, super };
 
 /// How to reach a device. A low or full speed device is reached through the
 /// nearest high speed hub: `tt_hub` is its address, `tt_port` the port there.
@@ -53,7 +57,12 @@ pub const Target = struct {
     /// The ports of the hubs that lead to it, 4 bits each, the last one in the
     /// lowest. It stays the same until somebody plugs it in somewhere else.
     path: u32 = 0,
+    /// How many hubs that is, with the one at the root.
+    depth: u3 = 0,
 };
+
+/// What a controller has to know about a hub. The time is a code of 0 to 3.
+pub const HubInfo = struct { ports: u8, think_time: u2 };
 
 pub const Error = error{ NoChip, NoPort, Stalled, Failed, TimedOut };
 
@@ -92,12 +101,21 @@ pub const Host = struct {
     /// A control transfer with endpoint 0. An IN transfer (`setup[0]` bit 7)
     /// fills `data` and returns how much came.
     control: *const fn (t: Target, setup: [8]u8, data: []u8, delay: DelayFn) Error!usize,
+    /// For a controller that gives a device its address itself: it does so here,
+    /// and the bus sends no SET_ADDRESS. The device is `addr` from now on.
+    openDevice: ?*const fn (t: Target, addr: u7, delay: DelayFn) Error!void = null,
+    /// `t.max_packet` has changed, or the device is a hub.
+    updateDevice: ?*const fn (t: Target, hub: ?HubInfo, delay: DelayFn) Error!void = null,
+    /// The device is gone, and the class drivers have closed everything.
+    closeDevice: ?*const fn (addr: u7, delay: DelayFn) void = null,
     /// Reads an interrupt endpoint until the pipe is closed. `t.max_packet` is
-    /// that of the endpoint. Returns the pipe, or null if there is none left.
-    openInterrupt: *const fn (t: Target, endpoint: u4, on_data: DataFn) ?u8,
+    /// that of the endpoint, and `interval` too, as its descriptor has it.
+    /// Returns the pipe, or null if there is none left.
+    openInterrupt: *const fn (t: Target, endpoint: u4, interval: u8, on_data: DataFn, delay: DelayFn) ?u8,
     closeInterrupt: *const fn (pipe: u8) void,
-    /// A place for bulk transfers, one at a time. Null: all are in use.
-    openBulk: *const fn () ?u8,
+    /// A place for the transfers of these endpoints, one at a time. Null: all
+    /// are in use.
+    openBulk: *const fn (ends: []const *const Bulk, delay: DelayFn) ?u8,
     /// Ends the transfer that is under way there, without `on_done`.
     cancelBulk: *const fn (slot: u8) void,
     closeBulk: *const fn (slot: u8) void,
@@ -105,6 +123,11 @@ pub const Host = struct {
     /// for `len` bytes, which `readBulk` gets when it is done.
     startBulk: *const fn (slot: u8, b: *Bulk, data: []const u8, len: usize) void,
     readBulk: *const fn (slot: u8, out: []u8) void,
+    /// The device has got a CLEAR_FEATURE for this endpoint, so the controller
+    /// starts it from new too. For one that keeps the toggle itself.
+    resetEndpoint: ?*const fn (slot: u8, b: *const Bulk, delay: DelayFn) Error!void = null,
+    /// Ten times a second in the process of the bus.
+    look: ?*const fn (delay: DelayFn) void = null,
 };
 
 /// A class driver.
@@ -159,8 +182,20 @@ pub fn request(t: Target, kind: u8, req: u8, value: u16, index: u16, data: []u8)
     }, data, delay);
 }
 
-pub fn openInterrupt(t: Target, endpoint: u4, on_data: DataFn) ?u8 {
-    return host.openInterrupt(t, endpoint, on_data);
+pub fn openInterrupt(t: Target, endpoint: u4, interval: u8, on_data: DataFn) ?u8 {
+    return host.openInterrupt(t, endpoint, interval, on_data, delay);
+}
+
+pub fn openBulk(ends: []const *const Bulk) ?u8 {
+    return host.openBulk(ends, delay);
+}
+
+/// Lets a bulk endpoint go on after an error. Nothing is under way on it.
+pub fn clearHalt(slot: u8, b: *Bulk) Error!void {
+    _ = try request(b.target, 0x02, 1, 0, (if (b.in) @as(u16, 0x80) else 0) | b.endpoint, &.{});
+    if (host.resetEndpoint) |reset| try reset(slot, b, delay);
+    b.toggle = false;
+    b.ping = false;
 }
 
 pub fn closeInterrupt(pipe: u8) void {
@@ -201,6 +236,12 @@ fn portStatus(hub: *const Device, port: u8) Error!u32 {
     return std.mem.readInt(u32, &s, .little);
 }
 
+/// The size of the packets of endpoint 0, as the device descriptor has it.
+fn controlPacket(speed: Speed, code: u8) ?u11 {
+    if (speed == .super) return if (code == 9) 512 else null;
+    return if (code >= 8 and code <= 64) code else null;
+}
+
 /// Gives the device that has just been reset (and so has address 0) a place in
 /// the table, and starts it.
 fn addDevice(first: Target, parent: u8, port: u8) Error!void {
@@ -209,15 +250,32 @@ fn addDevice(first: Target, parent: u8, port: u8) Error!void {
     } else return error.Failed;
     var t = first;
     t.addr = 0;
-    t.max_packet = if (t.speed == .high) 64 else 8;
+    const addr: u7 = @intCast(place + 1);
+    t.max_packet = switch (t.speed) {
+        .super => 512,
+        .high => 64,
+        else => 8,
+    };
+    // The hub at the root is part of the controller, or was there at its start.
+    const open = if (t.depth > 0) host.openDevice else null;
+    if (open) |f| {
+        try f(t, addr, delay);
+        t.addr = addr;
+        delay(1);
+    }
+    errdefer closeDevice(addr);
     try read(t, 0x80, 6, 0x0100, 0, buf[0..8]);
-    const max_packet = buf[7];
-    if (max_packet < 8 or max_packet > 64) return error.Failed;
-    t.max_packet = max_packet;
     const class = buf[4];
-    _ = try request(t, 0, 5, place + 1, 0, &.{});
-    t.addr = @intCast(place + 1);
-    delay(1);
+    const max_packet = controlPacket(t.speed, buf[7]) orelse return error.Failed;
+    if (max_packet != t.max_packet) {
+        t.max_packet = max_packet;
+        if (open != null) if (host.updateDevice) |f| try f(t, null, delay);
+    }
+    if (open == null) {
+        _ = try request(t, 0, 5, addr, 0, &.{});
+        t.addr = addr;
+        delay(1);
+    }
 
     try read(t, 0x80, 6, 0x0200, 0, buf[0..9]);
     const config = buf[5];
@@ -228,10 +286,15 @@ fn addDevice(first: Target, parent: u8, port: u8) Error!void {
 
     var dev: Device = .{ .kind = .function, .target = t, .parent = parent, .port = port };
     if (class == CLASS_HUB) {
-        try read(t, 0xA0, 6, 0x2900, 0, buf[0..8]);
+        // A hub of USB 3 is two hubs, one for each kind of device.
+        const super = t.speed == .super;
+        try read(t, 0xA0, 6, if (super) 0x2A00 else 0x2900, 0, buf[0..8]);
         dev.kind = .hub;
         dev.ports = @min(buf[2], MAX_PORTS);
         const power_ms = @as(u64, buf[5]) * 2;
+        const think_time: u2 = @truncate(buf[3] >> 5);
+        if (host.updateDevice) |f| try f(t, .{ .ports = dev.ports, .think_time = think_time }, delay);
+        if (super) _ = try request(t, 0x20, 12, t.depth - 1, 0, &.{}); // SET_HUB_DEPTH
         for (1..dev.ports + 1) |p| try setPort(&dev, @intCast(p), FEATURE_POWER);
         delay(power_ms / 20 + 2);
     } else {
@@ -241,6 +304,10 @@ fn addDevice(first: Target, parent: u8, port: u8) Error!void {
         }
     }
     devices[place] = dev;
+}
+
+fn closeDevice(addr: u7) void {
+    if (host.closeDevice) |f| f(addr, delay);
 }
 
 fn detachDrivers(place: u8, taken: u8) void {
@@ -255,6 +322,7 @@ fn removeDevice(place: usize) void {
     devices[place] = .{};
     detachDrivers(@intCast(place), dev.drivers);
     if (dev.kind == .hub) removeBehind(place, 0);
+    if (dev.kind != .none) closeDevice(@intCast(place + 1));
 }
 
 /// Port 0 stands for all ports.
@@ -286,11 +354,16 @@ fn startPort(place: usize, port: u8) Error!void {
     if (status & PORT_ENABLED == 0) return error.Failed;
     delay(1);
     var t: Target = .{
-        .speed = if (status & PORT_HIGH_SPEED != 0) .high else if (status & PORT_LOW_SPEED != 0) .low else .full,
+        .speed = if (hub.target.speed == .super or (place == 0 and status & PORT_SUPER_SPEED != 0))
+            .super
+        else if (status & PORT_HIGH_SPEED != 0) .high else if (status & PORT_LOW_SPEED != 0) .low else .full,
         .tt_hub = hub.target.tt_hub,
         .tt_port = hub.target.tt_port,
         .path = hub.target.path << 4 | port,
+        .depth = hub.target.depth +| 1,
     };
+    // Five hubs, and the root: USB allows no more.
+    if (hub.target.depth > 5) return error.Failed;
     if (hub.target.speed == .high) {
         t.tt_hub = hub.target.addr;
         t.tt_port = @intCast(port);
@@ -342,6 +415,7 @@ fn session() Error!void {
                 if (devices[i].kind == .hub) scanHub(i) catch |err| if (i == 0) return err;
             }
         }
+        if (host.look) |look| look(delay);
         for (drivers) |d| if (d.look) |look| look();
         delay(LOOK_EVERY);
     }
@@ -474,12 +548,12 @@ const TestBus = struct {
         return 0;
     }
 
-    fn openPipe(_: Target, _: u4, _: DataFn) ?u8 {
+    fn openPipe(_: Target, _: u4, _: u8, _: DataFn, _: DelayFn) ?u8 {
         return null;
     }
     fn closePipe(_: u8) void {}
 
-    fn openBulk() ?u8 {
+    fn noBulk(_: []const *const Bulk, _: DelayFn) ?u8 {
         return null;
     }
     fn startBulk(_: u8, _: *Bulk, _: []const u8, _: usize) void {}
@@ -491,7 +565,7 @@ const TestBus = struct {
         .control = control,
         .openInterrupt = openPipe,
         .closeInterrupt = closePipe,
-        .openBulk = openBulk,
+        .openBulk = noBulk,
         .cancelBulk = closePipe,
         .closeBulk = closePipe,
         .startBulk = startBulk,

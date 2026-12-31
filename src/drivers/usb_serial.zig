@@ -199,24 +199,22 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
     };
     try chip.setControls(&c.port, c.line(c.rate));
 
-    const in_slot = usb.host.openBulk() orelse return false;
-    const out_slot = usb.host.openBulk() orelse {
-        usb.host.closeBulk(in_slot);
-        return false;
-    };
-    c.in_slot = in_slot;
-    c.out_slot = out_slot;
     c.in = .{ .target = t, .endpoint = ends.in, .in = true, .on_done = done[n].in };
     c.in.target.max_packet = ends.in_packet;
     c.out = .{ .target = t, .endpoint = ends.out, .in = false, .on_done = done[n].out };
     c.out.target.max_packet = ends.out_packet;
+    c.in_slot = usb.openBulk(&.{&c.in}) orelse return false;
+    c.out_slot = usb.openBulk(&.{&c.out}) orelse {
+        usb.host.closeBulk(c.in_slot);
+        return false;
+    };
     c.in_broken = false;
     c.out_broken = false;
     if (chip.header == 0 and chip.signals == null and ends.status != 0) {
         var st = t;
         st.max_packet = ends.status_packet;
         // Without, the signals stay as they are.
-        c.status_pipe = usb.openInterrupt(st, ends.status, done[n].status);
+        c.status_pipe = usb.openInterrupt(st, ends.status, ends.status_interval, done[n].status);
     }
     const irq = ops.irq.disable();
     defer ops.irq.restore(irq);
@@ -291,11 +289,9 @@ fn tick() void {
 }
 
 fn clearHalt(c: *Channel, b: *usb.Bulk, broken: *bool) void {
-    _ = usb.request(c.port.target, 0x02, 1, 0, (if (b.in) @as(u16, 0x80) else 0) | b.endpoint, &.{}) catch return;
+    usb.clearHalt(if (b.in) c.in_slot else c.out_slot, b) catch return;
     const irq = ops.irq.disable();
     defer ops.irq.restore(irq);
-    b.toggle = false;
-    b.ping = false;
     broken.* = false;
     if (b.in) c.startIn() else c.startOut();
 }
@@ -402,7 +398,7 @@ const Loop = struct {
         if (s[0] == 0x40 and s[1] == 1) controls = controls & ~(value >> 8) | (value >> 8 & value);
         return 0;
     }
-    fn openBulk() ?u8 {
+    fn openBulk(_: []const *const usb.Bulk, _: usb.DelayFn) ?u8 {
         slots += 1;
         return @intCast(slots - 1);
     }
@@ -440,7 +436,7 @@ const Loop = struct {
         finish(&in, .done);
     }
     fn none(_: usb.DelayFn) usb.Error!void {}
-    fn openInterrupt(_: usb.Target, _: u4, _: usb.DataFn) ?u8 {
+    fn openInterrupt(_: usb.Target, _: u4, _: u8, _: usb.DataFn, _: usb.DelayFn) ?u8 {
         return null;
     }
     fn closeInterrupt(_: u8) void {}

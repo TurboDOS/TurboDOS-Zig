@@ -22,6 +22,8 @@ const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/vir
 const virtio_pci = @import("../../drivers/virtio_pci.zig");
 const uart_comm = @import("../../drivers/uart_comm.zig");
 const pci_serial = @import("../../drivers/pci_serial.zig");
+const xhci = @import("../../drivers/xhci.zig");
+const usb = @import("../usb_system.zig");
 const virtio_rng = @import("../../drivers/virtio_rng.zig");
 const hal = @import("../../hal.zig");
 const pvh = @import("pvh.zig");
@@ -334,6 +336,69 @@ fn initSerialPorts() void {
     }
 }
 
+/// Where the USB 3 controller is on the PCI bus.
+var usb_pci: ?struct { bus: u8, devfn: u8, id: u32 } = null;
+var usb_irq: u8 = 0;
+var has_intel_ehci = false;
+
+const CLASS_XHCI = 0x0C0330;
+const CLASS_EHCI = 0x0C0320;
+const INTEL = 0x8086;
+
+fn findUsb(bus: u8, devfn: u8, id: u32) void {
+    const class = pciReadOn(bus, devfn, 0x08) >> 8;
+    if (class == CLASS_XHCI and usb_pci == null) usb_pci = .{ .bus = bus, .devfn = devfn, .id = id };
+    if (class == CLASS_EHCI and id & 0xFFFF == INTEL) has_intel_ehci = true;
+}
+
+/// Intel's chipsets with both kinds of controllers have their USB 3 plugs on the
+/// USB 2 one at first. The masks say which ports can be moved (Linux does the same).
+fn takeUsbPorts() void {
+    const at = usb_pci.?;
+    if (at.id & 0xFFFF != INTEL or !has_intel_ehci) return;
+    pciWriteOn(at.bus, at.devfn, 0xD8, pciReadOn(at.bus, at.devfn, 0xDC));
+    pciWriteOn(at.bus, at.devfn, 0xD0, pciReadOn(at.bus, at.devfn, 0xD4));
+}
+
+fn enableUsbInterrupt(on: bool) void {
+    const at = usb_pci.?;
+    const command = pciReadOn(at.bus, at.devfn, 0x04) & 0xFFFF;
+    pciWriteOn(at.bus, at.devfn, 0x04, if (on) command & ~@as(u32, 0x0400) else command | 0x0400);
+    if (on and usb_irq != 0) pic.enableIrq(usb_irq);
+}
+
+fn wakeDisk() void {
+    if (disk_handler) |h| h();
+}
+
+fn wakeComm() void {
+    if (comm_handler) |h| h();
+}
+
+fn usbProcess(delay: hal.DelayFn) void {
+    eachPciDevice(findUsb);
+    const at = usb_pci orelse return writePolled("No USB 3 controller in this PC\r\n");
+    // Memory and bus master on.
+    pciWriteOn(at.bus, at.devfn, 0x04, (pciReadOn(at.bus, at.devfn, 0x04) & 0xFFFF) | 0x0406);
+    const bar = pciReadOn(at.bus, at.devfn, 0x10);
+    var addr: u64 = bar & 0xFFFF_FFF0;
+    if (bar & 6 == 4) addr |= @as(u64, pciReadOn(at.bus, at.devfn, 0x14)) << 32;
+    const regs = (if (addr == 0) null else mmu.mapDevice(addr, 0x1_0000)) orelse return writePolled("The USB controller has no address\r\n");
+    const line: u8 = @truncate(pciReadOn(at.bus, at.devfn, 0x3C));
+    usb_irq = if (line >= 3 and line <= 15) line else 0;
+
+    const ops: usb.Ops = .{
+        .irq = .{ .disable = irqDisable, .restore = irqRestore },
+        .typed = deviceTyped,
+        .wakeDisk = wakeDisk,
+        .wakeComm = wakeComm,
+    };
+    xhci.init(regs, .{ .irq = ops.irq, .virtToPhys = virtToPhys, .takePorts = takeUsbPorts, .enableInterrupt = enableUsbInterrupt });
+    usb.run(&xhci.host, ops, delay);
+}
+
+pub const driver_process: ?hal.DriverProcess = if (build_options.has_usbmgr) usbProcess else null;
+
 /// The entropy device is optional, and so is one that works.
 fn initRandom() void {
     const found = virtio_pci.probeKind(.{
@@ -413,6 +478,10 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         if (build_options.has_ckte1k and intel_eth.handleInterrupt()) {
             if (link_handler) |h| h();
         }
+        if (build_options.has_usbmgr) {
+            _ = xhci.handleInterrupt();
+            usb.tick();
+        }
         if (build_options.has_comuart) {
             if (uart_comm.tick()) if (comm_handler) |h| h();
             // Another port on the line can have hidden a request of the console.
@@ -448,6 +517,7 @@ fn handleIrq(irq: usize, from_user: bool) usize {
             woke = true;
         }
     }
+    if (build_options.has_usbmgr and irq == usb_irq and xhci.handleInterrupt()) woke = true;
     // PCI IRQs can be shared on the 8259 PIC: check all matching VirtIO devices.
     if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
         if (virtio_net.handleInterrupt()) {
@@ -755,16 +825,19 @@ fn mapDiskError(err: anytype) hal.DiskError {
 }
 
 pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
+    if (build_options.has_dskusb) return usb.setDiskWaitHandler(handler);
     if (!build_options.has_disk_virtio) return;
     virtio_blk.setWaitHandler(handler);
 }
 
 pub fn diskCount() usize {
+    if (build_options.has_dskusb) return usb.diskCount();
     if (!build_options.has_disk_virtio) return 0;
     return virtio_blk.deviceCount();
 }
 
 pub fn diskInfo(idx: usize) ?hal.DiskInfo {
+    if (build_options.has_dskusb) return usb.diskInfo(idx);
     if (!build_options.has_disk_virtio) return null;
     const d = virtio_blk.deviceInfo(idx) orelse return null;
     return .{
@@ -778,21 +851,25 @@ pub fn diskInfo(idx: usize) ?hal.DiskInfo {
 }
 
 pub fn diskIsComplete(idx: usize) bool {
+    if (build_options.has_dskusb) return usb.diskIsComplete(idx);
     if (!build_options.has_disk_virtio) return true;
     return virtio_blk.isComplete(idx);
 }
 
 pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) hal.DiskError!void {
+    if (build_options.has_dskusb) return usb.diskReadSectors(idx, lba, count, buf);
     if (!build_options.has_disk_virtio) return error.InvalidDevice;
     virtio_blk.readSectors(idx, lba, count, buf) catch |err| return mapDiskError(err);
 }
 
 pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) hal.DiskError!void {
+    if (build_options.has_dskusb) return usb.diskWriteSectors(idx, lba, count, buf);
     if (!build_options.has_disk_virtio) return error.InvalidDevice;
     virtio_blk.writeSectors(idx, lba, count, buf) catch |err| return mapDiskError(err);
 }
 
 pub fn diskFlush(idx: usize) hal.DiskError!void {
+    if (build_options.has_dskusb) return usb.diskFlush(idx);
     if (!build_options.has_disk_virtio) return error.InvalidDevice;
     virtio_blk.flush(idx) catch |err| return mapDiskError(err);
 }
