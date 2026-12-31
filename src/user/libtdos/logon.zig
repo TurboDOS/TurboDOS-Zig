@@ -58,55 +58,58 @@ fn open(fcb: *[36]u8, read_only: bool) ?u32 {
 }
 
 /// Reads `USERID.SYS`. For the program that the system runs while nobody is logged
-/// on, and other privileged ones. Null: it isn't there or is too long.
+/// on, and other privileged ones. Null: it isn't there, can't be read or is too long.
 pub fn readUsers(buf: []u8) ?[]const u8 {
-    return readFile("USERID  SYS", buf);
+    return readFile(findFile(USERS) orelse return null, USERS, buf);
 }
 
-/// Reads one of the files that are beside `USERID.SYS`. The name is as in an FCB.
-/// Null: it isn't there, can't be read or is too long. `findFile` tells the difference.
-pub fn readFile(name11: *const [11]u8, buf: []u8) ?[]const u8 {
+pub const USERS = "USERID  SYS";
+
+/// Reads a file of the library `number`. The name is as in an FCB. Null: it isn't
+/// there, can't be read or is too long.
+pub fn readFile(number: u8, name11: *const [11]u8, buf: []u8) ?[]const u8 {
     const before: u8 = @truncate(sys.fUserNum(0xFF));
     defer _ = sys.fUserNum(before);
-    for ([_]u8{ USER, 0 }) |number| {
-        if (sys.fUserNum(number) != number) continue;
-        var fcb = fcbOf(name11);
-        const len = open(&fcb, true) orelse continue;
-        defer _ = sys.fClose(&fcb);
-        if (len > buf.len) return null;
-        var at: usize = 0;
-        while (at < len) {
-            var record: [128]u8 = undefined;
-            defer std.crypto.secureZero(u8, &record);
-            _ = sys.fDmaOff(&record);
-            if (sys.fReadSeq(&fcb) != 0) return null;
-            const n = @min(record.len, len - at);
-            @memcpy(buf[at..][0..n], record[0..n]);
-            at += n;
-        }
-        const end = std.mem.indexOfScalar(u8, buf[0..len], 0x1A) orelse len;
-        return buf[0..end];
+    if (sys.fUserNum(number) != number) return null;
+    var fcb = fcbOf(name11);
+    const len = open(&fcb, true) orelse return null;
+    defer _ = sys.fClose(&fcb);
+    if (len > buf.len) return null;
+    var at: usize = 0;
+    while (at < len) {
+        var record: [128]u8 = undefined;
+        defer std.crypto.secureZero(u8, &record);
+        _ = sys.fDmaOff(&record);
+        if (sys.fReadSeq(&fcb) != 0) return null;
+        const n = @min(record.len, len - at);
+        @memcpy(buf[at..][0..n], record[0..n]);
+        at += n;
     }
-    return null;
+    const end = std.mem.indexOfScalar(u8, buf[0..len], 0x1A) orelse len;
+    return buf[0..end];
 }
 
-/// Where one of these files is: `USER` or 0. Null: there is none.
+/// Where one of these files is: `USER` or 0. Null: there is none. A file that can't be
+/// opened now counts too: another one in library 0 must not take its place.
 pub fn findFile(name11: *const [11]u8) ?u8 {
+    for ([_]u8{ USER, 0 }) |number| if (fileExists(number, name11)) return number;
+    return null;
+}
+
+pub fn fileExists(number: u8, name11: *const [11]u8) bool {
     const before: u8 = @truncate(sys.fUserNum(0xFF));
     defer _ = sys.fUserNum(before);
-    for ([_]u8{ USER, 0 }) |number| {
-        if (sys.fUserNum(number) != number) continue;
-        var fcb = fcbOf(name11);
-        _ = open(&fcb, true) orelse continue;
-        _ = sys.fClose(&fcb);
-        return number;
-    }
-    return null;
+    if (sys.fUserNum(number) != number) return false;
+    var entries: [128]u8 = undefined;
+    _ = sys.fDmaOff(&entries);
+    var fcb = fcbOf(name11);
+    return sys.fSearchFirst(&fcb) <= 3;
 }
 
 /// Makes a new file `name11` in the library `number`. It is written under the name
 /// `temp11` first, so it is there completely or not at all. False: that has failed, or
-/// there is such a file, which stays as it is.
+/// there is such a file, which stays as it is. If the machine stops meanwhile, `temp11`
+/// stays there with what it has, until the next call.
 pub fn createFile(number: u8, name11: *const [11]u8, temp11: *const [11]u8, data: []const u8) bool {
     const before: u8 = @truncate(sys.fUserNum(0xFF));
     defer _ = sys.fUserNum(before);
