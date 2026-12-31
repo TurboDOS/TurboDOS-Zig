@@ -106,6 +106,12 @@ pub fn reportReady() void {
     _ = call(base + 3, 1, 0, null);
 }
 
+/// This program was started by the service manager. It has no keyboard then.
+pub fn isService() bool {
+    const base = lookup() orelse return false;
+    return call(base + 3, 0, 0, null).al == 0;
+}
+
 /// True when this service is being stopped. A program that has asked once gets
 /// five seconds to end by itself, so ask at least every second.
 pub fn shouldStop() bool {

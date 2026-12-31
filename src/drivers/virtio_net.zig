@@ -429,6 +429,15 @@ pub fn sendFrame(frame: []const u8) bool {
     return true;
 }
 
+/// How many frames `sendFrame` can take now.
+pub fn transmitRoom() usize {
+    if (!available) return 0;
+    const irq_state = ops.disableInterrupts();
+    defer ops.restoreInterrupts(irq_state);
+    drainTxLocked();
+    return tx_free_count;
+}
+
 /// Receives one Ethernet frame (stripping the 12-byte `virtio_net_hdr_v1`)
 /// and re-posts the RX descriptor. Returns `null` if no frame is ready.
 pub fn tryReceiveFrame(buf: []u8) ?usize {

@@ -65,7 +65,8 @@ again before use.
 | FAT32 (Phase 2) | [zfat](https://github.com/ZigEmbeddedGroup/zfat) | MIT; FatFs has its own | a 0.17.0 development version or later | A wrapper around the C library FatFs: rule 2 applies |
 | Real boards, such as the RP2350 | [MicroZig](https://github.com/ZigEmbeddedGroup/microzig) | zlib | 0.17.1 | Chip support in `port/`, device drivers in `drivers/` |
 
-No clear choice was found for TCP/IP or virtio.
+In use: [zmoltcp](https://github.com/hotschmoe/zmoltcp) (MIT) for TCP/IP, in
+`third_party/zmoltcp/`; see its `SOURCE.md`. No clear choice was found for virtio.
 
 ## Rules for Zig 0.17.1 & Architecture
 
@@ -75,5 +76,5 @@ No clear choice was found for TCP/IP or virtio.
 - **Structs:** Use `extern struct` + `comptime` size/offset checks for FCBs, wire frames, and headers (`u16 align(1)` in the 11-byte TurboDOS header). Use `packed struct` only for single-integer bitfields (e.g., PTEs).
 - **Kernel build:** `-OReleaseSafe`, `.code_model = .medium` on RV64, `-d-f` (no FP in kernel; only the FP-clear routine uses `.option push`/`.option arch, +d`/`.option pop`).
 - **Gating checks:** Build and test **both** RV64 (`-Dgen=sys/RV64SLV.GEN`) and RV32 (`-Dgen=sys/RV32SLV.GEN`) in every PR, reporting kernel binary sizes in the PR description.
-- **x86-64 for comparison:** John (2026-12-30) keeps the PC port in the tree so that it can be compared as the work continues. Also build X64 (`-Dgen=sys/X64SLV.GEN`) and run `python3 tests/run_x64.py`, and report its size. That script reuses the checks in `tests/run_qemu.sh` and stops with a message when a changed check no longer fits. After a change to system calls, program loading, traps or FAT locks, also run `python3 tests/run_386.py` (`.386` programs) and `python3 tests/run_cmd.py` (`.CMD` programs, needs `EMU86_DIR`). After a change to sessions, the command interpreter, the console or the start of the system, run `python3 tests/run_sessions.py` and `python3 tests/run_services.py`. After a change to memory or program loading, run `python3 tests/run_memory.py`. `tests/compare86/compare86.py` compares messages and times with a real 8086 slave.
+- **x86-64 for comparison:** John (2026-12-30) keeps the PC port in the tree so that it can be compared as the work continues. Also build X64 (`-Dgen=sys/X64SLV.GEN`) and run `python3 tests/run_x64.py`, and report its size. That script reuses the checks in `tests/run_qemu.sh` and stops with a message when a changed check no longer fits. After a change to system calls, program loading, traps or FAT locks, also run `python3 tests/run_386.py` (`.386` programs) and `python3 tests/run_cmd.py` (`.CMD` programs, needs `EMU86_DIR`). After a change to sessions, the command interpreter, the console or the start of the system, run `python3 tests/run_sessions.py` and `python3 tests/run_services.py`. After a change to memory or program loading, run `python3 tests/run_memory.py`. After a change to the network card, the tdfsd link or `TCPIP`, run `python3 tests/run_tcpip.py`. `tests/compare86/compare86.py` compares messages and times with a real 8086 slave.
 - **Tests never use the running `turbodos-lab`:** `tests/run_qemu.sh` spawns its own temporary `tdfsd` with private directories and free ports.

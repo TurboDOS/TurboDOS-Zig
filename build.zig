@@ -26,6 +26,7 @@ const GenConfig = struct {
     has_lod386: bool = false,
     has_emu86: bool = false,
     has_svcmgr: bool = false,
+    has_netfrm: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -139,6 +140,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_emu86 = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "SVCMGR")) {
                 cfg.has_svcmgr = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "NETFRM")) {
+                cfg.has_netfrm = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -251,6 +254,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_lod386", gen_cfg.has_lod386);
     opts.addOption(bool, "has_emu86", gen_cfg.has_emu86);
     opts.addOption(bool, "has_svcmgr", gen_cfg.has_svcmgr);
+    opts.addOption(bool, "has_netfrm", gen_cfg.has_netfrm);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
@@ -372,6 +376,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "SESTST", .src = "src/user/test_progs/sestst.zig" },
             .{ .name = "SVCTST", .src = "src/user/test_progs/svctst.zig" },
             .{ .name = "MEMTST", .src = "src/user/test_progs/memtst.zig" },
+            .{ .name = "NETTST", .src = "src/user/test_progs/nettst.zig" },
         };
 
         for (test_progs) |tp| {
@@ -501,6 +506,36 @@ pub fn build(b: *std.Build) void {
             b.getInstallStep().dependOn(&install_cmd.step);
             cmds_step.dependOn(&install_cmd.step);
         }
+
+        // TCPIP checks what comes from the network, so it keeps its safety checks.
+        const zmoltcp_mod = b.createModule(.{
+            .root_source_file = b.path("third_party/zmoltcp/src/root.zig"),
+            .target = user_target,
+            .optimize = .ReleaseSafe,
+        });
+        zmoltcp_mod.addAnonymousImport("zv", .{ .root_source_file = b.path("src/user/cmd/tcpip/zv.zig") });
+        const tcpip_mod = b.createModule(.{
+            .root_source_file = b.path("src/user/cmd/tcpip/tcpip.zig"),
+            .target = user_target,
+            .optimize = .ReleaseSafe,
+            .strip = true,
+        });
+        tcpip_mod.addImport("libtdos", libtdos_mod);
+        tcpip_mod.addImport("zmoltcp", zmoltcp_mod);
+        if (arch == .x86_64) {
+            tcpip_mod.addAssemblyFile(b.path("src/user/x86_64/crt0.S"));
+        } else {
+            tcpip_mod.addIncludePath(b.path("src/arch/riscv"));
+            tcpip_mod.addAssemblyFile(b.path("src/user/crt0.S"));
+        }
+        const tcpip_exe = b.addExecutable(.{
+            .name = std.fmt.allocPrint(b.allocator, "TCPIP.{s}", .{user_ext}) catch @panic("OOM"),
+            .root_module = tcpip_mod,
+        });
+        tcpip_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
+        const install_tcpip = b.addInstallArtifact(tcpip_exe, .{});
+        b.getInstallStep().dependOn(&install_tcpip.step);
+        cmds_step.dependOn(&install_tcpip.step);
     }
 
     // Step 1.7 post-link `.tdos_par` ELF stamping tool (`zig build par -- <in.elf> <new.par> -o <out.elf>`).
@@ -669,6 +704,20 @@ pub fn build(b: *std.Build) void {
     const svctab_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/svctab.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const netfrm_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/netfrm.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const tcpip_config_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/cmd/tcpip/config.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
@@ -871,6 +920,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(emu86_tests).step);
     test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
+    test_step.dependOn(&b.addRunArtifact(netfrm_tests).step);
+    test_step.dependOn(&b.addRunArtifact(tcpip_config_tests).step);
     test_step.dependOn(&run_par_tool_tests.step);
     test_step.dependOn(&run_path_tests.step);
     test_step.dependOn(&run_args_tests.step);

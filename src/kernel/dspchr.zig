@@ -590,6 +590,12 @@ pub fn currentPid() u8 {
     return 0;
 }
 
+pub fn currentProcess() ?*Process {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return disp.current;
+}
+
 pub fn currentSessionCtx() ?*anyopaque {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
