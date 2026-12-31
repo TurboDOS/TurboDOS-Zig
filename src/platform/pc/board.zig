@@ -353,6 +353,34 @@ pub fn takeAttentionFlag() bool {
     return uart.takeAttentionFlagLocked();
 }
 
+pub fn consoleBeginAttention() void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    uart.beginAttentionLocked();
+}
+
+pub fn consoleEndAttention() void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    uart.endAttentionLocked();
+}
+
+pub fn consoleInputBeforeAttention() usize {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.inputBeforeAttentionLocked();
+}
+
+pub fn consoleTryReadAttentionKey() ?u8 {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.tryReadAttentionKeyLocked();
+}
+
+pub fn consoleWaitTx() void {
+    if (tx_wait_handler) |wait_fn| wait_fn() else uart.flushPolled();
+}
+
 pub fn consoleTryWrite(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);

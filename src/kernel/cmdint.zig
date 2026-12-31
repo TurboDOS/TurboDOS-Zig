@@ -660,8 +660,8 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     }
 
     osntry.resetProgramState();
-    conmgr.clearAbort();
-    if (session.isCurrentExiting()) return error.Aborted;
+    // Ctrl-S Ctrl-C while the program was loading: don't start it.
+    try conmgr.checkAttention();
 
     const fp_ptr = session.currentFpState();
     if (fp_ptr) |fp| fp.initialized = false;

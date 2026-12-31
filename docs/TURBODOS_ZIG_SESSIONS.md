@@ -163,6 +163,24 @@ Rather than inventing ad-hoc syscalls outside `ROADMAP.md` §3.3, expose per-ses
 
 *(Note: we can also alias `"CONMDM  "` subfunctions `+5`/`+6` onto the same `VTerm` flags if legacy MJW tools ever run under `EMU86`/`TZ80` in Phase 3!)*
 
+### 3.5 Attention Keys for Sessions (John, 2026-12-31)
+
+After the attention character (`ATNCHR`, Ctrl-S) the program is suspended and the bell rings (UG1 and IPG3, "Attention Requests"). Besides the keys of the manuals (Ctrl-Q, Ctrl-C, Ctrl-P, Ctrl-L), the kernel then accepts:
+
+| Key | What it does |
+|---|---|
+| `1` to `4` | Goes to that session. The program that is left runs on; it doesn't stay suspended. The screen shows `[Session n]`, the unfinished line the session was left at (such as the prompt), and the last 511 bytes it has written since. |
+| `L` (or `l`) | Lists the sessions: number, user, drive, state, `*` for this one. The program stays suspended, so a digit or Ctrl-Q can follow. After Ctrl-Q the unfinished line is shown again. |
+| any other key | Rings the bell. The request stays open. This includes the session's own number and one that doesn't exist. |
+
+- **Numbers:** a new session gets the lowest free number, so one digit always reaches it.
+- **At any time:** a kernel process of its own (`session.attentionProc`) answers the attention keys, not the session's process. So the keys also work while a program computes, loads, or waits for a disk or a server.
+- **Typed-ahead input** stays with the session it was typed in. If more is typed ahead than the session's buffer holds (255 bytes), a digit only rings the bell.
+- **At a disk error prompt** (`[Retry, Ignore, Abort]`) a digit only rings the bell: answer the prompt first.
+- **No switch in raw 8-bit mode or after `SETATTN OFF`:** Ctrl-S goes to the program then.
+- **The screen isn't redrawn:** a full-screen program has to redraw it itself.
+- **`D` is kept free** for step S4 (John, 2026-12-31): disconnect an SSH or Telnet session. Until then it rings the bell.
+
 ---
 
 ## 4. Concurrent User Processes (MMU & FP Context Switching)
@@ -189,6 +207,8 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
    - Verified across RV64, RV32, and x86-64 (`tests/run_sessions.py` + `SESTST`): concurrent U-mode MMU + FP/SSE isolation, interactive UART focus switching with independent user/drive/FAT32 CWD/`SETATTN`, remote `tdfsd` (`A:`) & local FAT32 (`B:`) open-file and `C-42` lock survival across `SESSION END` and U-mode fault, local FAT open-mode/write-lock/`DELETE`/`RENAME` isolation, RV64 `blkdebug` disk-error abort isolation & background non-freeze, `SESSION END` race resilience during rapid program loads, responsiveness beside `SPIN`, hung raw-mode recovery via `SESSION END`, and clean `fsck.fat -n -v`.
 4. **Step S4 — Telnet (`RFC 856 BINARY`) & SSH integration:**
    - Wire PTY sessions into the future TCP/IP stack (and/or `pcsmp` Telnet binary-option support) with VMS-style detach/reconnect and clean 8-bit XMODEM/ZMODEM over both SSH and Telnet.
+   - Attention key `D` (Ctrl-S `D`): disconnect the SSH or Telnet connection of this session (John, 2026-12-31). On a local console it keeps ringing the bell.
+   - The session digits (section 3.5) act on the local console only. Decide what they do in a remote session.
 
 ---
 

@@ -194,6 +194,8 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         const proc = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
             @panic("failed to create cmdint process");
         session.attachProcess(s1, proc);
+        _ = dspchr.createProcess("attend", session.attentionProc, 0) catch
+            @panic("failed to create attention process");
     } else {
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");
