@@ -37,9 +37,16 @@ pub fn call(func: u8, channel: u8, value: u8) osntry.Error!?u8 {
     if (channel & REMOTE != 0) {
         if (func == 35) {
             // Waits here: the server has other things to do.
-            while (try remote(34, channel, 0) == 0) try pause(REMOTE_TICKS);
+            while (true) : (try pause(REMOTE_TICKS)) {
+                if (try remote(34, channel, 0) == 0) continue;
+                if (!try isThere(channel)) return none(func);
+                break;
+            }
         }
-        return try remote(func, channel, value);
+        const al = try remote(func, channel, value);
+        // Yes to everything can also be a server that doesn't know the function.
+        if ((func == 34 or func == 40) and al == 0xFF and !try isThere(channel)) return none(func);
+        return al;
     }
     if (!has_comm) return none(func);
     return try local(func, channel, value);
@@ -48,6 +55,11 @@ pub fn call(func: u8, channel: u8, value: u8) osntry.Error!?u8 {
 /// There is no such channel.
 fn none(func: u8) u8 {
     return if (func == 38) 0xFF else 0;
+}
+
+/// Whether the server has this channel.
+fn isThere(channel: u8) osntry.Error!bool {
+    return try remote(38, channel, 0) != 0xFF;
 }
 
 fn remote(func: u8, channel: u8, value: u8) osntry.Error!u8 {
@@ -79,9 +91,11 @@ fn held(s: hal.CommState) bool {
 
 const Want = enum { input, room, quiet };
 
-/// Waits until the channel is ready. False: it has no adapter, or `ticks` are over.
+/// Waits until the channel is ready. False: it has no adapter, or `ticks` are
+/// over; those start again whenever output that has to go out gets less.
 fn waitFor(channel: u8, want: Want, ticks: ?u64) osntry.Error!bool {
-    const start = hal.ticks50Hz();
+    var start = hal.ticks50Hz();
+    var unsent: usize = std.math.maxInt(usize);
     while (true) {
         {
             const irq = hal.disableInterrupts();
@@ -90,9 +104,13 @@ fn waitFor(channel: u8, want: Want, ticks: ?u64) osntry.Error!bool {
             if (switch (want) {
                 .input => s.input,
                 .room => s.room and s.settled,
-                .quiet => (s.sent or held(s)) and s.settled and s.present,
+                .quiet => (s.unsent == 0 or held(s)) and s.settled and s.present,
             }) return true;
             if (!s.present) return false;
+            if (want == .quiet and s.unsent < unsent) {
+                unsent = s.unsent;
+                start = hal.ticks50Hz();
+            }
             if (ticks) |t| if (hal.ticks50Hz() -% start >= t) return false;
             wait();
         }
@@ -137,7 +155,7 @@ const Fake = struct {
         settled: bool = true,
         input: bool = false,
         room: bool = true,
-        sent: bool = true,
+        unsent: usize = 0,
         rate: u8 = 14,
         signals: u8 = 0x80,
     };
@@ -148,6 +166,8 @@ const Fake = struct {
     var written: ?u8 = null;
     var abort = false;
     var remote_polls: usize = 0;
+    /// A server that doesn't know these functions, such as tdfsd.
+    var no_function = false;
 
     fn nothing() void {}
     fn setUp(f: *const fn () void) void {
@@ -177,7 +197,7 @@ const Fake = struct {
         return true;
     }
     pub fn commSetRate(_: usize, rate: u8) void {
-        std.debug.assert(s.sent);
+        std.debug.assert(s.unsent == 0);
         s.rate = rate;
         s.settled = false;
     }
@@ -196,6 +216,10 @@ const Fake = struct {
     pub fn callTFunction(r: *Regs, _: ?*u8, _: ?*u8, _: ?*u8) Error!void {
         std.debug.assert(r.dh == 0x81);
         remote_polls += 1;
+        if (no_function) {
+            r.al = 0xFF;
+            return;
+        }
         r.al = if (r.cl == 34) (if (remote_polls < 4) 0 else 0xFF) else 'q';
     }
 };
@@ -238,10 +262,11 @@ test "output is lost after ten seconds without room" {
 test "the rate changes after the output, and is there when the call returns" {
     Fake.setUp(struct {
         fn f() void {
-            if (!Fake.s.sent) Fake.s.sent = true else Fake.s.settled = true;
+            if (Fake.s.unsent > 0) Fake.s.unsent -= 1 else Fake.s.settled = true;
         }
     }.f);
-    Fake.s.sent = false;
+    // At a low rate that takes longer than 10 seconds.
+    Fake.s.unsent = 100;
     _ = try call(37, 0, 15);
     try std.testing.expect(Fake.s.settled);
     try std.testing.expectEqual(15, (try call(38, 0, 0)).?);
@@ -250,7 +275,7 @@ test "the rate changes after the output, and is there when the call returns" {
 
 test "RTS can change while CTS holds the output back" {
     Fake.setUp(Fake.nothing);
-    Fake.s.sent = false;
+    Fake.s.unsent = 5;
     Fake.s.rate = 0x4E;
     Fake.s.signals = 0;
     const start = Fake.now;
@@ -266,5 +291,8 @@ test "no such channel, no such function, and the server's channel" {
     try std.testing.expectEqual(null, try call(33, 0, 0));
     Fake.remote_polls = 0;
     try std.testing.expectEqual('q', (try call(35, 0x81, 0)).?);
-    try std.testing.expectEqual(5, Fake.remote_polls);
+    try std.testing.expectEqual(6, Fake.remote_polls);
+    Fake.no_function = true;
+    defer Fake.no_function = false;
+    for ([_]u8{ 34, 35, 40 }) |f| try std.testing.expectEqual(0, (try call(f, 0x81, 0)).?);
 }
