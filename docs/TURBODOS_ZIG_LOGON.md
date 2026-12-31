@@ -23,9 +23,11 @@ T-function 14 of the 8086 Programmer's Guide.
    run. The last two can be left out. Capitals and small letters are the same, also in the
    password. A line that is not right is as good as none, and `;` begins a comment.
 2. Put it on drive A in the library of user 31, on a FAT disk in the root directory.
-   **There it must not have the Global attribute** (`SYSTEM` on FAT).
-3. Put `LOGON` and `LOGOFF` on drive A in user 0. `LOGOFF` and all other commands for
-   users other than 0 need the Global attribute. `LOGON` can also be in user 31.
+   **There it must not have the Global attribute** (`SYSTEM` on FAT). Give user number 0
+   only with `P`: the files of the system are there.
+3. Put `LOGOFF` on drive A in user 0. It and all other commands for users other than 0
+   need the Global attribute. Put `LOGON` in user 31, or in user 0 without the Global
+   attribute: it runs with privileges, so nobody else may be able to change it.
 4. For a log, make an empty file `SYSLOG.SYS` beside `USERID.SYS`.
 5. Set `AUTUSR = 0xFF` and build the system.
 

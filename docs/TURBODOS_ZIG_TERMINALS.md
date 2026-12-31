@@ -5,7 +5,7 @@ types for it. A Telnet or SSH server works that way. So does any other program t
 brings a session to a screen that is not the machine's own. The kernel module is
 `PTYMGR`. The files for QEMU and the PC in `sys/` have it.
 
-There is no Telnet server yet. Until there is, only the test program `PTYTST` uses this.
+The Telnet server `TELNETD` uses this (`TURBODOS_ZIG_TELNET.md`), and the test program `PTYTST`.
 
 ## What the user sees
 

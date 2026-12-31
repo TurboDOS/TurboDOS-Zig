@@ -190,6 +190,43 @@ fn cpuid7Ebx() u32 {
     );
 }
 
+fn cpuid1Ecx() u32 {
+    return asm volatile ("cpuid"
+        : [c] "={ecx}" (-> u32),
+        : [l] "{eax}" (@as(u32, 1)),
+          [s] "{ecx}" (@as(u32, 0)),
+        : .{ .eax = true, .ebx = true, .edx = true }
+    );
+}
+
+/// RDSEED, or RDRAND where the CPU has only that. False: neither, or it doesn't work.
+pub fn hardwareRandom(out: *[4]u64) bool {
+    const seed = cpuidEax(0) >= 7 and cpuid7Ebx() & (1 << 18) != 0;
+    if (!seed and cpuid1Ecx() & (1 << 30) == 0) return false;
+    for (out, 0..) |*v, i| {
+        // Both may fail for a moment, RDSEED more often.
+        for (0..100) |_| {
+            var ok: u8 = undefined;
+            v.* = if (seed) asm volatile ("rdseedq %[ret]; setc %[ok]"
+                : [ret] "=r" (-> u64),
+                  [ok] "=q" (ok),
+                :
+                : .{ .cc = true }
+            ) else asm volatile ("rdrandq %[ret]; setc %[ok]"
+                : [ret] "=r" (-> u64),
+                  [ok] "=q" (ok),
+                :
+                : .{ .cc = true }
+            );
+            if (ok != 0) break;
+            asm volatile ("pause");
+        } else return false;
+        // Some CPUs give the same number for ever, all ones.
+        if (v.* == ~@as(u64, 0) or (i > 0 and v.* == out[i - 1])) return false;
+    }
+    return true;
+}
+
 pub inline fn allowUserAccess() void {
     if (smap_on) asm volatile ("stac" ::: .{ .memory = true });
 }

@@ -22,7 +22,7 @@ from run_sessions import ENV_WITH_SBIN, ROOT, ZIG, QemuSession, make_par  # noqa
 from run_terminals import do, holder  # noqa: E402
 
 PROGRAMS = ["LOGON", "LOGOFF", "PTYTST", "SESSION", "SHUTDOWN", "VER", "USER", "TYPE", "DIR", "COPY", "DELETE",
-            "RENAME", "MKDIR", "RMDIR", "SPIN", "WAITKEY"]
+            "RENAME", "CD", "MKDIR", "RMDIR", "SPIN", "WAITKEY"]
 USERS = """; test users
 Barbara, Shazam, 5, b:
 JOE,,0P
@@ -83,8 +83,9 @@ class Machine(run_services.Machine):
         files = [os.path.join(self.drive, f) for f in os.listdir(self.drive) if "." in f]
         files += [os.path.join(lib, f) for f in os.listdir(lib)]
         subprocess.run(["mcopy", "-i", img, *files, "::"], check=True)
+        subprocess.run(["mmd", "-i", img, "::SUB"], check=True)
         subprocess.run(["mattrib", "-i", img, "+s", f"::VER.{self.ext}", f"::RENAME.{self.ext}",
-                        f"::MKDIR.{self.ext}", f"::LOGOFF.{self.ext}", f"::TYPE.{self.ext}"], check=True)
+                        f"::MKDIR.{self.ext}", f"::LOGOFF.{self.ext}", f"::CD.{self.ext}", f"::TYPE.{self.ext}"], check=True)
         dev = "virtio-blk-pci" if self.arch == "x64" else "virtio-blk-device"
         return ["-drive", f"if=none,id=d0,format=raw,file={img}", "-device", f"{dev},drive=d0"]
 
@@ -148,8 +149,11 @@ def test_console(m: Machine) -> None:
         # A program that logs its user off gets nothing out of it.
         out = sess.run_cmd("PTYTST AFTER", ID)
         expect(out, "LOGOFF true LOGON false", "USERID  SYS 255 255 255", "SYSLOG  SYS 0 0 255", "PUBLIC  TXT 255 255 255")
+        expect(out, "READ 255 255 NOTHING", "DO 255")
         assert "TurboDOS" not in out, out
         log_on(sess, "barbara", "shazam", five, "Payroll")
+        out = sess.run_cmd("PTYTST MAKEDIR", five)
+        assert not [f for f in os.listdir(m.drive) if f.upper().startswith("DIR") and "." not in f], out
 
         # The rest of the line does not run for the next user.
         out = sess.run_cmd("LOGOFF\\VER", ID)
@@ -157,6 +161,11 @@ def test_console(m: Machine) -> None:
         log_on(sess, "joe", None, b"0A}", "")
         expect(sess.run_cmd("USER 5", b"5A}"))
         expect(sess.run_cmd("USER 0"))
+        # The current directory is not for the next user.
+        sess.run_cmd("PTYTST MAKEDIR")
+        sess.run_cmd("CD DIRP", b"0A/DIRP}")
+        sess.run_cmd("LOGOFF", ID)
+        log_on(sess, "joe", None, b"0A}")
         # A new session has nobody logged on.
         sess.run_cmd("SESSION NEW ;S", ID)
         out = log_on(sess, "CAROL", "pw", b"7A}")
@@ -166,7 +175,7 @@ def test_console(m: Machine) -> None:
         assert re.fullmatch(r"\d\d [A-Z][a-z]{2} \d\d\d\d:\d\d:\d\dBARBARA 05 ON Payroll {24}", lines[0]), lines
         del lines[1]
         assert lines[1].endswith(" " * 8 + "05 OFF--------   LOG  OFF   ---------"), lines
-        assert [x[17:31] for x in lines[2:]] == ["JOE     00 ON ", "CAROL   07 ON "], lines
+        assert [x[17:31] for x in lines[2:]] == ["JOE     00 ON ", "        00 OFF", "JOE     00 ON ", "CAROL   07 ON "], lines
         sess.run_cmd("LOGOFF", ID)
         log_on(sess, "joe", None, b"0A}")
         sess.proc.stdin.write(b"SHUTDOWN\r")
@@ -222,7 +231,23 @@ def test_terminal(m: Machine) -> None:
         expect(sess.run_cmd("LOGON"), "You are logged on")
         sess.run_cmd("LOGOFF")  # the automatic user is back
         expect(sess.run_cmd("USER"), "Current user: 0")
+        sess.run_cmd("MKDIR SUB")
+        sess.run_cmd("CD SUB", b"0A/SUB}")
+        sess.run_cmd("LOGOFF", b"0A}")
+        sess.run_cmd("CD SUB", b"0A/SUB}")
+        sess.run_cmd("MKDIR DIR2", b"0A/SUB}")
         holder(sess)
+        # Each session has its own directory.
+        for _ in range(2):
+            do(sess, "S", "STARTED 11")
+            do(sess, "X 11 0A}")
+            do(sess, "W 11 CD SUB/DIR2~r")
+            do(sess, "X 11 0A/SUB/DIR2}")
+            do(sess, "W 11 CD~r")
+            do(sess, "X 11 A:/SUB/DIR2")
+            do(sess, "E 11")
+            do(sess, "X 11 NEVER", "Ended <<")
+            do(sess, "R 11")
         do(sess, "S LOGON", "STARTED 11")
         do(sess, "X 11 id:", "System log on")
         do(sess, "I 11", "UP 1", "FLAGS 4")
@@ -253,7 +278,9 @@ def test_terminal(m: Machine) -> None:
         do(sess, "X 11 5A}")
         do(sess, "W 11 LOGOFF~r")
         do(sess, "X 11 NEVER", "Ended <<")
-        sess.run_cmd("Q")
+        # Nothing of this has moved the console out of its directory.
+        sess.run_cmd("Q", b"0A/SUB}")
+        expect(sess.run_cmd("CD", b"0A/SUB}"), "A:/SUB")
     finally:
         sess.close()
 
@@ -273,6 +300,8 @@ def test_fat(m: Machine) -> None:
         out = sess.run_cmd("RENAME PRIVATE.TXT MINE.TXT", b"\nA}")
         assert "renamed" not in out, out
         sess.run_cmd("MKDIR MYDIR", b"\nA}")
+        # LOGON and its files are not looked for in this directory.
+        sess.run_cmd("CD SUB", b"\nA/SUB}")
         sess.run_cmd("LOGOFF", ID)
         sess.run_cmd("joe", b"Enter activity: ")
         sess.run_cmd("Two", b"\nA}")

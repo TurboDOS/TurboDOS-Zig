@@ -19,6 +19,7 @@ const hal = if (builtin.is_test) struct {
 } else @import("hal");
 const dspchr = if (builtin.is_test) struct {
     pub fn delay(_: u16) void {}
+    pub fn yieldUser() void {}
 } else @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
@@ -88,6 +89,9 @@ const socmgr = if (builtin.is_test) struct {
 const ptymgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("ptymgr.zig");
+const random = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("random.zig");
 const waitmgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("waitmgr.zig");
@@ -585,6 +589,7 @@ pub fn pCode(val: u16) Error!u16 {
 }
 
 pub fn pDelay(ticks: u16) Error!u16 {
+    if (ticks == 0) return try pDispatch();
     try checkAbort();
     dspchr.delay(ticks);
     try checkAbort();
@@ -593,7 +598,9 @@ pub fn pDelay(ticks: u16) Error!u16 {
 
 pub fn pDispatch() Error!u16 {
     try checkAbort();
-    dspchr.delay(0);
+    // Not to the ready queue: a program that polls would always be there, and one
+    // that has been interrupted while it computed would never go on.
+    dspchr.yieldUser();
     try checkAbort();
     return 0;
 }
@@ -725,6 +732,7 @@ fn dosDateToCpmDays(fdate: u16) ?u16 {
 /// `C-102` (`F_TIMEDATE` Read File Date Stamps), matching `TurboDOS86/pcsmp/FILDAT.A`.
 pub fn fTimeDate(fcb: *[36]u8) Error!u8 {
     try checkAbort();
+    if (!logon.mayUseFile(102, fcb)) return 0xFF;
 
     var clean_pat: [11]u8 = undefined;
     for (0..11) |i| {
@@ -833,6 +841,7 @@ pub fn tdosAllocInfo(info: *TdosAllocInfo) Error!u16 {
 
 pub fn tdosChdir(path: []const u8) Error!u16 {
     try checkAbort();
+    if (logon.hasLoggedOff()) return 0xFF;
     return try vfs.chdir((try netreq.currentSession()).current_drive, path);
 }
 
@@ -882,11 +891,13 @@ pub fn tdosMakeLen(fcb: *[36]u8) Error!u16 {
 
 pub fn tdosSetLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
+    if (!logon.mayUseFile(47, fcb)) return 0xFF;
     return try vfs.setLen((try netreq.currentSession()).current_drive, fcb);
 }
 
 pub fn tdosGetLen(fcb: *[36]u8) Error!u16 {
     try checkAbort();
+    if (!logon.mayUseFile(47, fcb)) return 0xFF;
     return try vfs.getLen((try netreq.currentSession()).current_drive, fcb);
 }
 
@@ -1023,6 +1034,10 @@ noinline fn diskioWriteSectorsUser(req: *TdosUserFunc, buf: ?*[128]u8, user_mem:
 
 noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?UserMem) Error!u16 {
     try checkAbort();
+    if (logon.hasLoggedOff()) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
     if (req.route_ch == 0x00) {
         req.bx_out = 0;
         req.cx_out = 0;
@@ -1312,18 +1327,19 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
             },
         }
     }
+    // `FATDIR` has base 1 on every server: make, remove, set attributes, rename. It
+    // takes these requests on every way to it, not only on that of a drive.
+    const changes = switch (req.func_bl) {
+        4, 5, 8 => true,
+        7 => req.dx >> 8 != 0,
+        else => false,
+    };
+    if (changes and !try mayChangeDirectories()) {
+        req.ax_out = 0xFF;
+        return 0xFF;
+    }
     if ((req.route_ch & 0xF0) == 0x10) {
         const drv = req.route_ch & 0x0F;
-        // `FATDIR` has base 1 on every drive: make, remove, set attributes, rename.
-        const changes = switch (req.func_bl) {
-            4, 5, 8 => true,
-            7 => req.dx >> 8 != 0,
-            else => false,
-        };
-        if (changes and !try mayChangeDirectories()) {
-            req.ax_out = 0xFF;
-            return 0xFF;
-        }
         if (vfs.isLocalDrive(drv)) {
             const res = try vfs.localUserFunc(drv, req.func_bl, req.dx, buf);
             req.ax_out = res.al;
@@ -1381,6 +1397,15 @@ noinline fn frameCall(func: usize, block: usize, mem: UserMem) DispatchOutcome {
         break :blk netfrm.send(&buf, io.len);
     };
     return .{ .ok = res.value() };
+}
+
+/// Function 267: `len` random bytes (`random`). 0xFF: there are none yet.
+fn randomCall(address: usize, len: usize, mem: UserMem) DispatchOutcome {
+    if (len == 0 or len > random.MAX_LEN) return .{ .ok = 0xFFFF };
+    var buf: [random.MAX_LEN]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    if (!random.fill(buf[0..len])) return .{ .ok = 0xFF };
+    return .{ .ok = if (mem.copyToUser(address, buf[0..len])) 0 else 0xFFFF };
 }
 
 /// Functions 263 and 264: TCP connections (`socmgr`).
@@ -1678,6 +1703,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             }
             var fcb12: [12]u8 = undefined;
             if (!mem.copyFromUser(&fcb12, a0)) break :blk .{ .ok = 0xFFFF };
+            if (logon.hasLoggedOff()) break :blk .{ .ok = 0xFF };
             break :blk .{ .ok = domgr.activate(&fcb12) };
         },
         250 => blk: {
@@ -1693,6 +1719,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             const done = logon.call(@truncate(a0), &name) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             break :blk .{ .ok = if (done) 0 else 0xFF };
         },
+        267 => if (random.enabled) randomCall(a0, a1, mem) else .{ .ok = 0xFFFF },
         265 => if (waitmgr.enabled) waitCall(a0, a1, a2, mem) else .{ .ok = -1 },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },

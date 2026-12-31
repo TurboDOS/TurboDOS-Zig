@@ -773,6 +773,7 @@ fn waitForReturn(buf: *[MAX_LINE_LEN]u8) bool {
 /// a global command. See `logon`.
 fn runLogon(log: *netreq.Session) void {
     log.privileged = true;
+    vfs.resetDirectories(); // `LOGON` and its files are in the root
     const log_count = log.log_count;
     for ([_]u8{ logon.USER, 0 }) |user| {
         log.user = user;
@@ -799,6 +800,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
     }
 
     osntry.initSession();
+    vfs.resetDirectories(); // of a process that had this number before
     if (netreq.currentSession()) |log| {
         if (session.current()) |s| logon.begin(s, log);
     } else |_| {}
@@ -823,7 +825,10 @@ pub fn shellProc(_: usize) callconv(.c) void {
         if (session.isCurrentExiting()) break;
         conmgr.clearAbort();
         // What a program has left behind after the log-off is not for the next user.
-        if (logon.hasLoggedOff()) cancelDoAndLines();
+        if (logon.hasLoggedOff()) {
+            cancelDoAndLines();
+            vfs.resetDirectories(); // they are not for the next user
+        }
         if (activeLineState().nextPendingCommand()) |split| {
             executeSingleCommand(split) catch |err| {
                 switch (err) {

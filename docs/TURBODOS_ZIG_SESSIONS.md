@@ -210,6 +210,7 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
 4. **Step S4 — Telnet (`RFC 856 BINARY`) & SSH integration:**
    - Wire PTY sessions into the future TCP/IP stack (and/or `pcsmp` Telnet binary-option support) with VMS-style detach/reconnect and clean 8-bit XMODEM/ZMODEM over both SSH and Telnet.
    - **Implemented:** the terminals for it (`PTYMGR`, functions 245 to 247 and 265): `docs/TURBODOS_ZIG_TERMINALS.md`. This includes the attention key `D`, and sessions that go on when their holder ends. In such a session the digits ring the bell.
+   - **Implemented:** the Telnet server `TELNETD`, with `BINARY` and with sessions to come back to: `docs/TURBODOS_ZIG_TELNET.md`. SSH is still to come.
 
 ---
 

@@ -2780,6 +2780,11 @@ fn lookupOpenHandle(drv: u8, fcb: *const [36]u8) ?*OpenHandle {
 
 // --- FATDIR (`T-41`) Operations ---
 
+/// The root directory is the current one again, for this session. Doesn't need the disk.
+pub fn resetDirectory(drv: u8) void {
+    currentFs().cwds[drv].reset();
+}
+
 pub fn chdir(drv: u8, raw_path: []const u8) Error!u8 {
     if (isDriveLockedByOther(drv)) return 5;
     const vol = try ensureMounted(drv);

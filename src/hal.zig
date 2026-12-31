@@ -316,6 +316,11 @@ pub fn bootEntropy() u32 {
     return impl.bootEntropy();
 }
 
+/// 32 random bytes from the hardware, each time others. False: there are none now.
+pub fn hardwareRandom(out: *[32]u8) bool {
+    return if (build_options.has_rndmgr) impl.hardwareRandom(out) else false;
+}
+
 pub fn shutdown() noreturn {
     impl.shutdown();
 }
