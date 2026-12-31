@@ -289,7 +289,8 @@ fn readSectorWithRetry(
 ) Error!bool {
     while (true) {
         block_ops.readSectors(dev_idx, lba, 1, out) catch |err| {
-            if (!interactive) return err;
+            // Nothing that the user does brings the old medium back.
+            if (!interactive or blkdev.isMediaOther(dev_idx)) return err;
             const info: netreq.DiskErrorInfo = .{
                 .err_type = 0, // Read Error
                 .drive = drv_idx,
@@ -315,6 +316,7 @@ fn writeSectorWithRetry(drv_idx: u8, dev_idx: u8, lba: u64, data: *const [512]u8
     while (true) {
         block_ops.writeSectors(dev_idx, lba, 1, data) catch |err| {
             if (err == error.ReadOnly) return error.ReadOnly;
+            if (blkdev.isMediaOther(dev_idx)) return err;
             const info: netreq.DiskErrorInfo = .{
                 .err_type = 1, // Write Error
                 .drive = drv_idx,
@@ -899,11 +901,14 @@ pub const SessionFsState = struct {
     cwds: [MAX_DRIVES]DriveCwd = @splat(.{}),
     last_search: LastSearch = .{},
     kernel_open_mode: bool = false,
+    /// The medium of each disk from which its program last read sectors itself.
+    raw_media: [blkdev.MAX_DEVICES]?u32 = @splat(null),
 
     pub fn reset(self: *SessionFsState) void {
         for (&self.cwds) |*c| c.reset();
         self.last_search = .{};
         self.kernel_open_mode = false;
+        self.raw_media = @splat(null);
     }
 };
 
@@ -979,6 +984,13 @@ pub const SessionFsIter = *const fn (ctx: *anyopaque, visit: SessionFsVisitor) v
 const DriveLock = struct {
     locked: bool = false,
     owner_session: u16 = 0,
+    /// The medium that was locked is gone. This doesn't lock anything, but its
+    /// owner can't read or write sectors before it has unlocked the drive.
+    lost: bool = false,
+
+    fn isOfOther(self: *const DriveLock, sid: u16) bool {
+        return self.locked and !self.lost and self.owner_session != sid;
+    }
 };
 
 var block_ops: BlockOps = default_block_ops;
@@ -1369,16 +1381,55 @@ pub fn invalidateDevice(dev_idx: u8) bool {
     return true;
 }
 
+/// The medium is gone, or there is another one. What wasn't written yet is lost,
+/// and the files that are open return errors until they are closed.
+pub fn mediaChanged(dev_idx: u8) void {
+    for (&open_handles) |*h| {
+        if (h.used and driveUsesDevice(h.drv, dev_idx)) h.damaged = true;
+    }
+    for (&shared_files) |*sf| {
+        if (sf.ref_count > 0 and driveUsesDevice(sf.drv, dev_idx)) {
+            sf.dirty_meta = false;
+            // Never the same file as one on the new medium.
+            sf.drv = 0xFF;
+        }
+    }
+    for (&sector_cache) |*slot| {
+        if (slot.dev_idx == dev_idx) slot.* = .{};
+    }
+    for (0..MAX_DRIVES) |drv| {
+        if (driveUsesDevice(@intCast(drv), dev_idx)) {
+            drive_locks[drv].lost = drive_locks[drv].locked;
+            unmountDriveSlot(@intCast(drv));
+        }
+    }
+}
+
+/// Whether a program may still read, write or flush sectors: not after the
+/// medium that it has locked was changed.
+pub fn hasLostLock(dev_idx: u8) bool {
+    const cur_sid = currentFs().session_id;
+    for (&drive_locks, 0..) |*l, drv| {
+        if (l.locked and l.lost and l.owner_session == cur_sid and driveUsesDevice(@intCast(drv), dev_idx)) return true;
+    }
+    return false;
+}
+
+/// For each disk, the medium that the program of this session knows.
+pub fn rawMedia() *[blkdev.MAX_DEVICES]?u32 {
+    return &currentFs().raw_media;
+}
+
 pub fn isDriveLockedByOther(drv: u8) bool {
     const cur_sid = currentFs().session_id;
-    return drv < MAX_DRIVES and drive_locks[drv].locked and drive_locks[drv].owner_session != cur_sid;
+    return drv < MAX_DRIVES and drive_locks[drv].isOfOther(cur_sid);
 }
 
 pub fn isRangeLockedByOther(dev_idx: u8, start_lba: u64, sector_count: u64) bool {
     const cur_sid = currentFs().session_id;
     const end_lba = start_lba +| sector_count;
     for (0..MAX_DRIVES) |d| {
-        if (drive_locks[d].locked and drive_locks[d].owner_session != cur_sid and driveUsesDevice(@intCast(d), dev_idx)) {
+        if (drive_locks[d].isOfOther(cur_sid) and driveUsesDevice(@intCast(d), dev_idx)) {
             if (start_lba == 0) return true;
             if (resolveDriveRange(@intCast(d))) |r| {
                 if (rangesOverlap(start_lba, end_lba, r.start, r.end)) return true;
@@ -1397,7 +1448,7 @@ pub fn lockDrive(drv: u8, lock: bool) u8 {
         var overlap: [MAX_DRIVES]bool = @splat(false);
         for (0..MAX_DRIVES) |d| {
             if (drivesOverlap(drv, @intCast(d))) {
-                if (drive_locks[d].locked and drive_locks[d].owner_session != cur_sid) return 0xFF;
+                if (drive_locks[d].isOfOther(cur_sid)) return 0xFF;
                 if (hasOpenFilesOnDrive(@intCast(d))) return 0xFF;
                 overlap[d] = true;
             }
@@ -1422,7 +1473,7 @@ pub fn lockDrive(drv: u8, lock: bool) u8 {
         }
         return 0;
     } else {
-        if (drive_locks[drv].locked and drive_locks[drv].owner_session != cur_sid) return 0xFF;
+        if (drive_locks[drv].isOfOther(cur_sid)) return 0xFF;
         var overlap: [MAX_DRIVES]bool = @splat(false);
         for (0..MAX_DRIVES) |d| {
             if (drivesOverlap(drv, @intCast(d))) {
@@ -1430,7 +1481,8 @@ pub fn lockDrive(drv: u8, lock: bool) u8 {
             }
         }
         for (0..MAX_DRIVES) |d| {
-            if (overlap[d] and drive_locks[d].locked and drive_locks[d].owner_session == cur_sid) {
+            // What overlapped on a lost medium can't be known any more.
+            if ((overlap[d] or drive_locks[d].lost) and drive_locks[d].locked and drive_locks[d].owner_session == cur_sid) {
                 drive_locks[d] = .{};
             }
         }
@@ -1690,7 +1742,12 @@ fn promptNotReady(drv_idx: u8, interactive: bool) Error!bool {
     };
     const choice = netreq.promptDiskError(&info, 0xFFFF) orelse return error.NotReady;
     return switch (choice) {
-        'R', 'r' => true,
+        'R', 'r' => {
+            // Perhaps a medium was put in while the question was there.
+            const dev_idx = drives[drv_idx].dev_idx;
+            if (blkdev.takeMediaChange(dev_idx)) mediaChanged(dev_idx);
+            return true;
+        },
         else => error.ServerAbort,
     };
 }
@@ -3318,8 +3375,8 @@ pub fn makeLen(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
 }
 
 pub fn fClose(drv: u8, fcb: *[36]u8) Error!u8 {
-    const vol = try ensureMountedMut(drv);
     const partial = (fcb[5] & 0x80) != 0;
+    // Before the drive is looked at: its medium may be gone.
     if (lookupOpenHandle(drv, fcb)) |handle| {
         if (handle.damaged) {
             if (!partial) {
@@ -3329,6 +3386,9 @@ pub fn fClose(drv: u8, fcb: *[36]u8) Error!u8 {
             }
             return 0xFF;
         }
+    }
+    const vol = try ensureMountedMut(drv);
+    if (lookupOpenHandle(drv, fcb)) |handle| {
         const shared = &shared_files[handle.shared_idx];
         if (shared.dirty_meta and !vol.read_only and
             (shared.last_writer_session == handle.owner_session or shared.last_writer_session == 0 or shared.ref_count == 1))
@@ -7137,4 +7197,57 @@ test "partition-overlap detection across drive aliases, missing-disk hw_ro, and 
     rec_d[2] = 0x17;
     @memset(rec_d[3..14], '?');
     try std.testing.expectEqual(@as(u8, 0), try fatdirFind(3, &rec_d));
+}
+
+test "another medium: open files are damaged, nothing of the old one is written to it" {
+    const alloc = std.testing.allocator;
+    const total_secs: usize = 600;
+    const img = try alloc.alloc(u8, total_secs * 512);
+    defer alloc.free(img);
+    @memset(img, 0);
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    setFat12(img, 1, 0, 0xFF8);
+    setFat12(img, 1, 1, 0xFFF);
+    @memcpy(img[3 * 512 ..][0 .. 2 * 512], img[1 * 512 ..][0 .. 2 * 512]);
+    const fresh = try alloc.dupe(u8, img);
+    defer alloc.free(fresh);
+
+    var old: TestDisk = .{ .data = img };
+    var new: TestDisk = .{ .data = fresh };
+    test_disks = @splat(null);
+    test_disks[0] = &old;
+    reset();
+    setBlockOps(test_block_ops);
+    defer {
+        test_disks = @splat(null);
+        reset();
+        resetBlockOps();
+    }
+    configureDrive(1, 0, 0);
+
+    var fcb = makeFcb(2, "OLD     DAT");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, 0x80, &fcb));
+    var dma: [128]u8 = @splat(0x5A);
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &fcb, &dma));
+
+    // Out, and another one in. The file is the first on both.
+    test_disks[0] = &new;
+    mediaChanged(0);
+    var fcb2 = makeFcb(2, "NEW     DAT");
+    try std.testing.expectEqual(@as(u8, 0), try fMake(1, 0, 0x80, &fcb2));
+    @memset(&dma, 0xC3);
+    try std.testing.expectEqual(@as(u8, 0), try fWriteSeq(1, &fcb2, &dma));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fWriteSeq(1, &fcb, &dma));
+    try std.testing.expectEqual(@as(u8, 0xFF), try fClose(1, &fcb));
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &fcb2));
+    try std.testing.expectEqual(@as(usize, 0), openFileCount());
+    try std.testing.expect(std.mem.indexOf(u8, fresh, "OLD     DAT") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fresh, "NEW     DAT") != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, fresh, 0x5A) == null);
+
+    // Out, and nothing in: closing doesn't ask for the medium.
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &fcb2));
+    test_disks[0] = null;
+    mediaChanged(0);
+    try std.testing.expectEqual(@as(u8, 0xFF), try fClose(1, &fcb2));
 }

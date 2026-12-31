@@ -23,6 +23,7 @@ const GenConfig = struct {
     has_usbisp: bool = false,
     has_usbmgr: bool = false,
     has_kbdusb: bool = false,
+    has_dskusb: bool = false,
     has_cktvio: bool = false,
     has_cktpan: bool = false,
     has_disk_virtio: bool = false,
@@ -139,6 +140,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_usbmgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "KBDUSB")) {
                 cfg.has_kbdusb = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "DSKUSB")) {
+                cfg.has_dskusb = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
                 cfg.has_cktvio = true;
                 cfg.bindings.cktdra = .cktvio;
@@ -179,6 +182,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.has_lod386 and cfg.arch.? != .x86_64) std.process.fatal("{s}: LOD386 needs ARCH_X86_64", .{gen_path});
     if (cfg.has_socmgr and !cfg.has_netfrm) std.process.fatal("{s}: SOCMGR needs NETFRM", .{gen_path});
     if (cfg.has_usbmgr != cfg.has_usbisp) std.process.fatal("{s}: USBMGR and its host controller USBISP go together", .{gen_path});
+    if (cfg.has_dskusb and !cfg.has_usbmgr) std.process.fatal("{s}: DSKUSB needs USBMGR", .{gen_path});
     if (cfg.has_kbdusb and !cfg.has_usbmgr) std.process.fatal("{s}: KBDUSB needs USBMGR", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
@@ -211,8 +215,8 @@ pub fn build(b: *std.Build) void {
     if (test_blk and !gen_cfg.has_disk_virtio) {
         std.process.fatal("{s}: -Dtest_blk=true requires DISK_VIRTIO in .GEN", .{gen_path});
     }
-    if (gen_cfg.has_vfs_fat32 and !gen_cfg.has_disk_virtio) {
-        std.process.fatal("{s}: VFS_FAT32 requires DISK_VIRTIO in .GEN", .{gen_path});
+    if (gen_cfg.has_vfs_fat32 and !gen_cfg.has_disk_virtio and !gen_cfg.has_dskusb) {
+        std.process.fatal("{s}: VFS_FAT32 requires DISK_VIRTIO or DSKUSB in .GEN", .{gen_path});
     }
 
     const par_path = deriveParPath(b.allocator, gen_path);
@@ -282,6 +286,8 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_kbdusb", gen_cfg.has_kbdusb);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan);
+    opts.addOption(bool, "has_dskusb", gen_cfg.has_dskusb);
+    opts.addOption(bool, "has_disk", gen_cfg.has_disk_virtio or gen_cfg.has_dskusb);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
     opts.addOption(bool, "has_vfs_fat32", gen_cfg.has_vfs_fat32);
     opts.addOption(bool, "has_lod386", gen_cfg.has_lod386);
@@ -697,6 +703,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const usb_msc_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/usb_msc.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     // Both also run the tests of usb_bus.zig, and usb_kbd.zig those of hid_keys.zig.
     const isp1760_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -1011,6 +1024,7 @@ pub fn build(b: *std.Build) void {
     const run_uart_tests = b.addRunArtifact(uart_tests);
     const run_vt100_tests = b.addRunArtifact(vt100_tests);
     const run_isp1760_tests = b.addRunArtifact(isp1760_tests);
+    const run_usb_msc_tests = b.addRunArtifact(usb_msc_tests);
     const run_usb_kbd_tests = b.addRunArtifact(usb_kbd_tests);
     const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
@@ -1047,6 +1061,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_uart_tests.step);
     test_step.dependOn(&run_vt100_tests.step);
     test_step.dependOn(&run_isp1760_tests.step);
+    test_step.dependOn(&run_usb_msc_tests.step);
     test_step.dependOn(&run_usb_kbd_tests.step);
     test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);

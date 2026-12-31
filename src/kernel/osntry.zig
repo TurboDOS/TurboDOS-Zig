@@ -920,8 +920,8 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
     return tdosUserFuncWithMem(req, buf, null);
 }
 
-const use_diskio_bounce_mutex = !builtin.is_test and vfs.has_disk_virtio;
-const DiskioBounce = if (vfs.has_disk_virtio) struct {
+const use_diskio_bounce_mutex = !builtin.is_test and vfs.has_disk;
+const DiskioBounce = if (vfs.has_disk) struct {
     var buf: [8 * 512]u8 = undefined;
     var mutex = if (use_diskio_bounce_mutex) dspchr.Semaphore.init(1) else struct {}{};
 } else struct {};
@@ -1060,7 +1060,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                     req.ax_out = 32;
                     return 32;
                 }
-                if (comptime vfs.has_disk_virtio) {
+                if (comptime vfs.has_disk) {
                     if (std.mem.eql(u8, b[0..8], "DISKIO  ")) {
                         req.ax_out = 48;
                         return 48;
@@ -1202,7 +1202,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
             },
             48 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 }
@@ -1231,7 +1231,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return 0xFF;
             },
             49 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 }
@@ -1267,7 +1267,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 return 0xFF;
             },
             50 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 } else {
@@ -1275,7 +1275,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
             },
             51 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 } else {
@@ -1287,7 +1287,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
             },
             52 => {
-                if (comptime !vfs.has_disk_virtio) {
+                if (comptime !vfs.has_disk) {
                     req.ax_out = 0xFF;
                     return 0xFF;
                 }

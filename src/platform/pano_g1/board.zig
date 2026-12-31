@@ -4,7 +4,7 @@
 //! two devices that show the same: the screen (`CONVGA`), and registers that
 //! look like a 16550 (`CONUART`), which are read and typed on over JTAG; the USB
 //! keyboard (`KBDUSB`) types on both. The USB bus (`USBMGR`) is on an ISP1760
-//! (`USBISP`). The timer
+//! (`USBISP`), with USB sticks (`DSKUSB`) as the disks 0 and 1. The timer
 //! and the devices reach the CPU through VexRiscv's own interrupt mask and
 //! pending registers, so there is no PLIC, and the machine-mode monitor is
 //! only used to start the kernel. Registers: `docs/registers.md` of the FPGA
@@ -18,6 +18,7 @@ const uart = @import("../../drivers/uart16550.zig");
 const vga = @import("../../drivers/pano_vga.zig");
 const isp1760 = @import("../../drivers/isp1760.zig");
 const usb_bus = @import("../../drivers/usb_bus.zig");
+const usb_msc = @import("../../drivers/usb_msc.zig");
 const usb_kbd = @import("../../drivers/usb_kbd.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
 const hal = @import("../../hal.zig");
@@ -82,6 +83,7 @@ var tick_counter: u64 = 0;
 
 var console_rx_handler: ?hal.InterruptHandler = null;
 var console_tx_handler: ?hal.InterruptHandler = null;
+var disk_handler: ?hal.InterruptHandler = null;
 var timer_handler: ?hal.InterruptHandler = null;
 var link_handler: ?hal.InterruptHandler = null;
 var tx_wait_handler: ?hal.TxWaitHandler = null;
@@ -335,12 +337,18 @@ fn usbEnableInterrupt(on: bool) void {
     setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH | if (on) IRQ_USB else 0);
 }
 
-const usb_drivers = if (build_options.has_kbdusb) [_]*const usb_bus.Driver{&usb_kbd.driver} else [_]*const usb_bus.Driver{};
+const usb_drivers = (if (build_options.has_kbdusb) [_]*const usb_bus.Driver{&usb_kbd.driver} else [_]*const usb_bus.Driver{}) ++
+    (if (build_options.has_dskusb) [_]*const usb_bus.Driver{&usb_msc.driver} else [_]*const usb_bus.Driver{});
+
+fn wakeDisk() void {
+    if (disk_handler) |h| h();
+}
 
 fn usbProcess(delay: hal.DelayFn) void {
     const irq: usb_bus.IrqOps = .{ .disable = irqDisable, .restore = irqRestore };
     isp1760.init(USB_BASE, .{ .irq = irq, .reset = usbReset, .enableInterrupt = usbEnableInterrupt });
     if (build_options.has_kbdusb) usb_kbd.init(.{ .irq = irq, .typed = deviceTyped });
+    if (build_options.has_dskusb) usb_msc.init(.{ .irq = irq, .wake = wakeDisk });
     const state = irqDisable();
     usb_bus.init(&isp1760.host, &usb_drivers, delay);
     irqRestore(state);
@@ -448,7 +456,7 @@ pub fn setInterruptHandler(source: hal.InterruptSource, handler: ?hal.InterruptH
             link_handler = handler;
             if (build_options.has_circuit and handler != null) pano_eth.enableInterrupt();
         },
-        .disk => {},
+        .disk => disk_handler = handler,
     }
 }
 
@@ -534,6 +542,45 @@ pub fn linkSend(frame: []const u8) bool {
 
 pub fn linkTryReceive(buf: []u8) ?usize {
     return pano_eth.tryReceiveFrame(buf);
+}
+
+pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
+    usb_msc.setWaitHandler(handler);
+}
+
+pub fn diskCount() usize {
+    return usb_msc.UNITS;
+}
+
+pub fn diskInfo(idx: usize) ?hal.DiskInfo {
+    const i = usb_msc.info(idx) orelse return null;
+    var out: hal.DiskInfo = .{
+        .sector_count = i.sector_count,
+        .sector_size = usb_msc.SECTOR,
+        .read_only = i.read_only,
+        .flush_supported = true,
+        .media = i.media,
+        .name_len = 4,
+    };
+    out.name[0..4].* = "usb0".*;
+    out.name[3] += @intCast(idx);
+    return out;
+}
+
+pub fn diskIsComplete(idx: usize) bool {
+    return usb_msc.isComplete(idx);
+}
+
+pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) hal.DiskError!void {
+    return usb_msc.readSectors(idx, lba, count, buf);
+}
+
+pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) hal.DiskError!void {
+    return usb_msc.writeSectors(idx, lba, count, buf);
+}
+
+pub fn diskFlush(idx: usize) hal.DiskError!void {
+    return usb_msc.flush(idx);
 }
 
 /// tdfsd tells a restarted machine by a new number, and this board has no clock

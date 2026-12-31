@@ -34,6 +34,8 @@ const SCAN_EVERY = 5; // looks
 pub const MAX_DEVICES = 8;
 /// The most data of a control transfer, and so of a configuration.
 pub const MAX_CONTROL = 256;
+/// The most data of a bulk transfer.
+pub const MAX_BULK = 8192;
 /// The largest packet of an interrupt endpoint.
 pub const MAX_INTERRUPT = 64;
 
@@ -62,6 +64,22 @@ pub const IrqOps = struct {
 /// Gets what an interrupt endpoint sent. Interrupts are off.
 pub const DataFn = *const fn (data: []const u8) void;
 
+/// A transfer on a bulk endpoint. It belongs to the class driver, one for each
+/// endpoint, because the toggle and ping state go on from one to the next.
+pub const Bulk = struct {
+    /// `max_packet` is that of the endpoint.
+    target: Target,
+    endpoint: u4,
+    in: bool,
+    toggle: bool = false,
+    ping: bool = false,
+    state: enum { idle, busy, done, stalled, failed } = .idle,
+    /// How much was asked for, and then how much was moved.
+    len: usize = 0,
+    /// The transfer has ended. Interrupts are off.
+    on_done: *const fn () void,
+};
+
 /// A host controller. There is one, whose root port leads to a hub.
 pub const Host = struct {
     /// Resets everything, up to the root port. Pipes are closed after it.
@@ -75,6 +93,15 @@ pub const Host = struct {
     /// that of the endpoint. Returns the pipe, or null if there is none left.
     openInterrupt: *const fn (t: Target, endpoint: u4, on_data: DataFn) ?u8,
     closeInterrupt: *const fn (pipe: u8) void,
+    /// A place for bulk transfers, one at a time. Null: all are in use.
+    openBulk: *const fn () ?u8,
+    /// Ends the transfer that is under way there, without `on_done`.
+    cancelBulk: *const fn (slot: u8) void,
+    closeBulk: *const fn (slot: u8) void,
+    /// Up to MAX_BULK bytes. An OUT transfer sends `data`; an IN transfer asks
+    /// for `len` bytes, which `readBulk` gets when it is done.
+    startBulk: *const fn (slot: u8, b: *Bulk, data: []const u8, len: usize) void,
+    readBulk: *const fn (slot: u8, out: []u8) void,
 };
 
 /// A class driver.
@@ -106,9 +133,9 @@ const Device = struct {
     drivers: u8 = 0,
 };
 
-var host: *const Host = undefined;
+pub var host: *const Host = undefined;
 var drivers: []const *const Driver = &.{};
-var delay: DelayFn = undefined;
+pub var delay: DelayFn = undefined;
 /// The address of a device is its place in the table, plus 1. The hub at the
 /// root has place 0.
 var devices: [MAX_DEVICES]Device = @splat(.{});
@@ -448,7 +475,24 @@ const TestBus = struct {
     }
     fn closePipe(_: u8) void {}
 
-    const test_host: Host = .{ .start = start, .stop = stop, .control = control, .openInterrupt = openPipe, .closeInterrupt = closePipe };
+    fn openBulk() ?u8 {
+        return null;
+    }
+    fn startBulk(_: u8, _: *Bulk, _: []const u8, _: usize) void {}
+    fn readBulk(_: u8, _: []u8) void {}
+
+    const test_host: Host = .{
+        .start = start,
+        .stop = stop,
+        .control = control,
+        .openInterrupt = openPipe,
+        .closeInterrupt = closePipe,
+        .openBulk = openBulk,
+        .cancelBulk = closePipe,
+        .closeBulk = closePipe,
+        .startBulk = startBulk,
+        .readBulk = readBulk,
+    };
 
     /// Until the script takes the hub away.
     fn go(list: []const *const Driver) !void {

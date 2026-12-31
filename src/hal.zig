@@ -26,6 +26,8 @@ pub const DiskInfo = struct {
     sector_size: u32 = 512,
     read_only: bool = false,
     flush_supported: bool = false,
+    /// Another number: another medium, or none.
+    media: u32 = 0,
     name: [16]u8 = @splat(0),
     name_len: u8 = 0,
 
@@ -278,37 +280,37 @@ pub fn linkTryReceive(buf: []u8) ?usize {
 }
 
 pub fn setDiskWaitHandler(handler: ?DiskWaitHandler) void {
-    if (!build_options.has_disk_virtio) return;
+    if (!build_options.has_disk) return;
     impl.setDiskWaitHandler(handler);
 }
 
 pub fn diskCount() usize {
-    if (!build_options.has_disk_virtio) return 0;
+    if (!build_options.has_disk) return 0;
     return impl.diskCount();
 }
 
 pub fn diskInfo(idx: usize) ?DiskInfo {
-    if (!build_options.has_disk_virtio) return null;
+    if (!build_options.has_disk) return null;
     return impl.diskInfo(idx);
 }
 
 pub fn diskIsComplete(idx: usize) bool {
-    if (!build_options.has_disk_virtio) return true;
+    if (!build_options.has_disk) return true;
     return impl.diskIsComplete(idx);
 }
 
 pub fn diskReadSectors(idx: usize, lba: u64, count: usize, buf: []u8) DiskError!void {
-    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    if (!build_options.has_disk) return error.InvalidDevice;
     return impl.diskReadSectors(idx, lba, count, buf);
 }
 
 pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) DiskError!void {
-    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    if (!build_options.has_disk) return error.InvalidDevice;
     return impl.diskWriteSectors(idx, lba, count, buf);
 }
 
 pub fn diskFlush(idx: usize) DiskError!void {
-    if (!build_options.has_disk_virtio) return error.InvalidDevice;
+    if (!build_options.has_disk) return error.InvalidDevice;
     return impl.diskFlush(idx);
 }
 
