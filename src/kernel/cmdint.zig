@@ -769,20 +769,11 @@ fn waitForReturn(buf: *[MAX_LINE_LEN]u8) bool {
     return !session.isCurrentExiting();
 }
 
-/// The current directories of the user who has left are not for the next one, and
-/// `LOGON` and its files are in none of them. An older tdfsd has one directory for
-/// all sessions of this machine: that one stays, others may be working there.
-fn resetDirectories() void {
-    for (0..16) |drive| {
-        if (vfs.hasOwnDirectory(@intCast(drive))) _ = vfs.chdir(@intCast(drive), "/") catch {};
-    }
-}
-
 /// Nobody is logged on: runs `LOGON` from drive A, from the library for it or as
 /// a global command. See `logon`.
 fn runLogon(log: *netreq.Session) void {
     log.privileged = true;
-    resetDirectories();
+    vfs.resetDirectories(); // `LOGON` and its files are in the root
     const log_count = log.log_count;
     for ([_]u8{ logon.USER, 0 }) |user| {
         log.user = user;
@@ -809,7 +800,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
     }
 
     osntry.initSession();
-    resetDirectories(); // of a process that had this number before
+    vfs.resetDirectories(); // of a process that had this number before
     if (netreq.currentSession()) |log| {
         if (session.current()) |s| logon.begin(s, log);
     } else |_| {}
@@ -836,7 +827,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
         // What a program has left behind after the log-off is not for the next user.
         if (logon.hasLoggedOff()) {
             cancelDoAndLines();
-            resetDirectories();
+            vfs.resetDirectories(); // they are not for the next user
         }
         if (activeLineState().nextPendingCommand()) |split| {
             executeSingleCommand(split) catch |err| {
