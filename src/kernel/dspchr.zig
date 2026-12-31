@@ -209,8 +209,13 @@ pub const Dispatcher = struct {
             return;
         }
 
-        if (curr.stack_base != 0 and !memmgr.checkStackCanary(curr.stack_base)) {
-            @panic("dspchr: stack canary corrupted before context switch");
+        if (curr.stack_base != 0) {
+            if (!memmgr.checkStackCanary(curr.stack_base)) {
+                @panic("dspchr: stack canary corrupted before context switch");
+            }
+            if (!memmgr.checkStackHeadroom(curr.stack_base, memmgr.STACK_MIN_HEADROOM)) {
+                @panic("dspchr: kernel stack nearly full before context switch");
+            }
         }
 
         next.state = .running;
