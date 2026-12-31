@@ -30,7 +30,7 @@ from run_services import ARCHS, expect, services, wait_state  # noqa: E402
 from run_sessions import ROOT, ZIG, QemuSession, make_par, rv32_bios_args, start_tdfsd  # noqa: E402
 
 FUZZ_SECONDS = float(os.environ.get("FUZZ_SECONDS", "15"))
-PROGRAMS = ["SERVICE", "NETTST", "TCPIP", "SHUTDOWN", "VER", "TYPE"]
+PROGRAMS = ["SERVICE", "NETTST", "TCPIP", "SHUTDOWN", "VER", "TYPE", "RAW8TST"]
 MAC = bytes.fromhex("525400000a01")
 IP = bytes([10, 99, 0, 2])
 PEER_MAC = bytes.fromhex("020000000001")
@@ -250,6 +250,15 @@ def test_ping(m: Machine) -> None:
         assert lines.replace("\n", "\r\n") in out, "the file came wrong"
         assert count[0] >= 20 and count[1] >= count[0] * 0.95, f"{count[1]} of {count[0]} pings answered"
         print(f"{m.arch}: {count[1]} of {count[0]} pings answered beside a file transfer", flush=True)
+
+        # A program that polls the keyboard in a loop doesn't keep TCPIP from running.
+        sess.run_cmd("RAW8TST LOOP", b"RAW8_READY")
+        start = time.monotonic()
+        for seq in range(5000):
+            assert net.ping(1000 + seq, b"x" * 1000, 2), f"no answer beside a program that polls, ping {seq}"
+        print(f"{m.arch}: 5000 pings beside a program that polls took {time.monotonic() - start:.1f} s", flush=True)
+        sess.proc.stdin.write(b"X")  # not what it expects, so it ends
+        sess.wait_for(b"0A}")
 
         # Without its file server, the machine still answers, and then goes on.
         net.tdfsd_gone = True
