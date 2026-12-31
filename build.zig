@@ -11,6 +11,7 @@ pub const Arch = enum {
 pub const Platform = enum {
     qemu_riscv_virt,
     pc,
+    pano_g1,
 };
 
 const GenConfig = struct {
@@ -19,6 +20,7 @@ const GenConfig = struct {
     has_stdslave: bool = false,
     has_conuart: bool = false,
     has_cktvio: bool = false,
+    has_cktpan: bool = false,
     has_disk_virtio: bool = false,
     has_vfs_fat32: bool = false,
     has_lod386: bool = false,
@@ -113,6 +115,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.arch = .x86_64;
             } else if (std.ascii.eqlIgnoreCase(tok, "PLAT_QEMU_VIRT")) {
                 cfg.platform = .qemu_riscv_virt;
+            } else if (std.ascii.eqlIgnoreCase(tok, "PLAT_PANO_G1")) {
+                cfg.platform = .pano_g1;
             } else if (std.ascii.eqlIgnoreCase(tok, "PLAT_PC")) {
                 cfg.platform = .pc;
             } else if (std.ascii.eqlIgnoreCase(tok, "STDSLAVE")) {
@@ -122,6 +126,9 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
                 cfg.has_cktvio = true;
                 cfg.bindings.cktdra = .cktvio;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CKTPAN")) {
+                cfg.has_cktpan = true;
+                cfg.bindings.cktdra = .cktpan;
             } else if (std.ascii.eqlIgnoreCase(tok, "DISK_VIRTIO")) {
                 cfg.has_disk_virtio = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "VFS_FAT32")) {
@@ -141,12 +148,19 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     }
 
     if (cfg.arch == null) std.process.fatal("{s}: missing ARCH_RV64, ARCH_RV32 or ARCH_X86_64", .{gen_path});
-    if (cfg.platform == null) std.process.fatal("{s}: missing PLAT_QEMU_VIRT or PLAT_PC", .{gen_path});
+    if (cfg.platform == null) std.process.fatal("{s}: missing PLAT_QEMU_VIRT, PLAT_PC or PLAT_PANO_G1", .{gen_path});
     if ((cfg.arch.? == .x86_64) != (cfg.platform.? == .pc)) std.process.fatal("{s}: ARCH_X86_64 and PLAT_PC go together", .{gen_path});
     if (cfg.has_lod386 and cfg.arch.? != .x86_64) std.process.fatal("{s}: LOD386 needs ARCH_X86_64", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
-    if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
+    if (cfg.platform.? == .pano_g1) {
+        if (cfg.arch.? != .rv32) std.process.fatal("{s}: PLAT_PANO_G1 needs ARCH_RV32", .{gen_path});
+        if (!cfg.has_cktpan) std.process.fatal("{s}: missing CKTPAN", .{gen_path});
+        if (cfg.has_cktvio or cfg.has_disk_virtio) std.process.fatal("{s}: PLAT_PANO_G1 has no virtio devices", .{gen_path});
+    } else {
+        if (cfg.has_cktpan) std.process.fatal("{s}: CKTPAN needs PLAT_PANO_G1", .{gen_path});
+        if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
+    }
 
     return cfg;
 }
@@ -231,6 +245,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
+    opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
     opts.addOption(bool, "has_vfs_fat32", gen_cfg.has_vfs_fat32);
     opts.addOption(bool, "has_lod386", gen_cfg.has_lod386);
@@ -266,6 +281,8 @@ pub fn build(b: *std.Build) void {
         kernel_mod.addAssemblyFile(b.path("src/arch/x86_64/trap.S"));
         kernel_mod.addAssemblyFile(b.path("src/arch/x86_64/switch.S"));
     } else {
+        // The Pano's CPU has no floating point registers to clear or save.
+        if (gen_cfg.platform.? == .pano_g1) kernel_mod.addCMacro("TDOS_NO_FPU", "1");
         kernel_mod.addIncludePath(b.path("src/arch/riscv"));
         kernel_mod.addAssemblyFile(b.path("src/arch/riscv/boot.S"));
         kernel_mod.addAssemblyFile(b.path("src/arch/riscv/trap.S"));
@@ -273,12 +290,12 @@ pub fn build(b: *std.Build) void {
         kernel_mod.addAssemblyFile(b.path("src/arch/riscv/user_enter.S"));
     }
 
-    const exe_name = switch (arch) {
+    const exe_name = if (gen_cfg.platform.? == .pano_g1) "tdos-pano-g1.elf" else switch (arch) {
         .rv64 => "tdos-rv64.elf",
         .rv32 => "tdos-rv32.elf",
         .x86_64 => "tdos-x64.elf",
     };
-    const linker_script = switch (arch) {
+    const linker_script = if (gen_cfg.platform.? == .pano_g1) b.path("src/platform/pano_g1/kernel.ld") else switch (arch) {
         .rv64 => b.path("src/platform/qemu_riscv_virt/kernel_rv64.ld"),
         .rv32 => b.path("src/platform/qemu_riscv_virt/kernel_rv32.ld"),
         .x86_64 => b.path("src/platform/pc/kernel.ld"),

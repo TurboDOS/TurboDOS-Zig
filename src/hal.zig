@@ -96,11 +96,13 @@ pub const arch_name: []const u8 = switch (build_options.arch) {
 pub const platform_name: []const u8 = switch (build_options.platform) {
     .qemu_riscv_virt => "qemu-riscv-virt",
     .pc => "pc",
+    .pano_g1 => "pano-g1",
 };
 
 const impl = switch (build_options.platform) {
     .qemu_riscv_virt => @import("platform/qemu_riscv_virt/board.zig"),
     .pc => @import("platform/pc/board.zig"),
+    .pano_g1 => @import("platform/pano_g1/board.zig"),
 };
 
 /// What the boot loader describes the hardware with, for the sign-on.
