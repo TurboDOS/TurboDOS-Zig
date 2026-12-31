@@ -5,8 +5,8 @@
 //! - Bare drive/user switch (`B:`, `3:`, `3B:`, `B3:`)
 //! - `\` (`CLSCHR`) command chaining
 //! - External program lookup & load (`.R64`/`.R32`/`.X64`, then `.386` with
-//!   `LOD386`; `SRHDRV` + root fallback, `FCD_FIRST` `T-0` reset after
-//!   loading, `USRSAV` restore, `T-28` + `T-0` cleanup)
+//!   `LOD386` and `.CMD` with `EMU86`; `SRHDRV` + root fallback, `FCD_FIRST`
+//!   `T-0` reset after loading, `USRSAV` restore, `T-28` + `T-0` cleanup)
 //! - Pending `BDOS 150` (`P_CLI`) command execution.
 
 const std = @import("std");
@@ -22,6 +22,7 @@ const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 const vfs = if (builtin.is_test) struct {} else @import("vfs.zig");
 const elf_load = if (builtin.is_test) struct {} else @import("elf_load.zig");
 const lod386 = if (builtin.is_test) struct {} else @import("lod386.zig");
+const emu86 = if (builtin.is_test) struct {} else @import("emu86.zig");
 const domgr = if (builtin.is_test) struct {} else @import("domgr.zig");
 const session = if (builtin.is_test) struct {} else @import("session.zig");
 
@@ -521,11 +522,13 @@ fn cancelDoAndLines() void {
 /// File types to try for a command without one, on each drive in turn.
 const default_types = blk: {
     const native: [3]u8 = hal.arch_ext[1..4].*;
-    break :blk if (lod386.enabled) [_][3]u8{ native, "386".* } else [_][3]u8{native};
+    break :blk [_][3]u8{native} ++
+        (if (lod386.enabled) [_][3]u8{"386".*} else [_][3]u8{}) ++
+        (if (emu86.enabled) [_][3]u8{"CMD".*} else [_][3]u8{});
 };
 
-fn isType386(fcb: *const [36]u8) bool {
-    for (fcb[9..12], "386") |c, want| {
+fn isType(fcb: *const [36]u8, comptime file_type: *const [3]u8) bool {
+    for (fcb[9..12], file_type) |c, want| {
         if (c & 0x7F != want) return false; // bit 7 holds a file attribute
     }
     return true;
@@ -589,11 +592,32 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         return;
     }
 
+    // A `.CMD` file is run by the program EMU86, which opens it again.
+    var cmd_name: [12]u8 = @splat(0);
+    if (emu86.enabled and isType(&parsed.fcb, "CMD")) {
+        for (&cmd_name, parsed.fcb[0..12]) |*c, f| c.* = f & 0x7F; // without attributes
+        if (cmd_name[0] == 0) cmd_name[0] = cur_drv + 1;
+        _ = osntry.fClose(&parsed.fcb) catch {};
+
+        parsed.fcb = @splat(0);
+        @memcpy(parsed.fcb[1..9], "EMU86   ");
+        open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], null, cur_drv);
+        if (open_rc != 0 and srh_1based != 0) {
+            open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], srh_1based - 1, cur_drv);
+        }
+        if (open_rc != 0) {
+            conmgr.writeStr(cmd);
+            conmgr.writeStr(" <-- EMU86" ++ hal.arch_ext ++ " not found\r\n");
+            cancelDoAndLines();
+            return;
+        }
+    }
+
     // Save current user (USRSAV in CMDINT.A) and restore on every exit path,
     // while preserving any drive change made via C-14.
     defer netreq.setUser(saved_user) catch {};
 
-    const is_386 = lod386.enabled and isType386(&parsed.fcb);
+    const is_386 = lod386.enabled and isType(&parsed.fcb, "386");
     const tpa_size: usize = if (is_386) lod386.TPA_SIZE else @as(usize, cfg.tpamb) * 1024 * 1024;
 
     var ummu = hal.mmuCreateUser(tpa_size) catch |err| {
@@ -631,6 +655,8 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         try populateBasePage(lod386.TPA_BASE, std.ascii.upperString(&upper, args));
     } else {
         try populateBasePage(elf_load.BASE_PAGE_ADDR, args);
+        if (emu86.enabled and cmd_name[0] != 0 and
+            !hal.copyToUser(elf_load.BASE_PAGE_ADDR + emu86.BASE_PAGE_NAME, &cmd_name)) return error.UserCopyFailed;
     }
 
     osntry.resetProgramState();

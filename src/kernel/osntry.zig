@@ -3,7 +3,7 @@
 //! Strictly CPU- and board-independent: relies only on `dspchr`, `link_v3`,
 //! `netreq`, `vfs`, `fs/tdfsd_fs`, and `conmgr`.
 //!
-//! Implements TurboDOS syscall dispatch (`0..261`, matching `ROADMAP.md` 3.3
+//! Implements TurboDOS syscall dispatch (`0..262`, matching `ROADMAP.md` 3.3
 //! and `PLAN_TURBODOS_ZIG.md` 4.2) for both in-kernel callers (`cmdint`) and
 //! Step 1.6 U-mode `ECALL` callers.
 
@@ -20,6 +20,7 @@ const hal = if (builtin.is_test) struct {
 const dspchr = @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
+const sysgen_par = @import("sysgen_par.zig");
 const vfs = @import("vfs.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 const vterm = @import("vterm.zig");
@@ -73,6 +74,7 @@ const domgr = if (builtin.is_test) struct {
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
 const lod386 = @import("lod386.zig");
+const emu86 = @import("emu86.zig");
 
 pub const Error = error{
     Aborted,
@@ -333,6 +335,8 @@ pub fn endProgramCleanup() void {
     var regs: netreq.Regs = .{ .cl = 28 };
     netreq.callTFunction(&regs, null, null, null) catch {};
     netreq.resetSession() catch {};
+    // The flags that a program set with T-13 end with it.
+    if (emu86.enabled) netreq.setCompat(sysgen_par.readConfig().compat) catch {};
 }
 
 // --- Console syscalls (1, 2, 3, 4, 6, 9, 10, 11, 110) ---
@@ -991,7 +995,6 @@ pub const DispatchOutcome = union(enum) {
 };
 
 pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
-    _ = a1;
     _ = a2;
 
     if (func == 0) {
@@ -1085,6 +1088,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
         },
         28 => .{ .ok = @intCast(drvWriteProtect() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF }) },
         29 => .{ .ok = @intCast(drvRoVec() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
+        31 => if (emu86.enabled) emu86.diskParameterBlock(a0, mem) else .{ .ok = 0xFFFF },
         32 => .{ .ok = @intCast(fUserNum(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         37 => .{ .ok = @intCast(drvReset(@truncate(a0)) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF }) },
         46 => blk: {
@@ -1215,6 +1219,7 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
             break :blk .{ .ok = domgr.activate(&fcb12) };
         },
         256...261 => .{ .ok = vfs.vfsNotSupported() },
+        262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },
     };
     return outcome;

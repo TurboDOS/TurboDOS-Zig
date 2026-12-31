@@ -206,6 +206,19 @@ pub fn loggedDriveMask() u16 {
     return mask;
 }
 
+/// `T-21` without a change: `bl` = ready, `bh` = write-protected.
+pub fn driveStatus(drv_idx: u8) Error!netreq.Regs {
+    const drv = try resolveDriveIndex(drv_idx);
+    var regs = if (drive_table[drv] != .local) try tdfsd_fs.driveStatus(drv) else blk: {
+        if (comptime !has_vfs_fat32) return error.LocalDriveNotImplemented;
+        lockFatFs();
+        defer unlockFatFs();
+        break :blk fat_fs.driveStatus(drv);
+    };
+    if (isDriveRo(drv)) regs.bh = 0xFF;
+    return regs;
+}
+
 pub fn roDriveMask() Error!u16 {
     var mask: u16 = ro_vector;
     for (0..16) |i| {
