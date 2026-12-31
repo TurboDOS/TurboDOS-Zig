@@ -127,6 +127,14 @@ With `AUTUSR = 0xFF` in the `.PAR` file, `LOGON` asks for a user id and a passwo
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_logon.py
 ```
 
+## Automatic loading (`COLDSTRT.AUT` / `WARMSTRT.AUT` / `AUTOLOAD`)
+
+The commands in `COLDSTRT.AUT` run once when the machine has started, and those in `WARMSTRT.AUT` each time a session would ask for a command. `AUTOLOAD` writes such files. See `docs/TURBODOS_ZIG_AUTOLOAD.md`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_autoload.py
+```
+
 ## TCP/IP (`NETFRM` / `TCPIP`)
 
 `TCPIP` runs as a service and gives the machine an IPv4 address on the card that it uses for tdfsd. It answers ping, and other programs have TCP connections through it; `ECHOD` is an example. `TELNETD` is a Telnet server whose sessions begin with `LOGON`: see `docs/TURBODOS_ZIG_TELNET.md`. The SSH server `SSHD` is in TurboDOS86 (`tools/sshd`). TCP/IP is a program outside the kernel, with zmoltcp (`third_party/zmoltcp`); the kernel module `NETFRM` hands it the frames, and `SOCMGR` connects it with the other programs. See `docs/TURBODOS_ZIG_TCPIP.md`.

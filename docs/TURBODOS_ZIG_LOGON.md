@@ -67,7 +67,8 @@ the next try. The session of a pseudo terminal ends then, and also after `LOGOFF
 - After the log-off, a program can still open `SYSLOG.SYS`, but no other file. In the
   original it is in the library of user 31 then, where it could read the passwords.
 
-`AUTOLOAD` with `COLDSTRT.AUT` and `WARMSTRT.AUT` is not there yet.
+`COLDSTRT.AUT` runs before the first log-on, as user 31 without privileges, and
+`WARMSTRT.AUT` only after one: see `TURBODOS_ZIG_AUTOLOAD.md`.
 
 ## What a user without privileges can't do
 
@@ -92,12 +93,12 @@ This is T-function 14. `a0` is `DX`:
   for the status of the session, or is 0.
 
 The result is 0, or `0xFF` if somebody is logged on already (log-on), nobody is (log-off),
-or the drive doesn't exist. The same program can't log off and on again. `.CMD` programs
-reach it as T-function 14.
+or the drive doesn't exist. The same program can't log off and on again. The kernel
+also answers T-function 14 of `.CMD` programs, but `EMU86` doesn't pass it on yet.
 
 As in the original, the kernel doesn't check a password: `LOGON` does. That is safe because
-a log-on is possible only while nobody is logged on, and then only `A:LOGON` runs, from
-user 31 or user 0. So only trusted users may write to these two.
+a log-on is possible only while nobody is logged on, and then only `A:LOGON` and the
+commands of `COLDSTRT.AUT` run, from user 31 or user 0. So only trusted users may write to these two.
 
 Function 230 (T-12) tells at offset 6 if somebody is logged on. In Zig, `libtdos/logon.zig`
 has the calls and `libtdos/users.zig` the check of `USERID.SYS`.

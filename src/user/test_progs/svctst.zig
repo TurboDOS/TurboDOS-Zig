@@ -18,6 +18,7 @@ export fn main() callconv(.c) usize {
         const bad: *volatile u32 = @ptrFromInt(0x7000_0000);
         bad.* = 1;
     }
+    if (std.mem.eql(u8, mode, "AUTO")) sys.tdosAutoload(arg != 0);
     if (std.mem.eql(u8, mode, "KEY")) io.writeFmt("GOT {d}\r\n", .{sys.cRead()});
     if (std.mem.eql(u8, mode, "RAWKEY")) io.writeFmt("GOT {d}\r\n", .{sys.cRawIo(0xFD)});
     // Runs until it is stopped, without ever asking if it should.

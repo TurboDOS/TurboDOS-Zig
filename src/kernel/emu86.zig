@@ -24,6 +24,7 @@ const cpmsup = @import("cpmsup.zig");
 const logon = @import("logon.zig");
 const netreq = @import("netreq.zig");
 const osntry = @import("osntry.zig");
+const session = @import("session.zig");
 const vfs = @import("vfs.zig");
 
 pub const enabled = build_options.has_emu86;
@@ -111,6 +112,9 @@ fn call(t: *TFunc, fcb: *[36]u8, rec: *[128]u8) osntry.Error!bool {
         14 => { // log-on and log-off
             const done = try logon.call(@as(u16, t.dh) << 8 | t.dl, &@splat(' '));
             t.al = if (done) 0 else 0xFF;
+        },
+        17 => if (session.current()) |s| { // disable or enable autoload
+            s.warm = if (t.dl == 0) .off else .on;
         },
         20 => t.* = .fromRegs(try cpmsup.physicalInfo(t.dl & 0x0F)),
         21 => {
