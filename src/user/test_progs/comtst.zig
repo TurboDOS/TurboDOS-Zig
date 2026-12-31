@@ -17,21 +17,24 @@ fn loop(ch: u8, count: usize) void {
     var sent: usize = 0;
     var got: usize = 0;
     var quiet: usize = 0;
+    if (comm.rate(ch) == null) return;
     while (got < count) {
+        const before = sent + got;
         if (sent < count and comm.signals(ch) & comm.ROOM != 0) {
             comm.write(ch, pattern(sent));
             sent += 1;
-            quiet = 0;
         }
         while (comm.hasInput(ch)) {
             const b = comm.read(ch);
             if (b != pattern(got)) return io.writeFmt("CHARACTER {d} IS {X:0>2}\r\n", .{ got, b });
             got += 1;
-            quiet = 0;
         }
-        if (sent < count and quiet == 0) continue;
+        if (sent + got != before) {
+            quiet = 0;
+            continue;
+        }
         quiet += 1;
-        if (quiet > 100) return io.writeFmt("ONLY {d} OF {d}\r\n", .{ got, sent });
+        if (quiet > 500) return io.writeFmt("ONLY {d} OF {d}\r\n", .{ got, sent });
         _ = tdos.sys.pDelay(1);
     }
     io.writeFmt("ALL {d} CAME BACK\r\n", .{count});

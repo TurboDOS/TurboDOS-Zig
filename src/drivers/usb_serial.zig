@@ -25,6 +25,10 @@ const RATE_UNUSED = comm.RATE_UNUSED;
 const Ring = comm.Ring;
 pub const State = comm.State;
 
+const TICKS = 50; // a second
+/// A character has a start bit, 8 data bits and a stop bit.
+const CHAR_BITS = 10;
+
 pub const Ops = struct {
     irq: usb.IrqOps,
     /// Something about a channel has changed. Interrupts are off.
@@ -48,7 +52,14 @@ const Channel = struct {
     rx: Ring(1024) = .{},
     tx: Ring(512) = .{},
     signals: u8 = 0,
+    out_len: usize = 0,
+    /// What the adapter has taken, but not sent yet: bits times `TICKS`. It is
+    /// reckoned from the rate, as most of the chips can't tell.
+    buffered: u32 = 0,
 
+    /// What was asked for last. It is for the next adapter too.
+    asked: u8 = RATE_9600,
+    /// What this adapter does of it.
     rate: u8 = RATE_9600,
     controls: u8 = chips.RTS | chips.DTR,
     new_rate: ?u8 = null,
@@ -69,6 +80,7 @@ const Channel = struct {
         if (c.place == null or c.out_broken or c.out.state == .busy or c.tx.len() == 0) return;
         const n = @min(c.tx.len(), c.port.ends.out_packet);
         for (packet[0..n]) |*b| b.* = c.tx.get();
+        c.out_len = n;
         usb.host.startBulk(c.out_slot, &c.out, packet[0..n], 0);
     }
 
@@ -89,9 +101,18 @@ const Channel = struct {
     }
 
     fn outDone(c: *Channel) void {
-        if (c.out.state != .done) c.out_broken = true;
+        if (c.out.state == .done) {
+            // One tick more, as the next one can come at once.
+            if (c.buffered == 0) c.buffered = bauds[c.rate & 0x0F];
+            c.buffered += @intCast(c.out_len * CHAR_BITS * TICKS);
+        } else c.out_broken = true;
         c.startOut();
         ops.wake();
+    }
+
+    fn unsent(c: *const Channel) usize {
+        const flying = if (c.out.state == .busy) c.out_len else 0;
+        return c.tx.len() + flying + (c.buffered + CHAR_BITS * TICKS - 1) / (CHAR_BITS * TICKS);
     }
 
     fn setSignals(c: *Channel, data: []const u8) void {
@@ -104,7 +125,12 @@ var channels: [CHANNELS]Channel = @splat(.{});
 /// Interrupts are off while it is used.
 var packet: [MAX_PACKET]u8 = undefined;
 
-pub const driver: usb.Driver = .{ .attach = attach, .detach = detach, .look = look };
+pub const driver: usb.Driver = .{ .attach = attach, .detach = detach, .look = look, .tick = tick };
+
+/// The options of a rate code that a chip has.
+fn possible(chip: *const chips.Chip, rate: u8) u8 {
+    return if (chip.cts) rate else rate & ~@as(u8, RATE_CTS);
+}
 
 /// Before the bus runs.
 pub fn init(platform_ops: Ops) void {
@@ -152,10 +178,10 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
     try chip.start(&c.port);
     c.new_rate = null;
     c.new_controls = false;
-    if (!chip.cts) c.rate &= ~@as(u8, RATE_CTS);
+    c.rate = possible(chip, c.asked);
     chip.set(&c.port, c.line(c.rate)) catch |err| {
         if (err != error.Stalled) return err;
-        c.rate = RATE_9600;
+        c.rate = c.rate & 0xF0 | RATE_9600;
         try chip.set(&c.port, c.line(c.rate));
     };
     try chip.setControls(&c.port, c.line(c.rate));
@@ -185,6 +211,7 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
     if (c.signals == 0) c.setSignals(&.{ 0, 0 });
     c.rx = .{};
     c.tx = .{};
+    c.buffered = 0;
     c.place = place;
     c.startIn();
     ops.wake();
@@ -217,11 +244,15 @@ fn look() void {
         if (c.out_broken) clearHalt(c, &c.out, &c.out_broken);
         if (c.new_rate) |rate| {
             // If the chip can't do it, the old one stays, and T-38 shows that.
-            const ok = if (c.chip.set(&c.port, c.line(rate))) true else |_| false;
+            const new = possible(c.chip, rate);
+            const ok = if (c.chip.set(&c.port, c.line(new))) true else |_| false;
             if (!ok) c.chip.set(&c.port, c.line(c.rate)) catch {};
             const irq = ops.irq.disable();
             defer ops.irq.restore(irq);
-            if (ok) c.rate = rate;
+            if (ok) {
+                c.asked = rate;
+                c.rate = new;
+            }
             c.new_rate = null;
             ops.wake();
         }
@@ -233,6 +264,16 @@ fn look() void {
             ops.wake();
         }
         if (c.chip.signals) |signals| c.signals = signals(&c.port) catch c.signals;
+    }
+}
+
+/// 50 times a second, with interrupts off.
+fn tick() void {
+    for (&channels) |*c| {
+        // CTS stops the line.
+        if (c.buffered == 0 or (c.rate & RATE_CTS != 0 and c.signals & chips.CTS == 0)) continue;
+        c.buffered -|= bauds[c.rate & 0x0F];
+        if (c.buffered == 0) ops.wake();
     }
 }
 
@@ -259,7 +300,7 @@ pub fn state(channel: usize) State {
         .settled = c.new_rate == null and !c.new_controls,
         .input = c.rx.len() > 0,
         .room = present and c.tx.room() > 0,
-        .sent = !present or (c.tx.len() == 0 and c.out.state != .busy),
+        .unsent = if (present) c.unsent() else 0,
         .rate = c.rate,
         .signals = c.signals,
     };
@@ -295,8 +336,7 @@ pub fn setRate(channel: usize, rate: u8) void {
     defer ops.irq.restore(irq);
     const c = &channels[channel];
     if (c.place == null) return;
-    const no_cts: u8 = if (c.chip.cts) 0 else RATE_CTS;
-    c.new_rate = rate & ~(no_cts | RATE_UNUSED);
+    c.new_rate = rate & ~@as(u8, RATE_UNUSED);
 }
 
 pub fn setControls(channel: usize, controls: u8) void {
@@ -320,6 +360,8 @@ const Loop = struct {
     var waiting: Ring(4096) = .{};
     var answer: [64]u8 = undefined;
     var divisor: u16 = 0;
+    /// Vendor and product.
+    var product: [4]u8 = .{ 0x03, 4, 1, 0x60 };
     var controls: u16 = 0;
     var halts: usize = 0;
     var slots: usize = 0;
@@ -338,7 +380,7 @@ const Loop = struct {
     fn control(_: usb.Target, s: [8]u8, data: []u8, _: usb.DelayFn) usb.Error!usize {
         const value = std.mem.readInt(u16, s[2..4], .little);
         if (s[0] == 0x80) {
-            const d = [18]u8{ 18, 1, 0, 2, 0, 0, 0, 8, 0x03, 4, 1, 0x60, 0, 6, 1, 2, 3, 1 };
+            const d = [18]u8{ 18, 1, 0, 2, 0, 0, 0, 8, product[0], product[1], product[2], product[3], 0, 6, 1, 2, 3, 1 };
             @memcpy(data, d[0..data.len]);
             return data.len;
         }
@@ -428,7 +470,8 @@ test "characters go out and come back in order, also when nobody reads for a whi
         while (!write(0, @truncate(sent *% 7))) Loop.step();
     }
     for (0..100) |_| Loop.step();
-    try std.testing.expect(state(0).sent);
+    for (0..200) |_| tick();
+    try std.testing.expectEqual(0, state(0).unsent);
     // It doesn't take more from the adapter than it has room for.
     try std.testing.expectEqual(null, Loop.in);
     for (0..3000) |i| {
@@ -473,6 +516,42 @@ test "rate, signals, and a rate that the chip can't do" {
     try std.testing.expect(try attach(5, .{ .addr = 6, .speed = .full, .max_packet = 8 }, &Loop.config));
     try std.testing.expectEqual(0x809C, Loop.divisor);
     try std.testing.expectEqual(1, Loop.controls);
+}
+
+test "characters are sent when they are on the line, not when the adapter has them" {
+    try Loop.setUp();
+    setRate(0, 0x40 | 5); // 300 baud, CTS handshake
+    look();
+    for (0..128) |_| try std.testing.expect(write(0, 'x'));
+    try std.testing.expectEqual(128, state(0).unsent);
+    for (0..4) |_| Loop.step();
+    // 1280 bits
+    for (0..210) |_| tick();
+    try std.testing.expect(state(0).unsent > 0);
+    channels[0].signals = 0;
+    for (0..100) |_| tick();
+    try std.testing.expect(state(0).unsent > 0);
+    channels[0].signals = chips.CTS;
+    const before = Loop.wakes;
+    for (0..5) |_| tick();
+    try std.testing.expectEqual(0, state(0).unsent);
+    try std.testing.expectEqual(before + 1, Loop.wakes);
+}
+
+test "an adapter that can't do something doesn't change what was asked for" {
+    try Loop.setUp();
+    setRate(0, 0x60 | 15);
+    look();
+    detach(3);
+    // A CH340 on the channel: no CTS handshake.
+    Loop.product = .{ 0x86, 0x1A, 0x23, 0x75 };
+    defer Loop.product = .{ 0x03, 4, 1, 0x60 };
+    try std.testing.expect(try attach(5, .{ .addr = 6, .speed = .full, .max_packet = 8 }, &Loop.config));
+    try std.testing.expectEqual(0x20 | 15, state(0).rate);
+    detach(5);
+    Loop.product = .{ 0x03, 4, 1, 0x60 };
+    try std.testing.expect(try attach(6, .{ .addr = 7, .speed = .full, .max_packet = 8 }, &Loop.config));
+    try std.testing.expectEqual(0x60 | 15, state(0).rate);
 }
 
 test "an endpoint that stalls is started again" {

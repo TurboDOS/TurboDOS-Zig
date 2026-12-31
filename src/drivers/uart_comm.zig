@@ -324,7 +324,8 @@ pub fn state(channel: usize) comm.State {
         .settled = p.new_rate == null,
         .input = p.rx.len() > 0,
         .room = p.tx.room() > 0,
-        .sent = p.tx.len() == 0 and !p.sending,
+        // The chip doesn't tell how many it still has.
+        .unsent = p.tx.len() + @intFromBool(p.sending),
         .rate = p.rate,
         .signals = p.signals,
     };
@@ -541,7 +542,7 @@ test "a new rate waits for the last character" {
     c.lsr = LSR_ROOM;
     setRate(0, 15);
     try std.testing.expect(!state(0).settled and state(0).rate == 14);
-    try std.testing.expect(!tick() and !state(0).sent);
+    try std.testing.expect(!tick() and state(0).unsent == 1);
     c.lsr = LSR_ROOM | LSR_EMPTY;
     try std.testing.expect(tick());
     try std.testing.expect(state(0).settled and state(0).rate == 15);

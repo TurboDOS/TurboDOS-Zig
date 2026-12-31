@@ -16,8 +16,8 @@ pub const State = struct {
     settled: bool = true,
     input: bool = false,
     room: bool = false,
-    /// All output is with the adapter.
-    sent: bool = true,
+    /// Characters that aren't on the line yet.
+    unsent: usize = 0,
     rate: u8 = RATE_9600,
     /// As T-40 has them.
     signals: u8 = 0,
