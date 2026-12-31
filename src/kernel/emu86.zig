@@ -138,6 +138,10 @@ fn call(t: *TFunc, fcb: *[36]u8, rec: *[128]u8) osntry.Error!bool {
         },
         23, 24 => try remote(t, null, null, null), // the server's buffers
         44...49 => {
+            if (!logon.mayUseFile(func, fcb)) {
+                t.al = 0xFF;
+                return true;
+            }
             const cur_drv = try osntry.currentDrive();
             const drv = try vfs.resolveFcbDrive(fcb[0], cur_drv);
             if ((func == 45 or func == 48) and vfs.isDriveRo(drv)) {
