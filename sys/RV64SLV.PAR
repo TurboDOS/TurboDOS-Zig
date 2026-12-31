@@ -19,3 +19,4 @@ DSKAST = 0x80,(0x0101)	; A: = remote drive 0 on 0x0101
 PTRAST = 0x80,(0x0101)	; A: = remote printer 0 on 0x0101
 QUEAST = 0x80,(0x0101)	; A: = remote queue 0 on 0x0101
 TPAMB = 16		; 16 MB user TPA
+; SVCFN = 0,"SERVICES","SYS"	; starts the services in SERVICES.SYS (docs/TURBODOS_ZIG_SERVICES.md)

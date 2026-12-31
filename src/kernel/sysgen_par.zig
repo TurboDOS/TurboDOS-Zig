@@ -76,6 +76,9 @@ pub const SysConfig = extern struct {
     dskast: [16]DevAstEntry,
     ptrast: [16]DevAstEntry,
     queast: [16]DevAstEntry,
+    /// Drive and name of the services file, in FCB format as `COLDFN` of
+    /// TurboDOS. All zero: this system starts no services.
+    svcfn: [12]u8,
 
     pub fn defaultConfig() SysConfig {
         return .{
@@ -93,6 +96,7 @@ pub const SysConfig = extern struct {
             .dskast = @splat(.invalid),
             .ptrast = @splat(.invalid),
             .queast = @splat(.invalid),
+            .svcfn = @splat(0),
         };
     }
 
@@ -105,6 +109,7 @@ pub const SysConfig = extern struct {
         {
             return false;
         }
+        if (self.svcfn[0] > 16) return false;
         for (0..self.nmbckt) |i| {
             if (self.cktast[i].driver == .none) return false;
         }
@@ -123,7 +128,7 @@ comptime {
     if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
     if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
 
-    if (@sizeOf(SysConfig) != 224) @compileError("SysConfig size mismatch");
+    if (@sizeOf(SysConfig) != 236) @compileError("SysConfig size mismatch");
     if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
     if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
     if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
@@ -138,6 +143,7 @@ comptime {
     if (@offsetOf(SysConfig, "dskast") != 32) @compileError("SysConfig.dskast offset");
     if (@offsetOf(SysConfig, "ptrast") != 96) @compileError("SysConfig.ptrast offset");
     if (@offsetOf(SysConfig, "queast") != 160) @compileError("SysConfig.queast offset");
+    if (@offsetOf(SysConfig, "svcfn") != 224) @compileError("SysConfig.svcfn offset");
 }
 
 /// Live `.tdos_par` configuration embedded in the kernel ELF.
@@ -172,6 +178,7 @@ pub const ParKey = enum {
     PTRAST,
     QUEAST,
     TPAMB,
+    SVCFN,
 };
 
 pub const ParseError = error{
@@ -197,6 +204,8 @@ pub const ParseDiagnostic = struct {
 const ParsedValue = union(enum) {
     number: u32,
     driver: CircuitSlot,
+    /// A quoted string.
+    text: []const u8,
 };
 
 fn setDiag(diag: ?*ParseDiagnostic, line: usize, token: []const u8, detail: []const u8) void {
@@ -241,6 +250,11 @@ fn parseValueToken(raw_in: []const u8) ParseError!ParsedValue {
     var s = trimWs(raw_in);
     if (s.len == 0) return error.SyntaxError;
 
+    if (s[0] == '"') {
+        if (s.len < 2 or s[s.len - 1] != '"') return error.SyntaxError;
+        return .{ .text = s[1 .. s.len - 1] };
+    }
+
     if (s[0] == '(' or s[s.len - 1] == ')') {
         if (s.len < 2 or s[0] != '(' or s[s.len - 1] != ')') {
             return error.SyntaxError;
@@ -279,6 +293,7 @@ fn expectU8(val: ParsedValue) ParseError!u8 {
             return @intCast(n);
         },
         .driver => return error.UnexpectedDriverName,
+        .text => return error.InvalidNumber,
     }
 }
 
@@ -289,6 +304,7 @@ fn expectU16(val: ParsedValue) ParseError!u16 {
             return @intCast(n);
         },
         .driver => return error.UnexpectedDriverName,
+        .text => return error.InvalidNumber,
     }
 }
 
@@ -452,12 +468,23 @@ pub fn parsePar(
                             setDiag(diag, line_no, tok, "unexpected driver name for TPAMB");
                             return error.UnexpectedDriverName;
                         },
+                        .text => {
+                            setDiag(diag, line_no, tok, "TPAMB takes a number");
+                            return error.InvalidNumber;
+                        },
                     };
                     if (mb == 0 or mb > MAX_TPAMB) {
                         setDiag(diag, line_no, tok, "TPAMB must be in 1..188");
                         return error.InvalidTpamb;
                     }
                     cfg.tpamb = @intCast(mb);
+                    scalar_count += 1;
+                },
+                .SVCFN => {
+                    setFileNamePart(&cfg.svcfn, scalar_count, val) catch |err| {
+                        setDiag(diag, line_no, tok, "SVCFN is drive,\"NAME    \",\"TYP\"");
+                        return err;
+                    };
                     scalar_count += 1;
                 },
                 .CKTAST => {
@@ -480,7 +507,7 @@ pub fn parsePar(
                                     return err;
                                 };
                             },
-                            .number => {
+                            .number, .text => {
                                 setDiag(diag, line_no, tok, "CKTAST driver must be CKTDRA..CKTDRD");
                                 return error.SyntaxError;
                             },
@@ -508,6 +535,29 @@ pub fn parsePar(
     }
 
     return cfg;
+}
+
+/// One of the three parts of a file name in FCB format: drive (0 for the
+/// current one), name and type.
+fn setFileNamePart(out: *[12]u8, part: usize, val: ParsedValue) ParseError!void {
+    if (part == 0) {
+        out[0] = try expectU8(val);
+        if (out[0] > 16) return error.ValueOutOfRange;
+        return;
+    }
+    if (part > 2) return error.TooManyEntries;
+    const field = if (part == 1) out[1..9] else out[9..12];
+    const text = switch (val) {
+        .text => |t| std.mem.trimEnd(u8, t, " "),
+        else => return error.SyntaxError,
+    };
+    if (text.len > field.len or (part == 1 and text.len == 0)) return error.ValueOutOfRange;
+    @memset(field, ' ');
+    for (field[0..text.len], text) |*f, c| {
+        if (!std.ascii.isAlphanumeric(c)) return error.SyntaxError;
+        f.* = std.ascii.toUpper(c);
+    }
+    if (part == 1) @memset(out[9..12], ' ');
 }
 
 fn parseDevEntry(
@@ -563,6 +613,26 @@ test "parse valid RV64SLV.PAR" {
     try std.testing.expectEqual(@as(u8, 0x81), cfg.dskast[1].flag);
     try std.testing.expectEqual(@as(u8, 0xFF), cfg.dskast[2].flag);
     try std.testing.expectEqual(@as(u8, 16), cfg.tpamb);
+}
+
+test "SVCFN names the services file in FCB format" {
+    const base = "CKTAST = (0x0100),(CKTDRA)\n";
+    const binds: GenDriverBindings = .{ .cktdra = .cktvio };
+    const none = try parsePar(base, binds, null);
+    try std.testing.expectEqual(@as([12]u8, @splat(0)), none.svcfn);
+    const cfg = try parsePar(base ++ "SVCFN = 0,\"SERVICES\",\"SYS\"\n", binds, null);
+    try std.testing.expect(cfg.isValid());
+    try std.testing.expectEqualStrings("\x00SERVICESSYS", &cfg.svcfn);
+    const short = try parsePar(base ++ "SVCFN = 2,\"rv\",\"sv\"\n", binds, null);
+    try std.testing.expectEqualStrings("\x02RV      SV ", &short.svcfn);
+
+    try std.testing.expectError(error.ValueOutOfRange, parsePar("SVCFN = 17,\"A\",\"B\"\n", binds, null));
+    try std.testing.expectError(error.ValueOutOfRange, parsePar("SVCFN = 0,\"TOOLONGNAME\"\n", binds, null));
+    try std.testing.expectError(error.SyntaxError, parsePar("SVCFN = 0,\"A.B\"\n", binds, null));
+    try std.testing.expectError(error.SyntaxError, parsePar("SVCFN = 0,\"A\n", binds, null));
+    try std.testing.expectError(error.InvalidNumber, parsePar("SVCFN = \"SERVICES\",\"SYS\"\n", binds, null));
+    try std.testing.expectError(error.TooManyEntries, parsePar("SVCFN = 0,\"A\",\"B\",\"C\"\n", binds, null));
+    try std.testing.expectError(error.InvalidNumber, parsePar("TPAMB = \"16\"\n", binds, null));
 }
 
 test "reject unknown .PAR key" {
