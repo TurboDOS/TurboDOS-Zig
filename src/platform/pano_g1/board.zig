@@ -554,13 +554,7 @@ pub fn linkTryReceive(buf: []u8) ?usize {
     return pano_eth.tryReceiveFrame(buf);
 }
 
-pub const CommState = usb_serial.State;
-pub const commState = usb_serial.state;
-pub const commRead = usb_serial.read;
-pub const commWrite = usb_serial.write;
-pub const commSetRate = usb_serial.setRate;
-pub const commSetControls = usb_serial.setControls;
-pub const commSetPlaces = usb_serial.setPlaces;
+pub const comm = @import("../../drivers/comm_channels.zig");
 
 pub fn setDiskWaitHandler(handler: ?hal.DiskWaitHandler) void {
     usb_msc.setWaitHandler(handler);

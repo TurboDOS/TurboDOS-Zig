@@ -10,20 +10,20 @@
 //! the signals (`look`); until then the channel isn't `settled`.
 
 const std = @import("std");
+const comm = @import("comm.zig");
 const usb = @import("usb_bus.zig");
 const chips = @import("usb_serial_chips.zig");
 
 pub const CHANNELS = 2;
 const MAX_PACKET = 512;
 
-/// The codes of T-37. As is usual, 0 to 2 are fast rates; the manual has 50, 75
-/// and 110 there. 134.5 baud is 134 here.
-const bauds = [16]u32{ 38400, 57600, 115200, 134, 150, 300, 600, 1200, 1800, 2000, 2400, 3600, 4800, 7200, 9600, 19200 };
-const RATE_9600 = 14;
-/// Options of T-37. Attention is for consoles, and only kept here.
-const RATE_CTS = 0x40;
-const RATE_NO_INPUT = 0x20;
-const RATE_UNUSED = 0x10;
+const bauds = comm.bauds;
+const RATE_9600 = comm.RATE_9600;
+const RATE_CTS = comm.RATE_CTS;
+const RATE_NO_INPUT = comm.RATE_NO_INPUT;
+const RATE_UNUSED = comm.RATE_UNUSED;
+const Ring = comm.Ring;
+pub const State = comm.State;
 
 const TICKS = 50; // a second
 /// A character has a start bit, 8 data bits and a stop bit.
@@ -34,48 +34,6 @@ pub const Ops = struct {
     /// Something about a channel has changed. Interrupts are off.
     wake: *const fn () void,
 };
-
-pub const State = struct {
-    present: bool = false,
-    /// The rate and the signals are what was asked for last.
-    settled: bool = true,
-    input: bool = false,
-    room: bool = false,
-    /// Characters that aren't on the line yet.
-    unsent: usize = 0,
-    rate: u8 = RATE_9600,
-    /// As T-40 has them.
-    signals: u8 = 0,
-};
-
-fn Ring(comptime size: usize) type {
-    return struct {
-        data: [size]u8 = undefined,
-        /// They count on; the place is the remainder.
-        read: usize = 0,
-        written: usize = 0,
-
-        const Self = @This();
-
-        fn len(r: *const Self) usize {
-            return r.written -% r.read;
-        }
-
-        fn room(r: *const Self) usize {
-            return size - r.len();
-        }
-
-        fn put(r: *Self, byte: u8) void {
-            r.data[r.written % size] = byte;
-            r.written +%= 1;
-        }
-
-        fn get(r: *Self) u8 {
-            defer r.read +%= 1;
-            return r.data[r.read % size];
-        }
-    };
-}
 
 const Channel = struct {
     /// The device on the bus.
@@ -167,7 +125,7 @@ var channels: [CHANNELS]Channel = @splat(.{});
 /// Interrupts are off while it is used.
 var packet: [MAX_PACKET]u8 = undefined;
 
-/// The place on the bus (`usb.Target.path`) that each channel is for. 0: any that
+/// The place on the bus (`usb.Target.path`) that each port is for. 0: any that
 /// isn't here. Without that, two adapters could change channels at the next start.
 var places: [CHANNELS]u16 = @splat(0);
 
