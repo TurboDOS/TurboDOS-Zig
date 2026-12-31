@@ -25,6 +25,7 @@ const GenConfig = struct {
     has_kbdusb: bool = false,
     has_dskusb: bool = false,
     has_comusb: bool = false,
+    has_comuart: bool = false,
     has_cktvio: bool = false,
     has_cktpan: bool = false,
     has_disk_virtio: bool = false,
@@ -95,6 +96,17 @@ fn deriveParPath(allocator: std.mem.Allocator, gen_path: []const u8) []const u8 
     std.process.fatal("-Dgen path '{s}' must end with .GEN", .{gen_path});
 }
 
+/// `COMDRA` is the first comm driver in the file, `COMDRB` the second.
+fn bindComm(bindings: *sysgen_par.GenDriverBindings, driver: sysgen_par.ComDriver) void {
+    for (&bindings.comdr) |*slot| {
+        if (slot.* == driver) return;
+        if (slot.* == .none) {
+            slot.* = driver;
+            return;
+        }
+    }
+}
+
 fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     var cfg: GenConfig = .{};
 
@@ -145,6 +157,10 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_dskusb = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "COMUSB")) {
                 cfg.has_comusb = true;
+                bindComm(&cfg.bindings, .comusb);
+            } else if (std.ascii.eqlIgnoreCase(tok, "COMUART")) {
+                cfg.has_comuart = true;
+                bindComm(&cfg.bindings, .comuart);
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
                 cfg.has_cktvio = true;
                 cfg.bindings.cktdra = .cktvio;
@@ -186,6 +202,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.has_socmgr and !cfg.has_netfrm) std.process.fatal("{s}: SOCMGR needs NETFRM", .{gen_path});
     if (cfg.has_usbmgr != cfg.has_usbisp) std.process.fatal("{s}: USBMGR and its host controller USBISP go together", .{gen_path});
     if (cfg.has_comusb and !cfg.has_usbmgr) std.process.fatal("{s}: COMUSB needs USBMGR", .{gen_path});
+    if (cfg.has_comuart and cfg.platform.? == .pano_g1) std.process.fatal("{s}: COMUART needs PLAT_PC or PLAT_QEMU_VIRT", .{gen_path});
     if (cfg.has_dskusb and !cfg.has_usbmgr) std.process.fatal("{s}: DSKUSB needs USBMGR", .{gen_path});
     if (cfg.has_kbdusb and !cfg.has_usbmgr) std.process.fatal("{s}: KBDUSB needs USBMGR", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
@@ -291,7 +308,8 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan);
     opts.addOption(bool, "has_comusb", gen_cfg.has_comusb);
-    opts.addOption(bool, "has_comm", gen_cfg.has_comusb);
+    opts.addOption(bool, "has_comuart", gen_cfg.has_comuart);
+    opts.addOption(bool, "has_comm", gen_cfg.has_comusb or gen_cfg.has_comuart);
     opts.addOption(bool, "has_dskusb", gen_cfg.has_dskusb);
     opts.addOption(bool, "has_disk", gen_cfg.has_disk_virtio or gen_cfg.has_dskusb);
     opts.addOption(bool, "has_disk_virtio", gen_cfg.has_disk_virtio);
@@ -538,6 +556,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
+            .{ .name = "SERIALD", .src = "src/user/cmd/seriald.zig" },
         };
 
         // What the servers for sessions over the network share.
@@ -557,7 +576,7 @@ pub fn build(b: *std.Build) void {
                 .strip = true,
             });
             cmd_mod.addImport("libtdos", libtdos_mod);
-            for ([_][]const u8{ "TELNETD", "ATTACHD" }) |name| {
+            for ([_][]const u8{ "TELNETD", "ATTACHD", "SERIALD" }) |name| {
                 if (std.mem.eql(u8, cmd_prog.name, name)) cmd_mod.addImport("remote", remote_mod);
             }
             if (arch == .x86_64) {
@@ -720,6 +739,20 @@ pub fn build(b: *std.Build) void {
     const usb_serial_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/usb_serial.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const uart_comm_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/uart_comm.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const pci_serial_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/pci_serial.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
@@ -1084,6 +1117,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_msc_tests.step);
     test_step.dependOn(&b.addRunArtifact(usb_serial_tests).step);
+    test_step.dependOn(&b.addRunArtifact(uart_comm_tests).step);
+    test_step.dependOn(&b.addRunArtifact(pci_serial_tests).step);
     test_step.dependOn(&b.addRunArtifact(commgr_tests).step);
     test_step.dependOn(&run_usb_kbd_tests.step);
     test_step.dependOn(&run_osntry_tests.step);

@@ -1,4 +1,5 @@
 //! Function 248: comm channels, T-functions 34 to 40 (8086 Programmer's Guide, 5).
+//! Function 270 claims a channel and moves blocks.
 
 const sys = @import("sys.zig");
 
@@ -57,4 +58,66 @@ pub fn setControls(channel: u8, on: u8) void {
 /// `CTS`, `DSR`, `DCD`, `RI` and `ROOM`.
 pub fn signals(channel: u8) u8 {
     return call(40, channel, 0);
+}
+
+// Function 270: for a program that has a channel for itself, such as `SERIALD`.
+
+pub const Error = error{
+    /// The system has no `COMUART` or `COMUSB`.
+    NoChannels,
+    /// Another program has claimed it.
+    Busy,
+    NotOwner,
+    BadParameter,
+    /// There is no port, or its adapter has been taken out.
+    Gone,
+    NotPrivileged,
+};
+
+pub fn describe(err: Error) []const u8 {
+    return switch (err) {
+        error.NoChannels => "no module COMUART or COMUSB",
+        error.Busy => "another program has this port",
+        error.NotOwner => "not a port of this program",
+        error.BadParameter => "bad parameter",
+        error.Gone => "no such port",
+        error.NotPrivileged => "privileged users only",
+    };
+}
+
+fn control(op: u8, channel: u8, buf: usize, len: usize) Error!usize {
+    const n: isize = @bitCast(sys.ecall(270, @as(usize, op) << 8 | channel, buf, len));
+    return switch (n) {
+        -1 => error.NoChannels,
+        -2 => error.Busy,
+        -3 => error.NotOwner,
+        -6 => error.Gone,
+        -13 => error.NotPrivileged,
+        else => if (n < 0) error.BadParameter else @intCast(n),
+    };
+}
+
+/// Until `release` or the end of the program, others find no such channel. For
+/// privileged users. The port doesn't have to be there yet.
+pub fn claim(channel: u8) Error!void {
+    _ = try control(1, channel, 0, 0);
+}
+
+pub fn release(channel: u8) void {
+    _ = control(0, channel, 0, 0) catch {};
+}
+
+/// What has come, without waiting. The channel is claimed.
+pub fn readBlock(channel: u8, buf: []u8) Error!usize {
+    return control(2, channel, @intFromPtr(buf.ptr), buf.len);
+}
+
+/// As much as there is room for, without waiting. The channel is claimed.
+pub fn writeBlock(channel: u8, bytes: []const u8) Error!usize {
+    return control(3, channel, @intFromPtr(bytes.ptr), bytes.len);
+}
+
+/// Milliseconds since the start of the system. They begin again after 49 days.
+pub fn now() u32 {
+    return @truncate(sys.ecall(270, 4 << 8, 0, 0));
 }

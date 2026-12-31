@@ -1,8 +1,10 @@
 //! Function 265: a program waits for several things at once, such as TCP
-//! connections (`socmgr`), terminals (`ptymgr`) and calls of other machines (`usrsup`).
+//! connections (`socmgr`), terminals (`ptymgr`), calls of other machines (`usrsup`)
+//! and serial ports (`commgr`).
 
 const std = @import("std");
 const hal = @import("hal");
+const commgr = @import("commgr.zig");
 const dspchr = @import("dspchr.zig");
 const osntry = @import("osntry.zig");
 const ptymgr = @import("ptymgr.zig");
@@ -10,7 +12,7 @@ const socmgr = @import("socmgr.zig");
 const svcmgr = @import("svcmgr.zig");
 const usrsup = @import("usrsup.zig");
 
-pub const enabled = socmgr.enabled or ptymgr.enabled;
+pub const enabled = socmgr.enabled or ptymgr.enabled or commgr.enabled;
 
 pub const MAX_ITEMS: usize = 40;
 pub const FOREVER = socmgr.FOREVER;
@@ -26,6 +28,9 @@ pub const Kind = enum(u8) {
     stop = 3,
     /// A call from another machine for the caller's module of function 268. No handle.
     call = 4,
+    /// Bit n of `handle` is comm channel n, which the caller has claimed. An adapter that
+    /// is taken out is not reported.
+    comm = 5,
     _,
 };
 
@@ -59,6 +64,7 @@ fn ready(item: *const Item) ?u8 {
         .terminal => if (ptymgr.enabled) ptymgr.ready(item.handle) else null,
         .stop => if (svcmgr.enabled and (svcmgr.ownStatus(false) orelse false)) READABLE else 0,
         .call => if (usrsup.enabled) (if (usrsup.ready() orelse return null) READABLE else 0) else null,
+        .comm => if (commgr.enabled) commgr.ready(item.handle) else null,
         _ => null,
     };
 }
@@ -80,11 +86,16 @@ pub noinline fn call(block: usize, count: usize, ticks: usize, mem: anytype) osn
     const items = buf[0..count];
     if (!mem.copyFromUser(std.mem.sliceAsBytes(items), block)) return bad;
     for (items) |*item| switch (item.kind) {
-        .socket, .terminal, .stop, .call => {},
+        .socket, .terminal, .stop, .call, .comm => {},
         _ => return bad,
     };
     const deadline = socmgr.deadlineOf(@truncate(ticks));
+    const with_comm = commgr.enabled and for (items) |*item| {
+        if (item.kind == .comm) break true;
+    } else false;
     while (true) {
+        // Ports change in an interrupt, also between looking and waiting.
+        const seen = if (with_comm) commgr.changeCount() else 0;
         var n: isize = 0;
         for (items) |*item| {
             const got = ready(item) orelse return @backingInt(socmgr.Fail.not_owner);
@@ -96,7 +107,8 @@ pub noinline fn call(block: usize, count: usize, ticks: usize, mem: anytype) osn
             return if (mem.copyToUser(block, std.mem.sliceAsBytes(items))) n else bad;
         }
         setWaited(items, true);
-        dspchr.delay(@min(deadline - now, LOOK_TICKS));
+        const ticks_now = @min(deadline - now, LOOK_TICKS);
+        if (with_comm) commgr.delay(ticks_now, seen) else dspchr.delay(ticks_now);
         setWaited(items, false);
         try osntry.checkAbort();
     }

@@ -38,7 +38,8 @@ TELNET,  RESTART AFTER=TCPIP,   TELNETD 23
 NIGHTLY, OFF,                   DO NIGHTLY
 ```
 
-(For `TCPIP` see `TURBODOS_ZIG_TCPIP.md`. For `TELNETD` see `TURBODOS_ZIG_TELNET.md`.)
+(For `TCPIP` see `TURBODOS_ZIG_TCPIP.md`. For `TELNETD` see `TURBODOS_ZIG_TELNET.md`. For
+sessions on serial ports see `TURBODOS_ZIG_SERIAL.md`.)
 
 - **Name:** 1 to 8 letters or digits.
 - **Options:** any of these with spaces between them, or nothing.

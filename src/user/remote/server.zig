@@ -1,5 +1,5 @@
 //! The part that the servers for sessions over the network share (`TELNETD`, `SSHD`,
-//! `ATTACHD`):
+//! `ATTACHD`, `SERIALD`):
 //! each connection gets a session of its own (`PTYMGR`). A session goes on when its
 //! connection ends, whatever the reason. Whoever logs on again under the same name can
 //! go back to it.

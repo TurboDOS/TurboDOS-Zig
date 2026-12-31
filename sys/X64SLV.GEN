@@ -3,6 +3,7 @@ ARCH_X86_64
 PLAT_PC
 STDSLAVE
 CONUART
+COMUART		; serial ports besides the console: comm channels 0 to 7
 CKTVIO
 LOD386		; runs .386 programs too
 EMU86		; and .CMD programs, through EMU86.X64

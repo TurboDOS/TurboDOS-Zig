@@ -1,13 +1,19 @@
 //! Comm channels: T-functions 34 to 40, which programs call with function 248.
 //! A channel with bit 7 is one of the server's. The others are here, with a
 //! driver (`COMDRV` in the 8086 Implementor's Guide) behind `hal`.
+//!
+//! Function 270 is not in TurboDOS 86: a program claims a channel, so that no other can
+//! read what is typed there, and moves whole blocks without waiting. It waits with
+//! function 265 (`waitmgr`).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const has_comm = builtin.is_test or @import("build_options").has_comm;
+pub const enabled = has_comm;
 const hal = if (builtin.is_test) Fake else @import("hal");
 const dspchr = if (builtin.is_test) Fake else @import("dspchr.zig");
 const netreq = if (builtin.is_test) Fake else @import("netreq.zig");
+const sysgen_par = @import("sysgen_par.zig");
 const osntry = if (builtin.is_test) Fake else @import("osntry.zig");
 
 const REMOTE = 0x80;
@@ -19,14 +25,55 @@ const LOOK_TICKS = 50;
 const REMOTE_TICKS = 5;
 
 /// Processes that wait for a channel. All look when something has changed.
-var waiting: [4]?*dspchr.Process = @splat(null);
+var waiting: [8]?*dspchr.Process = @splat(null);
+
+/// Channels that can be claimed.
+pub const CHANNELS = sysgen_par.COM_CHANNELS;
+var owners: [CHANNELS]?*dspchr.Process = @splat(null);
+/// Counts what `changed` has seen, for `waitmgr`.
+var changes: usize = 0;
+
+/// The numbers are those of `ptymgr.Result`.
+pub const Result = enum(i32) {
+    ok = 0,
+    busy = -2,
+    not_owner = -3,
+    bad_parameter = -4,
+    /// There is no port, or its adapter has been taken out.
+    gone = -6,
+    not_privileged = -13,
+
+    fn value(self: Result) isize {
+        return @backingInt(self);
+    }
+};
+
+const Operation = enum(u8) {
+    release = 0,
+    claim = 1,
+    read = 2,
+    write = 3,
+    /// Milliseconds since the start of the system, 32 bits. They begin again after 49 days.
+    clock = 4,
+    _,
+};
+
+/// `COMAST` of the `.PAR` file: which port each channel is.
+var table: [CHANNELS]u8 = @splat(0);
 
 /// Before any program runs.
 pub fn init() void {
-    if (has_comm) hal.setInterruptHandler(.comm, changed);
+    if (!has_comm) return;
+    table = sysgen_par.readConfig().comast;
+    hal.setInterruptHandler(.comm, changed);
+}
+
+fn portOf(channel: usize) u8 {
+    return if (channel < CHANNELS) table[channel] else 0;
 }
 
 fn changed() void {
+    changes +%= 1;
     for (waiting) |w| if (w) |p| dspchr.wakeDelayed(p);
 }
 
@@ -86,7 +133,8 @@ fn waitFor(channel: u8, want: Want, ticks: ?u64) osntry.Error!bool {
         {
             const irq = hal.disableInterrupts();
             defer hal.restoreInterrupts(irq);
-            const s = hal.commState(channel);
+            if (isOthers(channel)) return false;
+            const s = hal.commState(portOf(channel));
             if (switch (want) {
                 .input => s.input,
                 .room => s.room and s.settled,
@@ -100,25 +148,121 @@ fn waitFor(channel: u8, want: Want, ticks: ?u64) osntry.Error!bool {
     }
 }
 
+fn isOthers(channel: u8) bool {
+    if (channel >= CHANNELS) return false;
+    const owner = owners[channel] orelse return false;
+    return owner != dspchr.currentProcess();
+}
+
+fn isMine(channel: usize) bool {
+    return channel < CHANNELS and owners[channel] != null and owners[channel] == dspchr.currentProcess();
+}
+
+/// At the end of every program.
+pub fn endProgram() void {
+    if (!has_comm) return;
+    const me = dspchr.currentProcess() orelse return;
+    for (&owners) |*owner| if (owner.* == me) {
+        owner.* = null;
+    };
+}
+
+/// Function 270: `what` is the operation, and the channel in the lowest byte. `read` and
+/// `write` return how many bytes, 0 when there is nothing or no room.
+pub noinline fn control(what: usize, buf: usize, len: usize, privileged: bool, mem: anytype) isize {
+    if (!has_comm) return -1;
+    const channel: u8 = @truncate(what);
+    const op: Operation = @fromBackingInt(@as(u8, @truncate(what >> 8)));
+    if (op == .clock) return @as(i32, @bitCast(@as(u32, @truncate(hal.ticks50Hz() *% 20))));
+    if (channel >= CHANNELS) return Result.bad_parameter.value();
+    switch (op) {
+        .claim => {
+            if (!privileged) return Result.not_privileged.value();
+            if (isOthers(channel)) return Result.busy.value();
+            owners[channel] = dspchr.currentProcess();
+            return 0;
+        },
+        .release, .read, .write => if (!isMine(channel)) return Result.not_owner.value(),
+        else => return Result.bad_parameter.value(),
+    }
+    if (op == .release) {
+        owners[channel] = null;
+        return 0;
+    }
+    var part: [128]u8 = undefined;
+    var done: usize = 0;
+    while (done < len) {
+        const want = @min(part.len, len - done);
+        var n: usize = 0;
+        if (op == .read) {
+            while (n < want) : (n += 1) part[n] = hal.commRead(portOf(channel)) orelse break;
+            if (!mem.copyToUser(buf +% done, part[0..n])) return Result.bad_parameter.value();
+        } else {
+            if (!mem.copyFromUser(part[0..want], buf +% done)) return Result.bad_parameter.value();
+            // A new rate first.
+            if (hal.commState(portOf(channel)).settled) {
+                while (n < want and hal.commWrite(portOf(channel), part[n])) n += 1;
+            }
+        }
+        done += n;
+        if (n < want) break;
+    }
+    if (done == 0 and !hal.commState(portOf(channel)).present) return Result.gone.value();
+    return @intCast(done);
+}
+
+// For `waitmgr`, which waits for several channels at once: bit n of `mask` is channel n.
+
+/// 1: one of them has input. 2: one has room. Null: they are not all the caller's.
+pub fn ready(mask: u32) ?u8 {
+    if (mask >> CHANNELS != 0) return null;
+    var got: u8 = 0;
+    for (0..CHANNELS) |i| if (mask >> @intCast(i) & 1 != 0) {
+        if (!isMine(i)) return null;
+        const s = hal.commState(portOf(i));
+        if (s.input) got |= 1;
+        if (s.room and s.settled) got |= 2;
+    };
+    return got;
+}
+
+pub fn changeCount() usize {
+    return @as(*const volatile usize, &changes).*;
+}
+
+/// As `dspchr.delay`, but a change since `seen` or during it ends it.
+pub fn delay(ticks: u64, seen: usize) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (changeCount() != seen) return;
+    const slot = for (&waiting) |*w| {
+        if (w.* == null) break w;
+    } else return dspchr.delay(1);
+    slot.* = dspchr.currentProcess();
+    dspchr.delay(ticks);
+    slot.* = null;
+}
+
 fn local(func: u8, channel: u8, value: u8) osntry.Error!u8 {
-    const s = hal.commState(channel);
+    if (isOthers(channel)) return none(func);
+    const s = hal.commState(portOf(channel));
     switch (func) {
         34 => return if (s.input) 0xFF else 0,
         35 => {
             while (try waitFor(channel, .input, null)) {
-                if (hal.commRead(channel)) |b| return b;
+                if (hal.commRead(portOf(channel))) |b| return b;
             }
             return 0;
         },
         36 => while (try waitFor(channel, .room, OUTPUT_TICKS)) {
-            if (hal.commWrite(channel, value)) break;
+            if (hal.commWrite(portOf(channel), value)) break;
         },
         // What was sent before has to go out with the old setting.
         37, 39 => {
-            if (!try waitFor(channel, .quiet, OUTPUT_TICKS) and !hal.commState(channel).present) return 0;
-            if (func == 37) hal.commSetRate(channel, value) else hal.commSetControls(channel, value);
+            if (!try waitFor(channel, .quiet, OUTPUT_TICKS) and !hal.commState(portOf(channel)).present) return 0;
+            if (func == 37) hal.commSetRate(portOf(channel), value) else hal.commSetControls(portOf(channel), value);
             const start = hal.ticks50Hz();
-            while (!hal.commState(channel).settled and hal.ticks50Hz() -% start < OUTPUT_TICKS) try pause(1);
+            while (!hal.commState(portOf(channel)).settled and hal.ticks50Hz() -% start < OUTPUT_TICKS) try pause(1);
         },
         38 => return if (s.present) s.rate else none(func),
         // Bit 0 is an extension of MON32: there is room for output.
@@ -151,11 +295,15 @@ const Fake = struct {
 
     fn nothing() void {}
     fn setUp(f: *const fn () void) void {
+        owners = @splat(null);
+        process = 1;
+        current = &process;
         s = .{};
         on_wait = f;
         written = null;
         abort = false;
         waiting = @splat(null);
+        table = .{ 0x11, 0x20 } ++ @as([CHANNELS - 2]u8, @splat(0));
     }
     pub fn setInterruptHandler(_: anytype, _: anytype) void {}
     pub fn ticks50Hz() u64 {
@@ -165,25 +313,36 @@ const Fake = struct {
         return 0;
     }
     pub fn restoreInterrupts(_: usize) void {}
-    pub fn commState(channel: usize) CommState {
-        return if (channel == 0) s else .{ .present = false, .room = false };
+    pub fn commState(port: u8) CommState {
+        return if (port == 0x11) s else .{ .present = false, .room = false };
     }
-    pub fn commRead(_: usize) ?u8 {
+    pub fn commRead(_: u8) ?u8 {
         s.input = false;
         return 'r';
     }
-    pub fn commWrite(_: usize, b: u8) bool {
+    pub fn commWrite(_: u8, b: u8) bool {
         written = b;
         return true;
     }
-    pub fn commSetRate(_: usize, rate: u8) void {
+    pub fn commSetRate(_: u8, rate: u8) void {
         std.debug.assert(s.sent);
         s.rate = rate;
         s.settled = false;
     }
-    pub fn commSetControls(_: usize, _: u8) void {}
+    pub fn commSetControls(_: u8, _: u8) void {}
+    var other: Process = 2;
+    var current: *Process = &process;
+    var memory: [300]u8 = undefined;
+    pub fn copyToUser(_: Fake, at: usize, bytes: []const u8) bool {
+        @memcpy(memory[at..][0..bytes.len], bytes);
+        return true;
+    }
+    pub fn copyFromUser(_: Fake, bytes: []u8, at: usize) bool {
+        @memcpy(bytes, memory[at..][0..bytes.len]);
+        return true;
+    }
     pub fn currentProcess() ?*Process {
-        return &process;
+        return current;
     }
     pub fn wakeDelayed(_: *Process) void {}
     pub fn delay(ticks: u64) void {
@@ -267,4 +426,34 @@ test "no such channel, no such function, and the server's channel" {
     Fake.remote_polls = 0;
     try std.testing.expectEqual('q', (try call(35, 0x81, 0)).?);
     try std.testing.expectEqual(5, Fake.remote_polls);
+}
+
+test "a claimed channel is there for its owner only" {
+    Fake.setUp(Fake.nothing);
+    const mem: Fake = .{};
+    try std.testing.expectEqual(-13, control(0x100, 0, 0, false, mem));
+    try std.testing.expectEqual(-3, control(0x200, 0, 10, true, mem));
+    try std.testing.expectEqual(0, control(0x100, 0, 0, true, mem));
+    Fake.memory[0] = 'z';
+    try std.testing.expectEqual(200, control(0x300, 0, 200, true, mem));
+    try std.testing.expectEqual(2, ready(1).?);
+    try std.testing.expectEqual(null, ready(3));
+    try std.testing.expectEqual(-6, blk: {
+        _ = control(0x101, 0, 0, true, mem);
+        break :blk control(0x201, 0, 0, true, mem);
+    });
+    Fake.current = &Fake.other;
+    try std.testing.expectEqual(-2, control(0x100, 0, 0, true, mem));
+    try std.testing.expectEqual(-3, control(0x000, 0, 0, true, mem));
+    Fake.s.input = true;
+    try std.testing.expectEqual(0, (try call(34, 0, 0)).?);
+    try std.testing.expectEqual(0, (try call(35, 0, 0)).?);
+    try std.testing.expectEqual(0xFF, (try call(38, 0, 0)).?);
+    endProgram();
+    try std.testing.expectEqual(-2, control(0x100, 0, 0, true, mem));
+    Fake.current = &Fake.process;
+    endProgram();
+    Fake.current = &Fake.other;
+    try std.testing.expectEqual('r', (try call(35, 0, 0)).?);
+    try std.testing.expectEqual(-4, control(0x110, 0, 0, true, mem));
 }

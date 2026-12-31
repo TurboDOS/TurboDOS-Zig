@@ -1,5 +1,5 @@
 //! Function 265: waits for several things at once: sockets, terminals, calls
-//! from other machines, and the request to stop a service.
+//! from other machines, serial ports, and the request to stop a service.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -39,6 +39,12 @@ pub const Item = extern struct {
 
     /// `readable` when another machine calls this program (`calls`).
     pub const call: Item = .{ .kind = 4, .want = .{ .readable = true } };
+
+    /// Comm channels that this program has claimed: bit n of `mask` is channel n. One that
+    /// is taken out is not reported.
+    pub fn ofChannels(mask: u32, want: Events) Item {
+        return .{ .handle = mask, .kind = 5, .want = want };
+    }
 
     pub fn ofSocket(s: socket.Socket, want: Events) Item {
         return .{ .handle = s.handle, .kind = 1, .want = want };

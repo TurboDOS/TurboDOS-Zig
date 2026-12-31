@@ -97,9 +97,17 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 - Partitioning: `TDFDISK` and `VFS_FAT32` follow Microsoft MBR rules (1 MiB / 2048-sector alignment on disks `>= 4 MiB`, 63-sector track alignment on `< 4 MiB`, 255×63 CHS with `FE FF FF` saturation, at most one active partition, strict non-overlap/32-bit LBA bounds) and unpartitioned superfloppy volumes; GPT protective disks (`0xEE`) are detected and refused without modification.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
 
-## Comm Channels (`COMUSB`)
+## Comm Channels (`COMUART`, `COMUSB`)
 
-Programs use serial ports through T-functions 34 to 40 (8086 Programmer's Guide, section 5): function 248, as in the 32-bit Programmer's Guide, or `comm` in `libtdos`. Channel 0 is the first USB serial adapter that was plugged in and channel 1 the second; with 0x80 added, it is a channel of the server. On a system without `COMUSB` only the server's can be used.
+Programs use serial ports through T-functions 34 to 40 (8086 Programmer's Guide, section 5): function 248, as in the 32-bit Programmer's Guide, or `comm` in `libtdos`. The ports are those of `COMUART`, for chips of the 16450 family on the board or on PCI cards, and of `COMUSB`, for USB adapters: 0 is the first one that was plugged in and 1 the second. `COMAST` in the `.PAR` file says which port is which channel. A channel with 0x80 added is one of the server. On a system without these modules only the server's can be used.
+
+The service `SERIALD` gives channels sessions, which begin with `LOGON`. See `docs/TURBODOS_ZIG_SERIAL.md`, also for `COMAST` and the chips.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_serial.py
+```
+
+USB adapters:
 
 | Adapter | Rates (T-37) | CTS handshake |
 |---|---|---|
