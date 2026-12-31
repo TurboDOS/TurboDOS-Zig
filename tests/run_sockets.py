@@ -366,11 +366,16 @@ def test_unprivileged(m: Machine) -> None:
         sess.close()
 
 
+TESTS = (test_programs, test_server, test_unprivileged)
+NETFRM = "NETFRM\nSOCMGR\n"
+NAME = "SOCKET"
+
+
 def run_arch(arch: str, tmp: str) -> int:
     subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
-    machine = Machine(arch, tmp, netfrm="NETFRM\nSOCMGR\n")
+    machine = Machine(arch, tmp, netfrm=NETFRM)
     failed = 0
-    for test in (test_programs, test_server, test_unprivileged):
+    for test in TESTS:
         start = time.monotonic()
         try:
             test(machine)
@@ -382,7 +387,7 @@ def run_arch(arch: str, tmp: str) -> int:
     return failed
 
 
-def main() -> int:
+def main(script: str = os.path.abspath(__file__)) -> int:
     if len(sys.argv) == 4 and sys.argv[1] == "--inside":
         return run_arch(sys.argv[2], sys.argv[3])
     archs = [a.lower() for a in sys.argv[1:]] or list(ARCHS)
@@ -396,10 +401,10 @@ def main() -> int:
         procs = []
         for arch in archs:
             os.makedirs(os.path.join(tmp, arch))
-            procs.append(subprocess.Popen([*inside, sys.executable, os.path.abspath(__file__), "--inside", arch,
+            procs.append(subprocess.Popen([*inside, sys.executable, script, "--inside", arch,
                                            os.path.join(tmp, arch)]))
         failed = [a for a, p in zip(archs, procs) if p.wait() != 0]
-    print("FAILED: " + ", ".join(failed) if failed else f"ALL SOCKET TESTS PASSED ({', '.join(archs)})")
+    print("FAILED: " + ", ".join(failed) if failed else f"ALL {NAME} TESTS PASSED ({', '.join(archs)})")
     return 1 if failed else 0
 
 
