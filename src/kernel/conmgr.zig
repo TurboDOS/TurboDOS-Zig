@@ -348,7 +348,8 @@ noinline fn drainHardwareRxLocked(con: *ConsoleState) void {
         while (hal.consoleInputBeforeAttention() > 0 and hasRxSpaceLocked(con)) {
             _ = pushRxLocked(con, readHardwareLocked() orelse break);
         }
-        beginAttentionLocked(con);
+        // Only once: the attention process itself comes here, and would never wait.
+        if (!con.atn_pending) beginAttentionLocked(con);
         return;
     }
     // Buffer full: stop draining so uart16550 masks ERBFI for back-pressure.
@@ -364,7 +365,10 @@ noinline fn drainHardwareRxLocked(con: *ConsoleState) void {
 }
 
 fn onConsoleRx() void {
-    if (uart_console) |con| drainHardwareRxLocked(con);
+    const con = uart_console orelse return;
+    // It can be the key that the attention process waits for.
+    if (con.atn_pending) wakeAttentionProcLocked();
+    drainHardwareRxLocked(con);
 }
 
 pub fn init(atnchr: u8) void {
