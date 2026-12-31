@@ -23,6 +23,7 @@ const GenConfig = struct {
     has_vfs_fat32: bool = false,
     has_lod386: bool = false,
     has_emu86: bool = false,
+    has_svcmgr: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -129,6 +130,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_lod386 = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "EMU86")) {
                 cfg.has_emu86 = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "SVCMGR")) {
+                cfg.has_svcmgr = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -226,6 +229,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_vfs_fat32", gen_cfg.has_vfs_fat32);
     opts.addOption(bool, "has_lod386", gen_cfg.has_lod386);
     opts.addOption(bool, "has_emu86", gen_cfg.has_emu86);
+    opts.addOption(bool, "has_svcmgr", gen_cfg.has_svcmgr);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
@@ -343,6 +347,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "FATTEST", .src = "src/user/test_progs/fattest.zig" },
             .{ .name = "RAW8TST", .src = "src/user/test_progs/raw8tst.zig" },
             .{ .name = "SESTST", .src = "src/user/test_progs/sestst.zig" },
+            .{ .name = "SVCTST", .src = "src/user/test_progs/svctst.zig" },
         };
 
         for (test_progs) |tp| {
@@ -442,6 +447,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "DO", .src = "src/user/cmd/do.zig" },
             .{ .name = "SETATTN", .src = "src/user/cmd/setattn.zig" },
             .{ .name = "SESSION", .src = "src/user/cmd/session.zig" },
+            .{ .name = "SERVICE", .src = "src/user/cmd/service.zig" },
         };
 
         for (wave1_cmds) |cmd_prog| {
@@ -634,6 +640,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const svctab_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/svctab.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const emu86_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/emu86.zig"),
@@ -807,6 +820,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(lod386_tests).step);
     test_step.dependOn(&b.addRunArtifact(cpmsup_tests).step);
     test_step.dependOn(&b.addRunArtifact(emu86_tests).step);
+    test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
     test_step.dependOn(&run_par_tool_tests.step);
     test_step.dependOn(&run_path_tests.step);
     test_step.dependOn(&run_args_tests.step);

@@ -70,6 +70,14 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
 - Partitioning: recognises MBR partition tables (`1..4` or auto-selected first FAT partition) and unpartitioned superfloppy volumes; GPT partition tables are not yet recognised.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
 
+## Services (`SVCMGR` / `SERVICE`)
+
+With `SVCFN = 0,"SERVICES","SYS"` in the `.PAR` file, the system starts the programs that `SERVICES.SYS` names, starts them again when they end, and stops them before a shutdown. Esc during the start skips them. `SERVICE` lists them, `SERVICE START|STOP|RESTART name` controls one, and `SERVICE LOG {name}` shows what it wrote. See `docs/TURBODOS_ZIG_SERVICES.md`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_services.py
+```
+
 ## 8-Bit Console Passthrough & Concurrent Multi-Sessions (`SETATTN` / `SESSION`)
 
 Programs can switch a session into 8-bit clean passthrough (`atn_enable = false, raw_8bit = true`) through local `T-41 "CONCTL  "` (using `C-3`/`C-4` for raw `0x00..0xFF` RX/TX while leaving `C-2` unchanged, with automatic restore on program exit, fault, or abort), or operators can toggle session mode manually with `SETATTN [ON | OFF | RAW | 0xXX]`. Multiple concurrent user sessions (up to 4) run with isolated `SessionCtx` state, per-process MMU/FP/SSE/stack switching, PTY buffering with runtime UART focus switching, and isolated remote (`tdfsd`) and local (`VFS_FAT32`) open files and `C-42` record locks, controlled via `SESSION [LIST | NEW [SWITCH | ;S] | SWITCH <id> | END <id>]` (`T-41 "SESCTL  "`).

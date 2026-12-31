@@ -73,6 +73,9 @@ const domgr = if (builtin.is_test) struct {
 } else @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
+const svcmgr = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("svcmgr.zig");
 const lod386 = @import("lod386.zig");
 const emu86 = @import("emu86.zig");
 
@@ -826,6 +829,10 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                     req.ax_out = 32;
                     return 32;
                 }
+                if (svcmgr.enabled and std.mem.eql(u8, b[0..8], "SVCCTL  ")) {
+                    req.ax_out = svcmgr.MODULE_BASE;
+                    return svcmgr.MODULE_BASE;
+                }
             }
             req.ax_out = 0;
             return 0;
@@ -836,6 +843,7 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 return 0;
             },
             2 => {
+                if (svcmgr.enabled) svcmgr.stopAll();
                 session.shutdownAll();
                 hal.shutdown();
             },
@@ -943,8 +951,9 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
                 }
             },
             else => {
-                req.ax_out = 0xFF;
-                return 0xFF;
+                const rc = if (svcmgr.enabled) try serviceFunc(req, buf) else 0xFF;
+                req.ax_out = rc;
+                return rc;
             },
         }
     }
@@ -976,6 +985,37 @@ pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
 
 // --- Unified ECALL dispatch for U-mode callers (Step 1.6 ready) ---
 
+/// Module `SVCCTL`, functions from its base:
+///
+/// - +0: entry of service `dx` (`svcmgr.SvcEntry`) in the buffer
+/// - +1: start (`bh` = 0), stop (1) or restart (2) service `dx`
+/// - +2: log of service `bh` (0xFF: the manager's) from the position in the
+///   first 4 bytes of the buffer. Returns the next position, the number of
+///   bytes and up to 123 bytes
+/// - +3: for a service itself: report ready (`bh` = 1), or only ask (0).
+///   `bx` = 1 when it should stop
+fn serviceFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
+    switch (req.func_bl -% svcmgr.MODULE_BASE) {
+        0 => {
+            const b = buf orelse return 0xFF;
+            var entry: svcmgr.SvcEntry = .{};
+            if (!svcmgr.fillEntry(req.dx, &entry)) return 0xFF;
+            b.* = std.mem.asBytes(&entry).*;
+        },
+        1 => return try svcmgr.control(req.arg_bh, req.dx),
+        2 => {
+            const b = buf orelse return 0xFF;
+            var next: u32 = 0;
+            const n = svcmgr.readLog(req.arg_bh, std.mem.readInt(u32, b[0..4], .little), b[5..], &next) orelse return 0xFF;
+            std.mem.writeInt(u32, b[0..4], next, .little);
+            b[4] = @intCast(n);
+        },
+        3 => req.bx_out = @intFromBool(svcmgr.ownStatus(req.arg_bh == 1) orelse return 0xFF),
+        else => return 0xFF,
+    }
+    return 0;
+}
+
 fn readUserCString(user_addr: usize, out: []u8, mem: UserMem) bool {
     var i: usize = 0;
     while (i < out.len) : (i += 1) {
@@ -998,6 +1038,8 @@ pub fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMe
     _ = a2;
 
     if (func == 0) {
+        // What `main` of a native program returned, unless C-108 set a code.
+        if (a0 != 0 and lastReturnCode() == 0) setReturnCode(@truncate(a0));
         return .terminated;
     }
 

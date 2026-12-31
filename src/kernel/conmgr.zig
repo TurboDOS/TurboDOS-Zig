@@ -23,6 +23,7 @@ const netreq = @import("netreq.zig");
 const domgr = @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
 const vterm = @import("vterm.zig");
+const svctab = @import("svctab.zig");
 
 pub const Error = error{
     Aborted,
@@ -79,6 +80,11 @@ pub const ConsoleState = struct {
     /// `switchUart` is still showing earlier output; new output has to wait.
     replaying: bool = false,
     line: CursorLine = .{},
+    /// A service has no terminal: its output goes to this log, and it can't
+    /// read the keyboard.
+    log: ?*svctab.LogRing = null,
+    /// The program of a service was aborted because it read the keyboard.
+    wanted_keyboard: bool = false,
     last_was_cr: bool = false,
     col_cnt: u8 = 0,
     rx_buf: [RX_CAP]u8 = @splat(0),
@@ -94,6 +100,9 @@ pub const ConsoleState = struct {
 
 var fallback_console: ConsoleState = .{};
 var uart_console: ?*ConsoleState = null;
+/// While the system starts, Esc skips the services (`svcmgr`).
+var esc_watch: bool = false;
+var esc_seen: bool = false;
 /// Wakes the attention process.
 var attention_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
 
@@ -136,6 +145,25 @@ fn pushRxLocked(con: *ConsoleState, ch: u8) bool {
     con.rx_head = next;
     con.rx_sem.signal();
     return true;
+}
+
+/// Takes the next key from the UART, without an Esc that is meant for `svcmgr`.
+fn readHardwareLocked() ?u8 {
+    while (true) {
+        const ch = hal.consoleTryRead() orelse return null;
+        if (!esc_watch or ch != 0x1B) return ch;
+        esc_seen = true;
+    }
+}
+
+/// Starts or ends watching for Esc. Returns true if it came.
+pub fn watchEsc(on: bool) bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    const seen = esc_seen;
+    esc_watch = on;
+    esc_seen = false;
+    return seen;
 }
 
 fn popRxLocked(con: *ConsoleState) ?u8 {
@@ -183,6 +211,7 @@ noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
 }
 
 noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
+    if (con.log) |log| return log.write(bytes);
     for (bytes) |ch| {
         while (con.replaying) dspchr.delay(1);
         // The focus can change while a write waits for the UART: the rest then
@@ -256,14 +285,14 @@ noinline fn drainHardwareRxLocked(con: *ConsoleState) void {
     const seen = hal.takeAttentionFlag();
     if (eff_atn != null and (con.atn_pending or seen)) {
         while (hal.consoleInputBeforeAttention() > 0 and hasRxSpaceLocked(con)) {
-            _ = pushRxLocked(con, hal.consoleTryRead() orelse break);
+            _ = pushRxLocked(con, readHardwareLocked() orelse break);
         }
         beginAttentionLocked(con);
         return;
     }
     // Buffer full: stop draining so uart16550 masks ERBFI for back-pressure.
     while (hasRxSpaceLocked(con)) {
-        const ch = hal.consoleTryRead() orelse break;
+        const ch = readHardwareLocked() orelse break;
         if (eff_atn != null and ch == eff_atn.?) {
             hal.consoleBeginAttention();
             beginAttentionLocked(con);
@@ -327,6 +356,26 @@ pub fn detachUart(con: *const ConsoleState) void {
         uart_console = &fallback_console;
         syncHardwareAttentionLocked(&fallback_console);
     }
+}
+
+/// The console of a service: no terminal, no keyboard, no attention character.
+pub fn initService(con: *ConsoleState, log: *svctab.LogRing) void {
+    con.vterm.atn_char = 0;
+    con.vterm.transport_kind = .detached;
+    con.log = log;
+}
+
+/// A service that waits for a key would wait forever: end its program instead.
+fn refuseKeyboard(con: *ConsoleState) Error!void {
+    if (con.log == null) return;
+    con.wanted_keyboard = true;
+    return error.Aborted;
+}
+
+pub fn takeWantedKeyboard() bool {
+    const con = activeConsole();
+    defer con.wanted_keyboard = false;
+    return con.wanted_keyboard;
 }
 
 pub fn initPty(con: *ConsoleState, atnchr: u8) void {
@@ -659,6 +708,7 @@ pub fn readChar() Error!u8 {
             return domgr.nextChar();
         }
 
+        try refuseKeyboard(con);
         con.rx_sem.wait();
     }
 }
@@ -696,6 +746,7 @@ pub fn readRawByte() Error!u8 {
             con.rx_sem.count = 0;
             hal.restoreInterrupts(irq);
         }
+        try refuseKeyboard(con);
         con.rx_sem.wait();
     }
 }

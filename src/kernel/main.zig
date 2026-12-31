@@ -17,6 +17,7 @@ const lod386 = @import("lod386.zig");
 const osntry = @import("osntry.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
+const svcmgr = @import("svcmgr.zig");
 
 pub const panic = std.debug.FullPanic(panicHandler);
 
@@ -187,6 +188,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         netreq.init();
         vfs.init();
         osntry.initSystem();
+        if (svcmgr.enabled) svcmgr.watchForSkip();
         conmgr.init(cfg.atnchr);
         session.init();
         const s1 = session.create() catch @panic("failed to create primary session");
@@ -196,6 +198,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         session.attachProcess(s1, proc);
         _ = dspchr.createProcess("attend", session.attentionProc, 0) catch
             @panic("failed to create attention process");
+        if (svcmgr.enabled) svcmgr.start();
     } else {
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
             @panic("failed to create console process");
