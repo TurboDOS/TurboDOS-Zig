@@ -81,6 +81,9 @@ const svcmgr = if (builtin.is_test) struct {
 const netfrm = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("netfrm.zig");
+const socmgr = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("socmgr.zig");
 const lod386 = @import("lod386.zig");
 const emu86 = @import("emu86.zig");
 
@@ -383,6 +386,7 @@ pub fn checkAbort() Error!void {
 /// Section 4.7 program end / abort cleanup: restores per-program `VTerm`
 /// mode, closes program handles, flushes disks, and runs `T-28` + `T-0`.
 pub fn endProgramCleanup() void {
+    if (socmgr.enabled) socmgr.endProgram();
     if (netfrm.enabled) netfrm.release();
     conmgr.clearProgramMode();
     vfs.closeProgramHandles();
@@ -1305,8 +1309,9 @@ noinline fn frameCall(func: usize, block: usize, mem: UserMem) DispatchOutcome {
         if (func == 242) {
             var ctl: netfrm.Control = undefined;
             if (!mem.copyFromUser(std.mem.asBytes(&ctl), block)) break :blk .bad_parameter;
-            const sess = netreq.currentSession() catch break :blk .not_privileged;
-            const res = netfrm.control(&ctl, sess.privileged);
+            const had_it = netfrm.isOwner();
+            const res = netfrm.control(&ctl, netreq.isPrivileged());
+            if (socmgr.enabled and had_it and !netfrm.isOwner()) socmgr.providerGone();
             if (res != .no_interface and res != .bad_parameter and
                 !mem.copyToUser(block, std.mem.asBytes(&ctl))) break :blk .bad_parameter;
             break :blk res;
@@ -1328,6 +1333,16 @@ noinline fn frameCall(func: usize, block: usize, mem: UserMem) DispatchOutcome {
         break :blk netfrm.send(&buf, io.len);
     };
     return .{ .ok = res.value() };
+}
+
+/// Functions 263 to 265: TCP connections (`socmgr`).
+fn socketCall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
+    const res = switch (func) {
+        263 => socmgr.programCall(a0, mem),
+        264 => socmgr.providerCall(a0, mem),
+        else => socmgr.waitCall(a0, a1, a2, mem),
+    } catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = -4 };
+    return .{ .ok = res };
 }
 
 /// Module `SVCCTL`, functions from its base:
@@ -1452,8 +1467,6 @@ noinline fn syscallUserFunc(a0: usize, mem: UserMem) DispatchOutcome {
 }
 
 pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
-    _ = a2;
-
     if (func == 0) {
         // What `main` of a native program returned, unless C-108 set a code.
         if (a0 != 0 and lastReturnCode() == 0) setReturnCode(@truncate(a0));
@@ -1619,6 +1632,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             break :blk .{ .ok = al };
         },
         256...261 => .{ .ok = vfs.vfsNotSupported() },
+        263...265 => if (socmgr.enabled) socketCall(func, a0, a1, a2, mem) else .{ .ok = -1 },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },
     };

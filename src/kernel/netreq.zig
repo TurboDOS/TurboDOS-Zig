@@ -204,6 +204,10 @@ pub fn promptDiskError(info: *const DiskErrorInfo, server_node: u16) ?u8 {
     return if (handler) |cb| cb(info, server_node) else null;
 }
 
+pub fn isPrivileged() bool {
+    return (currentSession() catch return false).privileged;
+}
+
 pub fn currentSession() Error!*Session {
     if (session_provider) |f| {
         if (f()) |s| {

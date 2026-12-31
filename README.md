@@ -107,10 +107,11 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_services.py
 
 ## TCP/IP (`NETFRM` / `TCPIP`)
 
-`TCPIP` runs as a service and gives the machine an IPv4 address on the card that it uses for tdfsd. For now it answers ping; Telnet and SSH come later. TCP/IP is a program outside the kernel, with zmoltcp (`third_party/zmoltcp`); the kernel module `NETFRM` hands it the frames. See `docs/TURBODOS_ZIG_TCPIP.md`.
+`TCPIP` runs as a service and gives the machine an IPv4 address on the card that it uses for tdfsd. It answers ping, and other programs have TCP connections through it; `ECHOD` is an example. Telnet and SSH come later. TCP/IP is a program outside the kernel, with zmoltcp (`third_party/zmoltcp`); the kernel module `NETFRM` hands it the frames, and `SOCMGR` connects it with the other programs. See `docs/TURBODOS_ZIG_TCPIP.md`.
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_tcpip.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_sockets.py
 ```
 
 ## 8-Bit Console Passthrough & Concurrent Multi-Sessions (`SETATTN` / `SESSION`)
