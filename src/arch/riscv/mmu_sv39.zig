@@ -1,18 +1,25 @@
 //! RISC-V Sv39 (RV64) 3-level MMU for User-mode TPA isolation.
 //!
-//! Address space layout:
-//! - `0x0000_0000..0x0000_0FFF`: UNMAPPED NULL guard (inside Slot 0 4 KB leaf PT)
-//! - `0x0000_1000..0x0000_1FFF`: User R/W Base Page (`V|R|W|U|A|D`)
-//! - `0x0040_0000..0x0040_0000 + tpa_size - 1`: User R/W/X TPA (`V|R|W|X|U|A|D`)
-//! - `0x0C00_0000..0x103F_FFFF`: Kernel identity-mapped MMIO (PLIC, UART, virtio)
-//! - `ram_start..ram_end`: Kernel identity-mapped RAM (1 GiB / 2 MiB megapages)
+//! Paging is always on. Every address space has the kernel's part:
+//! - `ram_start..ram_end`: RAM at its physical address (1 GiB / 2 MiB pages)
+//! - `MMIO_BASE + phys`: devices (1 GiB pages), out of the way of programs
+//!
+//! and a program's address space also has:
+//! - `0x0000_0000..0x0000_0FFF`: unmapped, so that a null pointer faults
+//! - `0x0000_1000..0x0000_1FFF`: base page, read/write
+//! - `0x0040_0000..0x0040_0000 + tpa_size - 1`: program area, read/write/execute.
+//!   Its pages come when they are first touched (`lazy_user.zig`). It can
+//!   reach up to the 1 GiB page in which RAM starts.
 
 const csr = @import("csr.zig");
 const user_mem = @import("user_mem.zig");
+const lazy_user = @import("../lazy_user.zig");
 
 pub const PAGE_SIZE: usize = 4096;
 pub const SATP_MODE_SV39: u64 = @as(u64, 8) << 60;
-const MAX_MMIO_END: usize = 0x0C00_0000;
+const GIB: u64 = 0x4000_0000;
+/// Kernel address of the device at physical address 0 (root entry 256).
+const MMIO_BASE: usize = 0xFFFF_FFC0_0000_0000;
 
 pub const PageAllocFn = *const fn (count: usize) ?[*]align(PAGE_SIZE) u8;
 pub const PageFreeFn = *const fn (ptr: [*]align(PAGE_SIZE) u8, count: usize) void;
@@ -70,17 +77,74 @@ pub const UserMmu = struct {
     tpa_size: usize = 0,
 };
 
+const Table = [512]Pte;
+
 var page_alloc: ?PageAllocFn = null;
 var page_free: ?PageFreeFn = null;
 var active_mmu: UserMmu = .{};
+var kernel_root: Table align(PAGE_SIZE) = @splat(.{});
+/// For the first and the last GiB of RAM, when they are not whole.
+var kernel_l1: [2]Table align(PAGE_SIZE) = @splat(@splat(.{}));
+/// The first root entry that is the kernel's: programs end below it.
+var first_kernel_slot: usize = 0;
+
+pub const lazy = lazy_user.LazyUser(@This(), user_mem.TPA_START);
 
 pub fn setPageAllocator(alloc_fn: PageAllocFn, free_fn: PageFreeFn) void {
     page_alloc = alloc_fn;
     page_free = free_fn;
 }
 
+/// Maps RAM for the kernel and turns paging on. Call before any device is used.
+pub fn initKernel(ram_start: u64, ram_size: u64) void {
+    const two_mib: u64 = 0x20_0000;
+    var addr = ram_start & ~(two_mib - 1);
+    const end = (ram_start + ram_size + two_mib - 1) & ~(two_mib - 1);
+    first_kernel_slot = @intCast(addr >> 30);
+    var spare: usize = 0;
+    while (addr < end) {
+        const slot = &kernel_root[@intCast(addr >> 30)];
+        if ((addr & (GIB - 1)) == 0 and end - addr >= GIB) {
+            slot.* = Pte.leaf(@intCast(addr), true, true, true, false);
+            addr += GIB;
+            continue;
+        }
+        if (!slot.v) {
+            slot.* = Pte.nonLeaf(@intFromPtr(&kernel_l1[spare]));
+            spare += 1;
+        }
+        tableAt(slot.*)[@intCast((addr >> 21) & 511)] = Pte.leaf(@intCast(addr), true, true, true, false);
+        addr += two_mib;
+    }
+    writeRoot(@intFromPtr(&kernel_root));
+}
+
+/// The kernel's address of a device register.
+pub fn mmio(phys: usize) usize {
+    const slot = &kernel_root[256 + (phys >> 30)];
+    if (!slot.v) {
+        slot.* = Pte.leaf(phys & ~@as(usize, GIB - 1), true, true, false, false);
+        csr.sfenceVma();
+    }
+    return MMIO_BASE + phys;
+}
+
+/// The largest program area.
+pub fn maxTpaSize() usize {
+    return (first_kernel_slot << 30) -| user_mem.TPA_START;
+}
+
 pub fn activeTpaSize() usize {
     return active_mmu.tpa_size;
+}
+
+pub fn activeRoot() usize {
+    return active_mmu.root;
+}
+
+fn writeRoot(root: usize) void {
+    csr.writeSatp(@intCast(SATP_MODE_SV39 | (@as(u64, root) >> 12)));
+    csr.sfenceVma();
 }
 
 pub fn switchUser(target: ?UserMmu) void {
@@ -89,153 +153,76 @@ pub fn switchUser(target: ?UserMmu) void {
         active_mmu.tpa_size = next.tpa_size;
         return;
     }
-
     active_mmu = next;
-    if (next.root == 0) {
-        csr.writeSatp(0);
-    } else {
-        const satp_val: usize = @intCast(SATP_MODE_SV39 | (@as(u64, next.root) >> 12));
-        csr.writeSatp(satp_val);
-    }
-    csr.sfenceVma();
+    writeRoot(if (next.root == 0) @intFromPtr(&kernel_root) else next.root);
 }
 
-fn allocTablePage(alloc_fn: PageAllocFn) ?[*]align(PAGE_SIZE) Pte {
-    const p = alloc_fn(1) orelse return null;
-    return @ptrCast(p);
+fn tableAt(entry: Pte) *align(PAGE_SIZE) Table {
+    return @ptrFromInt(entry.physAddr());
 }
 
-fn freeTablePage(free_fn: PageFreeFn, phys: usize) void {
-    free_fn(@ptrFromInt(phys), 1);
+fn nextTable(slot: *Pte) ?*align(PAGE_SIZE) Table {
+    if (!slot.v) slot.* = Pte.nonLeaf(@intFromPtr(page_alloc.?(1) orelse return null));
+    return tableAt(slot.*);
 }
 
-fn teardownTree(root_phys: usize, free_fn: PageFreeFn) void {
-    const root: [*]align(PAGE_SIZE) Pte = @ptrFromInt(root_phys);
+/// The entry of the page at `va`, if its tables exist.
+fn findSlot(root: *Table, va: usize) ?*Pte {
+    const l2 = root[(va >> 30) & 511];
+    if (!l2.v) return null;
+    const l1 = tableAt(l2)[(va >> 21) & 511];
+    if (!l1.v) return null;
+    return &tableAt(l1)[(va >> 12) & 511];
+}
 
-    // Free user tables and user data pages inside slot 0 (0x0000_0000..0x3FFF_FFFF).
-    if (root[0].v and !root[0].isLeaf()) {
-        const l1_low: [*]align(PAGE_SIZE) Pte = @ptrFromInt(root[0].physAddr());
-        const user_l1_end: usize = MAX_MMIO_END >> 21; // 96 (0x0C00_0000)
-        for (0..user_l1_end) |vpn1| {
-            if (l1_low[vpn1].v and !l1_low[vpn1].isLeaf()) {
-                const l0: [*]align(PAGE_SIZE) Pte = @ptrFromInt(l1_low[vpn1].physAddr());
-                for (0..512) |vpn0| {
-                    if (l0[vpn0].v and l0[vpn0].isLeaf() and l0[vpn0].u) {
-                        freeTablePage(free_fn, l0[vpn0].physAddr());
-                    }
-                }
-                freeTablePage(free_fn, l1_low[vpn1].physAddr());
+fn mapNewPage(root: *Table, va: usize, exec: bool) bool {
+    const l1 = nextTable(&root[(va >> 30) & 511]) orelse return false;
+    const l0 = nextTable(&l1[(va >> 21) & 511]) orelse return false;
+    const page = page_alloc.?(1) orelse return false;
+    l0[(va >> 12) & 511] = Pte.leaf(@intFromPtr(page), true, true, exec, true);
+    return true;
+}
+
+pub fn pageAt(va: usize) ?[*]u8 {
+    if (active_mmu.root == 0) return null;
+    const slot = findSlot(@ptrFromInt(active_mmu.root), va) orelse return null;
+    return if (slot.v) @ptrFromInt(slot.physAddr()) else null;
+}
+
+pub fn mapFresh(va: usize) bool {
+    if (active_mmu.root == 0) return false;
+    if (!mapNewPage(@ptrFromInt(active_mmu.root), va, true)) return false;
+    csr.sfenceVmaPage(va); // the CPU may remember that there was no page
+    return true;
+}
+
+/// Frees what the program has: its pages and the tables above them.
+fn freeRoot(root: *align(PAGE_SIZE) Table) void {
+    const free_fn = page_free.?;
+    for (root[0..first_kernel_slot]) |l2| {
+        if (!l2.v) continue;
+        for (tableAt(l2)) |l1| {
+            if (!l1.v) continue;
+            for (tableAt(l1)) |page| {
+                if (page.v) free_fn(@ptrCast(tableAt(page)), 1);
             }
+            free_fn(@ptrCast(tableAt(l1)), 1);
         }
-        freeTablePage(free_fn, root[0].physAddr());
+        free_fn(@ptrCast(tableAt(l2)), 1);
     }
-
-    // Free any L1 page tables created for kernel RAM regions (>= 1 GiB slot 1).
-    for (1..512) |vpn2| {
-        if (root[vpn2].v and !root[vpn2].isLeaf()) {
-            freeTablePage(free_fn, root[vpn2].physAddr());
-        }
-    }
-
-    freeTablePage(free_fn, root_phys);
+    free_fn(@ptrCast(root), 1);
 }
 
-fn mapMmio2M(l1_low: [*]align(PAGE_SIZE) Pte, addr: usize) void {
-    if (addr >= MAX_MMIO_END and addr < 0x4000_0000) {
-        const vpn1 = (addr >> 21) & 0x1FF;
-        const aligned = addr & ~@as(usize, 0x1F_FFFF);
-        l1_low[vpn1] = Pte.leaf(aligned, true, true, false, false);
-    }
-}
+pub fn createUser(tpa_size: usize) !UserMmu {
+    if (page_alloc == null or page_free == null) return error.NoPageAllocator;
+    if (tpa_size == 0 or (tpa_size & (PAGE_SIZE - 1)) != 0 or tpa_size > maxTpaSize()) return error.InvalidTpaSize;
 
-pub fn createUser(
-    tpa_size: usize,
-    ram_start: usize,
-    ram_size: usize,
-    uart_base: usize,
-    plic_base: usize,
-) !UserMmu {
-    const alloc_fn = page_alloc orelse return error.NoPageAllocator;
-    const free_fn = page_free orelse return error.NoPageAllocator;
+    const root: *align(PAGE_SIZE) Table = @ptrCast(page_alloc.?(1) orelse return error.OutOfMemory);
+    root.* = kernel_root;
+    errdefer freeRoot(root);
+    if (!mapNewPage(root, user_mem.BASE_PAGE_START, false)) return error.OutOfMemory;
 
-    if (tpa_size == 0 or (tpa_size & (PAGE_SIZE - 1)) != 0) return error.InvalidTpaSize;
-    if (user_mem.TPA_START + tpa_size > MAX_MMIO_END) return error.InvalidTpaSize;
-
-    const root = allocTablePage(alloc_fn) orelse return error.OutOfMemory;
-    const root_phys = @intFromPtr(root);
-    errdefer teardownTree(root_phys, free_fn);
-
-    const l1_low = allocTablePage(alloc_fn) orelse return error.OutOfMemory;
-    root[0] = Pte.nonLeaf(@intFromPtr(l1_low));
-
-    // Slot 0 (0x0000_0000..0x001F_FFFF): 4 KB leaf page table.
-    // Entry 0 (0x0000_0000) stays UNMAPPED (NULL guard).
-    // Entry 1 (0x0000_1000) maps the User R/W Base Page.
-    const l0_slot0 = allocTablePage(alloc_fn) orelse return error.OutOfMemory;
-    l1_low[0] = Pte.nonLeaf(@intFromPtr(l0_slot0));
-    const base_page = alloc_fn(1) orelse return error.OutOfMemory;
-    l0_slot0[1] = Pte.leaf(@intFromPtr(base_page), true, true, false, true);
-
-    // User TPA: 0x0040_0000 .. 0x0040_0000 + tpa_size - 1 (User R/W/X).
-    const tpa_pages = tpa_size / PAGE_SIZE;
-    const contig_tpa = alloc_fn(tpa_pages);
-
-    for (0..tpa_pages) |i| {
-        const va = user_mem.TPA_START + i * PAGE_SIZE;
-        const vpn1 = (va >> 21) & 0x1FF;
-        const vpn0 = (va >> 12) & 0x1FF;
-
-        if (!l1_low[vpn1].v) {
-            const l0_tpa = allocTablePage(alloc_fn) orelse {
-                if (contig_tpa) |blk| {
-                    // Free any unmapped tail pages from contiguous block before teardown.
-                    free_fn(@ptrFromInt(@intFromPtr(blk) + i * PAGE_SIZE), tpa_pages - i);
-                }
-                return error.OutOfMemory;
-            };
-            l1_low[vpn1] = Pte.nonLeaf(@intFromPtr(l0_tpa));
-        }
-
-        const l0: [*]align(PAGE_SIZE) Pte = @ptrFromInt(l1_low[vpn1].physAddr());
-        const page_phys: usize = if (contig_tpa) |blk|
-            @intFromPtr(blk) + i * PAGE_SIZE
-        else blk2: {
-            const p = alloc_fn(1) orelse return error.OutOfMemory;
-            break :blk2 @intFromPtr(p);
-        };
-        l0[vpn0] = Pte.leaf(page_phys, true, true, true, true);
-    }
-
-    // Kernel MMIO identity map (Supervisor-only, NO U bit):
-    // Cover PLIC (0x0C00_0000..0x0FFF_FFFF) and UART/virtio (0x1000_0000..0x103F_FFFF).
-    var mmio_addr: usize = 0x0C00_0000;
-    while (mmio_addr < 0x1040_0000) : (mmio_addr += 0x20_0000) {
-        mapMmio2M(l1_low, mmio_addr);
-    }
-    mapMmio2M(l1_low, plic_base);
-    mapMmio2M(l1_low, uart_base);
-
-    // Kernel RAM identity map (Supervisor-only, NO U bit, V|R|W|X|A|D).
-    const ram_end = ((@as(u64, ram_start) + @as(u64, ram_size)) + 0x1F_FFFF) & ~@as(u64, 0x1F_FFFF);
-    var addr: u64 = @as(u64, ram_start) & ~@as(u64, 0x1F_FFFF);
-    while (addr < ram_end) {
-        const vpn2: usize = @intCast((addr >> 30) & 0x1FF);
-        if ((addr & 0x3FFF_FFFF) == 0 and addr + 0x4000_0000 <= ram_end) {
-            root[vpn2] = Pte.leaf(@intCast(addr), true, true, true, false);
-            addr += 0x4000_0000;
-        } else {
-            if (!root[vpn2].v) {
-                const l1_ram = allocTablePage(alloc_fn) orelse return error.OutOfMemory;
-                root[vpn2] = Pte.nonLeaf(@intFromPtr(l1_ram));
-            }
-            const l1: [*]align(PAGE_SIZE) Pte = @ptrFromInt(root[vpn2].physAddr());
-            const vpn1: usize = @intCast((addr >> 21) & 0x1FF);
-            l1[vpn1] = Pte.leaf(@intCast(addr), true, true, true, false);
-            addr += 0x20_0000;
-        }
-    }
-
-    const ummu: UserMmu = .{ .root = root_phys, .tpa_size = tpa_size };
+    const ummu: UserMmu = .{ .root = @intFromPtr(root), .tpa_size = tpa_size };
     switchUser(ummu);
     return ummu;
 }
@@ -243,15 +230,11 @@ pub fn createUser(
 pub fn destroyUser(ummu: *UserMmu) void {
     if (ummu.root == 0) return;
 
-    const root_phys = ummu.root;
+    const root = ummu.root;
     ummu.* = .{};
 
-    // Exact teardown sequence: unmap user area -> sfence.vma -> free physical pages.
-    if (active_mmu.root == root_phys) {
-        switchUser(null);
-    }
-
-    if (page_free) |free_fn| {
-        teardownTree(root_phys, free_fn);
-    }
+    // Leave the address space before its pages are given back.
+    if (active_mmu.root == root) switchUser(null);
+    lazy.forget(root);
+    freeRoot(@ptrFromInt(root));
 }

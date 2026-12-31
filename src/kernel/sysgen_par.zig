@@ -8,7 +8,12 @@ const builtin = @import("builtin");
 
 pub const MAGIC: [4]u8 = .{ 'T', 'D', 'P', 'R' };
 pub const VERSION: u16 = 1;
-pub const MAX_TPAMB: u8 = 188;
+
+/// The largest `TPAMB`: a program area of this many MB still fits into the
+/// memory layout of the CPU (`mmuMaxTpaSize` in the HAL).
+pub const MAX_TPAMB_RV32: u16 = 188; // devices start at 192 MB
+pub const MAX_TPAMB_RV64: u16 = 2044; // RAM starts at 2 GB
+pub const MAX_TPAMB_X64: u16 = 65535;
 
 /// Circuit driver bound to a `.GEN` circuit slot (`CKTDRA`..`CKTDRD`).
 pub const CircuitDriver = enum(u8) {
@@ -31,6 +36,8 @@ pub const GenDriverBindings = struct {
     cktdrb: CircuitDriver = .none,
     cktdrc: CircuitDriver = .none,
     cktdrd: CircuitDriver = .none,
+    /// Not a driver, but also set by the `.GEN` file: the limit of its CPU.
+    max_tpamb: u16 = MAX_TPAMB_RV32,
 };
 
 /// Circuit assignment entry (`NMBCKT` entries active out of 4).
@@ -71,7 +78,7 @@ pub const SysConfig = extern struct {
     atnchr: u8,
     defdid: u16,
     nmbckt: u8,
-    tpamb: u8,
+    reserved0: u8 = 0,
     cktast: [4]CktAstEntry,
     dskast: [16]DevAstEntry,
     ptrast: [16]DevAstEntry,
@@ -79,6 +86,9 @@ pub const SysConfig = extern struct {
     /// Drive and name of the services file, in FCB format as `COLDFN` of
     /// TurboDOS. All zero: this system starts no services.
     svcfn: [12]u8,
+    /// The most memory a program can use, in MB.
+    tpamb: u16,
+    reserved1: u16 = 0,
 
     pub fn defaultConfig() SysConfig {
         return .{
@@ -104,7 +114,7 @@ pub const SysConfig = extern struct {
         if (!std.mem.eql(u8, &self.magic, &MAGIC) or
             self.version != VERSION or
             self.struct_size != @sizeOf(SysConfig) or
-            self.tpamb < 1 or self.tpamb > MAX_TPAMB or
+            self.tpamb < 1 or
             self.nmbckt < 1 or self.nmbckt > 4)
         {
             return false;
@@ -128,7 +138,7 @@ comptime {
     if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
     if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
 
-    if (@sizeOf(SysConfig) != 236) @compileError("SysConfig size mismatch");
+    if (@sizeOf(SysConfig) != 240) @compileError("SysConfig size mismatch");
     if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
     if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
     if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
@@ -138,12 +148,12 @@ comptime {
     if (@offsetOf(SysConfig, "atnchr") != 11) @compileError("SysConfig.atnchr offset");
     if (@offsetOf(SysConfig, "defdid") != 12) @compileError("SysConfig.defdid offset");
     if (@offsetOf(SysConfig, "nmbckt") != 14) @compileError("SysConfig.nmbckt offset");
-    if (@offsetOf(SysConfig, "tpamb") != 15) @compileError("SysConfig.tpamb offset");
     if (@offsetOf(SysConfig, "cktast") != 16) @compileError("SysConfig.cktast offset");
     if (@offsetOf(SysConfig, "dskast") != 32) @compileError("SysConfig.dskast offset");
     if (@offsetOf(SysConfig, "ptrast") != 96) @compileError("SysConfig.ptrast offset");
     if (@offsetOf(SysConfig, "queast") != 160) @compileError("SysConfig.queast offset");
     if (@offsetOf(SysConfig, "svcfn") != 224) @compileError("SysConfig.svcfn offset");
+    if (@offsetOf(SysConfig, "tpamb") != 236) @compileError("SysConfig.tpamb offset");
 }
 
 /// Live `.tdos_par` configuration embedded in the kernel ELF.
@@ -309,7 +319,7 @@ fn expectU16(val: ParsedValue) ParseError!u16 {
 }
 
 /// Parses a TurboDOS `.PAR` file into a `SysConfig`.
-/// Rejects any unknown `.PAR` key and rejects `TPAMB == 0` or `TPAMB > 188`.
+/// Rejects any unknown `.PAR` key and a `TPAMB` of 0 or over `bindings.max_tpamb`.
 pub fn parsePar(
     source: []const u8,
     bindings: GenDriverBindings,
@@ -473,8 +483,8 @@ pub fn parsePar(
                             return error.InvalidNumber;
                         },
                     };
-                    if (mb == 0 or mb > MAX_TPAMB) {
-                        setDiag(diag, line_no, tok, "TPAMB must be in 1..188");
+                    if (mb == 0 or mb > bindings.max_tpamb) {
+                        setDiag(diag, line_no, tok, "TPAMB is 0 or too large (at most 188 on RV32, 2044 on RV64, 65535 on X64)");
                         return error.InvalidTpamb;
                     }
                     cfg.tpamb = @intCast(mb);
@@ -612,7 +622,7 @@ test "parse valid RV64SLV.PAR" {
     try std.testing.expectEqual(CircuitDriver.cktvio, cfg.cktast[0].driver);
     try std.testing.expectEqual(@as(u8, 0x81), cfg.dskast[1].flag);
     try std.testing.expectEqual(@as(u8, 0xFF), cfg.dskast[2].flag);
-    try std.testing.expectEqual(@as(u8, 16), cfg.tpamb);
+    try std.testing.expectEqual(@as(u16, 16), cfg.tpamb);
 }
 
 test "SVCFN names the services file in FCB format" {
@@ -642,9 +652,17 @@ test "reject unknown .PAR key" {
     try std.testing.expectEqualStrings("BOGUSKEY", diag.token);
 }
 
-test "reject TPAMB > 188" {
-    const res = parsePar("TPAMB = 189\n", .{ .cktdra = .cktvio }, null);
-    try std.testing.expectError(error.InvalidTpamb, res);
+test "TPAMB is limited by the CPU" {
+    var binds: GenDriverBindings = .{ .cktdra = .cktvio };
+    const ckt = "CKTAST = (0x0100),(CKTDRA)\n";
+    try std.testing.expectError(error.InvalidTpamb, parsePar(ckt ++ "TPAMB = 189\n", binds, null));
+    try std.testing.expectError(error.InvalidTpamb, parsePar(ckt ++ "TPAMB = 0\n", binds, null));
+    binds.max_tpamb = MAX_TPAMB_RV64;
+    try std.testing.expectEqual(@as(u16, 2044), (try parsePar(ckt ++ "TPAMB = 2044\n", binds, null)).tpamb);
+    try std.testing.expectError(error.InvalidTpamb, parsePar(ckt ++ "TPAMB = 2045\n", binds, null));
+    binds.max_tpamb = MAX_TPAMB_X64;
+    try std.testing.expectEqual(@as(u16, 65535), (try parsePar(ckt ++ "TPAMB = 65535\n", binds, null)).tpamb);
+    try std.testing.expectError(error.InvalidTpamb, parsePar(ckt ++ "TPAMB = 65536\n", binds, null));
 }
 
 test "multi-line CKTAST with trailing comma" {

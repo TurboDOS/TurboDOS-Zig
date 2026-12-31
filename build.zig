@@ -172,7 +172,13 @@ pub fn build(b: *std.Build) void {
     const par_src = readBuildInputFile(b, par_path);
 
     var diag: sysgen_par.ParseDiagnostic = .{};
-    const par_cfg = sysgen_par.parsePar(par_src, gen_cfg.bindings, &diag) catch |err| {
+    var bindings = gen_cfg.bindings;
+    bindings.max_tpamb = switch (gen_cfg.arch.?) {
+        .rv32 => sysgen_par.MAX_TPAMB_RV32,
+        .rv64 => sysgen_par.MAX_TPAMB_RV64,
+        .x86_64 => sysgen_par.MAX_TPAMB_X64,
+    };
+    const par_cfg = sysgen_par.parsePar(par_src, bindings, &diag) catch |err| {
         std.process.fatal("{s}:{d}: {s} ({s}) near '{s}'", .{
             par_path,
             diag.line,
@@ -348,6 +354,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "RAW8TST", .src = "src/user/test_progs/raw8tst.zig" },
             .{ .name = "SESTST", .src = "src/user/test_progs/sestst.zig" },
             .{ .name = "SVCTST", .src = "src/user/test_progs/svctst.zig" },
+            .{ .name = "MEMTST", .src = "src/user/test_progs/memtst.zig" },
         };
 
         for (test_progs) |tp| {
@@ -647,6 +654,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const lazy_user_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/arch/lazy_user.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const emu86_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/emu86.zig"),
@@ -821,6 +835,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(cpmsup_tests).step);
     test_step.dependOn(&b.addRunArtifact(emu86_tests).step);
     test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
+    test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
     test_step.dependOn(&run_par_tool_tests.step);
     test_step.dependOn(&run_path_tests.step);
     test_step.dependOn(&run_args_tests.step);

@@ -55,6 +55,8 @@ pub const UserExit = union(enum) {
     exited: u16,
     fault: FaultInfo,
     aborted,
+    /// There was no free page for memory that the program touched.
+    no_memory,
 };
 
 pub const SyscallResult = union(enum) {
@@ -202,6 +204,11 @@ pub fn ramSize() usize {
     return impl.ramSize();
 }
 
+/// Bytes of RAM, without the holes that `ramSize()` can have.
+pub fn ramInstalled() u64 {
+    return impl.ramInstalled();
+}
+
 /// Physical address of `ramStart()`: differs where the kernel is mapped high.
 pub fn ramPhysStart() u64 {
     return if (@hasDecl(impl, "ramPhysStart")) impl.ramPhysStart() else impl.ramStart();
@@ -302,8 +309,15 @@ pub fn mmuSetPageAllocator(alloc: PageAllocFn, free: PageFreeFn) void {
     impl.mmuSetPageAllocator(alloc, free);
 }
 
+/// Starts an address space with a program area of `tpa_size` bytes. The area
+/// takes real memory only where it is touched.
 pub fn mmuCreateUser(tpa_size: usize) !UserMmu {
     return try impl.mmuCreateUser(tpa_size);
+}
+
+/// The largest program area that this CPU's memory layout has room for.
+pub fn mmuMaxTpaSize() usize {
+    return impl.mmuMaxTpaSize();
 }
 
 pub fn mmuSwitchUser(mmu_ctx: ?UserMmu) void {
@@ -348,6 +362,17 @@ pub fn copyFromUser(dst: []u8, user_addr: usize) bool {
 
 pub fn copyToUser(user_addr: usize, src: []const u8) bool {
     return impl.copyToUser(user_addr, src);
+}
+
+/// Clears program memory, without giving it pages that it doesn't have yet.
+pub fn zeroUser(user_addr: usize, len: usize) bool {
+    return impl.zeroUser(user_addr, len);
+}
+
+/// True once after `copyFromUser` or `copyToUser` failed for lack of memory. A
+/// program that was in a system call then is ended with `.no_memory`.
+pub fn takeUserOutOfMemory() bool {
+    return impl.takeUserOutOfMemory();
 }
 
 pub fn setSyscallHandler(handler: ?SyscallHandler) void {

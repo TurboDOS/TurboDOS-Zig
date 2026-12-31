@@ -83,6 +83,12 @@ fn enablePlicIrq(irq: u32) void {
     plic.enableIrq(irq, 1);
 }
 
+/// The physical address of the device that the drivers know as `base`.
+fn physOf(devices: *const dtb.DtbInfo, base: usize) usize {
+    for (devices.virtio_mmio, info.virtio_mmio) |d, phys| if (d.base == base) return phys.base;
+    return base;
+}
+
 pub fn init(hartid: usize, dtb_phys: usize) void {
     info = dtb.parse(dtb_phys) catch |err| {
         // Fallback UART output before DTB discovery succeeds.
@@ -94,7 +100,8 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
         csr.sbiShutdown(true);
     };
 
-    uart.init(info.uart_base, .{});
+    mmu.initKernel(info.ram_base, info.ram_size);
+    uart.init(mmu.mmio(info.uart_base), .{});
 
     reserved_len = info.reserved_count;
     for (0..reserved_len) |i| {
@@ -108,14 +115,18 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
         tick_interval = info.timebase_freq / TICK_HZ;
     }
 
-    plic.init(info.plic_base, hartid);
+    plic.init(mmu.mmio(info.plic_base), hartid);
     if (info.uart_irq != 0) {
         plic.enableIrq(info.uart_irq, 1);
     }
     uart.enableRxInterrupt();
 
+    // The drivers get the addresses at which the kernel sees the devices.
+    var devices = info;
+    for (devices.virtio_mmio[0..devices.virtio_mmio_count]) |*d| d.base = mmu.mmio(d.base);
+
     if (build_options.has_cktvio) {
-        _ = virtio_net.init(&info, .{
+        _ = virtio_net.init(&devices, .{
             .fenceIo = fenceIo,
             .disableInterrupts = irqDisable,
             .restoreInterrupts = irqRestore,
@@ -127,7 +138,7 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
                 const msg = std.fmt.bufPrint(
                     &buf,
                     "\r\nFATAL: virtio-net at 0x{x} has VirtIO MMIO version {d} (legacy v1). Pass -global virtio-mmio.force-legacy=false to QEMU.\r\n",
-                    .{ fail.base, fail.version },
+                    .{ physOf(&devices, fail.base), fail.version },
                 ) catch "\r\nFATAL: legacy virtio-net detected; pass -global virtio-mmio.force-legacy=false\r\n";
                 uart.write(msg);
             } else {
@@ -141,7 +152,7 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
     }
 
     if (build_options.has_disk_virtio) {
-        _ = virtio_blk.init(&info, .{
+        _ = virtio_blk.init(&devices, .{
             .fenceIo = fenceIo,
             .disableInterrupts = irqDisable,
             .restoreInterrupts = irqRestore,
@@ -154,7 +165,7 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
                 const msg = std.fmt.bufPrint(
                     &buf,
                     "\r\nFATAL: virtio-blk at 0x{x} has VirtIO MMIO version {d} (legacy v1). Pass -global virtio-mmio.force-legacy=false to QEMU.\r\n",
-                    .{ fail.base, fail.version },
+                    .{ physOf(&devices, fail.base), fail.version },
                 ) catch "\r\nFATAL: legacy virtio-blk detected; pass -global virtio-mmio.force-legacy=false\r\n";
                 uart.write(msg);
             } else {
@@ -274,6 +285,10 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
                 _ = disableInterrupts();
                 switch (res) {
                     .continue_with_result => |val| {
+                        if (mmu.lazy.takeStarved()) {
+                            user_exit_result = .no_memory;
+                            return 1;
+                        }
                         tf.regs[10] = val;
                         return 0;
                     },
@@ -291,6 +306,17 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
             return 1;
         }
 
+        switch (code) {
+            csr.CAUSE_FETCH_PAGE_FAULT, csr.CAUSE_LOAD_PAGE_FAULT, csr.CAUSE_STORE_PAGE_FAULT => switch (mmu.lazy.touch(tf.stval)) {
+                .mapped => return 0,
+                .no_memory => {
+                    user_exit_result = .no_memory;
+                    return 1;
+                },
+                .present, .outside => {},
+            },
+            else => {},
+        }
         user_exit_result = .{ .fault = .{
             .scause = tf.scause,
             .sepc = tf.sepc,
@@ -445,6 +471,10 @@ pub fn ramSize() usize {
     return @intCast(info.ram_size);
 }
 
+pub fn ramInstalled() u64 {
+    return ramSize();
+}
+
 pub fn dtbRange() hal.MemRange {
     return .{
         .start = info.dtb_start,
@@ -596,7 +626,11 @@ pub fn mmuSetPageAllocator(alloc: hal.PageAllocFn, free: hal.PageFreeFn) void {
 }
 
 pub fn mmuCreateUser(tpa_size: usize) !UserMmu {
-    return try mmu.createUser(tpa_size, ramStart(), ramSize(), info.uart_base, info.plic_base);
+    return try mmu.createUser(tpa_size);
+}
+
+pub fn mmuMaxTpaSize() usize {
+    return mmu.maxTpaSize();
 }
 
 pub fn mmuSwitchUser(mmu_ctx: ?UserMmu) void {
@@ -639,11 +673,23 @@ pub fn isValidUserRange(user_addr: usize, len: usize) bool {
 }
 
 pub fn copyFromUser(dst: []u8, user_addr: usize) bool {
+    if (!isValidUserRange(user_addr, dst.len) or !mmu.lazy.ensure(user_addr, dst.len)) return false;
     return user_mem.copyFromUser(dst, user_addr, mmu.activeTpaSize());
 }
 
 pub fn copyToUser(user_addr: usize, src: []const u8) bool {
+    if (!isValidUserRange(user_addr, src.len) or !mmu.lazy.ensure(user_addr, src.len)) return false;
     return user_mem.copyToUser(user_addr, src, mmu.activeTpaSize());
+}
+
+pub fn zeroUser(user_addr: usize, len: usize) bool {
+    if (!isValidUserRange(user_addr, len)) return false;
+    mmu.lazy.zero(user_addr, len);
+    return true;
+}
+
+pub fn takeUserOutOfMemory() bool {
+    return mmu.lazy.takeStarved();
 }
 
 pub fn setSyscallHandler(handler: ?hal.SyscallHandler) void {

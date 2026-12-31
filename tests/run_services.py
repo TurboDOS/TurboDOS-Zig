@@ -211,7 +211,7 @@ def test_kinds(m: Machine) -> None:
 
 def test_escape_and_memory(m: Machine) -> None:
     text = (
-        "A,,SVCTST SLEEP\nB,MEM=60,SVCTST SLEEP\nC,MEM=60,SVCTST SLEEP\n"
+        "A,,SVCTST SLEEP\nB,MEM=150,SVCTST MEM 140\nC,MEM=6,SVCTST MEM 7\n"
         "D,MEM=6,SVCTST MEM 4\nE,,SVCTST STUBBORN\nF,,SVCTST RAWKEY\nG,,SVCTST EXIT 7"
     )
     sess = m.start({"SERVICES.SYS": text})
@@ -223,12 +223,16 @@ def test_escape_and_memory(m: Machine) -> None:
         time.sleep(1.5)
         assert {r[0] for r in services(sess).values()} == {"off"}
         expect(sess.run_cmd("SERVICE LOG"), "not started: Esc was pressed")
-        for name in "AB":
-            expect(sess.run_cmd(f"SERVICE START {name}"), f"{name} started")
-        expect(sess.run_cmd("SERVICE START C"), "C failed: not enough memory")
+        expect(sess.run_cmd("SERVICE START A"), "A started")
+        # B needs more than the machine has, C more than its MEM=. A goes on.
+        sess.run_cmd("SERVICE START B")
+        wait_state(sess, "B", "failed", 20)
+        expect(sess.run_cmd("SERVICE LOG B"), "not enough memory")
+        sess.run_cmd("SERVICE START C")
+        wait_state(sess, "C", "failed", 20)
+        expect(sess.run_cmd("SERVICE LOG C"), "program fault")
+        assert services(sess)["A"][0] == "running"
         expect(sess.run_cmd("SERVICE START D"), "D started and ended")
-        expect(sess.run_cmd("SERVICE STOP B"), "B stopped")
-        expect(sess.run_cmd("SERVICE START C"), "C started")
         expect(sess.run_cmd("SERVICE START F"), "F failed: it read the keyboard")
         expect(sess.run_cmd("SERVICE START G"), "G failed: return code 7")
         # The stubborn one is asked, gets 5 seconds, and is then ended.

@@ -30,7 +30,7 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_x64.py          # the checks of run_q
 TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # against a real 8086 slave (OSSLAVEV.SYS)
 ```
 
-It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 1 GB of RAM, and has not been tried on a real PC. It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.
+It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 512 GB of RAM (tried with 6 GB), and has not been tried on a real PC. It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.
 
 ### `.386` programs (`LOD386`)
 
@@ -44,6 +44,24 @@ What differs from TurboDOS 86:
 
 - There is no network interface (functions 242-244), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
 - 16-bit `.CMD` programs run in another way, see below: a 64-bit kernel has no virtual 8086 mode.
+
+## Program memory (`TPAMB`)
+
+`TPAMB` in the `.PAR` file is the most memory in MB that one program may have. It takes nothing by itself: a program gets a page of real memory when it first touches it, and all of it comes back when the program ends. So it can be larger than the memory of the machine, and a small program stays small.
+
+| CPU | `TPAMB` at most | In `sys/` |
+|---|---|---|
+| RV64 | 2044 (programs are below the RAM, which starts at 2 GB) | 1024 |
+| RV32 | 188 | 64 |
+| x86-64 | 65535 | 1024 |
+
+When the machine has no more memory, the program that asks for it is ended with `Not enough memory`. The other sessions and services go on, and the system keeps 1 MB for itself. The stack is at the end of the program's memory, the heap (`tpaHeapSlice()`, `malloc`) grows below it. `.bss` and the heap start as zeros. A program that clears or fills all its free memory takes all of it, so don't.
+
+`.386` programs always have 2 MB. `MEM=` in `SERVICES.SYS` sets another limit for one service.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_memory.py    # needs about 10 GB of free memory for all three CPUs
+```
 
 ## 16-bit `.CMD` programs (`EMU86`)
 

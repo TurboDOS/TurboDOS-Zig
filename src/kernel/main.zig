@@ -121,7 +121,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     const ram_start: u64 = hal.ramPhysStart();
     const ram_size: u64 = hal.ramSize();
     const ram_end: u64 = ram_start + ram_size;
-    const ram_mb: u64 = ram_size / (1024 * 1024);
+    const ram_mb: u64 = hal.ramInstalled() / (1024 * 1024);
 
     hal.consoleWrite("\r\n");
     printFmt("TurboDOS-Zig 0.1 ({s}, ext={s}, platform={s})\r\n", .{
@@ -150,7 +150,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     });
 
     memmgr.init();
-    hal.mmuSetPageAllocator(memmgr.allocPages, memmgr.freePages);
+    hal.mmuSetPageAllocator(memmgr.allocUserPages, memmgr.freePages);
     dspchr.init();
     if (build_options.has_disk_virtio) {
         const blkdev = @import("blkdev.zig");

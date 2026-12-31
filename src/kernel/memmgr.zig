@@ -22,6 +22,10 @@ pub const STACK_PAGES: usize = 4;
 pub const STACK_SIZE: usize = STACK_PAGES * PAGE_SIZE;
 pub const STACK_CANARY: usize = if (@bitSizeOf(usize) == 64) 0xDEAD_BEEF_CAFE_BABE else 0xDEAD_CAFE;
 
+/// Pages that programs can't have, so that the kernel can still start and end
+/// sessions and send messages when programs have taken all other memory.
+pub const KERNEL_RESERVE_PAGES: usize = 256;
+
 pub const MsgBuf = [MSG_BUF_SIZE]u8;
 
 pub const KernelStack = struct {
@@ -46,6 +50,8 @@ var free_pages: usize = 0;
 var bitmap_start: usize = 0;
 var bitmap_pages: usize = 0;
 var bitmap: []u8 = &.{};
+/// All pages below this one are in use.
+var first_free: usize = 0;
 
 var msg_pool: Pool(MsgBuf) = .{};
 
@@ -185,6 +191,7 @@ pub fn init() void {
     }
 
     free_pages = total_pages;
+    first_free = 0;
 
     // Carve out the bitmap pages, DTB range, and DTB /reserved-memory ranges.
     markRangeUsed(bm_addr, bm_addr + bitmap_pages * PAGE_SIZE);
@@ -206,7 +213,8 @@ fn allocPagesNoZeroLocked(count: usize) ?[*]align(PAGE_SIZE) u8 {
 
     var run_start: usize = 0;
     var run_len: usize = 0;
-    var idx: usize = 0;
+    var seen_free = false;
+    var idx: usize = first_free;
 
     while (idx < total_pages) {
         // Fast-skip fully allocated bytes when searching for the start of a run.
@@ -216,6 +224,10 @@ fn allocPagesNoZeroLocked(count: usize) ?[*]align(PAGE_SIZE) u8 {
         }
         if (!isPageUsed(idx)) {
             if (run_len == 0) run_start = idx;
+            if (run_len == 0 and !seen_free) {
+                seen_free = true;
+                first_free = idx;
+            }
             run_len += 1;
             if (run_len == count) {
                 var k: usize = 0;
@@ -223,6 +235,7 @@ fn allocPagesNoZeroLocked(count: usize) ?[*]align(PAGE_SIZE) u8 {
                     setPageUsed(run_start + k);
                 }
                 free_pages -= count;
+                if (run_start == first_free) first_free += count;
                 const addr = managed_start + run_start * PAGE_SIZE;
                 return @ptrFromInt(addr);
             }
@@ -254,6 +267,12 @@ pub fn allocPages(count: usize) ?[*]align(PAGE_SIZE) u8 {
     return ptr;
 }
 
+/// As `allocPages`, for programs: leaves the kernel its reserve.
+pub fn allocUserPages(count: usize) ?[*]align(PAGE_SIZE) u8 {
+    if (freePageCount() < KERNEL_RESERVE_PAGES + count) return null;
+    return allocPages(count);
+}
+
 /// Frees `count` contiguous 4 KB pages previously returned by `allocPages`.
 pub fn freePages(ptr: [*]align(PAGE_SIZE) u8, count: usize) void {
     if (count == 0) return;
@@ -278,6 +297,7 @@ pub fn freePages(ptr: [*]align(PAGE_SIZE) u8, count: usize) void {
         setPageFree(idx);
         free_pages += 1;
     }
+    first_free = @min(first_free, start_idx);
 }
 
 /// Generic fixed-size object pool backed by 4 KB pages.
@@ -476,6 +496,27 @@ test "memmgr carves out OpenSBI, kernel, DTB, and allocates/frees pages" {
 
     freePages(p1, 4);
     try std.testing.expectEqual(s.free_pages, freePageCount());
+}
+
+test "memmgr finds pages freed below and leaves the kernel its reserve" {
+    TestHal.kernel_size = 12 * PAGE_SIZE;
+    TestHal.dtb_offset = 240 * PAGE_SIZE;
+    TestHal.dtb_len = 3 * PAGE_SIZE;
+    TestHal.reserved = &.{};
+    init();
+    var got: [232][*]align(PAGE_SIZE) u8 = undefined;
+    for (&got) |*p| p.* = allocPages(1).?;
+    try std.testing.expect(allocPages(1) == null);
+    // A gap of one page is too small for two, and must still be found later.
+    freePages(got[7], 1);
+    freePages(got[100], 1);
+    freePages(got[101], 1);
+    try std.testing.expectEqual(got[100], allocPages(2).?);
+    try std.testing.expectEqual(got[7], allocPages(1).?);
+    try std.testing.expect(allocPages(1) == null);
+    for (got) |p| freePages(p, 1);
+    try std.testing.expect(allocUserPages(1) == null); // the test RAM is smaller than the reserve
+    try std.testing.expectEqual(got[0], allocPages(3).?);
 }
 
 test "memmgr handles DTB directly after kernel without overwriting DTB" {

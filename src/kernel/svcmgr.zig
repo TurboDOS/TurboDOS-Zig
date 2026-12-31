@@ -409,8 +409,7 @@ pub const SvcEntry = extern struct {
     restarts: u8 = 0,
     /// Index of the service of `AFTER=`, or 0xFF.
     after: u8 = 0xFF,
-    mem_mb: u8 = 0,
-    rsvd: u8 = 0,
+    mem_mb: u16 align(1) = 0,
     /// Since the start when it runs, otherwise since the end.
     seconds: u32 align(1) = 0,
     /// Why it ended last, in words.

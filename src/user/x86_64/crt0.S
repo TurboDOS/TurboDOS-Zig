@@ -1,15 +1,11 @@
 /* User-mode entry point (ring 3, linked at 0x0040_0000). Uses no x87 or SSE
-   register, so FPCHECK sees the state the kernel set. */
+   register, so FPCHECK sees the state the kernel set.
+   .bss is zero already: clearing it here would only take real memory. */
 .section .text.init, "ax", @progbits
 .global _start
 .type _start, @function
 _start:
     andq    $-16, %rsp
-    movl    $__bss_start, %edi
-    movl    $__bss_end, %ecx
-    subl    %edi, %ecx
-    xorl    %eax, %eax
-    rep stosb
     call    main
     movq    %rax, %rdi
     xorl    %eax, %eax

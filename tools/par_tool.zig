@@ -143,7 +143,13 @@ fn patchTyped(
         return error.InvalidTdosParHeader;
     }
 
-    const bindings = extractBindings(&existing);
+    var bindings = extractBindings(&existing);
+    bindings.max_tpamb = if (Ehdr == std.elf.Elf32.Ehdr)
+        sysgen_par.MAX_TPAMB_RV32
+    else if (ehdr.machine == .X86_64)
+        sysgen_par.MAX_TPAMB_X64
+    else
+        sysgen_par.MAX_TPAMB_RV64;
     const new_cfg = try sysgen_par.parsePar(par_source, bindings, diag);
 
     @memcpy(elf_bytes[par_range.start..par_range.end], std.mem.asBytes(&new_cfg));
@@ -330,18 +336,18 @@ test "par_tool stamps ELF64 and ELF32 .tdos_par and preserves driver binding" {
     const out64 = try patchElfBytes(&elf64, new_par, null);
     try std.testing.expectEqual(@as(u8, 0x82), out64.autusr);
     try std.testing.expectEqual(@as(u16, 0x0102), out64.defdid);
-    try std.testing.expectEqual(@as(u8, 12), out64.tpamb);
+    try std.testing.expectEqual(@as(u16, 12), out64.tpamb);
     try std.testing.expectEqual(sysgen_par.CircuitDriver.cktvio, out64.cktast[0].driver);
 
     var stamped64: sysgen_par.SysConfig = undefined;
     @memcpy(std.mem.asBytes(&stamped64), elf64[96 .. 96 + @sizeOf(sysgen_par.SysConfig)]);
     try std.testing.expectEqual(@as(u8, 0x82), stamped64.autusr);
-    try std.testing.expectEqual(@as(u8, 12), stamped64.tpamb);
+    try std.testing.expectEqual(@as(u16, 12), stamped64.tpamb);
 
     var elf32 = buildSyntheticElf(std.elf.Elf32.Ehdr, std.elf.Elf32.Shdr, std.elf.ELFCLASS32, true, base_cfg);
     const out32 = try patchElfBytes(&elf32, new_par, null);
     try std.testing.expectEqual(@as(u8, 0x82), out32.autusr);
-    try std.testing.expectEqual(@as(u8, 12), out32.tpamb);
+    try std.testing.expectEqual(@as(u16, 12), out32.tpamb);
     try std.testing.expectEqual(sysgen_par.CircuitDriver.cktvio, out32.cktast[0].driver);
 }
 
@@ -367,5 +373,5 @@ test "par_tool rejects missing section, bad magic, unknown key, and invalid TPAM
     try std.testing.expectError(error.UnknownParKey, patchElfBytes(&elf_ok, "BOGUS = 1\n", &diag));
     try std.testing.expectEqualStrings("BOGUS", diag.token);
 
-    try std.testing.expectError(error.InvalidTpamb, patchElfBytes(&elf_ok, "CKTAST = (0x0100),(CKTDRA)\nTPAMB = 189\n", null));
+    try std.testing.expectError(error.InvalidTpamb, patchElfBytes(&elf_ok, "CKTAST = (0x0100),(CKTDRA)\nTPAMB = 2045\n", null));
 }

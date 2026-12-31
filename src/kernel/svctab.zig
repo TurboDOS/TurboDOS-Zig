@@ -19,7 +19,6 @@ pub const MAX_SERVICES: usize = 8;
 pub const NAME_LEN: usize = 8;
 pub const MAX_COMMAND: usize = 96;
 pub const MAX_LINE: usize = 160;
-pub const MAX_MEM_MB: u8 = 188;
 
 pub const TICKS_PER_SECOND: u64 = 50;
 /// How often a service with `RESTART` is started again before it has failed.
@@ -36,8 +35,8 @@ pub const Options = struct {
     ready: bool = false,
     /// Don't start it with the system, only with `SERVICE START`.
     off: bool = false,
-    /// Program memory in MB, 0 for `TPAMB`.
-    mem_mb: u8 = 0,
+    /// The most program memory in MB, 0 for `TPAMB`.
+    mem_mb: u16 = 0,
     /// Index of the service that has to be ready first.
     after: ?u8 = null,
 };
@@ -78,7 +77,7 @@ pub fn describe(err: LineError) []const u8 {
         error.BadName => "a name has 1 to 8 letters or digits",
         error.NameUsedTwice => "this name is used twice",
         error.UnknownOption => "unknown option",
-        error.BadMemory => "MEM= needs 1 to 188 (MB)",
+        error.BadMemory => "MEM= needs 1 to 65535 (MB)",
         error.AfterUnknown => "AFTER= needs the name of an earlier line",
         error.NoCommand => "the command is missing",
         error.CommandTooLong => "the command is too long",
@@ -141,8 +140,8 @@ pub const Table = struct {
             } else if (std.ascii.eqlIgnoreCase(word, "OFF")) {
                 opts.off = true;
             } else if (std.ascii.startsWithIgnoreCase(word, "MEM=")) {
-                const mb = std.fmt.parseInt(u8, word[4..], 10) catch return error.BadMemory;
-                if (mb == 0 or mb > MAX_MEM_MB) return error.BadMemory;
+                const mb = std.fmt.parseInt(u16, word[4..], 10) catch return error.BadMemory;
+                if (mb == 0) return error.BadMemory;
                 opts.mem_mb = mb;
             } else if (std.ascii.startsWithIgnoreCase(word, "AFTER=")) {
                 opts.after = @intCast(self.find(word[6..]) orelse return error.AfterUnknown);
@@ -306,7 +305,7 @@ test "services file: a bad line is refused and changes nothing" {
         .{ "one,,VER", error.NameUsedTwice },
         .{ "TWO,FAST,VER", error.UnknownOption },
         .{ "TWO,MEM=0,VER", error.BadMemory },
-        .{ "TWO,MEM=189,VER", error.BadMemory },
+        .{ "TWO,MEM=65536,VER", error.BadMemory },
         .{ "TWO,MEM=4M,VER", error.BadMemory },
         .{ "TWO,AFTER=TWO,VER", error.AfterUnknown },
         .{ "TWO,AFTER=,VER", error.AfterUnknown },

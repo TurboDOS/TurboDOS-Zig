@@ -8,6 +8,7 @@
 /*
  * User-mode entry point (U-mode, linked at 0x0040_0000).
  * Never touches FP registers so FPCHECK observes the exact entry FP state.
+ * .bss is zero already: clearing it here would only take real memory.
  */
 _start:
     .option push
@@ -17,14 +18,6 @@ _start:
 
     andi    sp, sp, -16
 
-    la      t0, __bss_start
-    la      t1, __bss_end
-1:
-    bgeu    t0, t1, 2f
-    REG_S   zero, 0(t0)
-    addi    t0, t0, REGBYTES
-    j       1b
-2:
     call    main
     li      a7, 0
     ecall

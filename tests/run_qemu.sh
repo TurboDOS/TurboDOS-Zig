@@ -50,18 +50,18 @@ CONUART
 CKTVIO
 EOF
 cat > "${TMP_DIR}/BAD_TPA.PAR" <<'EOF'
-TPAMB = 189
+TPAMB = 2045
 EOF
 if (cd "${ROOT}" && "${ZIG}" build -Dgen="${TMP_DIR}/BAD_TPA.GEN" >"${TMP_DIR}/bad_tpa.log" 2>&1); then
-    echo "ERROR: Expected build to fail on TPAMB = 189, but it succeeded!" >&2
+    echo "ERROR: Expected build to fail on TPAMB = 2045, but it succeeded!" >&2
     exit 1
 fi
 grep -qi "InvalidTpamb" "${TMP_DIR}/bad_tpa.log" || {
-    echo "ERROR: Unexpected error output for TPAMB > 188:" >&2
+    echo "ERROR: Unexpected error output for TPAMB > 2044:" >&2
     cat "${TMP_DIR}/bad_tpa.log" >&2
     exit 1
 }
-echo "Negative test PASS: TPAMB > 188 rejected."
+echo "Negative test PASS: TPAMB > 2044 rejected."
 
 cat > "${TMP_DIR}/UNBUILT_MOD.GEN" <<'EOF'
 ARCH_RV64
@@ -122,7 +122,7 @@ cases = [
             "TurboDOS-Zig 0.1 (RV64, ext=.R64, platform=qemu-riscv-virt)",
             "DTB: RAM=0x80000000..0x88000000 (128 MiB)",
             "UART=0x10000000, TB=10000000 Hz",
-            ".tdos_par: magic=TDPR ver=1 DEFDID=0x0101 TPAMB=16 NMBCKT=1 CKTAST[0]=(0x0100, cktvio) AUTUSR=0x80",
+            ".tdos_par: magic=TDPR ver=1 DEFDID=0x0101 TPAMB=1024 NMBCKT=1 CKTAST[0]=(0x0100, cktvio) AUTUSR=0x80",
             "Timer 50Hz OK: 0 -> 10 ticks",
             "Console IRQ echo ready",
             "EchoTest-RV64!",
@@ -137,7 +137,7 @@ cases = [
             "TurboDOS-Zig 0.1 (RV32, ext=.R32, platform=qemu-riscv-virt)",
             "DTB: RAM=0x80000000..0x88000000 (128 MiB)",
             "UART=0x10000000, TB=10000000 Hz",
-            ".tdos_par: magic=TDPR ver=1 DEFDID=0x0101 TPAMB=8 NMBCKT=1 CKTAST[0]=(0x0100, cktvio) AUTUSR=0x80",
+            ".tdos_par: magic=TDPR ver=1 DEFDID=0x0101 TPAMB=64 NMBCKT=1 CKTAST[0]=(0x0100, cktvio) AUTUSR=0x80",
             "Timer 50Hz OK: 0 -> 10 ticks",
             "Console IRQ echo ready",
             "EchoTest-RV32!",
@@ -1919,7 +1919,7 @@ EOF
 
 cat > "${TMP_DIR}/bad_par_tpamb.par" <<'EOF'
 CKTAST = (0x0100),(CKTDRA)
-TPAMB = 189
+TPAMB = 2045
 EOF
 
 if (cd "${ROOT}" && "${ZIG}" build par -- "${RV64_ELF}" "${TMP_DIR}/bad_par_key.par" -o "${TMP_DIR}/bad_out.elf" >"${TMP_DIR}/par_bad1.log" 2>&1); then
@@ -1933,11 +1933,11 @@ grep -qi "UnknownParKey" "${TMP_DIR}/par_bad1.log" || {
 }
 
 if (cd "${ROOT}" && "${ZIG}" build par -- "${RV64_ELF}" "${TMP_DIR}/bad_par_tpamb.par" -o "${TMP_DIR}/bad_out.elf" >"${TMP_DIR}/par_bad2.log" 2>&1); then
-    echo "ERROR: Expected zig build par to reject TPAMB=189, but it succeeded!" >&2
+    echo "ERROR: Expected zig build par to reject TPAMB=2045, but it succeeded!" >&2
     exit 1
 fi
 grep -qi "InvalidTpamb" "${TMP_DIR}/par_bad2.log" || {
-    echo "ERROR: Unexpected par tool error for TPAMB=189:" >&2
+    echo "ERROR: Unexpected par tool error for TPAMB=2045:" >&2
     cat "${TMP_DIR}/par_bad2.log" >&2
     exit 1
 }
