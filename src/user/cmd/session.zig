@@ -17,18 +17,29 @@ fn parseSessionId(tok: []const u8) ?u16 {
 
 fn listSessions() usize {
     var list: tdos.tdos.SesCtlList = .{};
-    if (tdos.tdos.sesctlList(&list) != 0) {
+    var shown: u16 = 0;
+    if (tdos.tdos.sesctlList(&list, 0) != 0) {
         tdos.io.writeLine("SESCTL module unavailable");
         return 1;
     }
 
     tdos.io.writeLine("  ID  PID  USR  DRV  FOCUS  MODE    STATE");
-    const count: usize = @min(@as(usize, list.count), list.entries.len);
-    for (list.entries[0..count]) |e| {
+    while (true) {
+        const count = @min(list.count, list.entries.len);
+        showEntries(list.entries[0..count]);
+        shown += count;
+        if (count == 0 or shown >= list.total or tdos.tdos.sesctlList(&list, shown) != 0) return 0;
+    }
+}
+
+fn showEntries(entries: []const tdos.tdos.SessionEntryInfo) void {
+    for (entries) |e| {
         const cur_mark: u8 = if ((e.flags & tdos.tdos.SES_FLAG_CURRENT) != 0) '*' else ' ';
         const drv_ch: u8 = 'A' + @as(u8, @intCast(e.drive & 0x0F));
         const focus: []const u8 = if ((e.flags & tdos.tdos.SES_FLAG_UART_FOCUS) != 0)
             "UART "
+        else if ((e.flags & tdos.tdos.SES_FLAG_HELD) != 0)
+            "HELD "
         else if (e.transport_kind == 1)
             "PTY  "
         else
@@ -55,7 +66,6 @@ fn listSessions() usize {
             state,
         });
     }
-    return 0;
 }
 
 export fn main() callconv(.c) usize {
@@ -165,6 +175,10 @@ export fn main() callconv(.c) usize {
             },
             2 => {
                 tdos.io.writeFmt("Session {d} is still exiting (timed out waiting)\r\n", .{id});
+                return 1;
+            },
+            3 => {
+                tdos.io.writeLine("Not your session");
                 return 1;
             },
             else => {

@@ -6,6 +6,7 @@ const tdos = @import("libtdos");
 
 const io = tdos.io;
 const socket = tdos.socket;
+const wait = tdos.wait;
 
 const DEFAULT_PORT = 7;
 const MAX_CLIENTS = 24;
@@ -81,21 +82,21 @@ fn shouldStop(is_service: bool) bool {
 fn serve(listener: socket.Socket, is_service: bool) bool {
     while (true) {
         if (shouldStop(is_service)) return true;
-        var items: [MAX_CLIENTS + 1]socket.WaitItem = undefined;
+        var items: [MAX_CLIENTS + 1]wait.Item = undefined;
         var who: [MAX_CLIENTS]usize = undefined;
         var n: usize = 0;
         for (&clients, 0..) |*c, i| if (c.*) |*x| {
             const waits_to_send = x.sent < x.len;
-            items[n] = .of(x.s, .{ .readable = !waits_to_send, .writable = waits_to_send });
+            items[n] = .ofSocket(x.s, .{ .readable = !waits_to_send, .writable = waits_to_send });
             who[n] = i;
             n += 1;
         };
         const count = n;
         if (count < MAX_CLIENTS) { // else the next one waits in the queue
-            items[n] = .of(listener, .{ .readable = true });
+            items[n] = .ofSocket(listener, .{ .readable = true });
             n += 1;
         }
-        _ = socket.wait(items[0..n], LOOK_TICKS) catch return false;
+        _ = wait.wait(items[0..n], LOOK_TICKS) catch return false;
         for (items[0..count], who[0..count]) |item, i| if (item.got.any()) {
             if (clients[i].?.step()) continue;
             clients[i].?.s.close();

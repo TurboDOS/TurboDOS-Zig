@@ -1,7 +1,8 @@
-//! TCP connections for programs (`SOCMGR`): functions 263 to 265.
+//! TCP connections for programs (`SOCMGR`): functions 263 and 264.
 //!
 //! The kernel knows nothing about TCP. For each socket it keeps two buffers and
-//! a few states. Programs use one side (263, 265). The program that has the
+//! a few states. Programs use one side (263), and wait with
+//! function 265 (`waitmgr`). The program that has the
 //! network card (`netfrm`) uses the other one (264): it moves the data between
 //! these buffers and the network. That is `TCPIP`.
 //!
@@ -27,7 +28,6 @@ pub const enabled = build_options.has_socmgr;
 pub const MAX_SOCKETS: usize = 40;
 pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_LISTENERS: usize = MAX_SOCKETS - MAX_CONNECTIONS;
-pub const MAX_WAIT_ITEMS: usize = 40;
 /// Connections of one listener that no program has accepted yet.
 const MAX_BACKLOG: u32 = 16;
 /// Only privileged users may listen below this port.
@@ -85,21 +85,10 @@ pub const Request = extern struct {
     reserved: u32 = 0,
 };
 
-/// Function 265: one of the things to wait for.
-pub const WaitItem = extern struct {
-    handle: u32,
-    kind: u8 = KIND_SOCKET,
-    want: u8 = 0,
-    got: u8 = 0,
-    reserved: u8 = 0,
-};
-pub const KIND_SOCKET: u8 = 1;
-/// Data, the end of the data, or a connection to accept.
-pub const READABLE: u8 = 1;
-/// Room for data. A new connection is open.
-pub const WRITABLE: u8 = 2;
-/// Always reported: the next call returns the reason.
-pub const FAILED: u8 = 4;
+// As in `waitmgr`.
+const READABLE: u8 = 1;
+const WRITABLE: u8 = 2;
+const FAILED: u8 = 4;
 
 pub const ProviderOp = enum(u16) {
     /// Starts the service. `addr` is the machine's address; `seed` comes back.
@@ -159,7 +148,6 @@ comptime {
     if (@sizeOf(Request) != @as(usize, if (@sizeOf(usize) == 8) 32 else 28)) @compileError("Request size");
     if (@offsetOf(Request, "buf") != 16) @compileError("Request.buf offset");
     if (@sizeOf(ProviderRequest) != @as(usize, if (@sizeOf(usize) == 8) 40 else 36)) @compileError("ProviderRequest size");
-    if (@sizeOf(WaitItem) != 8) @compileError("WaitItem must be 8 bytes");
     if (@sizeOf(Entry) != 16) @compileError("Entry must be 16 bytes");
 }
 
@@ -365,19 +353,18 @@ pub fn providerGone() void {
 
 const Error = osntry.Error;
 
-/// Waits for a change of the sockets in `list`, until `deadline`. False when the
-/// time is over.
-fn waitForChange(list: []const u16, deadline: u64) Error!bool {
+/// Waits for a change of the socket, until `deadline`. False when the time is over.
+fn waitForChange(s: *Socket, deadline: u64) Error!bool {
     const now = hal.ticks50Hz();
     if (now >= deadline) return false;
-    for (list) |i| sockets[i].waited = true;
+    s.waited = true;
     dspchr.delay(@min(deadline - now, LOOK_TICKS));
-    for (list) |i| sockets[i].waited = false;
+    s.waited = false;
     try osntry.checkAbort();
     return true;
 }
 
-fn deadlineOf(wait: u32) u64 {
+pub fn deadlineOf(wait: u32) u64 {
     return if (wait == FOREVER) std.math.maxInt(u64) else hal.ticks50Hz() + wait;
 }
 
@@ -411,7 +398,7 @@ pub noinline fn programCall(block: usize, mem: anytype) Error!isize {
                     if (req.op != .accept or n < 0) return n;
                     return if (mem.copyToUser(block, std.mem.asBytes(&req))) n else Fail.bad_parameter.value();
                 }
-                if (!try waitForChange(&.{i}, deadline)) return n;
+                if (!try waitForChange(&sockets[i], deadline)) return n;
             }
         },
         _ => .bad_parameter,
@@ -486,30 +473,16 @@ fn receive(i: u16, req: *const Request, mem: anytype) isize {
     return @intCast(n);
 }
 
-// --- Function 265 ---
+// --- For `waitmgr` ---
 
-/// Waits until one of `count` things is ready. Returns how many are.
-pub noinline fn waitCall(block: usize, count: usize, wait: usize, mem: anytype) Error!isize {
-    var items: [MAX_WAIT_ITEMS]WaitItem = undefined;
-    if (count == 0 or count > items.len) return Fail.bad_parameter.value();
-    const bytes = std.mem.sliceAsBytes(items[0..count]);
-    if (!mem.copyFromUser(bytes, block)) return Fail.bad_parameter.value();
-    var list: [MAX_WAIT_ITEMS]u16 = undefined;
-    for (items[0..count], list[0..count]) |*item, *i| {
-        if (item.kind != KIND_SOCKET) return Fail.bad_parameter.value();
-        i.* = find(item.handle) orelse return Fail.not_owner.value();
-    }
-    const deadline = deadlineOf(@truncate(wait));
-    while (true) {
-        var n: isize = 0;
-        for (items[0..count], list[0..count]) |*item, i| {
-            item.got = sockets[i].ready(i) & (item.want | FAILED);
-            if (item.got != 0) n += 1;
-        }
-        if (n > 0 or !try waitForChange(list[0..count], deadline)) {
-            return if (mem.copyToUser(block, bytes)) n else Fail.bad_parameter.value();
-        }
-    }
+/// What is ready now, or null when this is no socket of the caller.
+pub fn ready(handle: u32) ?u8 {
+    const i = find(handle) orelse return null;
+    return sockets[i].ready(i);
+}
+
+pub fn setWaited(handle: u32, on: bool) void {
+    sockets[find(handle) orelse return].waited = on;
 }
 
 // --- Function 264: TCPIP ---
@@ -749,9 +722,7 @@ test "a connection from outside, data both ways, and the end of both programs" {
     try expect(try program(.{ .op = .send, .handle = 0 }) == -3);
     TestDspchr.current = 1;
 
-    var items = [_]WaitItem{ .{ .handle = l, .want = READABLE }, .{ .handle = c, .want = WRITABLE } };
-    try expect(try waitCall(@intFromPtr(&items), 2, 0, TestUser{}) == 2);
-    try expect(items[0].got == READABLE and items[1].got == WRITABLE);
+    try expect(ready(l) == READABLE and ready(c) == READABLE | WRITABLE and ready(0) == null);
 
     // The end of the data comes after the data.
     try expect(tcpip(.{ .op = .end_of_data, .slot = 1 }) == 0);

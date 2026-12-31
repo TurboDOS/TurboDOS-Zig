@@ -769,6 +769,10 @@ pub fn shellProc(_: usize) callconv(.c) void {
             sess.user = 0;
             sess.privileged = true;
             sess.logged_on = true;
+        } else if (if (session.current()) |s| s.start_user else null) |u| {
+            sess.user = u.number;
+            sess.privileged = u.privileged;
+            sess.logged_on = true;
         }
     } else |_| {}
     osntry.syncLocalClockFromMaster();

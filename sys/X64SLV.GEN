@@ -9,3 +9,4 @@ EMU86		; and .CMD programs, through EMU86.X64
 SVCMGR		; starts the services named in the file of SVCFN
 NETFRM		; IP frames for one program, such as TCPIP
 SOCMGR		; TCP connections for programs, through TCPIP
+PTYMGR		; terminals that a program holds, for Telnet and the like
