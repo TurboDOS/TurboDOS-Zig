@@ -40,17 +40,28 @@ TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # agai
 .tools/zig build stick -Dgen=sys/PCSLV.GEN      # zig-out/bin/tdos-pc.img
 sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=1M conv=fsync    # sdX: the stick. All on it is lost
 python3 tests/run_pc.py                         # starts the image in QEMU, TDFSD_BIN as above
+python3 tests/run_usb.py                        # USB devices, and other sticks (needs mtools, dosfstools, sfdisk)
 ```
 
-- **Loader:** `src/platform/pc/stickboot.S` reads the kernel through the BIOS and starts it the way QEMU's `-kernel` does. It only reads, and only from the stick. The kernel can have 512 KB in the image.
+The stick has one FAT16 partition of 63 MB, with the system in the file `OSMASTER.SYS`, the name from the Implementor's Guide. For a new system copy that file (`zig-out/bin/OSMASTER.SYS`) to the stick, on any computer, or in TurboDOS with `COPY OSMASTER.SYS K:`. Keep a second stick: a stick whose copy was interrupted doesn't start.
+
+A stick that already has a partition with FAT16 or FAT32 keeps its files. It needs a partition table (MBR, not GPT) and a first partition from sector 16 or later, as nearly all have. Copy `OSMASTER.SYS` to its root directory, and write the loader in front of the partition:
+
+```sh
+sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=440 count=1 conv=notrunc
+sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=512 skip=1 seek=1 count=15 conv=notrunc,fsync
+```
+
+- **Loader:** `src/platform/pc/stickboot.S` is in the 16 sectors before the first partition. It reads `OSMASTER.SYS` through the BIOS from the active partition, or from the first one with FAT, and starts it the way QEMU's `-kernel` does. It only reads, and only from the stick. The file can have 512 KB.
 - **Screen (`CONVGA`)** `src/drivers/vga_text.zig`: 80 x 25 characters in VGA text mode, with the terminal of the Pano (`vt100.zig`). It needs a BIOS that sets text mode: started by a UEFI, there is no picture.
-- **Keyboard (`KBDPS2`)** `src/drivers/i8042.zig`: PS/2 and the built-in keyboards of most laptops, US keys. A USB keyboard works while the BIOS makes it look like a PS/2 one. The mouse is off.
+- **Keyboard (`KBDPS2`)** `src/drivers/i8042.zig`: PS/2 and the built-in keyboards of most laptops, US keys. The mouse is off.
+- **USB (`USBXHC`, `USBMGR`)** `src/drivers/xhci.zig`: the USB 3 controller (xHCI), with keyboards (`KBDUSB`), sticks (`DSKUSB`) and serial adapters (`COMUSB`), also behind hubs. The drivers are the same as on the Pano, see there for sticks. The first FAT volume of the first stick is drive K:, which is the stick that started the PC when it is the only one, and that of a second stick L:. There is no driver for USB 2 controllers (EHCI): on a PC of about 2012, use the blue USB 3 plugs. The PC can start from a stick in another plug, but then it is no drive.
 - **Network (`CKTE1K`)** `src/drivers/intel_eth.zig`: Intel 82579LM, 82579V and 82574L. The PC names its card at the start, or the Ethernet chips it has when it knows none of them. tdfsd has to be on the same Ethernet segment (`ether = INTERFACE` in its configuration).
 - **COM1 (`CONUART`)** has the same console when the PC has a COM1.
 - There is no driver for the internal disk, so nothing on it can change.
 - `SHUTDOWN` stops the system, but doesn't switch a real PC off.
 
-Tried in QEMU only, with the 82574L (`e1000e`): QEMU has no 82579.
+Tried on a ThinkPad T430s (82579LM; screen, keyboard, network and the first loader) and in QEMU (82574L, two kinds of xHCI). The USB driver and the FAT stick haven't been on a real PC yet.
 
 ### `.386` programs (`LOD386`)
 
@@ -71,7 +82,7 @@ What differs from TurboDOS 86:
 .tools/zig build -Dgen=sys/PANOG1.GEN       # tdos-pano-g1.elf
 ```
 
-RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller chip (`USBISP`, `src/drivers/isp1760.zig`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors, and `COMUSB` (`src/drivers/usb_serial.zig`) for serial adapters, see "Comm Channels". The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. `FORMAT` and `TDFDISK` stop with a disk error if the stick is changed while they run. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
+RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller (`USBISP`, `src/drivers/isp1760.zig`, on a PC `USBXHC`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors, and `COMUSB` (`src/drivers/usb_serial.zig`) for serial adapters, see "Comm Channels". The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. `FORMAT` and `TDFDISK` stop with a disk error if the stick is changed while they run. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
 
 ## Program memory (`TPAMB`)
 
@@ -139,7 +150,7 @@ USB adapters:
 
 A line has 8 data bits, no parity and 1 stop bit, and 9600 baud, RTS and DTR on until a program changes them. The rate codes are those of the Programmer's Guide, except for the first three, which are faster rates here: 0 is 38400 (was 50), 1 is 57600 (was 75) and 2 is 115200 (was 110). The three slow rates are not available, and a program that asks for one of them gets the fast one. A channel of the server goes by the server's own table. If an adapter can't do a rate or the handshake, T-38 shows what is in force. The first port of an adapter with several is used. A change of the rate, RTS or DTR waits until the characters before it are on the line; as most chips don't tell, that is reckoned from the rate. Rate, handshake and signals stay when an adapter is unplugged, and the next one on the channel gets them. A program that waits for input (T-35) then gets 0. Attention detection (bit 7 of the rate) is only kept.
 
-Two adapters can change channels at the next start, when one of them is missing or slow. `USBCOM = 0x11,0x12` prevents that: port 0 of `COMUSB` is always the adapter in the first place, and port 1 the one in the second. A place has a hexadecimal digit for the port of each hub on the way. On a Pano the first is always 1 (the hub in the USB chip) and the second is the port of the Pano's own hub, 1 to 3; an adapter in port 4 of a hub that is plugged in there has 0x114. With 0 for a port, it takes an adapter from any place that isn't in the list. An adapter in another place gets no port when both are given. An adapter is known by its place, because many have no serial number.
+Two adapters can change channels at the next start, when one of them is missing or slow. `USBCOM = 0x11,0x12` prevents that: port 0 of `COMUSB` is always the adapter in the first place, and port 1 the one in the second. A place has a hexadecimal digit for the port of each hub on the way. On a Pano the first is always 1 (the hub in the USB chip) and the second is the port of the Pano's own hub, 1 to 3; an adapter in port 4 of a hub that is plugged in there has 0x114. On a PC the first is the port of the USB 3 controller, which can have two digits: 0x02, or 0x123 for port 3 of a hub in port 18. With 0 for a port, it takes an adapter from any place that isn't in the list. An adapter in another place gets no port when both are given. An adapter is known by its place, because many have no serial number.
 
 ## Services (`SVCMGR` / `SERVICE`)
 
