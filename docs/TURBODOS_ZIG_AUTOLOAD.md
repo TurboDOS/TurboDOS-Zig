@@ -20,7 +20,8 @@ Auto load file created
 
 `AUTOLOAD` writes the commands to `AUTOLOAD.AUT` on the current drive, with `\` for each
 `|`. That is a text file, so an editor does as well: each line is one command, or several
-with `\` between. All together can have 160 characters. For more, let it run a do-file
+with `\` between. It may have only ASCII characters: with any other one, also a byte order mark
+of an editor, the file is ignored. All together can have 160 characters. For more, let it run a do-file
 (`DO START`), but then the programs also read their input from the do-file. After `AUTOLOAD`
 they read the keyboard.
 
@@ -52,7 +53,12 @@ at the same time. **Esc** during the start, until about a second after the file 
 skips it, and the services as well.
 
 With `AUTUSR = 0xFF` it runs before anybody has logged on, as user 31 without privileges. So
-the file belongs in user 31 on drive A, beside `USERID.SYS`. `LOGON` comes after it.
+the file belongs in user 31 on drive A, beside `USERID.SYS`. `LOGON` comes after it. Two things
+don't belong in the file then:
+
+- `DO`: a do-file is ended before `LOGON`, with a message, so that `LOGON` doesn't read it.
+- A program that lets a person start other programs. While nobody is logged on, any program can
+  log a user on with T-function 14.
 
 ## The warm start
 
@@ -65,7 +71,12 @@ with. It never runs before the log-on.
 
 When one of its commands fails, or Ctrl-S Ctrl-C ends it, it waits for RETURN before it runs
 again. Ctrl-C at this question brings a privileged user to the prompt, until the next log-on.
-Other users stay in their menu.
+For other users it asks again.
+
+The file is looked for on the current drive each time, as in the original. So a menu that ends
+on another drive leads to the prompt. If users shouldn't leave it, name the drive:
+`WARMFN = 1,"WARMSTRT","AUT"`. This is a convenience and not a protection: any program can turn
+the file off with T-function 17.
 
 ## Function 269
 

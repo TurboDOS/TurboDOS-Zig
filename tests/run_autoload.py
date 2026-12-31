@@ -189,9 +189,13 @@ def test_logon(m: Machine) -> None:
             assert "}" not in key(sess, b"\r", menu)
     finally:
         sess.close()
-    sess = m.begin({"31/USERID.SYS": b"BARBARA,PW,5\r\nJOE,,0P\r\n", "5/WARMSTRT.AUT": b"LOGOFF\r\n"}, "logon")
+    sess = m.begin({"31/USERID.SYS": b"BARBARA,PW,5\r\nJOE,,0P\r\n", "5/WARMSTRT.AUT": b"LOGOFF\r\n",
+                    "31/COLDSTRT.AUT": b"DO START\\VER\r\n", "31/START.DO": b"USER\r\nVER\r\n"}, "logon")
     try:
-        sess.wait_for(ID)
+        out = expect(sess.wait_for(ID).decode(), "Do-file ended: nobody is logged on")
+        assert "BDOS=" not in out, out
+        time.sleep(1)  # LOGON reads nothing of it
+        assert "Invalid" not in key(sess, b"\r", ID)
         assert "STRT" not in sess.run_cmd("joe", PROMPT)
         assert "}" not in sess.run_cmd("LOGOFF", ID)[7:]
         sess.run_cmd("barbara", b"Enter password: ")
@@ -226,6 +230,18 @@ def test_fat(m: Machine) -> None:
         assert out.index("Current user") < out.index("BDOS="), out
         sess.run_cmd("AUTOLOAD VER", prompt)
         expect(sess.run_cmd("TYPE AUTOLOAD.AUT", prompt), "\nVER\r\n")
+        # A file that never waits leaves time for the other sessions.
+        sess.run_cmd("AUTOLOAD A:", prompt)
+        sess.run_cmd("RENAME WARMSTRT.AUT OLD.AUT", prompt)
+        sess.run_cmd("RENAME AUTOLOAD.AUT WARMSTRT.AUT", prompt)
+        sess.run_cmd("SESSION NEW ;S", b"Session 2 ready")
+        time.sleep(0.5)
+        key(sess, b"\x131", b"}")
+        start = time.monotonic()
+        expect(sess.run_cmd("VER", b"node=0x0120)\r\n", timeout=10), "BDOS=")
+        assert time.monotonic() - start < 3
+        key(sess, b"\x132", b"\n")
+        key(sess, b"\x13\x03", GO_ON)
     finally:
         sess.close()
 

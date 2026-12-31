@@ -845,6 +845,8 @@ fn warmStart(s: *session.SessionCtx, privileged: bool, buf: *[MAX_LINE_LEN]u8) b
             return true;
         }
     }
+    // Commands like `A:` never wait, and the other sessions need the CPU too.
+    if (s.warm == .running) dspchr.delay(1);
     const found = autlod.warm(s, buf) catch return true;
     return runAutoload(found);
 }
@@ -910,6 +912,11 @@ pub fn shellProc(_: usize) callconv(.c) void {
                 .go_on => tried_logon = false,
                 .end => break,
                 .run_logon => {
+                    // `LOGON` would read a do-file that `COLDSTRT.AUT` has started.
+                    if (domgr.isActive()) {
+                        conmgr.writeStr("Do-file ended: nobody is logged on\r\n");
+                        cancelDoAndLines();
+                    }
                     // Not again and again without anybody there.
                     if (!tried_logon or waitForReturn("Press RETURN to log on: ", &line_buf)) runLogon(log);
                     tried_logon = true;

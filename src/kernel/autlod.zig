@@ -84,7 +84,12 @@ fn load(file: *const [12]u8, out: *Line) osntry.Error!Found {
 
     var data: [MAX_TEXT]u8 = undefined;
     var n: usize = 0;
-    while (n < data.len and try osntry.fReadSeq(&fcb) == 0) : (n += RECORD) {
+    while (n < data.len) : (n += RECORD) {
+        switch (try osntry.fReadSeq(&fcb)) {
+            0 => {},
+            1 => break, // the end
+            else => return error.Aborted, // half of the commands are worse than none
+        }
         data[n..][0..RECORD].* = osntry.dmaBuf().*;
         if (n == 0) {
             if (elf_load.isForThisCpu(data[0..RECORD])) return .{ .program = nameOf(file, out) };
@@ -110,6 +115,7 @@ pub fn cold(out: *Line) Found {
     if (cfg.ldcold == 0) return .nothing;
     const found = load(&cfg.coldfn, out) catch blk: {
         conmgr.clearAbort();
+        sayAbout(&cfg.coldfn, " can't be read\r\n");
         break :blk .nothing;
     };
     if (found != .nothing) {
