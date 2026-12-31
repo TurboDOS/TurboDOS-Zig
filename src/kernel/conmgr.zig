@@ -106,6 +106,9 @@ pub const ConsoleState = struct {
     tx_own: std.StaticBitSet(TX_CAP) = .empty,
     /// The program that holds this console as a terminal (`ptymgr`).
     holder: ?*dspchr.Process = null,
+    /// The console can have the UART at the same time as the holder. Both see all
+    /// output, and both type.
+    shared: bool = false,
     /// The holder waits for output or for room for input.
     holder_waits: bool = false,
     /// The holder is asked to disconnect (attention key `D`).
@@ -116,6 +119,10 @@ pub const ConsoleState = struct {
     writer: ?*dspchr.Process = null,
     /// The next key for the attention process, on a console without the UART.
     atn_key: ?u8 = null,
+    /// The holder has opened the attention request, and not the UART.
+    atn_held: bool = false,
+    /// The last attention key came from the holder, and not from the UART.
+    atn_key_held: bool = false,
     rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
     atn_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
 };
@@ -201,6 +208,11 @@ pub fn isHeld(con: *const ConsoleState) bool {
     return build_options.has_ptymgr and con.holder != null;
 }
 
+/// Held, and not for the UART as well.
+pub fn isHeldAlone(con: *const ConsoleState) bool {
+    return isHeld(con) and !con.shared;
+}
+
 fn wakeHolderLocked(con: *ConsoleState) void {
     if (!build_options.has_ptymgr or !con.holder_waits) return;
     con.holder_waits = false;
@@ -258,6 +270,8 @@ noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
         }
         if (hal.consoleTryWrite(ch)) {
             if (track) con.line.note(ch);
+            // At once, so that a new holder gets each byte exactly once.
+            if (isHeld(con) and !con.replaying) pushTxLocked(con, ch, false);
             hal.restoreInterrupts(irq);
             return true;
         }
@@ -268,16 +282,21 @@ noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
 
 noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
     if (con.log) |log| return log.write(bytes);
-    for (bytes) |ch| {
+    for (bytes) |ch| while (true) {
         while (con.replaying) dspchr.delay(1);
+        if (con.shared) waitForHolder(con);
+        // Each wait can bring the UART, with a replay that this byte is not part of.
+        if (con.replaying) continue;
         // The focus can change while a write waits for the UART: the rest then
         // belongs to the session's buffer, not on the other session's screen.
-        if (writeUartByte(con, ch, true)) continue;
+        if (writeUartByte(con, ch, true)) break;
         waitForHolder(con);
         const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+        if (isUartConsole(con)) continue;
         pushTxLocked(con, ch, true);
-        hal.restoreInterrupts(irq);
-    }
+        break;
+    };
 }
 
 /// Writes text of the attention process (bell, session list) that is not part
@@ -311,6 +330,7 @@ fn wakeAttentionProcLocked() void {
 
 fn beginAttentionLocked(con: *ConsoleState) void {
     con.atn_pending = true;
+    con.atn_held = false;
     wakeAttentionProcLocked();
 }
 
@@ -320,6 +340,7 @@ fn endAttentionLocked(con: *ConsoleState) void {
     con.attending = false;
     con.listed = false;
     con.atn_key = null;
+    con.atn_held = false;
     wakeHolderLocked(con);
     if (isUartConsole(con)) hal.consoleEndAttention();
     // `checkAttention()` clears the count before each wait, so a signal that
@@ -348,7 +369,8 @@ noinline fn drainHardwareRxLocked(con: *ConsoleState) void {
         while (hal.consoleInputBeforeAttention() > 0 and hasRxSpaceLocked(con)) {
             _ = pushRxLocked(con, readHardwareLocked() orelse break);
         }
-        beginAttentionLocked(con);
+        // Only once: the attention process itself comes here, and would never wait.
+        if (!con.atn_pending) beginAttentionLocked(con);
         return;
     }
     // Buffer full: stop draining so uart16550 masks ERBFI for back-pressure.
@@ -364,7 +386,10 @@ noinline fn drainHardwareRxLocked(con: *ConsoleState) void {
 }
 
 fn onConsoleRx() void {
-    if (uart_console) |con| drainHardwareRxLocked(con);
+    const con = uart_console orelse return;
+    // It can be the key that the attention process waits for.
+    if (con.atn_pending) wakeAttentionProcLocked();
+    drainHardwareRxLocked(con);
 }
 
 pub fn init(atnchr: u8) void {
@@ -450,10 +475,19 @@ pub fn initPty(con: *ConsoleState, atnchr: u8) void {
 
 /// Makes `p` the holder of the terminal: it reads the output, first the line that
 /// the session was left at, and types. Returns false if the terminal is in use.
-pub fn hold(con: *ConsoleState, p: *dspchr.Process) bool {
+/// `share`: the console keeps the UART, or can get it.
+pub fn hold(con: *ConsoleState, p: *dspchr.Process, share: bool) bool {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
-    if (con.holder != null or isUartConsole(con)) return false;
+    if (con.holder != null or con.replaying or (isUartConsole(con) and !share)) return false;
+    con.shared = share;
+    if (isUartConsole(con)) {
+        // The buffer is empty, and the line is shorter.
+        con.holder = p;
+        con.line_shown = null;
+        for (con.line.text()) |ch| pushTxLocked(con, ch, false);
+        return true;
+    }
     // As in `switchUart`.
     if (con.tx_lost) con.line.len = LINE_CAP + 1;
     con.tx_lost = false;
@@ -472,17 +506,22 @@ pub fn letGo(con: *ConsoleState, kind: vterm.TransportKind) void {
     con.holder = null;
     con.holder_waits = false;
     con.leave = false;
-    con.vterm.transport_kind = kind;
-    // Nobody can answer an attention request now.
-    if (con.atn_pending) endAttentionLocked(con);
+    con.shared = false;
+    if (isUartConsole(con)) {
+        // It has been on the screen.
+        con.tx_tail = con.tx_head;
+    } else con.vterm.transport_kind = kind;
+    // Nobody can answer the holder's attention request now.
+    if (con.atn_pending and con.atn_held) endAttentionLocked(con);
     if (con.writer) |p| dspchr.wakeDelayed(p);
 }
 
-/// Attention key `D`. Returns false if nobody holds the terminal.
+/// Attention key `D`. Returns false if nobody holds the terminal, or if the key came
+/// from the machine's own keyboard.
 pub fn askToLeave(con: *ConsoleState) bool {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
-    if (!isHeld(con)) return false;
+    if (!isHeld(con) or !con.atn_key_held) return false;
     con.leave = true;
     endAttentionLocked(con);
     return true;
@@ -515,22 +554,13 @@ pub fn ptyReady(con: *ConsoleState) PtyReady {
 /// and the output it has buffered since. An attention request that is still open
 /// on the console that loses the UART ends, so that its program runs on.
 pub noinline fn switchUart(con: *ConsoleState, banner: []const u8) void {
+    if (con.shared) return switchUartToShared(con, banner);
     {
         const irq = hal.disableInterrupts();
         defer hal.restoreInterrupts(irq);
         if (uart_console == con) return;
-        if (uart_console) |p| {
-            if (p.atn_pending) endAttentionLocked(p);
-            if (p != &fallback_console) {
-                p.vterm.transport_kind = .pty;
-            }
-        }
-        uart_console = con;
-        con.vterm.transport_kind = .uart;
+        giveUartLocked(con);
         con.line_shown = null;
-        con.replaying = true;
-        syncHardwareAttentionLocked(con);
-        drainHardwareRxLocked(con);
     }
 
     writeAttention(con, banner);
@@ -548,6 +578,46 @@ pub noinline fn switchUart(con: *ConsoleState, banner: []const u8) void {
         hal.restoreInterrupts(irq);
         _ = writeUartByte(con, b.ch, b.own);
     }
+}
+
+/// The new output can't be written before `replaying` ends.
+fn giveUartLocked(con: *ConsoleState) void {
+    if (uart_console) |p| {
+        if (p.atn_pending) endAttentionLocked(p);
+        if (p != &fallback_console) p.vterm.transport_kind = .pty;
+    }
+    uart_console = con;
+    con.vterm.transport_kind = .uart;
+    con.replaying = true;
+    syncHardwareAttentionLocked(con);
+    drainHardwareRxLocked(con);
+}
+
+/// As `switchUart`. The holder still gets the output that is buffered.
+noinline fn switchUartToShared(con: *ConsoleState, banner: []const u8) void {
+    var line: CursorLine = undefined;
+    var text: [TX_CAP]u8 = undefined;
+    var n: usize = 0;
+    {
+        const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+        if (uart_console == con) return;
+        giveUartLocked(con);
+        line = con.line;
+        var at = con.tx_tail;
+        while (at != con.tx_head) : (at = (at + 1) & TX_MASK) {
+            text[n] = con.tx_buf[at];
+            n += 1;
+            // It is on the screen now.
+            if (con.tx_own.isSet(at)) con.line.note(con.tx_buf[at]);
+            con.tx_own.unset(at);
+        }
+        con.line_shown = null;
+    }
+    for ([_][]const u8{ banner, line.text(), text[0..n] }) |part| {
+        for (part) |ch| _ = writeUartByte(con, ch, false);
+    }
+    con.replaying = false;
 }
 
 pub fn isUartAttached(con: *const ConsoleState) bool {
@@ -576,7 +646,9 @@ pub fn ptyFeedRx(con: *ConsoleState, bytes: []const u8) usize {
             con.atn_key = ch;
             wakeAttentionProcLocked();
         } else if (eff_atn != null and eff_atn.? == ch) {
+            if (isUartConsole(con)) hal.consoleBeginAttention();
             beginAttentionLocked(con);
+            con.atn_held = true;
         } else if (!pushRxLocked(con, ch)) {
             break;
         }
@@ -673,9 +745,13 @@ pub fn nextAttentionKey(con: *ConsoleState) ?u8 {
         }
         const key = if (con.atn_key) |k| blk: {
             con.atn_key = null;
+            con.atn_key_held = true;
             wakeHolderLocked(con);
             break :blk k;
-        } else if (isUartConsole(con)) hal.consoleTryReadAttentionKey() else null;
+        } else if (isUartConsole(con)) blk: {
+            con.atn_key_held = false;
+            break :blk hal.consoleTryReadAttentionKey();
+        } else null;
         const ch = key orelse {
             hal.restoreInterrupts(irq);
             return null;
@@ -715,12 +791,13 @@ pub fn nextAttentionKey(con: *ConsoleState) ?u8 {
 
 /// True if the UART can leave `con` now. It can't while a disk error prompt
 /// waits there, or while typed-ahead input for `con` does not fit into its
-/// buffer: the session that gets the UART would read it.
+/// buffer: the session that gets the UART would read it. Nor when the key came from
+/// a holder, who doesn't see the screen.
 pub fn canLeaveUart(con: *ConsoleState) bool {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked(con);
-    return isUartConsole(con) and !con.prompting and hal.consoleInputBeforeAttention() == 0;
+    return isUartConsole(con) and !con.atn_key_held and !con.prompting and hal.consoleInputBeforeAttention() == 0;
 }
 
 /// Shows `text` during an attention request. The line at the cursor is shown

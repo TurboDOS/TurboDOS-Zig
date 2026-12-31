@@ -58,6 +58,7 @@ t.release();
 - A session of the machine's own console can be claimed too, but only one that isn't on
   the screen. If the session on the screen ends and no other is left, the holder loses
   it (`NotHeld`).
+  `share` (`op` 6) takes also the one on the screen, together with the screen.
 - After `claim`, the first output is the line that the session was left at, such as the
   prompt. The screen of a full-screen program is not drawn again.
 
@@ -70,7 +71,7 @@ of a session in place of that of an AP.
 
 | Offset | Field | Meaning |
 |---|---|---|
-| 0 | `op`, 32 bits | 0 = status, 1 = claim, 2 = release, 3 = start a session, 4 = tell it to end, 5 = set the size |
+| 0 | `op`, 32 bits | 0 = status, 1 = claim, 2 = release, 3 = start a session, 4 = tell it to end, 5 = set the size, 6 = share |
 | 4 | `number`, 32 bits | The session: 1 to 4, or 11 to 18. `op` 3 returns it |
 | 8 | `owner`, 16 bits | The process that holds the terminal, or 0 |
 | 10 | `ready`, 16 bits | 1 = the caller holds it |
@@ -81,6 +82,7 @@ of a session in place of that of an AP.
 | 18 | `cols`, 16 bits | For `op` 3 and 5, 0 = leave it. A program in the session gets the size from `CONCTL` |
 | 20 | `rows`, 16 bits | |
 | 22 | `leave` | 1 = the user has pressed Ctrl-S `D` |
+| 23 | `attention` | The attention character of the session, or 0 while it has none |
 | 24 | `name`, 8 characters | For `op` 3. After `LOGON`, the user id |
 
 `246` (read) and `247` (write) take the number (32 bits), an address and a length
@@ -99,7 +101,12 @@ read or no room.
 | -13 | Only for privileged users |
 | -14 | Not enough memory |
 
-What differs from PC SMP: `op` 3 to 5 and the block from offset 16 on are new. The program
+`op` 6 is as `op` 1, but the session can be on the machine's own console, stay there, or come
+there with Ctrl-S and its number. Both sides see all output and type. `op` 5 does nothing for
+it. Everything else in this document holds for it as well, except that `D` at the machine's
+keyboard doesn't set `leave`.
+
+What differs from PC SMP: `op` 3 to 6 and the block from offset 16 on are new. The program
 needs no network card, but privileges. A claimed terminal is ready at once (PC SMP can
 return -7). `.386` programs can't use these calls yet: they get -1.
 
@@ -112,7 +119,7 @@ An entry has 8 bytes:
 | Offset | Field | Meaning |
 |---|---|---|
 | 0 | `handle`, 32 bits | The handle of a socket, or the number of a session |
-| 4 | `kind` | 1 = socket (`TURBODOS_ZIG_TCPIP.md`), 2 = terminal, 3 = the request to stop a service (no handle) |
+| 4 | `kind` | 1 = socket (`TURBODOS_ZIG_TCPIP.md`), 2 = terminal, 3 = the request to stop a service (no handle), 4 = a call from another machine (no handle, `TURBODOS_ZIG_ATTACH.md`) |
 | 5 | `want` | 1 = something to read, 2 = room to write |
 | 6 | `got` | What is ready. Also 4 = failed or ended, and 8 = Ctrl-S `D`, even if not wanted |
 
@@ -124,7 +131,7 @@ An entry has 8 bytes:
 | Result | Meaning |
 |---|---|
 | -1 | A system with neither `SOCMGR` nor `PTYMGR` |
-| -3 | A handle or terminal that isn't the caller's |
+| -3 | A handle or terminal that isn't the caller's, or kind 4 without a module |
 | -4 | Bad address, number of entries or kind |
 
 ## `SESCTL`, changed

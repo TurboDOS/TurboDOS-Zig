@@ -51,7 +51,7 @@ What differs from TurboDOS 86:
 .tools/zig build -Dgen=sys/PANOG1.GEN       # tdos-pano-g1.elf
 ```
 
-RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller chip (`USBISP`, `src/drivers/isp1760.zig`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors, and `COMUSB` (`src/drivers/usb_serial.zig`) for serial adapters, see "Comm Channels". The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
+RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller chip (`USBISP`, `src/drivers/isp1760.zig`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors, and `COMUSB` (`src/drivers/usb_serial.zig`) for serial adapters, see "Comm Channels". The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. `FORMAT` and `TDFDISK` stop with a disk error if the stick is changed while they run. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
 
 ## Program memory (`TPAMB`)
 
@@ -129,13 +129,21 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_logon.py
 
 ## TCP/IP (`NETFRM` / `TCPIP`)
 
-`TCPIP` runs as a service and gives the machine an IPv4 address on the card that it uses for tdfsd. It answers ping, and other programs have TCP connections through it; `ECHOD` is an example. `TELNETD` is a Telnet server whose sessions begin with `LOGON`: see `docs/TURBODOS_ZIG_TELNET.md`. SSH comes later. TCP/IP is a program outside the kernel, with zmoltcp (`third_party/zmoltcp`); the kernel module `NETFRM` hands it the frames, and `SOCMGR` connects it with the other programs. See `docs/TURBODOS_ZIG_TCPIP.md`.
+`TCPIP` runs as a service and gives the machine an IPv4 address on the card that it uses for tdfsd. It answers ping, and other programs have TCP connections through it; `ECHOD` is an example. `TELNETD` is a Telnet server whose sessions begin with `LOGON`: see `docs/TURBODOS_ZIG_TELNET.md`. The SSH server `SSHD` is in TurboDOS86 (`tools/sshd`). TCP/IP is a program outside the kernel, with zmoltcp (`third_party/zmoltcp`); the kernel module `NETFRM` hands it the frames, and `SOCMGR` connects it with the other programs. See `docs/TURBODOS_ZIG_TCPIP.md`.
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_tcpip.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_sockets.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_telnet.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_random.py
+```
+
+## A console for Linux terminals through tdfsd (`USRSUP` / `ATTACHD`)
+
+`ATTACHD` runs as a service and is the module `ATTACH` for `tdattach`, the client in the tdfsd repository. Each `tdattach` gets a session that begins with `LOGON`. It needs no TCP/IP. See `docs/TURBODOS_ZIG_ATTACH.md`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_attach.py
 ```
 
 ## 8-Bit Console Passthrough & Concurrent Multi-Sessions (`SETATTN` / `SESSION`)

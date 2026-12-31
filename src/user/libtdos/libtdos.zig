@@ -8,6 +8,7 @@ pub const socket = @import("socket.zig");
 pub const comm = @import("comm.zig");
 pub const terminal = @import("terminal.zig");
 pub const wait = @import("wait.zig");
+pub const calls = @import("calls.zig");
 pub const random = @import("random.zig");
 pub const path = @import("path.zig");
 pub const args = @import("args.zig");

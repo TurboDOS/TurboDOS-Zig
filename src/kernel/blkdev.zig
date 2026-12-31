@@ -234,6 +234,18 @@ pub fn takeMediaChange(dev_idx: usize) bool {
     return true;
 }
 
+/// The medium that the file system knows (`takeMediaChange`).
+pub fn knownMedia(dev_idx: usize) u32 {
+    return if (dev_idx < slot_count) slots[dev_idx].media else 0;
+}
+
+/// There is another one now: reads and writes can't succeed before
+/// `takeMediaChange`.
+pub fn isMediaOther(dev_idx: usize) bool {
+    if (dev_idx >= slot_count or !slots[dev_idx].active) return false;
+    return slots[dev_idx].mediaNow() != slots[dev_idx].media;
+}
+
 fn validateTransfer(slot: *const DeviceSlot, lba: u64, count: usize, buf_len: usize) Error!void {
     const sec_size: usize = @intCast(slot.ops.sectorSize(slot.ctx));
     const expected_len = std.math.mul(usize, count, sec_size) catch return error.InvalidBufferSize;
@@ -521,7 +533,9 @@ test "a changed medium is refused until the file system has seen it" {
     try std.testing.expectError(error.NotReady, readSectors(idx, 0, 1, &buf));
     try std.testing.expectError(error.NotReady, flush(idx));
     try std.testing.expectEqual(@as(usize, 1), disk.write_calls);
+    try std.testing.expect(isMediaOther(idx));
     try std.testing.expect(takeMediaChange(idx));
+    try std.testing.expect(!isMediaOther(idx));
     try std.testing.expect(!takeMediaChange(idx));
     try readSectors(idx, 0, 1, &buf);
 }

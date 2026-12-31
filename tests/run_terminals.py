@@ -196,8 +196,10 @@ def test_keys(m: Machine, sess: QemuSession) -> None:
     do(sess, "W 11 ~S~C")
     do(sess, "O 11 1", "^C|", "0A}>>")  # Ctrl-C forgets what was typed ahead
     do(sess, "W 11 SVCTST LINES 300~rVER~r~S~Q")
-    do(sess, "X 11 0A}", "LINE 299|")
-    do(sess, "X 11 0A}", "TurboDOS")
+    out = do(sess, "X 11 0A}", "LINE 299|")
+    # On a busy computer, one read can bring the output of both commands.
+    if "TurboDOS" not in out:
+        do(sess, "X 11 0A}", "TurboDOS")
     # The prompt comes back after the list.
     do(sess, "W 11 TYPE X~SL~Q")
     do(sess, "O 11 1", "0A}TYPE X>>")

@@ -289,7 +289,8 @@ fn readSectorWithRetry(
 ) Error!bool {
     while (true) {
         block_ops.readSectors(dev_idx, lba, 1, out) catch |err| {
-            if (!interactive) return err;
+            // Nothing that the user does brings the old medium back.
+            if (!interactive or blkdev.isMediaOther(dev_idx)) return err;
             const info: netreq.DiskErrorInfo = .{
                 .err_type = 0, // Read Error
                 .drive = drv_idx,
@@ -315,6 +316,7 @@ fn writeSectorWithRetry(drv_idx: u8, dev_idx: u8, lba: u64, data: *const [512]u8
     while (true) {
         block_ops.writeSectors(dev_idx, lba, 1, data) catch |err| {
             if (err == error.ReadOnly) return error.ReadOnly;
+            if (blkdev.isMediaOther(dev_idx)) return err;
             const info: netreq.DiskErrorInfo = .{
                 .err_type = 1, // Write Error
                 .drive = drv_idx,
@@ -899,11 +901,14 @@ pub const SessionFsState = struct {
     cwds: [MAX_DRIVES]DriveCwd = @splat(.{}),
     last_search: LastSearch = .{},
     kernel_open_mode: bool = false,
+    /// The medium of each disk from which its program last read sectors itself.
+    raw_media: [blkdev.MAX_DEVICES]?u32 = @splat(null),
 
     pub fn reset(self: *SessionFsState) void {
         for (&self.cwds) |*c| c.reset();
         self.last_search = .{};
         self.kernel_open_mode = false;
+        self.raw_media = @splat(null);
     }
 };
 
@@ -979,6 +984,13 @@ pub const SessionFsIter = *const fn (ctx: *anyopaque, visit: SessionFsVisitor) v
 const DriveLock = struct {
     locked: bool = false,
     owner_session: u16 = 0,
+    /// The medium that was locked is gone. This doesn't lock anything, but its
+    /// owner can't read or write sectors before it has unlocked the drive.
+    lost: bool = false,
+
+    fn isOfOther(self: *const DriveLock, sid: u16) bool {
+        return self.locked and !self.lost and self.owner_session != sid;
+    }
 };
 
 var block_ops: BlockOps = default_block_ops;
@@ -1386,20 +1398,38 @@ pub fn mediaChanged(dev_idx: u8) void {
         if (slot.dev_idx == dev_idx) slot.* = .{};
     }
     for (0..MAX_DRIVES) |drv| {
-        if (driveUsesDevice(@intCast(drv), dev_idx)) unmountDriveSlot(@intCast(drv));
+        if (driveUsesDevice(@intCast(drv), dev_idx)) {
+            drive_locks[drv].lost = drive_locks[drv].locked;
+            unmountDriveSlot(@intCast(drv));
+        }
     }
+}
+
+/// Whether a program may still read, write or flush sectors: not after the
+/// medium that it has locked was changed.
+pub fn hasLostLock(dev_idx: u8) bool {
+    const cur_sid = currentFs().session_id;
+    for (&drive_locks, 0..) |*l, drv| {
+        if (l.locked and l.lost and l.owner_session == cur_sid and driveUsesDevice(@intCast(drv), dev_idx)) return true;
+    }
+    return false;
+}
+
+/// For each disk, the medium that the program of this session knows.
+pub fn rawMedia() *[blkdev.MAX_DEVICES]?u32 {
+    return &currentFs().raw_media;
 }
 
 pub fn isDriveLockedByOther(drv: u8) bool {
     const cur_sid = currentFs().session_id;
-    return drv < MAX_DRIVES and drive_locks[drv].locked and drive_locks[drv].owner_session != cur_sid;
+    return drv < MAX_DRIVES and drive_locks[drv].isOfOther(cur_sid);
 }
 
 pub fn isRangeLockedByOther(dev_idx: u8, start_lba: u64, sector_count: u64) bool {
     const cur_sid = currentFs().session_id;
     const end_lba = start_lba +| sector_count;
     for (0..MAX_DRIVES) |d| {
-        if (drive_locks[d].locked and drive_locks[d].owner_session != cur_sid and driveUsesDevice(@intCast(d), dev_idx)) {
+        if (drive_locks[d].isOfOther(cur_sid) and driveUsesDevice(@intCast(d), dev_idx)) {
             if (start_lba == 0) return true;
             if (resolveDriveRange(@intCast(d))) |r| {
                 if (rangesOverlap(start_lba, end_lba, r.start, r.end)) return true;
@@ -1418,7 +1448,7 @@ pub fn lockDrive(drv: u8, lock: bool) u8 {
         var overlap: [MAX_DRIVES]bool = @splat(false);
         for (0..MAX_DRIVES) |d| {
             if (drivesOverlap(drv, @intCast(d))) {
-                if (drive_locks[d].locked and drive_locks[d].owner_session != cur_sid) return 0xFF;
+                if (drive_locks[d].isOfOther(cur_sid)) return 0xFF;
                 if (hasOpenFilesOnDrive(@intCast(d))) return 0xFF;
                 overlap[d] = true;
             }
@@ -1443,7 +1473,7 @@ pub fn lockDrive(drv: u8, lock: bool) u8 {
         }
         return 0;
     } else {
-        if (drive_locks[drv].locked and drive_locks[drv].owner_session != cur_sid) return 0xFF;
+        if (drive_locks[drv].isOfOther(cur_sid)) return 0xFF;
         var overlap: [MAX_DRIVES]bool = @splat(false);
         for (0..MAX_DRIVES) |d| {
             if (drivesOverlap(drv, @intCast(d))) {
@@ -1451,7 +1481,8 @@ pub fn lockDrive(drv: u8, lock: bool) u8 {
             }
         }
         for (0..MAX_DRIVES) |d| {
-            if (overlap[d] and drive_locks[d].locked and drive_locks[d].owner_session == cur_sid) {
+            // What overlapped on a lost medium can't be known any more.
+            if ((overlap[d] or drive_locks[d].lost) and drive_locks[d].locked and drive_locks[d].owner_session == cur_sid) {
                 drive_locks[d] = .{};
             }
         }
@@ -1711,7 +1742,12 @@ fn promptNotReady(drv_idx: u8, interactive: bool) Error!bool {
     };
     const choice = netreq.promptDiskError(&info, 0xFFFF) orelse return error.NotReady;
     return switch (choice) {
-        'R', 'r' => true,
+        'R', 'r' => {
+            // Perhaps a medium was put in while the question was there.
+            const dev_idx = drives[drv_idx].dev_idx;
+            if (blkdev.takeMediaChange(dev_idx)) mediaChanged(dev_idx);
+            return true;
+        },
         else => error.ServerAbort,
     };
 }

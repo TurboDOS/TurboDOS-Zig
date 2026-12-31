@@ -7,7 +7,7 @@
 //! - Background circuit receive process (`netmgrRxProc`) pulling events from `link_v3`.
 //! - Reply delivery: matches `FCD_REPLY` messages to waiting mailboxes by
 //!   `opr` (unique process ID) and `did == myNode()`, waking the waiter's semaphore.
-//! - `NOSVC`: incoming requests (`FCD_REPLY` clear) are bounced with `did`/`sid`
+//! - `NOSVC`: incoming requests (`FCD_REPLY` clear) that `request_hook` doesn't serve are bounced with `did`/`sid`
 //!   swapped, `FCD_REPLY` set, `FCD_CONT` clear, and `AL = 0xFF`.
 //! - Crash/restart/unreachable notifications wake all affected waiting mailboxes.
 
@@ -67,6 +67,8 @@ var mailboxes: [MAX_MAILBOXES]Mailbox = @splat(.{});
 var reply_pool_storage: [MAX_QUEUED_REPLIES]ReplyItem = @splat(.{});
 var reply_free_head: ?*ReplyItem = null;
 var stat_counters: Stats = .{};
+/// Serves requests from other machines (`usrsup`). False: this one is not served.
+pub var request_hook: ?*const fn (msg: []const u8) bool = null;
 
 inline fn readLe16(bytes: []const u8) u16 {
     return @as(u16, bytes[0]) | (@as(u16, bytes[1]) << 8);
@@ -321,6 +323,9 @@ fn handleEvent(ev: link_v3.Event, my_node: u16, nosvc_capture: ?*[msgfmt.MSG_MAX
             if ((fcd & msgfmt.FCD_REPLY) != 0) {
                 deliverReply(msg, my_node);
                 return null;
+            }
+            if (request_hook) |serve| {
+                if (readLe16(msg[1..3]) == my_node and serve(msg)) return null;
             }
             // Incoming request from another machine: reply with NOSVC.
             var nosvc_buf: [msgfmt.MSG_MAX_LEN]u8 = undefined;

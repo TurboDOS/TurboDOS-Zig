@@ -92,6 +92,9 @@ const ptymgr = if (builtin.is_test) struct {
 const random = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("random.zig");
+const usrsup = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("usrsup.zig");
 const waitmgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("waitmgr.zig");
@@ -402,6 +405,7 @@ pub fn checkAbort() Error!void {
 pub fn endProgramCleanup() void {
     if (socmgr.enabled) socmgr.endProgram();
     if (ptymgr.enabled) ptymgr.endProgram();
+    if (usrsup.enabled) usrsup.endProgram();
     if (netfrm.enabled) netfrm.release();
     conmgr.clearProgramMode();
     vfs.closeProgramHandles();
@@ -1723,6 +1727,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             break :blk .{ .ok = if (done) 0 else 0xFF };
         },
         267 => if (random.enabled) randomCall(a0, a1, mem) else .{ .ok = 0xFFFF },
+        268 => .{ .ok = if (usrsup.enabled) usrsup.call(a0, a1, netreq.isPrivileged(), mem) else -1 },
         265 => if (waitmgr.enabled) waitCall(a0, a1, a2, mem) else .{ .ok = -1 },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },

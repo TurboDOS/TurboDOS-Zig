@@ -101,6 +101,18 @@ pub fn check(text: []const u8, name: []const u8, password: ?[]const u8) Result {
     return result;
 }
 
+/// The user `name`, without asking for the password. For a program that knows in
+/// another way who it is, and one that lets nobody in without a password.
+pub fn find(text: []const u8, name: []const u8) ?struct { user: User, has_password: bool } {
+    const wanted = field(name) orelse return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = parse(std.mem.trimEnd(u8, raw, "\r")) orelse continue;
+        if (std.mem.eql(u8, &line.user.name, &wanted.buf)) return .{ .user = line.user, .has_password = line.password.len != 0 };
+    }
+    return null;
+}
+
 test "check finds users as LOGON does" {
     const t = std.testing;
     const text = "; users\r\nBarbara,Shazam,5,b:,DO MENU, now\r\nJOE,,0P\r\nbarbara,,0P\r\n" ++
@@ -118,6 +130,10 @@ test "check finds users as LOGON does" {
     try t.expect(check(text, "barbara", "shazamshazam") == .wrong_password);
     try t.expect(check(text, "joe", null).ok.privileged);
     try t.expect(check(text, "joe", "anything") == .ok);
+    const found = find(text, "joe").?;
+    try t.expect(found.user.privileged and !found.has_password);
+    try t.expect(find(text, "barbara").?.has_password);
+    try t.expect(find(text, "nobody") == null and find(text, "bad1") == null and find(text, "") == null);
     const ann = check(text, "ann", "pw").ok;
     try t.expect(ann.privileged and ann.number == 7 and ann.drive == 2);
     try t.expectEqual(@as(u5, 3), check(text, "last", "z").ok.number);
