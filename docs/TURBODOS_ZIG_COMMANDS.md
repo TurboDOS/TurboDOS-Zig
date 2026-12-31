@@ -40,7 +40,7 @@ Once the external Zig utilities replace the temporary Step 1.5 built-ins, `src/k
 | **Prompt (`QRYDRV` + `PRPATH`)** | Queries the current drive via `FATDIR` (`T-41 BL=0` lookup + `BL=1 GETCWD`), converting `\` to `/` before display:<br>- **CP/M drive** (`AL != 0` or no `FATDIR`): `<user><D>}` (e.g. `0A}`, `5B}`)<br>- **FAT drive** (`DH == 0xFA`, no user areas): `<D>}` at root or `<D><path>}` in a subdir (e.g. `A}`, `A/SUB}`)<br>- **`tdfsd` drive** (`DH != 0xFA` with `FATDIR`): `<user><D>}` at root or user > 0, and `0<D><path>}` when user 0 is in a subdir (e.g. `0A/SUB}`) |
 | **Bare drive / user switch** | Empty command name with drive and/or user prefix (`B:`, `3:`, `3B:`, `B3:`) switches current drive (`C-14`) and/or user (`C-32`, clamped to `0` on FAT drives) without loading a program |
 | **Command separator (`CLSCHR`)** | Multi-command lines always split on `\` (`CLSCHR`). Because `/` is the sole path separator, no `FIXPTH` command-table exception is needed |
-| **Program lookup & load** | Appends `hal.arch_ext` (`.R64`, `.R32`, `.X64`, `.A64`) if no extension given, and with `LOD386` (x86-64) `.386` after it, on each drive in turn; opens read-only (`f6' = 0x80`) on current drive (current user, then user 0 global), falling back to `SRHDRV` (and `SRHDRV` root when invoked from a subdirectory) |
+| **Program lookup & load** | Appends `hal.arch_ext` (`.R64`, `.R32`, `.X64`, `.A64`) if no extension given, and with `LOD386` (x86-64) `.386` and with `EMU86` `.CMD` after it, on each drive in turn; opens read-only (`f6' = 0x80`) on current drive (current user, then user 0 global), falling back to `SRHDRV` (and `SRHDRV` root when invoked from a subdirectory) |
 | **Base Page & tail** | Populates `0x105C` (`FCB1`), `0x106C` (`FCB2`), `0x1080` (`TAIL_LEN`), and `0x1081..0x10FF` (`TAIL`) |
 | **Program lifecycle** | Resets loader session (`T-0`) after ELF load so the program's first server request sends `FCD_FIRST`; saves/restores `USRSAV` (`C-32`); preserves drive changes (`C-14`); executes `BDOS 150` (`P_CLI` / `T-18` Send Command Line) pending lines; always runs `T-28` + `T-0` + `mmuDestroyUser()` on exit, fault, or `^C` abort |
 
@@ -76,6 +76,7 @@ User programs have `ECALL`/`INT 0x30` `0..241`. Complete the remaining calls use
 | `BDOS 150` (`P_CLI` / `T-18` Send Command Line) & `C-47` (Chain) | Queues next command line after exit (and stacks pending lines in `CMDINT`, `MAX_SAVED_LINES = 16`) | `USER`, `BATCH` |
 | `249` (`TDOS_ACTIVATE_DO` / `T-16` Activate Do-File) | Activates (or cancels when `a0 = 0`) a `.DO` file in `DOMGR` with nesting depth limit `MAX_DEPTH = 16` (`src/kernel/domgr.zig`) | `DO` |
 | `T-41` local module registry (`PCPOWER `, `FATDIR  `) | Routes local `T-41` calls to kernel modules (`PCPOWER ` for shutdown/restart, `FATDIR  ` for local FAT drives) while forwarding remote `CH = 0x10 + drv` calls over `netreq` | `SHUTDOWN`, `DIR`, `CD`, `MKDIR`, `RMDIR`, `SET`, `RENAME` |
+| `31` (`DRV_DPB`), `262` (`TDOS_TFCN`) *(module `EMU86`)* | Disk parameter block; a T-function with its 8086 registers (`src/kernel/emu86.zig`) | `EMU86`, for `.CMD` programs |
 | `256..261` (`VFS_*`) *(Phase 2)* | Native handle/LFN/bulk I/O syscalls (`VFS_OPEN`, `READ`, `WRITE`, `SEEK`, `CLOSE`, `READDIR`/`STAT`) | Phase 2 LFN & FAT32/exFAT utilities |
 
 ### 3.3 Full `FATDIR` (`T-41`) Subfunctions (`BL = base + 0..7`)

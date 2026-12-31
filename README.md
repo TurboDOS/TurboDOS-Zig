@@ -43,7 +43,20 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_386.py    # T386_DIR=... also runs ST
 What differs from TurboDOS 86:
 
 - There is no network interface (functions 242-244), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
-- Only `.386` programs run, not 16-bit `.CMD` programs: a 64-bit kernel has no virtual 8086 mode.
+- 16-bit `.CMD` programs run in another way, see below: a 64-bit kernel has no virtual 8086 mode.
+
+## 16-bit `.CMD` programs (`EMU86`)
+
+With `EMU86` in the `.GEN` file, as in all of `sys/`, the kernel also runs 16-bit TurboDOS 8086 and CP/M-86 `.CMD` programs, unchanged, on x64, RV64 and RV32. A command without a file type runs the native program when there is one, then the `.386` (x64), then the `.CMD`; `DIR.CMD` picks the old one.
+
+The 8086 is in a user program, `EMU86.X64` (`.R64`, `.R32`), which has to be on the current or the search drive, marked Global. It is built in the repository [emu2-cpm86-TurboDOS](https://github.com/TurboDOS/emu2-cpm86-TurboDOS), whose `emu86/README.md` says what works and what doesn't: no printing, log-on, queues or comm channels yet, no programs that use the hardware of a PC, no DOS `.EXE` files. The kernel only starts it with the name of the `.CMD` file, and answers functions 31 and 262 for it (`src/kernel/emu86.zig`). No part of the emulator is in this repository.
+
+```sh
+make -C /path/to/emu2-cpm86-TurboDOS emu86
+EMU86_DIR=/path/to/emu2-cpm86-TurboDOS/emu86/build TDFSD_BIN=/path/to/tdfsd python3 tests/run_cmd.py x64
+```
+
+The test needs `nasm`. `CMD_DIR=...` also runs TASM and TLINK of TurboDOS 86 and compares what they write.
 
 ## Local FAT Drives (`VFS_FAT32`)
 
