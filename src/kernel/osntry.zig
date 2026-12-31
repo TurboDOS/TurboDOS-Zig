@@ -74,6 +74,7 @@ const domgr = if (builtin.is_test) struct {
 } else @import("domgr.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
+const lod386 = @import("lod386.zig");
 
 pub const Error = error{
     Aborted,
@@ -199,6 +200,7 @@ pub const ProcessState = struct {
     return_code: u16 = 0,
     string_delim: u8 = '$',
     last_lock_count_m1: u8 = 0,
+    prog386: if (lod386.enabled) lod386.State else void = if (lod386.enabled) .{} else {},
 };
 
 const LocalClock = struct {
@@ -219,7 +221,7 @@ pub fn setStateProvider(p: ?StateProvider) void {
     state_provider = p;
 }
 
-fn activeState() *ProcessState {
+pub fn activeState() *ProcessState {
     return if (state_provider) |f| (f() orelse &default_state) else &default_state;
 }
 
@@ -1506,7 +1508,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
     return outcome;
 }
 
-fn abortWithCleanup() DispatchOutcome {
+pub fn abortWithCleanup() DispatchOutcome {
     domgr.cancelAll();
     cmdint.clearSavedLines();
     return .aborted;

@@ -32,6 +32,19 @@ TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # agai
 
 It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 1 GB of RAM, and has not been tried on a real PC. It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.
 
+### `.386` programs (`LOD386`)
+
+With `LOD386` in the `.GEN` file, as in `sys/X64SLV.GEN`, the x64 kernel also runs the 32-bit `.386` programs of TurboDOS 86 PC SMP, unchanged. They are described in `pcsmp/PROGRAMMERS_GUIDE_386.md` of TurboDOS86. The CPU runs them in its 32-bit compatibility mode, with 2 MB each and the same `INT 0x30` calls (function in `EAX`, argument in `EDX`). A command without a file type runs the `.X64` program when there is one, otherwise the `.386`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_386.py    # T386_DIR=... also runs STRES386, FPU386 and TLINK86
+```
+
+What differs from TurboDOS 86:
+
+- There is no network interface (functions 242-244), no console of another processor (245-247) and no comm channel (248) yet. Programs get the answer for a machine that has none, so those that need one, such as `TCPIP.386`, have nothing to work with.
+- Only `.386` programs run, not 16-bit `.CMD` programs: a 64-bit kernel has no virtual 8086 mode.
+
 ## Local FAT Drives (`VFS_FAT32`)
 
 Adding `DISK_VIRTIO` and `VFS_FAT32` to a `.GEN` file enables read-write FAT12/16/32 support on VirtIO block devices (with read-only enforcement on hardware `readonly=on` disks and software `SET d: ;+R` drives), along with `TDFDISK` (Microsoft-compliant MBR partitioning) and `FORMAT` (strict FAT12/16/32 formatting) backed by local `T-41 "DISKIO  "` (base `48`):

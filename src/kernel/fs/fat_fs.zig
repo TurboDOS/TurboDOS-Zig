@@ -961,6 +961,9 @@ const OpenHandle = struct {
 
 const RecordLock = struct {
     used: bool = false,
+    /// `start` and `len` count bytes (`T-46`) instead of records (`C-42`). As in
+    /// tdfsd, the two kinds don't see each other.
+    bytes: bool = false,
     handle_idx: u8 = 0,
     shared_idx: u8 = 0,
     owner_session: u16 = 0,
@@ -3405,7 +3408,7 @@ fn writeBlocked(handle: *const OpenHandle, rec: u32) u8 {
         }
     }
     for (&record_locks) |l| {
-        if (!l.used or l.shared_idx != handle.shared_idx or l.owner_session == handle.owner_session) continue;
+        if (!l.used or l.bytes or l.shared_idx != handle.shared_idx or l.owner_session == handle.owner_session) continue;
         const ls: u64 = l.start;
         const le: u64 = if (l.len == 0xFFFF_FFFF) 0x1_0000_0000 else ls + l.len;
         if (rec >= ls and rec < le) return 8;
@@ -3742,7 +3745,7 @@ pub fn fLock(drv: u8, compat: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
 
     if (unlock) {
         for (&record_locks) |*l| {
-            if (!l.used or l.handle_idx != handle_idx) continue;
+            if (!l.used or l.bytes or l.handle_idx != handle_idx) continue;
             const ls: u64 = l.start;
             const le: u64 = if (l.len == 0xFFFF_FFFF) 0x1_0000_0000 else ls + l.len;
             if (ls >= b or le <= a) continue;
@@ -3777,7 +3780,7 @@ pub fn fLock(drv: u8, compat: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
     }
 
     for (&record_locks) |l| {
-        if (!l.used or l.shared_idx != handle.shared_idx or l.owner_session == handle.owner_session) continue;
+        if (!l.used or l.bytes or l.shared_idx != handle.shared_idx or l.owner_session == handle.owner_session) continue;
         const ls: u64 = l.start;
         const le: u64 = if (l.len == 0xFFFF_FFFF) 0x1_0000_0000 else ls + l.len;
         if (ls < b and le > a) return 8;
@@ -3785,7 +3788,7 @@ pub fn fLock(drv: u8, compat: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
 
     const start32: u32 = @intCast(a);
     for (&record_locks) |l| {
-        if (l.used and l.handle_idx == handle_idx and l.start == start32 and l.len == lock_len) {
+        if (l.used and !l.bytes and l.handle_idx == handle_idx and l.start == start32 and l.len == lock_len) {
             return 0;
         }
     }
@@ -3803,6 +3806,41 @@ pub fn fLock(drv: u8, compat: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
         }
     }
     return 0xFF;
+}
+
+/// `T-46` (lock) and `T-47` (unlock) of `len` bytes from `start`. Unlocking
+/// takes the range of an earlier lock, as in tdfsd.
+pub fn lockRange(drv: u8, fcb: *[36]u8, start: u32, len: u32, unlock: bool) u8 {
+    const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
+    if (handle.damaged) return 0xFF;
+    const handle_idx: u8 = @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
+    const end = @as(u64, start) + len;
+
+    var free: ?*RecordLock = null;
+    for (&record_locks) |*l| {
+        if (!l.used) {
+            if (free == null) free = l;
+        } else if (l.bytes and l.shared_idx == handle.shared_idx) {
+            if (l.handle_idx == handle_idx and l.start == start and l.len == len) {
+                if (unlock) l.* = .{};
+                return 0;
+            }
+            const taken = l.start < end and @as(u64, l.start) + l.len > start;
+            if (!unlock and taken and l.owner_session != handle.owner_session) return 0xFF;
+        }
+    }
+    if (unlock) return 0xFF;
+    const slot = free orelse return 0xFF;
+    slot.* = .{
+        .used = true,
+        .bytes = true,
+        .handle_idx = handle_idx,
+        .shared_idx = handle.shared_idx,
+        .owner_session = handle.owner_session,
+        .start = start,
+        .len = len,
+    };
+    return 0;
 }
 
 pub fn fcbCall(

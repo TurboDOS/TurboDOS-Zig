@@ -82,6 +82,9 @@ pub const arch_ext: []const u8 = switch (build_options.arch) {
     .x86_64 => ".X64",
 };
 
+/// The CPU can run `.386` programs, and the `.GEN` file asks for it (`LOD386`).
+pub const has_lod386: bool = build_options.has_lod386;
+
 pub const arch_name: []const u8 = switch (build_options.arch) {
     .rv64 => "RV64",
     .rv32 => "RV32",
@@ -329,4 +332,12 @@ pub fn setUserTickHandler(handler: ?UserTickHandler) void {
 
 pub fn enterUser(entry: usize, user_sp: usize) UserExit {
     return impl.enterUser(entry, user_sp);
+}
+
+/// Runs a `.386` program: 32-bit code whose segments cover the first 2 MB of
+/// the program area. `entry` and `user_sp` are offsets in those segments. Its
+/// system calls arrive with `EAX` as the function and `EDX` as argument 0.
+pub fn enterUser386(entry: usize, user_sp: usize) UserExit {
+    if (!has_lod386) @compileError("enterUser386 needs LOD386 in the .GEN file");
+    return impl.enterUser386(entry, user_sp);
 }

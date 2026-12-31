@@ -173,6 +173,20 @@ pub fn getLen(fcb: *[36]u8) netreq.Error!u8 {
     return regs.al;
 }
 
+/// `T-46` (lock) or `T-47` (unlock): offset and length go in the record.
+pub fn lockRange(fcb: *[36]u8, start: u32, len: u32, unlock: bool) netreq.Error!u8 {
+    var region: [128]u8 = @splat(0);
+    std.mem.writeInt(u32, region[0..4], start, .little);
+    std.mem.writeInt(u32, region[4..8], len, .little);
+    var regs: netreq.Regs = .{
+        .al = AL_SENTINEL,
+        .cl = if (unlock) 47 else 46,
+    };
+    try invokeTFunction(&regs, fcb, &region, null);
+    if (regs.al == AL_SENTINEL) return error.NotImplemented;
+    return regs.al;
+}
+
 /// `T-19` (`TDOS_ALLOC_INFO`): queries block size, total blocks, and free blocks.
 /// A valid TurboDOS `T-19` reply has `AL` = block size `3..7` (optionally with
 /// bits 6/7 set), never `0xFF`. `AL == 0xFF` is returned by `tdfsd` `no_service`
