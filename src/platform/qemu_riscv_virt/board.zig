@@ -11,6 +11,7 @@ const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
 const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
+const virtio_rng = @import("../../drivers/virtio_rng.zig");
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
 const mmu = switch (build_options.arch) {
@@ -177,6 +178,8 @@ pub fn init(hartid: usize, dtb_phys: usize) void {
             csr.sbiShutdown(true);
         };
     }
+
+    if (build_options.has_rndmgr) _ = virtio_rng.init(&devices, .{ .fenceIo = fenceIo });
 
     // Direct trap vector mode (lower 2 bits = 0), with sscratch == 0 in S-mode.
     csr.writeSscratch(0);
@@ -585,6 +588,19 @@ pub fn diskWriteSectors(idx: usize, lba: u64, count: usize, buf: []const u8) hal
 pub fn diskFlush(idx: usize) hal.DiskError!void {
     if (!build_options.has_disk_virtio) return error.InvalidDevice;
     virtio_blk.flush(idx) catch |err| return mapDiskError(err);
+}
+
+/// From the entropy device, and the first time from the seed that QEMU puts into
+/// the device tree, so there are random numbers without that device too.
+pub fn hardwareRandom(out: *[32]u8) bool {
+    if (virtio_rng.take(out)) return true;
+    const S = struct {
+        var seed_used = false;
+    };
+    if (S.seed_used or info.rng_seed_len < out.len) return false;
+    S.seed_used = true;
+    out.* = info.rng_seed;
+    return true;
 }
 
 pub fn bootEntropy() u32 {

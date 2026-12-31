@@ -29,6 +29,7 @@ const GenConfig = struct {
     has_netfrm: bool = false,
     has_socmgr: bool = false,
     has_ptymgr: bool = false,
+    has_rndmgr: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
 
@@ -148,6 +149,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_socmgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "PTYMGR")) {
                 cfg.has_ptymgr = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "RNDMGR")) {
+                cfg.has_rndmgr = true;
             } else if (isPlannedUnbuilt(tok)) {
                 std.process.fatal("{s}:{d}: module '{s}' is planned but not built in Phase 1", .{ gen_path, line_no, tok });
             } else {
@@ -168,6 +171,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         if (!cfg.has_cktpan) std.process.fatal("{s}: missing CKTPAN", .{gen_path});
         if (cfg.has_cktvio or cfg.has_disk_virtio) std.process.fatal("{s}: PLAT_PANO_G1 has no virtio devices", .{gen_path});
         if (cfg.has_netfrm) std.process.fatal("{s}: PLAT_PANO_G1 doesn't support NETFRM yet", .{gen_path});
+        if (cfg.has_rndmgr) std.process.fatal("{s}: PLAT_PANO_G1 has no source for RNDMGR yet", .{gen_path});
     } else {
         if (cfg.has_cktpan) std.process.fatal("{s}: CKTPAN needs PLAT_PANO_G1", .{gen_path});
         if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
@@ -265,6 +269,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_netfrm", gen_cfg.has_netfrm);
     opts.addOption(bool, "has_socmgr", gen_cfg.has_socmgr);
     opts.addOption(bool, "has_ptymgr", gen_cfg.has_ptymgr);
+    opts.addOption(bool, "has_rndmgr", gen_cfg.has_rndmgr);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
@@ -388,6 +393,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "MEMTST", .src = "src/user/test_progs/memtst.zig" },
             .{ .name = "NETTST", .src = "src/user/test_progs/nettst.zig" },
             .{ .name = "SOCTST", .src = "src/user/test_progs/soctst.zig" },
+            .{ .name = "RNDTST", .src = "src/user/test_progs/rndtst.zig" },
             .{ .name = "PTYTST", .src = "src/user/test_progs/ptytst.zig" },
         };
 
@@ -759,6 +765,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const random_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/random.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const socmgr_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/socmgr.zig"),
@@ -976,6 +989,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(user_logon_tests).step);
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
     test_step.dependOn(&b.addRunArtifact(netfrm_tests).step);
+    test_step.dependOn(&b.addRunArtifact(random_tests).step);
     test_step.dependOn(&b.addRunArtifact(socmgr_tests).step);
     test_step.dependOn(&b.addRunArtifact(tcpip_config_tests).step);
     test_step.dependOn(&run_par_tool_tests.step);

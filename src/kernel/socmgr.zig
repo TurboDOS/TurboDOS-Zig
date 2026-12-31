@@ -22,6 +22,9 @@ const memmgr = if (builtin.is_test) TestMem else @import("memmgr.zig");
 const netfrm = if (builtin.is_test) TestNetfrm else @import("netfrm.zig");
 const osntry = if (builtin.is_test) TestOsntry else @import("osntry.zig");
 const netreq = if (builtin.is_test) TestNetreq else @import("netreq.zig");
+const random = if (builtin.is_test) struct {
+    const enabled = false;
+} else @import("random.zig");
 
 pub const enabled = build_options.has_socmgr;
 
@@ -495,7 +498,9 @@ pub noinline fn providerCall(block: usize, mem: anytype) isize {
     if (req.op == .attach) {
         address = req.addr;
         provider = true;
-        for (&req.seed) |*v| v.* = hal.bootEntropy();
+        if (!random.enabled or !random.fill(std.mem.asBytes(&req.seed))) {
+            for (&req.seed) |*v| v.* = hal.bootEntropy();
+        }
         return if (mem.copyToUser(block, std.mem.asBytes(&req))) 0 else bad;
     }
     if (!provider) return Fail.not_owner.value();

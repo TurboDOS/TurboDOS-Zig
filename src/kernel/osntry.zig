@@ -89,6 +89,9 @@ const socmgr = if (builtin.is_test) struct {
 const ptymgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("ptymgr.zig");
+const random = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("random.zig");
 const waitmgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("waitmgr.zig");
@@ -1396,6 +1399,15 @@ noinline fn frameCall(func: usize, block: usize, mem: UserMem) DispatchOutcome {
     return .{ .ok = res.value() };
 }
 
+/// Function 267: `len` random bytes (`random`). 0xFF: there are none yet.
+fn randomCall(address: usize, len: usize, mem: UserMem) DispatchOutcome {
+    if (len == 0 or len > random.MAX_LEN) return .{ .ok = 0xFFFF };
+    var buf: [random.MAX_LEN]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    if (!random.fill(buf[0..len])) return .{ .ok = 0xFF };
+    return .{ .ok = if (mem.copyToUser(address, buf[0..len])) 0 else 0xFFFF };
+}
+
 /// Functions 263 and 264: TCP connections (`socmgr`).
 fn socketCall(func: usize, a0: usize, mem: UserMem) DispatchOutcome {
     if (func == 264) return .{ .ok = socmgr.providerCall(a0, mem) };
@@ -1707,6 +1719,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
             const done = logon.call(@truncate(a0), &name) catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF };
             break :blk .{ .ok = if (done) 0 else 0xFF };
         },
+        267 => if (random.enabled) randomCall(a0, a1, mem) else .{ .ok = 0xFFFF },
         265 => if (waitmgr.enabled) waitCall(a0, a1, a2, mem) else .{ .ok = -1 },
         262 => if (emu86.enabled) emu86.tFunction(a0, a1, mem) else .{ .ok = 0xFFFF },
         else => .{ .ok = 0xFFFF },
