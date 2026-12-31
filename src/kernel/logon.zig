@@ -2,10 +2,10 @@
 //! does while nobody is logged on.
 //!
 //! As `FILCOM.A` and `AUTLOG.A` do it, with one difference: nobody sees a prompt
-//! before the log-on. The command interpreter runs `LOGON` instead, as the
-//! operating system would (user 31 or 0, privileged), so that it can read the file
-//! of the users wherever that is. Nothing else runs until `LOGON` has called
-//! T-function 14.
+//! before the log-on. The command interpreter runs `LOGON` instead, as the operating
+//! system would (user 31 or 0, privileged), so that it can read the file of the users
+//! wherever that is. Apart from `COLDSTRT.AUT` (`autlod`), nothing else runs until
+//! `LOGON` has called T-function 14.
 
 const std = @import("std");
 const cmdint = @import("cmdint.zig");
@@ -40,6 +40,7 @@ pub fn call(dx: u16, name: *const [8]u8) netreq.Error!bool {
         set(log, .{ .number = @intCast(dx & 0x1F), .privileged = dx & 0x80 != 0 });
         if (drive != NO_DRIVE) log.current_drive = drive;
         s.owner_user_id = name.*;
+        s.warm = .on; // this user may have a file of their own
     }
     log.log_count +%= 1;
     return true;
@@ -91,9 +92,10 @@ fn automatic(s: *const session.SessionCtx) ?session.StartUser {
 }
 
 /// At the start of a session.
-pub fn begin(s: *const session.SessionCtx, log: *netreq.Session) void {
+pub fn begin(s: *session.SessionCtx, log: *netreq.Session) void {
     log.logged_on = false;
     log.logged_off = false;
+    s.warm = .on;
     if (automatic(s)) |u| set(log, u) else nobody(log);
 }
 
@@ -108,7 +110,7 @@ pub const Next = enum {
 };
 
 /// Before the command interpreter asks for a command. `tried`: `LOGON` has just run.
-pub fn next(s: *const session.SessionCtx, log: *netreq.Session, tried: bool) Next {
+pub fn next(s: *session.SessionCtx, log: *netreq.Session, tried: bool) Next {
     if (log.logged_on) return .go_on;
     if (s.isTerminal() and (tried or log.logged_off)) return .end;
     begin(s, log);

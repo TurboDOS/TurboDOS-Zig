@@ -129,8 +129,9 @@ pub const ConsoleState = struct {
 
 var fallback_console: ConsoleState = .{};
 var uart_console: ?*ConsoleState = null;
-/// While the system starts, Esc skips the services (`svcmgr`).
-var esc_watch: bool = false;
+/// While the system starts, Esc skips the services (`svcmgr`) and the cold-start
+/// file (`autlod`). This is how many of them still look for it.
+var esc_watch: u8 = 0;
 var esc_seen: bool = false;
 /// Wakes the attention process.
 var attention_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
@@ -176,23 +177,31 @@ fn pushRxLocked(con: *ConsoleState, ch: u8) bool {
     return true;
 }
 
-/// Takes the next key from the UART, without an Esc that is meant for `svcmgr`.
+/// Takes the next key from the UART, without an Esc that skips something.
 fn readHardwareLocked() ?u8 {
     while (true) {
         const ch = hal.consoleTryRead() orelse return null;
-        if (!esc_watch or ch != 0x1B) return ch;
+        if (esc_watch == 0 or ch != 0x1B) return ch;
         esc_seen = true;
     }
 }
 
-/// Starts or ends watching for Esc. Returns true if it came.
-pub fn watchEsc(on: bool) bool {
+/// How long after its file was read Esc still skips something.
+pub const ESC_WINDOW: u64 = 1 * svctab.TICKS_PER_SECOND;
+
+/// Watches for Esc while the system starts. Each caller ends that for itself.
+pub fn watchEsc() void {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
-    const seen = esc_seen;
-    esc_watch = on;
-    esc_seen = false;
-    return seen;
+    esc_watch += 1;
+}
+
+/// True: Esc came. It counts for all that watch for it.
+pub fn endWatchEsc() bool {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    esc_watch -= 1;
+    return esc_seen;
 }
 
 fn popRxLocked(con: *ConsoleState) ?u8 {
