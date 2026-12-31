@@ -13,13 +13,17 @@ function 267, in a system with the module `RNDMGR`. The files for QEMU and the P
 | x86-64 | `RDSEED`, or `RDRAND` on a CPU without it, mixed with the entropy device if there is one |
 | Pano Logic G1 | None yet: a `.GEN` file with `RNDMGR` is refused |
 
-The hardware gives the key of a ChaCha20 generator, which replaces its key after every
+The hardware gives the key of a ChaCha8 generator, which replaces its key after every
 use. More from the hardware is mixed in at every call when there is some.
 
 If there is no source, there are no random numbers, and the function says so. The clock
 alone is too easy to guess, so it never replaces a source. QEMU's usual x86-64 CPU
 without KVM has neither instruction: give that machine `-device virtio-rng-pci`, or
 `-cpu max` or `-cpu host`.
+
+**Snapshots:** two machines that go on from the same snapshot with memory can get the same
+numbers, always without an entropy device, and for a moment also with one. Don't make a key
+for SSH right after that.
 
 `TCPIP` takes its start values for sequence and port numbers from here too, and from the
 clock where there is no source.

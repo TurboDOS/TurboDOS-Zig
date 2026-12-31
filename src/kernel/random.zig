@@ -1,7 +1,7 @@
 //! Function 267: random numbers that nobody can guess, for keys and the like.
 //! Module `RNDMGR`.
 //!
-//! They come from ChaCha20 with a key that is replaced after every use
+//! They come from ChaCha8 with a key that is replaced after every use
 //! (`std.Random.ChaCha`). The hardware gives the first key, and more is mixed in
 //! at every call when it has some. Before the first there are no random numbers:
 //! the clock alone is too easy to guess.
@@ -25,7 +25,8 @@ var generator: ?Generator = null;
 pub fn fill(out: []u8) bool {
     var fresh: [Generator.secret_seed_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &fresh);
-    if (hal.hardwareRandom(&fresh)) {
+    // All zeros: a device that says it has answered, and has written nothing.
+    if (hal.hardwareRandom(&fresh) and !std.mem.allEqual(u8, &fresh, 0)) {
         if (generator) |*g| {
             g.addEntropy(&fresh);
         } else {
@@ -58,6 +59,8 @@ test "no random numbers before the hardware has given some, and never the same t
     TestHal.next = null;
     try std.testing.expect(!fill(&a));
     try std.testing.expectEqual(@as([40]u8, @splat(0)), a);
+    TestHal.next = 0;
+    try std.testing.expect(!fill(&a));
     TestHal.next = 1;
     try std.testing.expect(fill(&a));
     TestHal.next = null;
