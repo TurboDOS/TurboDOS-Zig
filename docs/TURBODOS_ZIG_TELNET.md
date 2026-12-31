@@ -78,4 +78,4 @@ all places taken, clients that don't read or send nonsense, and all 256 bytes in
 
 `src/user/cmd/telnetd` has only the Telnet protocol. Sessions, going back to them, and the
 limits are in `src/user/remote/server.zig`, for every server of this kind. Its first lines
-say what a protocol must offer. `SSHD` uses it too, so run its tests after a change there.
+say what a protocol must offer. `SSHD` and `ATTACHD` use it too, so run their tests after a change there.

@@ -72,7 +72,8 @@ pub const Status = extern struct {
     rows: u16 = 0,
     /// 1: the user wants to disconnect.
     leave: u8 = 0,
-    reserved: u8 = 0,
+    /// The attention character, or 0 while the session has none.
+    attention: u8 = 0,
     /// The name given to `start`, filled up with spaces.
     name: [8]u8 = @splat(' '),
 };

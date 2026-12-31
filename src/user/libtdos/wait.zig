@@ -1,5 +1,5 @@
-//! Function 265: waits for several things at once: sockets, terminals, and the
-//! request to stop a service.
+//! Function 265: waits for several things at once: sockets, terminals, calls
+//! from other machines, and the request to stop a service.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -36,6 +36,9 @@ pub const Item = extern struct {
     /// `readable` when this program is a service and should stop. After that,
     /// `service.shouldStop()` also says so.
     pub const stop: Item = .{ .kind = 3, .want = .{ .readable = true } };
+
+    /// `readable` when another machine calls this program (`calls`).
+    pub const call: Item = .{ .kind = 4, .want = .{ .readable = true } };
 
     pub fn ofSocket(s: socket.Socket, want: Events) Item {
         return .{ .handle = s.handle, .kind = 1, .want = want };

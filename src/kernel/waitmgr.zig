@@ -1,5 +1,5 @@
 //! Function 265: a program waits for several things at once, such as TCP
-//! connections (`socmgr`) and terminals (`ptymgr`).
+//! connections (`socmgr`), terminals (`ptymgr`) and calls of other machines (`usrsup`).
 
 const std = @import("std");
 const hal = @import("hal");
@@ -8,6 +8,7 @@ const osntry = @import("osntry.zig");
 const ptymgr = @import("ptymgr.zig");
 const socmgr = @import("socmgr.zig");
 const svcmgr = @import("svcmgr.zig");
+const usrsup = @import("usrsup.zig");
 
 pub const enabled = socmgr.enabled or ptymgr.enabled;
 
@@ -23,6 +24,8 @@ pub const Kind = enum(u8) {
     terminal = 2,
     /// The caller is a service that should stop. No handle.
     stop = 3,
+    /// A call from another machine for the caller's module of function 268. No handle.
+    call = 4,
     _,
 };
 
@@ -55,6 +58,7 @@ fn ready(item: *const Item) ?u8 {
         .socket => if (socmgr.enabled) socmgr.ready(item.handle) else null,
         .terminal => if (ptymgr.enabled) ptymgr.ready(item.handle) else null,
         .stop => if (svcmgr.enabled and (svcmgr.ownStatus(false) orelse false)) READABLE else 0,
+        .call => if (usrsup.enabled) (if (usrsup.ready() orelse return null) READABLE else 0) else null,
         _ => null,
     };
 }
@@ -63,6 +67,7 @@ fn setWaited(items: []const Item, on: bool) void {
     for (items) |*item| switch (item.kind) {
         .socket => if (socmgr.enabled) socmgr.setWaited(item.handle, on),
         .terminal => if (ptymgr.enabled) ptymgr.setWaited(item.handle, on),
+        .call => if (usrsup.enabled) usrsup.setWaited(on),
         else => {},
     };
 }
@@ -75,7 +80,7 @@ pub noinline fn call(block: usize, count: usize, ticks: usize, mem: anytype) osn
     const items = buf[0..count];
     if (!mem.copyFromUser(std.mem.sliceAsBytes(items), block)) return bad;
     for (items) |*item| switch (item.kind) {
-        .socket, .terminal, .stop => {},
+        .socket, .terminal, .stop, .call => {},
         _ => return bad,
     };
     const deadline = socmgr.deadlineOf(@truncate(ticks));

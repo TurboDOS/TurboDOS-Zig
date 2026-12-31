@@ -158,6 +158,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 | **`SERVICE`** *(addition)* | `SERVICE [START name \| STOP name \| RESTART name \| LOG [name]]` | Lists, starts and stops the programs that the system started from the services file (`SVCFN`), and shows what they wrote, via local `T-41 "SVCCTL  "` (base `64`). See `docs/TURBODOS_ZIG_SERVICES.md`. |
 | **`TCPIP`** *(addition)* | `TCPIP [d:filename]` | Gives the machine an IPv4 address, from `A:TCPIP.CFG` or the file given, answers ping, and has the TCP connections of other programs. Made to run as a service. Syscalls `242..244` (module `NETFRM`), `263..265` (`SOCMGR`). See `docs/TURBODOS_ZIG_TCPIP.md`. |
 | **`ECHOD`** *(addition)* | `ECHOD [port]` | Sends back what it receives on a TCP port. Example and test for network services. |
+| **`ATTACHD`** *(addition)* | `ATTACHD` | The module `ATTACH` for other machines: `tdattach` on Linux gets a session that begins with `LOGON`, through tdfsd. Made to run as a service. Syscall `268` (module `USRSUP`). See `docs/TURBODOS_ZIG_ATTACH.md`. |
 
 ### Wave 3 — Phase 2 Local Disk & FAT32/exFAT Utilities
 *Lands alongside `virtio_blk.zig` and `src/kernel/fs/fat_fs.zig`.*
@@ -171,7 +172,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 | **`FIXDIR` / `FIXMAP`** | Filesystem integrity check & repair for local volumes |
 
 ### Wave 4 — Phase 2/3 Multi-User, Print & Network Utilities
-*Lands alongside `NETSVC`, `USRSUP`, `SPOOLR`, `QUEMGR`, and `ATTACH`.*
+*Lands alongside `NETSVC`, `USRSUP`, `SPOOLR`, and `QUEMGR`.*
 
 | Command | Scope |
 |---|---|

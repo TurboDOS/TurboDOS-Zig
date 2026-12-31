@@ -81,6 +81,7 @@ of a session in place of that of an AP.
 | 18 | `cols`, 16 bits | For `op` 3 and 5, 0 = leave it. A program in the session gets the size from `CONCTL` |
 | 20 | `rows`, 16 bits | |
 | 22 | `leave` | 1 = the user has pressed Ctrl-S `D` |
+| 23 | `attention` | The attention character of the session, or 0 while it has none |
 | 24 | `name`, 8 characters | For `op` 3. After `LOGON`, the user id |
 
 `246` (read) and `247` (write) take the number (32 bits), an address and a length
@@ -112,7 +113,7 @@ An entry has 8 bytes:
 | Offset | Field | Meaning |
 |---|---|---|
 | 0 | `handle`, 32 bits | The handle of a socket, or the number of a session |
-| 4 | `kind` | 1 = socket (`TURBODOS_ZIG_TCPIP.md`), 2 = terminal, 3 = the request to stop a service (no handle) |
+| 4 | `kind` | 1 = socket (`TURBODOS_ZIG_TCPIP.md`), 2 = terminal, 3 = the request to stop a service (no handle), 4 = a call from another machine (no handle, `TURBODOS_ZIG_ATTACH.md`) |
 | 5 | `want` | 1 = something to read, 2 = room to write |
 | 6 | `got` | What is ready. Also 4 = failed or ended, and 8 = Ctrl-S `D`, even if not wanted |
 
@@ -124,7 +125,7 @@ An entry has 8 bytes:
 | Result | Meaning |
 |---|---|
 | -1 | A system with neither `SOCMGR` nor `PTYMGR` |
-| -3 | A handle or terminal that isn't the caller's |
+| -3 | A handle or terminal that isn't the caller's, or kind 4 without a module |
 | -4 | Bad address, number of entries or kind |
 
 ## `SESCTL`, changed
