@@ -119,6 +119,8 @@ pub const ConsoleState = struct {
     writer: ?*dspchr.Process = null,
     /// The next key for the attention process, on a console without the UART.
     atn_key: ?u8 = null,
+    /// The holder has opened the attention request, and not the UART.
+    atn_held: bool = false,
     /// The last attention key came from the holder, and not from the UART.
     atn_key_held: bool = false,
     rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
@@ -280,17 +282,21 @@ noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
 
 noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
     if (con.log) |log| return log.write(bytes);
-    for (bytes) |ch| {
+    for (bytes) |ch| while (true) {
         while (con.replaying) dspchr.delay(1);
         if (con.shared) waitForHolder(con);
+        // Each wait can bring the UART, with a replay that this byte is not part of.
+        if (con.replaying) continue;
         // The focus can change while a write waits for the UART: the rest then
         // belongs to the session's buffer, not on the other session's screen.
-        if (writeUartByte(con, ch, true)) continue;
+        if (writeUartByte(con, ch, true)) break;
         waitForHolder(con);
         const irq = hal.disableInterrupts();
+        defer hal.restoreInterrupts(irq);
+        if (isUartConsole(con)) continue;
         pushTxLocked(con, ch, true);
-        hal.restoreInterrupts(irq);
-    }
+        break;
+    };
 }
 
 /// Writes text of the attention process (bell, session list) that is not part
@@ -324,6 +330,7 @@ fn wakeAttentionProcLocked() void {
 
 fn beginAttentionLocked(con: *ConsoleState) void {
     con.atn_pending = true;
+    con.atn_held = false;
     wakeAttentionProcLocked();
 }
 
@@ -333,6 +340,7 @@ fn endAttentionLocked(con: *ConsoleState) void {
     con.attending = false;
     con.listed = false;
     con.atn_key = null;
+    con.atn_held = false;
     wakeHolderLocked(con);
     if (isUartConsole(con)) hal.consoleEndAttention();
     // `checkAttention()` clears the count before each wait, so a signal that
@@ -501,8 +509,8 @@ pub fn letGo(con: *ConsoleState, kind: vterm.TransportKind) void {
         // It has been on the screen.
         con.tx_tail = con.tx_head;
     } else con.vterm.transport_kind = kind;
-    // It can be the holder's attention request, which nobody can answer now.
-    if (con.atn_pending) endAttentionLocked(con);
+    // Nobody can answer the holder's attention request now.
+    if (con.atn_pending and con.atn_held) endAttentionLocked(con);
     if (con.writer) |p| dspchr.wakeDelayed(p);
 }
 
@@ -638,6 +646,7 @@ pub fn ptyFeedRx(con: *ConsoleState, bytes: []const u8) usize {
         } else if (eff_atn != null and eff_atn.? == ch) {
             if (isUartConsole(con)) hal.consoleBeginAttention();
             beginAttentionLocked(con);
+            con.atn_held = true;
         } else if (!pushRxLocked(con, ch)) {
             break;
         }

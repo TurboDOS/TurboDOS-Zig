@@ -402,6 +402,17 @@ def test_console(m: Machine) -> None:
         quiet()
         with Client(h, "-n", "1") as c:
             c.log_on("joe", None, "0A}")
+            # Ctrl-S at the machine's keyboard holds after tdattach has gone.
+            type_here(b"\x13")
+            time.sleep(0.5)
+            c.send(b"\x1dd")
+            c.rest()
+            type_here(b"L")
+            s.wait_for(b"ID  USR  DRV  STATE")
+            type_here(b"\x11")
+        quiet()
+        with Client(h, "-n", "1") as c:
+            c.log_on("joe", None, "0A}")
             # The session ends, and session 2 gets the screen.
             c.send(b"SESSION END 1\r")
             c.rest()
