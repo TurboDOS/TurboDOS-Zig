@@ -410,11 +410,23 @@ pub fn stackFreeBytes(stack_base: usize) usize {
 /// the canary remain untouched (detecting a nearly full stack before overflow).
 pub fn checkStackHeadroom(stack_base: usize, min_free: usize) bool {
     if (!checkStackCanary(stack_base)) return false;
+    // This runs at every context switch, so it compares whole words, eight at a
+    // time: byte by byte it took most of the time of a 25 MHz CPU.
+    const fill: usize = @bitCast(@as([@sizeOf(usize)]u8, @splat(STACK_FILL_BYTE)));
     const limit = @min(@sizeOf(usize) + min_free, STACK_SIZE);
-    const ptr: [*]const u8 = @ptrFromInt(stack_base);
-    var i: usize = @sizeOf(usize);
-    while (i < limit) : (i += 1) {
-        if (ptr[i] != STACK_FILL_BYTE) return false;
+    const words = @as([*]const usize, @ptrFromInt(stack_base))[1 .. limit / @sizeOf(usize)];
+    var i: usize = 0;
+    while (i + 8 <= words.len) : (i += 8) {
+        var diff: usize = 0;
+        inline for (0..8) |k| diff |= words[i + k] ^ fill;
+        if (diff != 0) return false;
+    }
+    while (i < words.len) : (i += 1) {
+        if (words[i] != fill) return false;
+    }
+    const bytes: [*]const u8 = @ptrFromInt(stack_base);
+    for (bytes[limit - limit % @sizeOf(usize) .. limit]) |b| {
+        if (b != STACK_FILL_BYTE) return false;
     }
     return true;
 }

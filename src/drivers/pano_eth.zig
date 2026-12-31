@@ -54,8 +54,15 @@ pub fn init(base_addr: usize, platform_ops: PlatformOps) bool {
     std.mem.writeInt(u32, mac[0..4], reg(REG_MAC_LO).*, .little);
     std.mem.writeInt(u16, mac[4..6], @truncate(reg(REG_MAC_HI).*), .little);
     tx_slot = 0;
-    reg(REG_CTRL).* = CTRL_RX_ENABLE | CTRL_RX_IRQ | CTRL_TDOS_ONLY;
+    reg(REG_CTRL).* = CTRL_RX_ENABLE | CTRL_TDOS_ONLY;
     return true;
+}
+
+/// Opens the receive interrupt. A frame that came since `init` raises it at
+/// once, so this has to wait until there is a handler for it.
+pub fn enableInterrupt() void {
+    if (base == 0) return;
+    reg(REG_CTRL).* = CTRL_RX_ENABLE | CTRL_RX_IRQ | CTRL_TDOS_ONLY;
 }
 
 pub fn isAvailable() bool {
@@ -119,6 +126,6 @@ pub fn tryReceiveFrame(buf: []u8) ?usize {
         reg(REG_RX_POP).* = 1;
         if (fits) return len;
     }
-    reg(REG_CTRL).* = CTRL_RX_ENABLE | CTRL_RX_IRQ | CTRL_TDOS_ONLY;
+    enableInterrupt();
     return null;
 }

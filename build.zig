@@ -167,6 +167,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         if (cfg.arch.? != .rv32) std.process.fatal("{s}: PLAT_PANO_G1 needs ARCH_RV32", .{gen_path});
         if (!cfg.has_cktpan) std.process.fatal("{s}: missing CKTPAN", .{gen_path});
         if (cfg.has_cktvio or cfg.has_disk_virtio) std.process.fatal("{s}: PLAT_PANO_G1 has no virtio devices", .{gen_path});
+        if (cfg.has_netfrm) std.process.fatal("{s}: PLAT_PANO_G1 doesn't support NETFRM yet", .{gen_path});
     } else {
         if (cfg.has_cktpan) std.process.fatal("{s}: CKTPAN needs PLAT_PANO_G1", .{gen_path});
         if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
