@@ -59,12 +59,12 @@ What is different from other machines:
 - `--as` has no effect: the user id of `LOGON` counts.
 - `--status` shows no names, because nobody has logged on for it. A session that somebody has
   left is "in use".
-- When a session has ended, `tdattach` says `the machine ended the session`, and its exit code
-  is 1, also after `LOGOFF`.
+- After `LOGOFF` or Ctrl-S `D`, a `tdattach` from before 2027 says `the machine ended the
+  session`, and its exit code is 1. A newer one ends without a word.
 - After `tdattach` was stopped for more than 10 seconds (Ctrl-Z, a computer that sleeps), you
   must log on again.
-- After Ctrl-S `D`, or when a user has gone back to an older session, the number in
-  `Session 11 goes on` can be missing, or that of the first one.
+- When a user has gone back to an older session, `Session 11 goes on` from an old `tdattach`
+  can show the wrong number.
 
 The limits are those of Telnet: 8 sessions, 4 strangers, 2 minutes to log on.
 
