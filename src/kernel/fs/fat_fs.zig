@@ -1446,6 +1446,58 @@ pub fn unlockSessionDrives(session_id: u16) void {
     }
 }
 
+/// IPG5 `T-26` (Flush/Free Buffers) for a local FAT drive.
+/// Flushes dirty buffers on `drv` and overlapping aliases; when bit 7 (`0x80`)
+/// of `flags` is set ("free buffers unconditionally"), invalidates cached
+/// sectors and drops the mount so removable/swapped media remounts cleanly.
+pub fn flushBuffers(drv: u8, flags: u8) u8 {
+    if (drv >= MAX_DRIVES or !drives[drv].configured) return 0xFF;
+    const free_uncond = (flags & 0x80) != 0;
+    var overlap: [MAX_DRIVES]bool = @splat(false);
+    for (0..MAX_DRIVES) |d| {
+        if (drivesOverlap(drv, @intCast(d))) {
+            if (isDriveLockedByOther(@intCast(d))) return 0xFF;
+            if (free_uncond and hasOpenFilesOnDrive(@intCast(d))) return 0xFF;
+            overlap[d] = true;
+        }
+    }
+
+    var flush_ok = true;
+    var flushed_dev = false;
+    var target_dev: u8 = drives[drv].dev_idx;
+    for (0..MAX_DRIVES) |d| {
+        if (!overlap[d]) continue;
+        flushAllOpenFilesOnDrive(@intCast(d)) catch {
+            flush_ok = false;
+        };
+        switch (drives[d].mount) {
+            .mounted => |vol| {
+                target_dev = vol.dev_idx;
+                if (!vol.read_only) {
+                    flushDevice(@intCast(d), vol.dev_idx) catch {
+                        flush_ok = false;
+                    };
+                    flushed_dev = true;
+                }
+            },
+            .unprobed => {},
+        }
+    }
+    if (!flushed_dev) {
+        block_ops.flush(target_dev) catch |err| switch (err) {
+            error.Unsupported => {},
+            else => {
+                flush_ok = false;
+            },
+        };
+    }
+
+    if (free_uncond) {
+        if (!invalidateDrive(drv)) return 0xFF;
+    }
+    return if (flush_ok) 0 else 0xFF;
+}
+
 pub const LocalDriveGeom = struct {
     dev_idx: u8 = 0,
     part_sel: u16 = 0,
@@ -7132,4 +7184,16 @@ test "partition-overlap detection across drive aliases, missing-disk hw_ro, and 
     rec_d[2] = 0x17;
     @memset(rec_d[3..14], '?');
     try std.testing.expectEqual(@as(u8, 0), try fatdirFind(3, &rec_d));
+
+    // T-26 flushBuffers(0x80) refuses when open file exists on drive or overlapping alias
+    try std.testing.expectEqual(@as(u8, 0), try fOpen(1, 0, 0x80, &b_fcb));
+    try std.testing.expectEqual(@as(u8, 0xFF), flushBuffers(1, 0x80));
+    try std.testing.expectEqual(@as(u8, 0), flushBuffers(1, 0x00)); // flush-only succeeds while open
+    try std.testing.expectEqual(@as(u8, 0), try fClose(1, &b_fcb));
+
+    // T-26 flushBuffers(0x80) succeeds when idle and unmounts both B: and overlapping alias D:
+    try std.testing.expect(localDriveGeom(1).?.is_mounted);
+    try std.testing.expectEqual(@as(u8, 0), flushBuffers(1, 0x80));
+    try std.testing.expect(!localDriveGeom(1).?.is_mounted);
+    try std.testing.expect(!localDriveGeom(3).?.is_mounted);
 }

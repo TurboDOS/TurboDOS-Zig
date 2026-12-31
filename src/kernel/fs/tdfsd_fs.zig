@@ -228,6 +228,37 @@ pub fn lockDrive(drv: u8, lock: bool) netreq.Error!u8 {
     return regs.al;
 }
 
+/// IPG5 `T-11` (Rebuild Disk Map) forwarded to remote master.
+pub fn rebuildMap(drv: u8) netreq.Error!u8 {
+    var regs: netreq.Regs = .{
+        .cl = 11,
+        .dl = drv & 0x0F,
+    };
+    try netreq.callTFunction(&regs, null, null, null);
+    return regs.al;
+}
+
+/// IPG5 `T-26` (Flush/Free Buffers) forwarded to remote master.
+pub fn flushBuffers(drv: u8, flags: u8) netreq.Error!u8 {
+    var regs: netreq.Regs = .{
+        .cl = 26,
+        .dl = drv & 0x0F,
+        .dh = flags,
+    };
+    try netreq.callTFunction(&regs, null, null, null);
+    return regs.al;
+}
+
+/// IPG5 `T-42` (Reorganize Disk Directory) forwarded to remote master.
+pub fn reorgDir(drv: u8) netreq.Error!u8 {
+    var regs: netreq.Regs = .{
+        .cl = 42,
+        .dl = drv & 0x0F,
+    };
+    try netreq.callTFunction(&regs, null, null, null);
+    return regs.al;
+}
+
 /// Probes `"FATDIR  "` on remote drive `drv` via `T-41 BL=0` (caching base fn).
 pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
     const idx = drv & 0x0F;

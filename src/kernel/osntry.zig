@@ -884,6 +884,26 @@ pub fn tdosLockDrive(drv: u8, dh: u8) Error!u16 {
     return try vfs.lockDrive(drv, lock);
 }
 
+pub fn tdosRebuildMap(drv: u8) Error!u16 {
+    try checkAbort();
+    if (drv >= 16) return 0xFF;
+    if (!netreq.isPrivileged()) return 0xFF;
+    return try vfs.rebuildMap(drv);
+}
+
+pub fn tdosFlushBuffers(drv: u8, dh: u8) Error!u16 {
+    try checkAbort();
+    if (drv >= 16) return 0xFF;
+    return try vfs.flushBuffers(drv, dh);
+}
+
+pub fn tdosReorgDir(drv: u8) Error!u16 {
+    try checkAbort();
+    if (drv >= 16) return 0xFF;
+    if (!netreq.isPrivileged()) return 0xFF;
+    return try vfs.reorgDir(drv);
+}
+
 pub fn tdosUserFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
     return tdosUserFuncWithMem(req, buf, null);
 }
@@ -1639,7 +1659,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
         241 => syscallUserFunc(a0, mem),
         242...244 => if (netfrm.enabled) frameCall(func, a0, mem) else .{ .ok = -1 },
         245...247 => .{ .ok = if (ptymgr.enabled) ptymgr.call(func, a0, mem) else -1 },
-        248, 251...255 => .{ .ok = 0xFFFF },
+        248, 254, 255 => .{ .ok = 0xFFFF },
         249 => blk: {
             if (a0 == 0) {
                 domgr.cancelAll();
@@ -1651,6 +1671,21 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
         },
         250 => blk: {
             const al = tdosLockDrive(@truncate(a0), @truncate(a1)) catch |err|
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            break :blk .{ .ok = al };
+        },
+        251 => blk: {
+            const al = tdosRebuildMap(@truncate(a0)) catch |err|
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            break :blk .{ .ok = al };
+        },
+        252 => blk: {
+            const al = tdosFlushBuffers(@truncate(a0), @truncate(a1)) catch |err|
+                return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
+            break :blk .{ .ok = al };
+        },
+        253 => blk: {
+            const al = tdosReorgDir(@truncate(a0)) catch |err|
                 return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
             break :blk .{ .ok = al };
         },

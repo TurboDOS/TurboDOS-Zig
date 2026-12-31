@@ -474,6 +474,40 @@ pub fn lockDrive(drv_idx: u8, lock: bool) Error!u8 {
     return try tdfsd_fs.lockDrive(drv, lock);
 }
 
+/// IPG5 `T-11` (Rebuild Disk Map). Refused on non-CP/M local FAT drives.
+pub fn rebuildMap(drv_idx: u8) Error!u8 {
+    const drv = try resolveDriveIndex(drv_idx);
+    if (drive_table[drv] == .local) return 0xFF;
+    if (isDriveRo(drv)) return 0xFF;
+    return try tdfsd_fs.rebuildMap(drv);
+}
+
+/// IPG5 `T-26` (Flush/Free Buffers).
+pub fn flushBuffers(drv_idx: u8, flags: u8) Error!u8 {
+    const drv = try resolveDriveIndex(drv_idx);
+    if (drive_table[drv] == .local) {
+        if (comptime has_vfs_fat32) {
+            lockFatFs();
+            defer unlockFatFs();
+            const rc = fat_fs.flushBuffers(drv, flags);
+            if (rc == 0 and (flags & 0x80) != 0) {
+                clearRoMask(@as(u16, 1) << @intCast(drv));
+            }
+            return rc;
+        }
+        return error.LocalDriveNotImplemented;
+    }
+    return try tdfsd_fs.flushBuffers(drv, flags);
+}
+
+/// IPG5 `T-42` (Reorganize Disk Directory). Refused on non-CP/M local FAT drives.
+pub fn reorgDir(drv_idx: u8) Error!u8 {
+    const drv = try resolveDriveIndex(drv_idx);
+    if (drive_table[drv] == .local) return 0xFF;
+    if (isDriveRo(drv)) return 0xFF;
+    return try tdfsd_fs.reorgDir(drv);
+}
+
 pub fn chdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
     if (drive_table[resolved.drv] == .local) {
@@ -1138,4 +1172,14 @@ test "vfs rawDiskWrite/FlushInvalidate overlap RO, open-file, and T-25 lock prot
     try rawDiskWrite(0, 1, 10, 1, &sec);
     try rawDiskFlushInvalidate(0, 1);
     try std.testing.expectEqual(@as(u8, 0), try lockDrive(1, false));
+
+    // T-11 rebuildMap and T-42 reorgDir are blocked on non-CP/M local FAT drives
+    try std.testing.expectEqual(@as(u8, 0xFF), try rebuildMap(1));
+    try std.testing.expectEqual(@as(u8, 0xFF), try reorgDir(1));
+
+    // T-26 flushBuffers(0x80) flushes, unmounts, and clears software R/O
+    try setDriveRo(1);
+    try std.testing.expect(isDriveRo(1));
+    try std.testing.expectEqual(@as(u8, 0), try flushBuffers(1, 0x80));
+    try std.testing.expect(!isDriveRo(1));
 }
