@@ -20,6 +20,8 @@ const GenConfig = struct {
     has_stdslave: bool = false,
     has_conuart: bool = false,
     has_convga: bool = false,
+    has_usbisp: bool = false,
+    has_usbmgr: bool = false,
     has_kbdusb: bool = false,
     has_cktvio: bool = false,
     has_cktpan: bool = false,
@@ -131,6 +133,10 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_conuart = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONVGA")) {
                 cfg.has_convga = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "USBISP")) {
+                cfg.has_usbisp = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "USBMGR")) {
+                cfg.has_usbmgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "KBDUSB")) {
                 cfg.has_kbdusb = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTVIO")) {
@@ -172,6 +178,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if ((cfg.arch.? == .x86_64) != (cfg.platform.? == .pc)) std.process.fatal("{s}: ARCH_X86_64 and PLAT_PC go together", .{gen_path});
     if (cfg.has_lod386 and cfg.arch.? != .x86_64) std.process.fatal("{s}: LOD386 needs ARCH_X86_64", .{gen_path});
     if (cfg.has_socmgr and !cfg.has_netfrm) std.process.fatal("{s}: SOCMGR needs NETFRM", .{gen_path});
+    if (cfg.has_usbmgr != cfg.has_usbisp) std.process.fatal("{s}: USBMGR and its host controller USBISP go together", .{gen_path});
+    if (cfg.has_kbdusb and !cfg.has_usbmgr) std.process.fatal("{s}: KBDUSB needs USBMGR", .{gen_path});
     if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
     if (cfg.platform.? == .pano_g1) {
@@ -182,7 +190,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         if (cfg.has_rndmgr) std.process.fatal("{s}: PLAT_PANO_G1 has no source for RNDMGR yet", .{gen_path});
     } else {
         if (cfg.has_convga) std.process.fatal("{s}: CONVGA needs PLAT_PANO_G1", .{gen_path});
-        if (cfg.has_kbdusb) std.process.fatal("{s}: KBDUSB needs PLAT_PANO_G1", .{gen_path});
+        if (cfg.has_usbisp) std.process.fatal("{s}: USBISP needs PLAT_PANO_G1", .{gen_path});
         if (cfg.has_cktpan) std.process.fatal("{s}: CKTPAN needs PLAT_PANO_G1", .{gen_path});
         if (!cfg.has_cktvio) std.process.fatal("{s}: missing CKTVIO", .{gen_path});
     }
@@ -270,6 +278,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_convga", gen_cfg.has_convga);
+    opts.addOption(bool, "has_usbmgr", gen_cfg.has_usbmgr);
     opts.addOption(bool, "has_kbdusb", gen_cfg.has_kbdusb);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan);
@@ -687,7 +696,14 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
-    // Also runs the tests of isp1760.zig and hid_keys.zig.
+    // Both also run the tests of usb_bus.zig, and usb_kbd.zig those of hid_keys.zig.
+    const isp1760_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/isp1760.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const usb_kbd_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/usb_kbd.zig"),
@@ -986,6 +1002,7 @@ pub fn build(b: *std.Build) void {
     const run_vterm_tests = b.addRunArtifact(vterm_tests);
     const run_uart_tests = b.addRunArtifact(uart_tests);
     const run_vt100_tests = b.addRunArtifact(vt100_tests);
+    const run_isp1760_tests = b.addRunArtifact(isp1760_tests);
     const run_usb_kbd_tests = b.addRunArtifact(usb_kbd_tests);
     const run_osntry_tests = b.addRunArtifact(osntry_tests);
     const run_cmdint_tests = b.addRunArtifact(cmdint_tests);
@@ -1021,6 +1038,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_vterm_tests.step);
     test_step.dependOn(&run_uart_tests.step);
     test_step.dependOn(&run_vt100_tests.step);
+    test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_kbd_tests.step);
     test_step.dependOn(&run_osntry_tests.step);
     test_step.dependOn(&run_cmdint_tests.step);
