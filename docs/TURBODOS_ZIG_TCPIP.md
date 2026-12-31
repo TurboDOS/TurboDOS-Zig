@@ -2,7 +2,8 @@
 
 `TCPIP` gives a machine an IPv4 address on the network card that it also uses for
 tdfsd. It answers ping, and other programs open and take TCP connections through it.
-`ECHOD` is the first such program. Telnet and SSH come later.
+`ECHOD` is the first such program, and `TELNETD` is a Telnet server
+(`TURBODOS_ZIG_TELNET.md`). SSH comes later.
 
 TCP/IP is not part of the kernel. The kernel hands IP and ARP frames to one
 program, and `TCPIP` is that program. It also keeps a buffer for each connection

@@ -494,6 +494,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "LOGON", .src = "src/user/cmd/logon.zig" },
             .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
+            .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
         };
 
         for (wave1_cmds) |cmd_prog| {
@@ -719,6 +720,13 @@ pub fn build(b: *std.Build) void {
     const svctab_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/svctab.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const telnet_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/cmd/telnetd/protocol.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
@@ -963,6 +971,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(emu86_tests).step);
     test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
     test_step.dependOn(&b.addRunArtifact(logon_tests).step);
+    test_step.dependOn(&b.addRunArtifact(telnet_tests).step);
     test_step.dependOn(&b.addRunArtifact(users_tests).step);
     test_step.dependOn(&b.addRunArtifact(user_logon_tests).step);
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
