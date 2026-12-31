@@ -5,10 +5,11 @@ const sys = @import("sys.zig");
 /// Added to the number of a channel of the server.
 pub const REMOTE: u8 = 0x80;
 
-/// The options of a rate code. Its low four bits are the place in `bauds`.
+/// The options of a rate code. Its low four bits are the place in `bauds`;
+/// the first three differ from the manual. A server's channel goes by the server's table.
 pub const CTS_HANDSHAKE: u8 = 0x40;
 pub const INPUT_DISABLED: u8 = 0x20;
-pub const bauds = [16]u16{ 50, 75, 110, 134, 150, 300, 600, 1200, 1800, 2000, 2400, 3600, 4800, 7200, 9600, 19200 };
+pub const bauds = [16]u32{ 38400, 57600, 115200, 134, 150, 300, 600, 1200, 1800, 2000, 2400, 3600, 4800, 7200, 9600, 19200 };
 
 pub const RTS: u8 = 0x80;
 pub const DTR: u8 = 0x40;

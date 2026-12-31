@@ -16,8 +16,9 @@ const chips = @import("usb_serial_chips.zig");
 pub const CHANNELS = 2;
 const MAX_PACKET = 512;
 
-/// The codes of T-37. 134.5 baud is 134 here.
-const bauds = [16]u32{ 50, 75, 110, 134, 150, 300, 600, 1200, 1800, 2000, 2400, 3600, 4800, 7200, 9600, 19200 };
+/// The codes of T-37. As is usual, 0 to 2 are fast rates; the manual has 50, 75
+/// and 110 there. 134.5 baud is 134 here.
+const bauds = [16]u32{ 38400, 57600, 115200, 134, 150, 300, 600, 1200, 1800, 2000, 2400, 3600, 4800, 7200, 9600, 19200 };
 const RATE_9600 = 14;
 /// Options of T-37. Attention is for consoles, and only kept here.
 const RATE_CTS = 0x40;
@@ -491,10 +492,18 @@ test "rate, signals, and a rate that the chip can't do" {
     try std.testing.expect(state(0).settled);
     try std.testing.expectEqual(0x40 | 15, state(0).rate);
     try std.testing.expectEqual(0x809C, Loop.divisor);
-    setRate(0, 0); // 50 baud
+    setRate(0, 3); // 134.5 baud
     look();
     try std.testing.expectEqual(0x40 | 15, state(0).rate);
     try std.testing.expectEqual(0x809C, Loop.divisor);
+    // 38400, 57600 and 115200: 78.125, 52.125 and 26 (AN232B-05).
+    for ([_]u32{ 0xC04E, 0xC034, 0x001A }, 0..) |divisor, code| {
+        setRate(0, 0x40 | @as(u8, @intCast(code)));
+        look();
+        try std.testing.expectEqual(0x40 | code, state(0).rate);
+        try std.testing.expectEqual(divisor, Loop.divisor);
+    }
+    setRate(0, 0x40 | 15);
     setControls(0, chips.DTR);
     look();
     try std.testing.expectEqual(1, Loop.controls);

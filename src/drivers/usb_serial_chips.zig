@@ -342,7 +342,7 @@ fn plStart(p: *Port) usb.Error!void {
 fn plSet(p: *const Port, line: Line) usb.Error!void {
     // For another rate the older types silently take 9600.
     if (p.variant != .hxn) switch (line.baud) {
-        75, 150, 300, 600, 1200, 1800, 2400, 3600, 4800, 7200, 9600, 14400, 19200 => {},
+        75, 150, 300, 600, 1200, 1800, 2400, 3600, 4800, 7200, 9600, 14400, 19200, 38400, 57600, 115200 => {},
         else => return error.Stalled,
     };
     try setLineCoding(p, line.baud);
