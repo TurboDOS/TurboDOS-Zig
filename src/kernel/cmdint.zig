@@ -770,13 +770,11 @@ fn waitForReturn(buf: *[MAX_LINE_LEN]u8) bool {
 }
 
 /// The current directories of the user who has left are not for the next one, and
-/// `LOGON` and its files are in none of them.
+/// `LOGON` and its files are in none of them. Only on local disks: tdfsd has one
+/// directory for all sessions of this machine, and others may be working there.
 fn resetDirectories() void {
-    for ('A'..'P' + 1) |letter| {
-        _ = vfs.chdir(0, &.{ @intCast(letter), ':', '/' }) catch |err| switch (err) {
-            error.InvalidDrive, error.LocalDriveNotImplemented => continue,
-            else => break, // no file server now
-        };
+    for (0..16) |drive| {
+        if (vfs.isLocalDrive(@intCast(drive))) _ = vfs.chdir(@intCast(drive), "/") catch {};
     }
 }
 

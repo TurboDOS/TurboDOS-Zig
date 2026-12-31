@@ -125,6 +125,7 @@ def test_users(m: Machine) -> None:
                 c.wait(b"Enter user id: ")
                 c.send(b"x\r\n")
             expect(c.rest(), "Unable to log on")
+        expect(sess.run_cmd("SERVICE LOG TELNETD"), f"No log-on from {HERE}")
         with Client() as c:
             c.wait(b"Enter user id: ")
         wait_listed(sess, [])

@@ -161,11 +161,11 @@ def test_console(m: Machine) -> None:
         log_on(sess, "joe", None, b"0A}", "")
         expect(sess.run_cmd("USER 5", b"5A}"))
         expect(sess.run_cmd("USER 0"))
-        # The current directory is not for the next user.
+        # On tdfsd, the current directory is that of the machine and stays. LOGON is found from there too.
         sess.run_cmd("PTYTST MAKEDIR")
         sess.run_cmd("CD DIRP", b"0A/DIRP}")
         sess.run_cmd("LOGOFF", ID)
-        log_on(sess, "joe", None, b"0A}")
+        log_on(sess, "joe", None, b"0A/DIRP}")
         # A new session has nobody logged on.
         sess.run_cmd("SESSION NEW ;S", ID)
         out = log_on(sess, "CAROL", "pw", b"7A}")
@@ -177,7 +177,7 @@ def test_console(m: Machine) -> None:
         assert lines[1].endswith(" " * 8 + "05 OFF--------   LOG  OFF   ---------"), lines
         assert [x[17:31] for x in lines[2:]] == ["JOE     00 ON ", "        00 OFF", "JOE     00 ON ", "CAROL   07 ON "], lines
         sess.run_cmd("LOGOFF", ID)
-        log_on(sess, "joe", None, b"0A}")
+        log_on(sess, "joe", None, b"0A/DIRP}")
         sess.proc.stdin.write(b"SHUTDOWN\r")
         sess.proc.wait(timeout=20)
     finally:
@@ -233,7 +233,7 @@ def test_terminal(m: Machine) -> None:
         expect(sess.run_cmd("USER"), "Current user: 0")
         sess.run_cmd("MKDIR SUB")
         sess.run_cmd("CD SUB", b"0A/SUB}")
-        sess.run_cmd("LOGOFF")
+        sess.run_cmd("LOGOFF", b"0A/SUB}")
         holder(sess)
         do(sess, "S LOGON", "STARTED 11")
         do(sess, "X 11 id:", "System log on")
@@ -265,7 +265,9 @@ def test_terminal(m: Machine) -> None:
         do(sess, "X 11 5A}")
         do(sess, "W 11 LOGOFF~r")
         do(sess, "X 11 NEVER", "Ended <<")
-        sess.run_cmd("Q")
+        # Nothing of this has moved the console out of its directory.
+        sess.run_cmd("Q", b"0A/SUB}")
+        expect(sess.run_cmd("CD", b"0A/SUB}"), "A:/SUB")
     finally:
         sess.close()
 

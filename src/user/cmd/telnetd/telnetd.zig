@@ -19,11 +19,11 @@ const DEFAULT_PORT = 23;
 const MAX_CLIENTS = 1 + terminal.LAST_NUMBER - terminal.FIRST_NUMBER;
 /// Connections where nobody has logged on. The others are kept free of them.
 const MAX_STRANGERS = 4;
-/// Seconds to log on.
-const LOGON_TIME = 120;
-/// Keys that the session doesn't take for so many seconds are thrown away, as at a
+/// To log on, in milliseconds.
+const LOGON_TIME = 120_000;
+/// Keys that the session doesn't take for so many milliseconds are thrown away, as at a
 /// console. Else nobody could stop a program that has hung.
-const KEYS_TIME = 10;
+const KEYS_TIME = 10_000;
 /// How often to look for a request to stop, in ticks.
 const LOOK_TICKS = 25;
 
@@ -33,13 +33,13 @@ const Client = struct {
     term: Terminal,
     telnet: protocol.Telnet = .{},
     state: union(enum) {
-        /// `LOGON` asks, since this second.
-        log_on: i64,
+        /// `LOGON` asks, since then.
+        log_on: u32,
         /// Does the user want session `n` back?
         question: u32,
         running,
-        /// The last words are on their way, since this second.
-        ending: i64,
+        /// The last words are on their way, since then.
+        ending: u32,
     },
     /// From the network, `rx[rx_at..rx_len]` not yet looked at.
     rx: [512]u8 = undefined,
@@ -49,7 +49,7 @@ const Client = struct {
     keys: [512]u8 = undefined,
     keys_at: usize = 0,
     keys_len: usize = 0,
-    keys_since: i64 = 0,
+    keys_since: u32 = 0,
     /// It has taken none for `KEYS_TIME`, and more are thrown away at once.
     stuck: bool = false,
     /// From the session. Held back while there is a question.
@@ -89,7 +89,7 @@ const Client = struct {
         // Not for ever: others want to be served too.
         for (0..8) |_| {
             var some = self.sendAll() catch return self.lost();
-            if (self.state == .ending) return self.out_len > 0 and now() - self.state.ending < KEYS_TIME;
+            if (self.state == .ending) return self.out_len > 0 and passed(self.state.ending) < KEYS_TIME;
             some = (self.takeInput() catch return self.lost()) or some;
             some = self.lookAtSession() or some;
             some = self.takeOutput() or some;
@@ -149,7 +149,7 @@ const Client = struct {
             self.keys_since = now();
             self.stuck = false;
         }
-        if (self.keys_len == 0 or (!self.stuck and now() - self.keys_since < KEYS_TIME)) return n > 0 or some;
+        if (self.keys_len == 0 or (!self.stuck and passed(self.keys_since) < KEYS_TIME)) return n > 0 or some;
         if (!self.stuck) self.say("\x07");
         self.stuck = true;
         // The key that ends the program can be among them.
@@ -174,6 +174,7 @@ const Client = struct {
         if (self.state == .question or !self.hasRoom()) return false;
         if (self.text_len == 0) {
             self.text_len = self.term.read(&self.text) catch {
+                if (self.state == .log_on) self.noteStranger();
                 self.term.release();
                 self.say("\r\n");
                 self.state = .{ .ending = now() };
@@ -202,9 +203,15 @@ const Client = struct {
             self.loggedOn(&st);
             return true;
         }
-        if (now() - self.state.log_on < LOGON_TIME) return false;
+        if (passed(self.state.log_on) < LOGON_TIME) return false;
         self.leave("\r\nToo late. Connect again.\r\n");
         return true;
+    }
+
+    /// For the log: somebody may be guessing passwords.
+    fn noteStranger(self: *const Client) void {
+        const a = self.peer.addr;
+        io.writeFmt("No log-on from {d}.{d}.{d}.{d}\r\n", .{ a[0], a[1], a[2], a[3] });
     }
 
     fn loggedOn(self: *Client, st: *const terminal.Status) void {
@@ -266,7 +273,11 @@ const Client = struct {
     fn dropSession(self: *Client) void {
         switch (self.state) {
             .running => self.term.release(),
-            .log_on, .question => endSession(self.term),
+            .log_on => {
+                self.noteStranger();
+                endSession(self.term);
+            },
+            .question => endSession(self.term),
             .ending => {},
         }
     }
@@ -306,11 +317,14 @@ fn sweep() void {
     };
 }
 
-/// Seconds.
-fn now() i64 {
-    var time: tdos.sys.TdosTime = .{};
-    _ = tdos.sys.tGet(&time);
-    return ((@as(i64, time.days) * 24 + time.hour) * 60 + time.min) * 60 + time.sec;
+/// Milliseconds since the start of the system. It begins again after 49 days, so
+/// only `passed` uses it.
+fn now() u32 {
+    return (tdos.net.status() catch return 0).ms;
+}
+
+fn passed(since: u32) u32 {
+    return now() -% since;
 }
 
 export fn main() callconv(.c) usize {

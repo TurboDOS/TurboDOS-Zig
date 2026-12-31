@@ -12,7 +12,8 @@ everything else. Use it only in a network that you trust.
 1. The `.GEN` file needs the modules `SVCMGR`, `NETFRM`, `SOCMGR` and `PTYMGR`.
 2. `TCPIP` must have an address: `TCPIP.CFG` (`TURBODOS_ZIG_TCPIP.md`).
 3. `USERID.SYS`, `LOGON` and `LOGOFF` must be on drive A (`TURBODOS_ZIG_LOGON.md`). Without
-   a right line in `USERID.SYS` nobody can log on.
+   a right line in `USERID.SYS` nobody can log on. **Give every user a password:** without
+   one, anybody on the network can log on under that user id.
 4. In `SERVICES.SYS`:
 
    ```
@@ -21,7 +22,7 @@ everything else. Use it only in a network that you trust.
    ```
 
 `TELNETD 2323` uses port 2323 instead of 23. `SERVICE LOG TELNET` shows who has logged on,
-and from where. `TELNETD` also runs at the prompt, for a privileged user. Q ends it there.
+from where, and which connections have ended without a log-on. `TELNETD` also runs at the prompt, for a privileged user. Q ends it there.
 
 ## What the user sees
 
@@ -45,6 +46,9 @@ connection.
 
 ## Limits
 
+- On tdfsd drives, all sessions of a machine have the same current directory: `CD` in one
+  moves the others too. This concerns only users with number 0, or privileged ones who go
+  there. On a local FAT disk each session has its own.
 - 8 sessions, with those that go on without a connection. After that:
   `All sessions are in use. Try again later.`
 - Only 4 of them can be connections where nobody has logged on. They have two minutes, and
