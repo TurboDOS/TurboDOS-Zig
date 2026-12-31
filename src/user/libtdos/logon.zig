@@ -28,7 +28,7 @@ pub fn logOff() bool {
     return sys.ecall(266, 0xFFFF, 0, 0) == 0;
 }
 
-fn fcbOf(comptime name11: *const [11]u8) [36]u8 {
+fn fcbOf(name11: *const [11]u8) [36]u8 {
     var fcb: [36]u8 = @splat(0);
     fcb[0] = DRIVE_A + 1;
     fcb[1..12].* = name11.*;
@@ -60,17 +60,24 @@ fn open(fcb: *[36]u8, read_only: bool) ?u32 {
 /// Reads `USERID.SYS`. For the program that the system runs while nobody is logged
 /// on, and other privileged ones. Null: it isn't there or is too long.
 pub fn readUsers(buf: []u8) ?[]const u8 {
+    return readFile("USERID  SYS", buf);
+}
+
+/// Reads one of the files that are beside `USERID.SYS`. The name is as in an FCB.
+/// Null: it isn't there, can't be read or is too long. `findFile` tells the difference.
+pub fn readFile(name11: *const [11]u8, buf: []u8) ?[]const u8 {
     const before: u8 = @truncate(sys.fUserNum(0xFF));
     defer _ = sys.fUserNum(before);
     for ([_]u8{ USER, 0 }) |number| {
         if (sys.fUserNum(number) != number) continue;
-        var fcb = fcbOf("USERID  SYS");
+        var fcb = fcbOf(name11);
         const len = open(&fcb, true) orelse continue;
         defer _ = sys.fClose(&fcb);
         if (len > buf.len) return null;
         var at: usize = 0;
         while (at < len) {
             var record: [128]u8 = undefined;
+            defer std.crypto.secureZero(u8, &record);
             _ = sys.fDmaOff(&record);
             if (sys.fReadSeq(&fcb) != 0) return null;
             const n = @min(record.len, len - at);
@@ -83,18 +90,68 @@ pub fn readUsers(buf: []u8) ?[]const u8 {
     return null;
 }
 
-/// Where the log is: `USER` or 0. Null: there is none, and none is wanted.
-pub fn findLog() ?u8 {
+/// Where one of these files is: `USER` or 0. Null: there is none.
+pub fn findFile(name11: *const [11]u8) ?u8 {
     const before: u8 = @truncate(sys.fUserNum(0xFF));
     defer _ = sys.fUserNum(before);
     for ([_]u8{ USER, 0 }) |number| {
         if (sys.fUserNum(number) != number) continue;
-        var fcb = fcbOf("SYSLOG  SYS");
+        var fcb = fcbOf(name11);
         _ = open(&fcb, true) orelse continue;
         _ = sys.fClose(&fcb);
         return number;
     }
     return null;
+}
+
+/// Makes a new file `name11` in the library `number`. It is written under the name
+/// `temp11` first, so it is there completely or not at all. False: that has failed, or
+/// there is such a file, which stays as it is.
+pub fn createFile(number: u8, name11: *const [11]u8, temp11: *const [11]u8, data: []const u8) bool {
+    const before: u8 = @truncate(sys.fUserNum(0xFF));
+    defer _ = sys.fUserNum(before);
+    if (sys.fUserNum(number) != number) return false;
+    var old = fcbOf(temp11);
+    _ = sys.fDelete(&old);
+    var fcb = fcbOf(temp11);
+    const exact = sys.tdosMakeLen(&fcb) == 0;
+    if (!exact) {
+        fcb = fcbOf(temp11);
+        if (sys.fMake(&fcb) > 3) return false;
+    }
+    fcb[32..36].* = @splat(0);
+    var good = true;
+    var rest = data;
+    while (good and rest.len > 0) {
+        var record: [128]u8 = @splat(0x1A);
+        defer std.crypto.secureZero(u8, &record);
+        const n = @min(record.len, rest.len);
+        @memcpy(record[0..n], rest[0..n]);
+        rest = rest[n..];
+        _ = sys.fDmaOff(&record);
+        good = sys.fWriteSeq(&fcb) == 0;
+    }
+    if (exact and good) {
+        std.mem.writeInt(u32, fcb[32..36], @intCast(data.len), .little);
+        _ = sys.tdosSetLen(&fcb); // else the filling ends the text
+    }
+    if (sys.fClose(&fcb) > 3) good = false;
+    if (good) {
+        var both = fcbOf(temp11);
+        both[16] = DRIVE_A + 1;
+        both[17..28].* = name11.*;
+        good = sys.fRename(&both) <= 3;
+    }
+    if (!good) {
+        old = fcbOf(temp11);
+        _ = sys.fDelete(&old);
+    }
+    return good;
+}
+
+/// Where the log is: `USER` or 0. Null: there is none, and none is wanted.
+pub fn findLog() ?u8 {
+    return findFile("SYSLOG  SYS");
 }
 
 pub fn logIsOnFat() bool {

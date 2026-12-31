@@ -503,6 +503,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
         };
 
+        // What the servers for sessions over the network share.
+        const remote_mod = b.createModule(.{
+            .root_source_file = b.path("src/user/remote/server.zig"),
+            .target = user_target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+        });
+        remote_mod.addImport("libtdos", libtdos_mod);
+
         for (wave1_cmds) |cmd_prog| {
             const cmd_mod = b.createModule(.{
                 .root_source_file = b.path(cmd_prog.src),
@@ -511,6 +520,7 @@ pub fn build(b: *std.Build) void {
                 .strip = true,
             });
             cmd_mod.addImport("libtdos", libtdos_mod);
+            if (std.mem.eql(u8, cmd_prog.name, "TELNETD")) cmd_mod.addImport("remote", remote_mod);
             if (arch == .x86_64) {
                 cmd_mod.addAssemblyFile(b.path("src/user/x86_64/crt0.S"));
             } else {
