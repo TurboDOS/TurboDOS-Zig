@@ -63,7 +63,7 @@ sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=512 skip=1 seek=1 count=15 con
 - There is no driver for the internal disk, so nothing on it can change.
 - `SHUTDOWN` stops the system, but doesn't switch a real PC off.
 
-Tried on a ThinkPad T430s (screen, keyboard, 82579LM, the FAT stick and reading it as drive K:) and in QEMU (82574L, two kinds of xHCI). UEFI, two xHCI and Ethernet on USB have been tried only in QEMU, with its own adapter. USB keyboards, serial adapters, hubs and writing to a stick haven't been tried on a real PC yet.
+Tried on a ThinkPad T430s (BIOS, screen, keyboard, 82579LM, the FAT stick and reading it as drive K:), on an HP EliteBook 845 G7 (UEFI, AMD chip with two xHCI, screen, keyboard, Ethernet on USB, a stick formatted by Windows as drive K:) and in QEMU (82574L, two kinds of xHCI). USB keyboards, serial adapters, hubs and writing to a stick haven't been tried on a real PC yet.
 
 ### `.386` programs (`LOD386`)
 
