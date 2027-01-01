@@ -71,6 +71,14 @@ const CursorLine = struct {
     }
 };
 
+const Code = vterm.Code;
+const CODE_END = "\x1b\\";
+/// The attention process waits for the end of a code, but not longer than this: a
+/// piece of a picture has up to 4096 bytes and its keys.
+const CODE_MAX: u32 = 8192;
+/// Nor longer than this without another byte of it, in ticks.
+const CODE_TICKS: u64 = 50;
+
 pub const ConsoleState = struct {
     vterm: vterm.VTerm = .{},
     atn_pending: bool = false,
@@ -106,6 +114,22 @@ pub const ConsoleState = struct {
     /// Which bytes of `tx_buf` the session has written, and not the attention
     /// process. Only those make up `line`.
     tx_own: std.StaticBitSet(TX_CAP) = .empty,
+    /// The code that the session is writing.
+    code: Code = .{},
+    /// The terminal was told that this code has ended, or never saw its start: the
+    /// rest of it is dropped.
+    cut: bool = false,
+    /// The end of a code got lost, because the buffer of a holder was full.
+    unclosed: bool = false,
+    /// The attention process is writing: the session may only end its code.
+    quiet: bool = false,
+    /// The program is over, and its code is being ended.
+    closing: bool = false,
+    /// The code at `tx_tail`.
+    tx_code: Code = .{},
+    /// A holder has come to a console with the UART in the middle of a code: it
+    /// gets what follows.
+    joined_inside: bool = false,
     /// The program that holds this console as a terminal (`ptymgr`).
     holder: ?*dspchr.Process = null,
     /// The console can have the UART at the same time as the holder. Both see all
@@ -240,36 +264,51 @@ fn isTxFull(con: *const ConsoleState) bool {
     return ((con.tx_head + 1) & TX_MASK) == con.tx_tail;
 }
 
-/// `own`: written by the session, not by the attention process.
-fn pushTxLocked(con: *ConsoleState, ch: u8, own: bool) void {
-    const next = (con.tx_head + 1) & TX_MASK;
-    if (next == con.tx_tail) {
-        // A holder gets all output in order: `waitForHolder` has waited for
-        // room, unless the program is being ended.
-        if (isHeld(con)) return;
-        // Circular drop-oldest so detached/background sessions never deadlock.
-        con.tx_tail = (con.tx_tail + 1) & TX_MASK;
-        con.tx_lost = true;
-    }
+/// `own`: written by the session, not by the attention process. False: no room.
+noinline fn pushTxLocked(con: *ConsoleState, ch: u8, own: bool) bool {
+    makeRoomLocked(con);
+    // A holder gets all output in order: `waitForHolder` has waited for
+    // room, unless the program is being ended.
+    if (isTxFull(con)) return false;
     con.tx_buf[con.tx_head] = ch;
     con.tx_own.setValue(con.tx_head, own);
-    con.tx_head = next;
+    con.tx_head = (con.tx_head + 1) & TX_MASK;
     wakeHolderLocked(con);
+    return true;
+}
+
+/// Circular drop-oldest so detached/background sessions never deadlock.
+noinline fn makeRoomLocked(con: *ConsoleState) void {
+    if (!isTxFull(con) or isHeld(con)) return;
+    _ = popTxLocked(con);
+    con.tx_lost = true;
+    skipCodeLocked(con);
+}
+
+/// What is left of a code without its start would be shown as letters.
+noinline fn skipCodeLocked(con: *ConsoleState) void {
+    while (con.tx_code.open()) {
+        _ = popTxLocked(con) orelse {
+            con.tx_code = .{};
+            con.cut = con.code.open();
+        };
+    }
 }
 
 const TxByte = struct { ch: u8, own: bool };
 
-fn popTxLocked(con: *ConsoleState) ?TxByte {
+noinline fn popTxLocked(con: *ConsoleState) ?TxByte {
     if (con.tx_tail == con.tx_head) return null;
     const b: TxByte = .{ .ch = con.tx_buf[con.tx_tail], .own = con.tx_own.isSet(con.tx_tail) };
     con.tx_tail = (con.tx_tail + 1) & TX_MASK;
+    con.tx_code.note(b.ch);
     return b;
 }
 
 /// While somebody holds the terminal, no output is lost: the program waits until
 /// the holder has read some. Not at a disk error prompt, which holds up others.
-fn waitForHolder(con: *ConsoleState) void {
-    while (isHeld(con) and isTxFull(con) and !con.prompting and !con.abort_requested and !isExiting()) {
+noinline fn waitForHolder(con: *ConsoleState) void {
+    while (isHeld(con) and isTxFull(con) and !con.prompting and (con.closing or !con.abort_requested) and !isExiting()) {
         con.writer = dspchr.currentProcess();
         dspchr.delay(LOOK_TICKS);
         con.writer = null;
@@ -300,19 +339,37 @@ pub fn giveScreen(con: *ConsoleState, n: u8) void {
     if (hal.screens.front != n) hal.screens.clear(n);
 }
 
+const Source = enum {
+    /// New output of the session.
+    session,
+    /// Output of the session from the buffer.
+    buffer,
+    /// Not part of the session's output.
+    other,
+};
+
+/// The session can't write now.
+fn mustWait(con: *const ConsoleState) bool {
+    return con.replaying or (con.quiet and !con.code.open());
+}
+
 /// Writes one byte to the UART. Returns false, with nothing written, if `con`
-/// does not have the UART (any more).
-noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
+/// does not have the UART (any more), or if the session can't write this now.
+noinline fn writeUartByte(con: *ConsoleState, ch: u8, from: Source) bool {
     while (true) {
         const irq = hal.disableInterrupts();
-        if (!isUartConsole(con)) {
+        if (!isUartConsole(con) or (from == .session and (con.cut or mustWait(con)))) {
             hal.restoreInterrupts(irq);
             return false;
         }
         if (if (con.replaying and con.screen != null) hal.consoleTryWriteSerial(ch) else hal.consoleTryWrite(ch)) {
-            if (track) con.line.note(ch);
+            if (!con.code.open()) con.joined_inside = false;
+            if (from != .other) con.line.note(ch);
+            if (from == .session) con.code.note(ch);
             // At once, so that a new holder gets each byte exactly once.
-            if (isHeld(con) and !con.replaying) pushTxLocked(con, ch, false);
+            if (isHeld(con) and !con.replaying and !con.joined_inside) {
+                if (!pushTxLocked(con, ch, false) and con.code.open()) con.unclosed = true;
+            }
             hal.restoreInterrupts(irq);
             return true;
         }
@@ -324,33 +381,103 @@ noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
 noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
     if (con.log) |log| return log.write(bytes);
     for (bytes) |ch| while (true) {
-        while (con.replaying) dspchr.delay(1);
+        while (mustWait(con)) dspchr.delay(1);
+        if (con.cut) {
+            dropByte(con, ch);
+            break;
+        }
         if (con.shared) waitForHolder(con);
-        // Each wait can bring the UART, with a replay that this byte is not part of.
-        if (con.replaying) continue;
         // The focus can change while a write waits for the UART: the rest then
         // belongs to the session's buffer, not on the other session's screen.
-        if (writeUartByte(con, ch, true)) break;
+        if (writeUartByte(con, ch, .session)) break;
         waitForHolder(con);
         const irq = hal.disableInterrupts();
         defer hal.restoreInterrupts(irq);
-        if (isUartConsole(con)) continue;
-        pushTxLocked(con, ch, true);
+        makeRoomLocked(con);
+        // Each wait can bring the UART, with a replay that this byte is not part
+        // of, or the end of the code that it belongs to.
+        if (isUartConsole(con) or con.cut or mustWait(con)) continue;
+        const was_open = con.code.open();
+        con.code.note(ch);
+        if (!pushTxLocked(con, ch, true) and (was_open or con.code.open())) {
+            con.unclosed = true;
+            con.cut = con.code.open();
+        }
         drawBehindLocked(con, ch);
         break;
     };
 }
 
-/// Writes text of the attention process (bell, session list) that is not part
-/// of the session's own output.
-pub noinline fn writeAttention(con: *ConsoleState, bytes: []const u8) void {
+/// `ch` belongs to a code that the terminal doesn't get, or comes after it.
+noinline fn dropByte(con: *ConsoleState, ch: u8) void {
+    const before = con.code.state;
+    con.code.note(ch);
+    if (con.code.open()) return;
+    con.cut = false;
+    if (con.unclosed) {
+        waitForHolder(con);
+        if (!isTxFull(con)) endCode(con);
+    }
+    // `ESC [` after it is a new one.
+    const esc = before == .esc or before == .string_esc;
+    if (esc and ch != '\\') writeConsoleBytes(con, &.{ 0x1B, ch });
+}
+
+/// Ends the code that the terminal is in.
+noinline fn endCode(con: *ConsoleState) void {
+    con.cut = false;
+    con.unclosed = false;
+    con.code = .{ .state = .string };
+    writeConsoleBytes(con, CODE_END);
+}
+
+/// Ends a code that a program has left open. The terminal would take the prompt and
+/// all that follows for a part of it.
+pub noinline fn closeCode() void {
+    const con = activeConsole();
+    if (con.unclosed or (con.code.open() and !con.cut)) {
+        con.closing = true;
+        endCode(con);
+        con.closing = false;
+    }
+    con.code = .{};
+    con.cut = false;
+}
+
+/// Before something else than the session writes: waits for the end of the code that
+/// the session is writing, or cuts it. The session then waits until `quiet` ends.
+noinline fn beQuiet(con: *ConsoleState) void {
+    con.quiet = true;
+    var len = con.code.len;
+    var still: u64 = 0;
+    while (con.code.open() and !con.cut) {
+        if (con.code.len > CODE_MAX or still == CODE_TICKS) {
+            con.cut = true;
+            writeBetween(con, CODE_END);
+            return;
+        }
+        dspchr.delay(1);
+        still = if (con.code.len == len) still + 1 else 0;
+        len = con.code.len;
+    }
+}
+
+noinline fn writeBetween(con: *ConsoleState, bytes: []const u8) void {
     for (bytes) |ch| {
-        if (writeUartByte(con, ch, false)) continue;
+        if (writeUartByte(con, ch, .other)) continue;
         const irq = hal.disableInterrupts();
-        pushTxLocked(con, ch, false);
+        if (!pushTxLocked(con, ch, false) and con.cut) con.unclosed = true;
         drawBehindLocked(con, ch);
         hal.restoreInterrupts(irq);
     }
+}
+
+/// Writes text of the attention process (bell, session list) that is not part
+/// of the session's own output.
+pub noinline fn writeAttention(con: *ConsoleState, bytes: []const u8) void {
+    beQuiet(con);
+    writeBetween(con, bytes);
+    con.quiet = false;
 }
 
 fn triggerAbortLocked(con: *ConsoleState) void {
@@ -551,10 +678,12 @@ pub fn hold(con: *ConsoleState, p: *dspchr.Process, share: bool) bool {
         // The buffer is empty, and the line is shorter.
         con.holder = p;
         con.line_shown = null;
-        for (con.line.text()) |ch| pushTxLocked(con, ch, false);
+        con.joined_inside = con.code.open();
+        for (con.line.text()) |ch| _ = pushTxLocked(con, ch, false);
         return true;
     }
     // As in `switchUart`.
+    skipCodeLocked(con);
     if (con.tx_lost) con.line.len = LINE_CAP + 1;
     con.tx_lost = false;
     con.line_shown = 0;
@@ -576,6 +705,8 @@ pub fn letGo(con: *ConsoleState, kind: vterm.TransportKind) void {
     if (isUartConsole(con)) {
         // It has been on the screen.
         con.tx_tail = con.tx_head;
+        con.tx_code = .{};
+        con.joined_inside = false;
     } else con.vterm.transport_kind = kind;
     // Nobody can answer the holder's attention request now.
     if (con.atn_pending and con.atn_held) endAttentionLocked(con);
@@ -620,29 +751,38 @@ pub fn ptyReady(con: *ConsoleState) PtyReady {
 /// and the output it has buffered since. An attention request that is still open
 /// on the console that loses the UART ends, so that its program runs on.
 pub noinline fn switchUart(con: *ConsoleState, banner: []const u8) void {
+    if (isUartAttached(con)) return;
+    // The next session's output must not end up in a code of this one.
+    const from = uart_console;
+    if (from) |p| beQuiet(p);
+    defer if (from) |p| {
+        p.quiet = false;
+    };
     if (con.shared) return switchUartToShared(con, banner);
     {
         const irq = hal.disableInterrupts();
         defer hal.restoreInterrupts(irq);
         if (uart_console == con) return;
         giveUartLocked(con);
+        skipCodeLocked(con);
         con.line_shown = null;
     }
 
-    writeAttention(con, banner);
+    writeBetween(con, banner);
     // Without the output that was dropped, the old line would only mislead.
     if (con.tx_lost) con.line.len = LINE_CAP + 1;
-    writeAttention(con, con.line.text());
+    writeBetween(con, con.line.text());
     while (true) {
         const irq = hal.disableInterrupts();
         const b = (if (isUartConsole(con)) popTxLocked(con) else null) orelse {
             con.replaying = false;
             con.tx_lost = false;
+            if (isUartConsole(con)) con.tx_code = .{};
             hal.restoreInterrupts(irq);
             return;
         };
         hal.restoreInterrupts(irq);
-        _ = writeUartByte(con, b.ch, b.own);
+        _ = writeUartByte(con, b.ch, if (b.own) .buffer else .other);
     }
 }
 
@@ -655,6 +795,7 @@ fn giveUartLocked(con: *ConsoleState) void {
         };
         if (p.atn_pending) endAttentionLocked(p);
         if (p != &fallback_console) p.vterm.transport_kind = .pty;
+        p.quiet = false;
     }
     uart_console = con;
     session_key = null;
@@ -670,6 +811,9 @@ noinline fn switchUartToShared(con: *ConsoleState, banner: []const u8) void {
     var line: CursorLine = undefined;
     var text: [TX_CAP]u8 = undefined;
     var n: usize = 0;
+    var code: Code = undefined;
+    beQuiet(con);
+    defer con.quiet = false;
     {
         const irq = hal.disableInterrupts();
         defer hal.restoreInterrupts(irq);
@@ -677,17 +821,24 @@ noinline fn switchUartToShared(con: *ConsoleState, banner: []const u8) void {
         giveUartLocked(con);
         line = con.line;
         var at = con.tx_tail;
+        code = con.tx_code;
         while (at != con.tx_head) : (at = (at + 1) & TX_MASK) {
-            text[n] = con.tx_buf[at];
-            n += 1;
+            // The holder has the start of this code, and the UART hasn't.
+            const rest = n == 0 and code.open();
+            code.note(con.tx_buf[at]);
+            if (!rest) {
+                text[n] = con.tx_buf[at];
+                n += 1;
+            }
             // It is on the screen now.
             if (con.tx_own.isSet(at)) con.line.note(con.tx_buf[at]);
             con.tx_own.unset(at);
         }
         con.line_shown = null;
     }
-    for ([_][]const u8{ banner, line.text(), text[0..n] }) |part| {
-        for (part) |ch| _ = writeUartByte(con, ch, false);
+    const end = if (code.open()) CODE_END else "";
+    for ([_][]const u8{ banner, line.text(), text[0..n], end }) |part| {
+        for (part) |ch| _ = writeUartByte(con, ch, .other);
     }
     con.replaying = false;
 }
@@ -857,6 +1008,7 @@ pub fn nextAttentionKey(con: *ConsoleState) ?u8 {
 /// buffer: the session that gets the UART would read it. Nor when the key came from
 /// a holder, who doesn't see the screen.
 pub fn canLeaveUart(con: *ConsoleState) bool {
+    beQuiet(con); // until the switch, or the message why not
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked(con);
@@ -895,9 +1047,13 @@ fn finishAbort(con: *ConsoleState) void {
 }
 
 /// Checks for `abort_requested` and suspends the calling process while an
-/// attention request is open on its console.
-pub fn checkAttention() Error!void {
-    const con = activeConsole();
+/// attention request is open on its console. A program in the middle of a code
+/// first goes on to its end, for which the attention process waits.
+pub noinline fn checkAttention() Error!void {
+    return checkAttentionOf(activeConsole(), true);
+}
+
+noinline fn checkAttentionOf(con: *ConsoleState, end_code: bool) Error!void {
     while (true) {
         const irq = hal.disableInterrupts();
         drainHardwareRxLocked(con);
@@ -906,7 +1062,9 @@ pub fn checkAttention() Error!void {
             finishAbort(con);
             return error.Aborted;
         }
-        if (con.vterm.effectiveAttentionChar() == null or !con.atn_pending) {
+        if (con.vterm.effectiveAttentionChar() == null or !con.atn_pending or
+            (end_code and con.code.open() and !con.cut))
+        {
             hal.restoreInterrupts(irq);
             return;
         }
@@ -966,7 +1124,8 @@ pub fn tryReadChar() ?u8 {
 pub fn readChar() Error!u8 {
     const con = activeConsole();
     while (true) {
-        try checkAttention();
+        // Here it can only wait, so the code is cut.
+        try checkAttentionOf(con, false);
 
         {
             const irq = hal.disableInterrupts();
@@ -1020,7 +1179,8 @@ pub fn readRawByte() Error!u8 {
         return readChar();
     }
     while (true) {
-        try checkAttention();
+        // Here it can only wait, so the code is cut.
+        try checkAttentionOf(con, false);
         {
             const irq = hal.disableInterrupts();
             drainHardwareRxLocked(con);
@@ -1294,6 +1454,13 @@ pub fn diskErrorPrompt(info: *const netreq.DiskErrorInfo, server_node: u16) u8 {
     // hold up the other sessions, or be answered without the user.
     con.prompting = true;
     defer con.prompting = false;
+    // The program can be in the middle of a code. What follows of that is dropped.
+    const code = con.code;
+    closeCode();
+    defer if (code.open()) {
+        con.code = code;
+        con.cut = true;
+    };
     writeStr(msg);
 
     const auto_abort_raw = blk: {
