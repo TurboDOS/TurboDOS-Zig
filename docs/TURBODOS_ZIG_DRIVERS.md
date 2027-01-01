@@ -14,6 +14,7 @@ all their drivers linked in, and nothing of this.
 |---|---|
 | `CKTE1K.DRV` | Intel 82579LM, 82579V, 82574L, for a system without the module `CKTE1K` |
 | `CKTASX.DRV` | USB adapters with ASIX's AX88179, AX88179A or AX88178A. `CKTUSB` takes those that have CDC-ECM, which an AX88179 without the A hasn't |
+| `CKTRTL.DRV` | Realtek's Ethernet for 10 and 100 Mbit/s with the PCI number 10ec:8136, which laptops have: RTL8100E, 8101E, 8102E, 8103E, 8105E, 8106E, 8107E, 8401E and 8402. And the RTL8139C+ (10ec:8139), but not the older RTL8139 |
 
 In the original, all drivers are linked in (8086 Implementor's Guide, chapters 2 and 5).
 What is kept from there is the form of a driver: one entry point, with the number of an

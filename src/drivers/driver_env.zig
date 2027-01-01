@@ -42,12 +42,41 @@ pub const Pci = struct {
         kernel.pciWrite(self.place, offset, val);
     }
 
-    /// The physical address of the register block that the first one or two base
-    /// address registers name. 0: the firmware has given it none.
+    /// The physical address of the first register block in memory, from the base address
+    /// registers. 0: the firmware has given it none.
     pub fn firstBlock(self: Pci) u64 {
-        const bar = self.read(0x10);
-        const low: u64 = bar & 0xFFFF_FFF0;
-        return if (bar & 6 == 4) low | @as(u64, self.read(0x14)) << 32 else low;
+        var at: u8 = 0x10;
+        while (at < 0x28) : (at += 4) {
+            const bar = self.read(at);
+            if (bar & 1 != 0) continue; // I/O ports
+            const low: u64 = bar & 0xFFFF_FFF0;
+            const addr = if (bar & 6 == 4 and at < 0x24) low | @as(u64, self.read(at + 4)) << 32 else low;
+            if (addr != 0) return addr;
+            if (bar & 6 == 4) at += 4;
+        }
+        return 0;
+    }
+
+    /// Where the capability `id` is. Null: the device doesn't have it.
+    pub fn capability(self: Pci, id: u8) ?u8 {
+        var ptr: u8 = @truncate(self.read(0x34) & 0xFC);
+        for (0..48) |_| {
+            if (ptr == 0) return null;
+            const head = self.read(ptr);
+            if (head & 0xFF == id) return ptr;
+            ptr = @truncate((head >> 8) & 0xFC);
+        }
+        return null;
+    }
+
+    /// To power state D0: the system that ran before may have left it asleep.
+    pub fn wake(self: Pci) void {
+        const ptr = self.capability(1) orelse return;
+        const state = self.read(ptr + 4);
+        if (state & 3 == 0) return;
+        // Not the bit that is cleared by writing it.
+        self.write(ptr + 4, state & ~@as(u32, 0x8003));
+        delayUs(10_000);
     }
 
     /// Its interrupt line, or 0. Lines 0 to 2 are the timer, the keyboard and the

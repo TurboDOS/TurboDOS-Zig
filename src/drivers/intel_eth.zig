@@ -210,7 +210,7 @@ fn start(packet: *abi.Start) i32 {
 }
 
 fn startCard() Error!void {
-    wake();
+    pci.wake();
     pci.enable(false);
     const addr = pci.firstBlock();
     if (addr == 0) return error.BadAddress;
@@ -229,24 +229,6 @@ fn stop() void {
     if (model.pch) reg(REG_CTRL_EXT).* &= ~CTRL_EXT_DRIVER_LOADED;
     pci.write(0x04, pci.read(0x04) & 0xFFFF & ~@as(u32, 0x0004) | 0x0400);
     base = 0;
-}
-
-/// To power state D0: the system that ran before may have left it asleep.
-fn wake() void {
-    var ptr: u8 = @truncate(pci.read(0x34) & 0xFC);
-    for (0..48) |_| {
-        if (ptr == 0) return;
-        const head = pci.read(ptr);
-        if (head & 0xFF == 1) {
-            const state = pci.read(ptr + 4);
-            if (state & 3 == 0) return;
-            // Not the bit that is cleared by writing it.
-            pci.write(ptr + 4, state & ~@as(u32, 0x8003));
-            env.delayUs(10_000);
-            return;
-        }
-        ptr = @truncate((head >> 8) & 0xFC);
-    }
 }
 
 fn reset() void {

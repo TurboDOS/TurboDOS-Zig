@@ -23,6 +23,8 @@ replug      the adapter is plugged in late, pulled out, and plugged in again whe
             stick is gone. A driver is found for nothing else.
 lines       DRIVER name = in the services file: another directory, a fixed device, OFF and
             SERVICE START.
+realtek     CKTRTL.DRV with QEMU's RTL8139C+, which has the rings of the RTL810xE but not all
+            of its registers: with a BIOS and with a UEFI.
 Needs mtools. Environment: TDFSD_BIN.
 """
 import os
@@ -116,12 +118,12 @@ class Checks:
         run_pc.MACHINES[label] = list(machine)
         return run_pc.Machine(label, work, image, os.path.join(system, "tdos-x64.elf"))
 
-    def works(self, label, files, *expected, machine=BIOS, system=None, driver="CKTE1K 1.0"):
+    def works(self, label, files, *expected, machine=BIOS, system=None, driver="CKTE1K 1.0", card="Intel 82574L"):
         m = self.start(label, files, machine, system)
         try:
             m.wait("0A}", 60)
             lines = m.screen()
-            text = f"{driver}: Intel 82574L, address 52:54:00:00:15:02, IRQ"
+            text = f"{driver}: {card}, address 52:54:00:00:15:02, IRQ"
             assert any(l.startswith(text) for l in lines), lines
             data = bytes(i * 7 & 0xFF for i in range(300_000))
             with open(os.path.join(m.drive, "BIG.DAT"), "wb") as f:
@@ -339,6 +341,15 @@ class Checks:
             m.close()
         return "a directory and a device for one driver, OFF, SERVICE START"
 
+    def realtek(self, name):
+        with open(os.path.join(self.bin, "CKTRTL.DRV"), "rb") as f:
+            files = {"DRIVERS/CKTRTL.DRV": f.read(), "DRIVERS/CKTE1K.DRV": self.driver}
+        card = ["-device", "rtl8139,netdev=n0,mac=52:54:00:00:15:02"]
+        for label, machine in ((name, BIOS), (f"{name}-uefi", UEFI)):
+            self.works(label, files, ("service", r"^CKTRTL +1\.0 +running +10ec:8139 Realtek RTL8139C\+"),
+                       machine=[*machine, *card], driver="CKTRTL 1.0", card="Realtek RTL8139C+")
+        return "RTL8139C+, BIOS and UEFI, COPY 300 KB, SERVICE, shutdown"
+
     def crash(self, name):
         undefined = b"\x0f\x0b"
         # What a driver does when a check in it fails: packet->kernel->fatal(text, 4).
@@ -353,7 +364,7 @@ class Checks:
         return "a fault or a failed check in a driver stops the system and names the driver"
 
 
-NAMES = ["bios", "uefi", "first", "beside", "services", "pardir", "none", "crash", "usb", "replug", "lines"]
+NAMES = ["bios", "uefi", "first", "beside", "services", "pardir", "none", "crash", "usb", "replug", "lines", "realtek"]
 
 
 def main():
