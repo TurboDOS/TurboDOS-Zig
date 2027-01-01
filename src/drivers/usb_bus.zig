@@ -132,6 +132,9 @@ pub const Host = struct {
 
 /// A class driver.
 pub const Driver = struct {
+    /// The driver can choose another configuration, so a device that it takes is
+    /// not offered to those after it.
+    whole: bool = false,
     /// Is offered every device that isn't a hub, once it is configured.
     /// `place` names the device until `detach`; `config` is its configuration
     /// descriptor with all that belongs to it, and is only valid during the
@@ -300,7 +303,9 @@ fn addDevice(first: Target, parent: u8, port: u8) Error!void {
     } else {
         errdefer detachDrivers(place, dev.drivers);
         for (drivers, 0..) |d, i| {
-            if (try d.attach(place, t, buf[0..total])) dev.drivers |= @as(u8, 1) << @intCast(i);
+            if (!try d.attach(place, t, buf[0..total])) continue;
+            dev.drivers |= @as(u8, 1) << @intCast(i);
+            if (d.whole) break;
         }
     }
     devices[place] = dev;

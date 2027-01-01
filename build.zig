@@ -31,6 +31,7 @@ const GenConfig = struct {
     has_cktvio: bool = false,
     has_cktpan: bool = false,
     has_ckte1k: bool = false,
+    has_cktusb: bool = false,
     has_disk_virtio: bool = false,
     has_vfs_fat32: bool = false,
     has_lod386: bool = false,
@@ -177,6 +178,9 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTE1K")) {
                 cfg.has_ckte1k = true;
                 cfg.bindings.cktdra = .ckte1k;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CKTUSB")) {
+                cfg.has_cktusb = true;
+                if (!cfg.has_ckte1k) cfg.bindings.cktdra = .cktusb;
             } else if (std.ascii.eqlIgnoreCase(tok, "DISK_VIRTIO")) {
                 cfg.has_disk_virtio = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "VFS_FAT32")) {
@@ -232,8 +236,10 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
             if (cfg.has_convga) std.process.fatal("{s}: CONVGA needs PLAT_PC or PLAT_PANO_G1", .{gen_path});
             if (cfg.has_ckte1k) std.process.fatal("{s}: CKTE1K needs PLAT_PC", .{gen_path});
         }
-        if (cfg.has_cktvio == cfg.has_ckte1k) std.process.fatal("{s}: needs one circuit driver, CKTVIO or CKTE1K (PC)", .{gen_path});
+        // CKTE1K and CKTUSB are two cards for one circuit: the one that the PC has.
+        if (cfg.has_cktvio == (cfg.has_ckte1k or cfg.has_cktusb)) std.process.fatal("{s}: needs a circuit driver, CKTVIO or, on a PC, CKTE1K or CKTUSB or both", .{gen_path});
     }
+    if (cfg.has_cktusb and !cfg.has_usbxhc) std.process.fatal("{s}: CKTUSB needs USBXHC", .{gen_path});
     if (cfg.has_kbdps2 and cfg.platform.? != .pc) std.process.fatal("{s}: KBDPS2 needs PLAT_PC", .{gen_path});
 
     return cfg;
@@ -364,7 +370,8 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_kbdusb", gen_cfg.has_kbdusb);
     opts.addOption(bool, "has_kbdps2", gen_cfg.has_kbdps2);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
-    opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k);
+    opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k or gen_cfg.has_cktusb);
+    opts.addOption(bool, "has_cktusb", gen_cfg.has_cktusb);
     opts.addOption(bool, "has_ckte1k", gen_cfg.has_ckte1k);
     opts.addOption(bool, "has_comusb", gen_cfg.has_comusb);
     opts.addOption(bool, "has_comuart", gen_cfg.has_comuart);
@@ -1202,6 +1209,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_msc_tests.step);
     test_step.dependOn(&b.addRunArtifact(xhci_tests).step);
+    const usb_eth_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/drivers/usb_eth.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(usb_eth_tests).step);
     const framebuffer_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/drivers/framebuffer.zig"),
         .target = b.graph.host,

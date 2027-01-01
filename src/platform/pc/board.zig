@@ -21,6 +21,7 @@ const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
 const intel_eth = @import("../../drivers/intel_eth.zig");
+const usb_eth = @import("../../drivers/usb_eth.zig");
 const vga = @import("../../drivers/vga_text.zig");
 const kbd = @import("../../drivers/i8042.zig");
 const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
@@ -62,7 +63,7 @@ pub const fault_names = [3][]const u8{ "vector", "rip", "cr2" };
 
 pub const console_size = if (build_options.has_convga) .{ vga.COLS, vga.ROWS } else .{ 80, 24 };
 
-/// The driver behind the network circuit.
+/// The driver behind the network circuit, unless an adapter on USB is.
 const nic = if (build_options.has_ckte1k) intel_eth else virtio_net;
 
 const VGA_TEXT: usize = 0xB_8000;
@@ -370,6 +371,7 @@ fn initIntelEthernet() void {
     const model = found orelse {
         writePolled("No Ethernet chip that CKTE1K knows\r\n");
         eachPciDevice(reportEthernet);
+        if (build_options.has_cktusb) writePolled("A USB Ethernet adapter will do\r\n");
         return;
     };
     var buf: [120]u8 = undefined;
@@ -398,9 +400,16 @@ fn initSerialPorts() void {
     }
 }
 
-/// Where the USB 3 controller is on the PCI bus.
-var usb_pci: ?struct { bus: u8, devfn: u8, id: u32 } = null;
-var usb_irq: u8 = 0;
+/// The USB 3 controllers on the PCI bus, and their interrupt lines.
+var usb_pci: [xhci.MAX_UNITS]struct { bus: u8, devfn: u8, id: u32, irq: u8 } = undefined;
+var usb_count: usize = 0;
+
+fn isUsbIrq(irq: usize) bool {
+    if (!build_options.has_usbmgr) return false;
+    for (usb_pci[0..usb_count]) |u| if (u.irq == irq) return true;
+    return false;
+}
+
 const PciPlace = struct { bus: u8, devfn: u8 };
 /// Intel's USB 2 controllers.
 var ehci: [2]PciPlace = undefined;
@@ -414,7 +423,11 @@ const INTEL = 0x8086;
 
 fn findUsb(bus: u8, devfn: u8, id: u32) void {
     const class = pciReadOn(bus, devfn, 0x08) >> 8;
-    if (class == CLASS_XHCI and usb_pci == null) usb_pci = .{ .bus = bus, .devfn = devfn, .id = id };
+    if (class == CLASS_XHCI and usb_count < usb_pci.len) {
+        const line: u8 = @truncate(pciReadOn(bus, devfn, 0x3C));
+        usb_pci[usb_count] = .{ .bus = bus, .devfn = devfn, .id = id, .irq = if (line >= 3 and line <= 15) line else 0 };
+        usb_count += 1;
+    }
     if (class == CLASS_EHCI and id & 0xFFFF == INTEL and ehci_count < ehci.len) {
         ehci[ehci_count] = .{ .bus = bus, .devfn = devfn };
         ehci_count += 1;
@@ -425,8 +438,8 @@ fn findUsb(bus: u8, devfn: u8, id: u32) void {
 /// USB 2 one at first. The masks say which ports can be moved (Linux does the same).
 /// The BIOS has to let go of the USB 2 one first: it may still work with a stick
 /// there, unseen, and would wait for it for ever.
-fn takeUsbPorts(delay: hal.DelayFn) void {
-    const at = usb_pci.?;
+fn takeUsbPorts(unit: usize, delay: hal.DelayFn) void {
+    const at = usb_pci[unit];
     if (at.id & 0xFFFF != INTEL or ehci_count == 0) return;
     for (ehci[0..ehci_count]) |place| {
         if (pciReadOn(place.bus, place.devfn, 0x04) & 2 == 0) continue; // off
@@ -459,6 +472,7 @@ fn usbStep(what: []const u8) void {
 /// in the top right corner of the screen: what stands still is what has stopped.
 fn showHeartbeat() void {
     var buf: [40]u8 = undefined;
+    const usb_irq = if (usb_count > 0) usb_pci[0].irq else 0;
     const usb_n = irq_total[usb_irq];
     const net_n = irq_total[intel_eth.irq() & 15];
     const text = std.fmt.bufPrint(&buf, " {x:0>4} {d}:{x:0>6} {d}:{x:0>6}", .{ @as(u16, @truncate(tick_counter)), usb_irq, usb_n & 0xFFFFFF, intel_eth.irq(), net_n & 0xFFFFFF }) catch return;
@@ -483,11 +497,11 @@ fn guardLine(irq: usize) void {
     writePolled(std.fmt.bufPrint(&buf, "\r\nIRQ {d} never stops, so it is off\r\n", .{irq}) catch "");
 }
 
-fn enableUsbInterrupt(on: bool) void {
-    const at = usb_pci.?;
+fn enableUsbInterrupt(unit: usize, on: bool) void {
+    const at = usb_pci[unit];
     const command = pciReadOn(at.bus, at.devfn, 0x04) & 0xFFFF;
-    pciWriteOn(at.bus, at.devfn, 0x04, if (on) command & ~@as(u32, 0x0400) else command | 0x0400);
-    if (on and usb_irq != 0) pic.enableIrq(usb_irq);
+    pciWriteOn(at.bus, at.devfn, 0x04, if (on and !polled) command & ~@as(u32, 0x0400) else command | 0x0400);
+    if (on and at.irq != 0) pic.enableIrq(at.irq);
 }
 
 fn wakeDisk() void {
@@ -498,29 +512,60 @@ fn wakeComm() void {
     if (comm_handler) |h| h();
 }
 
-fn usbProcess(delay: hal.DelayFn) void {
-    eachPciDevice(findUsb);
-    const at = usb_pci orelse return writePolled("No USB 3 controller in this PC\r\n");
+/// Kernel address of its registers.
+fn usbRegisters(unit: usize) ?usize {
+    const at = usb_pci[unit];
     // Memory and bus master on.
     pciWriteOn(at.bus, at.devfn, 0x04, (pciReadOn(at.bus, at.devfn, 0x04) & 0xFFFF) | 0x0406);
     const bar = pciReadOn(at.bus, at.devfn, 0x10);
     var addr: u64 = bar & 0xFFFF_FFF0;
     if (bar & 6 == 4) addr |= @as(u64, pciReadOn(at.bus, at.devfn, 0x14)) << 32;
-    const regs = (if (addr == 0) null else mmu.mapDevice(addr, 0x1_0000)) orelse return writePolled("The USB controller has no address\r\n");
-    const line: u8 = @truncate(pciReadOn(at.bus, at.devfn, 0x3C));
-    usb_irq = if (line >= 3 and line <= 15) line else 0;
-
     if (build_options.trace_usb) {
         var buf: [80]u8 = undefined;
-        usbStep(std.fmt.bufPrint(&buf, "controller {x:0>8} at {x}, line {d}, {d} USB 2 controllers", .{ at.id, addr, line, ehci_count }) catch "");
+        usbStep(std.fmt.bufPrint(&buf, "controller {x:0>8} at {x}, line {d}, {d} USB 2 controllers", .{ at.id, addr, at.irq, ehci_count }) catch "");
     }
+    return if (addr == 0) null else mmu.mapDevice(addr, 0x1_0000);
+}
+
+fn wakeLink() void {
+    if (link_handler) |h| h();
+}
+
+var ethernet_told = false;
+
+/// The first time only: later it would be in the middle of somebody's work.
+fn foundEthernet(vendor: u16, product: u16, mac: ?[6]u8) void {
+    if (ethernet_told or !onUsb()) return;
+    var buf: [120]u8 = undefined;
+    writePolled(if (mac) |m| std.fmt.bufPrint(&buf, "USB Ethernet: {x:0>4}:{x:0>4}, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\n", .{
+        vendor, product, m[0], m[1], m[2], m[3], m[4], m[5],
+    }) catch "" else std.fmt.bufPrint(&buf, "The USB Ethernet adapter {x:0>4}:{x:0>4} has no CDC-ECM, so CKTUSB can't use it\r\n", .{ vendor, product }) catch "");
+    ethernet_told = mac != null;
+}
+
+fn usbProcess(delay: hal.DelayFn) void {
+    eachPciDevice(findUsb);
+    if (usb_count == 0) return writePolled("No USB 3 controller in this PC\r\n");
+    var regs: [xhci.MAX_UNITS]usize = undefined;
+    var n: usize = 0;
+    for (0..usb_count) |i| {
+        regs[n] = usbRegisters(i) orelse {
+            writePolled("A USB controller has no address\r\n");
+            continue;
+        };
+        usb_pci[n] = usb_pci[i];
+        n += 1;
+    }
+    usb_count = n;
     const ops: usb.Ops = .{
         .irq = .{ .disable = irqDisable, .restore = irqRestore },
         .typed = deviceTyped,
         .wakeDisk = wakeDisk,
         .wakeComm = wakeComm,
+        .wakeLink = wakeLink,
+        .foundEthernet = foundEthernet,
     };
-    xhci.init(regs, .{ .irq = ops.irq, .virtToPhys = virtToPhys, .takePorts = takeUsbPorts, .step = usbStep, .enableInterrupt = enableUsbInterrupt });
+    xhci.init(regs[0..n], .{ .irq = ops.irq, .virtToPhys = virtToPhys, .takePorts = takeUsbPorts, .step = usbStep, .enableInterrupt = enableUsbInterrupt });
     usb.run(&xhci.host, ops, delay);
 }
 
@@ -634,7 +679,7 @@ fn serveLine(irq: usize) bool {
             woke = true;
         }
     }
-    if (build_options.has_usbmgr and irq == usb_irq and xhci.handleInterrupt()) woke = true;
+    if (build_options.has_usbmgr and isUsbIrq(irq) and xhci.handleInterrupt()) woke = true;
     // PCI IRQs can be shared on the 8259 PIC: check all matching VirtIO devices.
     if (build_options.has_cktvio and virtio_net.isAvailable() and irq == virtio_net.irq()) {
         if (virtio_net.handleInterrupt()) {
@@ -669,7 +714,8 @@ fn poll(from_user: bool) usize {
     apic.endOfInterrupt();
     var woke = false;
     for (0..16) |irq| woke = serveLine(irq) or woke;
-    // These may have no line at all.
+    // These may have no line that the kernel knows.
+    if (build_options.has_usbmgr and xhci.handleInterrupt()) woke = true;
     if (build_options.has_ckte1k and intel_eth.irq() == 0 and intel_eth.handleInterrupt()) {
         if (link_handler) |h| {
             h();
@@ -697,7 +743,7 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         return if (from_user) leaveToUser() else 0;
     }
 
-    if ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and irq == usb_irq)) guardLine(irq);
+    if ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and isUsbIrq(irq))) guardLine(irq);
     const woke = serveLine(irq);
     pic.endOfInterrupt(irq);
     return if (from_user and woke) leaveToUser() else 0;
@@ -947,31 +993,39 @@ pub fn timebaseFrequency() u64 {
     return pic.PIT_HZ;
 }
 
+/// The circuit is an adapter on USB: the PC has no card that `nic` drives. It may
+/// be plugged in later.
+fn onUsb() bool {
+    return build_options.has_cktusb and (!build_options.has_ckte1k or !intel_eth.isAvailable());
+}
+
 pub fn linkAvailable() bool {
-    return build_options.has_circuit and nic.isAvailable();
+    return build_options.has_circuit and (onUsb() or nic.isAvailable());
 }
 
 pub fn linkMac() [6]u8 {
     if (!linkAvailable()) return @splat(0);
-    return nic.macAddress();
+    return if (onUsb()) usb_eth.macAddress() else nic.macAddress();
 }
 
 pub fn linkCable() ?bool {
+    if (onUsb()) return usb_eth.linkUp();
     return if (build_options.has_ckte1k) intel_eth.linkUp() else null;
 }
 
 pub fn linkSend(frame: []const u8) bool {
     if (!linkAvailable()) return false;
-    return nic.sendFrame(frame);
+    return if (onUsb()) usb_eth.sendFrame(frame) else nic.sendFrame(frame);
 }
 
 pub fn linkTransmitRoom() usize {
-    return if (linkAvailable()) nic.transmitRoom() else 0;
+    if (!linkAvailable()) return 0;
+    return if (onUsb()) usb_eth.transmitRoom() else nic.transmitRoom();
 }
 
 pub fn linkTryReceive(buf: []u8) ?usize {
     if (!linkAvailable()) return null;
-    return nic.tryReceiveFrame(buf);
+    return if (onUsb()) usb_eth.tryReceiveFrame(buf) else nic.tryReceiveFrame(buf);
 }
 
 fn mapDiskError(err: anytype) hal.DiskError {

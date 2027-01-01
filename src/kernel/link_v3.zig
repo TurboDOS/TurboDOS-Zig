@@ -365,6 +365,8 @@ fn sendRawFrame(dst: [6]u8, frame_type: u8, seq: u8, payload: []const u8) bool {
 }
 
 fn sendHello(seq: u8) void {
+    // A USB adapter can come after the start, or another one in its place.
+    if (!st.hello_ok) st.my_mac = hal.linkMac();
     var payload: [8]u8 = undefined;
     payload[0] = LK_VERSION;
     payload[1] = if (st.cfg.par_node == NODE_ANY) HF_ASSIGN else 0;

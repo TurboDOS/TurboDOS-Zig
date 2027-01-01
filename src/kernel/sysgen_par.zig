@@ -21,6 +21,7 @@ pub const CircuitDriver = enum(u8) {
     cktvio = 1,
     cktpan = 2,
     ckte1k = 3,
+    cktusb = 4,
 };
 
 /// Symbolic circuit driver slot referenced in `.PAR` (`CKTDRA`..`CKTDRD`).
