@@ -183,6 +183,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 | **`LOGON`, `LOGOFF`** *(implemented)* | User authentication (`USERID.SYS`, `SYSLOG.SYS`) with T-14 (syscall `266`): `docs/TURBODOS_ZIG_LOGON.md` |
 | **`FIFO`, `SEND`, `RECEIVE`** | Inter-process FIFO channels and cross-node file/message transfer |
 | **`ATTACH`, `CAPTURE`, `RESET`** | Remote console attach (`CONRMU`), console output capture (`CONCCU`), and remote node reset (`RSTUSR`) via `T-41` and `NETID.SYS` |
+| **`UPDATE`** *(addition)* | `UPDATE {d:} {d:/directory} {;N}`: renews the stick that the PC runs from with the files in `A:/STICK`, or in the directory given. Without `d:` it takes the local drive that has `OSMASTER.SYS`, and stops when there are several. It shows what differs and asks once (`;N`: no question). Old files stay as `.OLD`. For privileged users. See "A real PC" in `README.md` |
 | **`AUTOLOAD`** *(implemented)* | Commands for the cold start and the warm start (`COLDSTRT.AUT`, `WARMSTRT.AUT`), with T-17 (syscall `269`): `docs/TURBODOS_ZIG_AUTOLOAD.md` |
 | **`BATCH`, `BUFFERS`, `BOOT`** | Batch queue submission, disk buffer sizing, and boot-track access |
 

@@ -42,9 +42,31 @@ sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=1M conv=fsync    # sdX: the st
 python3 tests/run_pc.py                         # starts the image in QEMU, TDFSD_BIN as above (needs ovmf)
 python3 tests/run_usb.py                        # USB devices, and other sticks (needs mtools, dosfstools, sfdisk)
 python3 tests/run_drivers.py                    # drivers in files (needs mtools)
+python3 tests/run_update.py                     # the command UPDATE (needs ovmf, mtools, dosfstools, sfdisk)
 ```
 
-The stick has one FAT32 partition of 71 MB, with the system in the file `OSMASTER.SYS`, the name from the Implementor's Guide, and the loader for UEFI in `EFI/BOOT/BOOTX64.EFI`. For a new system copy that file (`zig-out/bin/OSMASTER.SYS`) to the stick, on any computer, or in TurboDOS with `COPY OSMASTER.SYS K:`. Keep a second stick: a stick whose copy was interrupted doesn't start.
+The stick has one FAT32 partition of 71 MB, with the system in the file `OSMASTER.SYS`, the name from the Implementor's Guide, and the loader for UEFI in `EFI/BOOT/BOOTX64.EFI`. For a new system copy that file (`zig-out/bin/OSMASTER.SYS`) to the stick on any computer, or use `UPDATE` in TurboDOS. Keep a second stick, for a system that doesn't start.
+
+**`UPDATE` renews the stick while the PC runs from it:**
+
+```sh
+.tools/zig build update -Dgen=sys/PCSLV.GEN     # zig-out/STICK: copy it to the root of the server's drive A
+```
+
+```
+0A}UPDATE
+OSMASTER.SYS            changed     544219 bytes
+Ok to update K: (y/n)? Y
+OSMASTER.SYS copied and checked
+K: is updated, and counts from the next start (SHUTDOWN). Old files: .OLD
+```
+
+`STICK` has the system, the drivers, the UEFI loader and the list `STICK.LST` with their checksums (SHA-256). `UPDATE` copies the files that differ, each as `.NEW`, and reads them back. Only when all of them are right do they take the places of the old ones, which stay as `.OLD`. `OSMASTER.OLD` is always a system that has started: one that is replaced before it ever ran isn't kept (`UPDATE.LOG` on the stick remembers that). See `docs/TURBODOS_ZIG_COMMANDS.md` for the options.
+
+- **If the new system doesn't start:** on another computer, delete `OSMASTER.SYS` and rename `OSMASTER.OLD` to `OSMASTER.SYS`. The same way helps when the power fails in the moment between the two renames.
+- The loader for a BIOS, in front of the partition, isn't a file, and stays as it is.
+- The checksums find damage, not bad intent: who can write to `A:/STICK` decides what the PCs run.
+- With a copy in progress, `STICK` may not fit its list. `UPDATE` then says so and leaves the stick alone. Copy `STICK.LST` last.
 
 A stick that already has a partition with FAT32 (or FAT16, which most UEFI firmware reads too) keeps its files. For a PC with UEFI, copy `OSMASTER.SYS` to its root directory and `zig-out/bin/BOOTX64.EFI` to `EFI/BOOT/`, and that is all. To start from a BIOS it also needs the loader in front of the partition, so a partition table (MBR, not GPT) and a first partition from sector 16 or later, as nearly all have. Two scripts put it there, without changing a file or a partition:
 
