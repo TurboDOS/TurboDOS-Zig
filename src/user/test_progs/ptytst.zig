@@ -10,7 +10,7 @@ const wait = tdos.wait;
 const Terminal = terminal.Terminal;
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
     const mode = tdos.args.nextToken(&rest) orelse return 99;
     if (std.mem.eql(u8, mode, "HOLD")) {

@@ -95,6 +95,10 @@ def check(out: str, name: str) -> str:
 def test_programs(sess: QemuSession) -> None:
     out = check(sess.run_cmd("T386 basic b:mixed.txt", timeout=40), "BASIC")
     assert "TAIL[ BASIC B:MIXED.TXT]" in out, f"command tail wrong:\n{out}"
+    # Such a program has room for 125 characters after its name, and nothing is cut off.
+    check(sess.run_cmd("T386 USER ".ljust(4 + 1 + 125, "x")), "USER")
+    out = sess.run_cmd("T386 USER ".ljust(4 + 1 + 126, "x") + "\\VER")
+    assert "Command line too long for this program" in out and "DONE" not in out and "TurboDOS-Zig" not in out, out
     print("basic: loader, base page, registers, calls PASS")
 
 

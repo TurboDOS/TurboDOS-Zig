@@ -41,30 +41,73 @@ pub const Found = union(enum) {
 };
 
 const RECORD = 128;
-/// Room for a line of the full length with an end of line after each character.
-const MAX_TEXT = 4 * RECORD;
 
-/// The commands of a text. Each line is a command, or several with `\` between.
-pub fn commandsOf(data: []const u8, out: *Line) Found {
-    const end = std.mem.indexOfAny(u8, data, "\x00\x1A") orelse data.len;
-    // In a text only filling comes after the end.
-    if (end < data.len and data[end] == 0 and std.mem.trimEnd(u8, data[end..], "\x00\x1A").len != 0) return .nothing;
-    for (data[0..end]) |ch| switch (ch) {
-        ' '...'~', '\t', '\r', '\n' => {},
-        else => return .nothing,
-    };
-    var n: usize = 0;
-    var lines = std.mem.tokenizeAny(u8, data[0..end], "\r\n");
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t");
-        if (line.len == 0) continue;
-        const sep = @intFromBool(n != 0);
-        if (n + sep + line.len > out.len) return .too_long;
-        if (n != 0) out[n] = '\\';
-        @memcpy(out[n + sep ..][0..line.len], line);
-        n += sep + line.len;
+/// Collects the commands of a text, record by record. Each line is a command, or
+/// several with `\` between.
+const Collector = struct {
+    out: *Line,
+    n: usize = 0,
+    line_started: bool = false,
+    /// The character that ended the text, 0x00 or 0x1A.
+    end: ?u8 = null,
+    too_long: bool = false,
+    not_text: bool = false,
+
+    fn add(self: *Collector, ch: u8) void {
+        if (self.n == self.out.len) {
+            self.too_long = true;
+        } else {
+            self.out[self.n] = ch;
+            self.n += 1;
+        }
     }
-    return if (n == 0) .nothing else .{ .commands = out[0..n] };
+
+    fn endLine(self: *Collector) void {
+        if (self.line_started) self.n = std.mem.trimEnd(u8, self.out[0..self.n], " \t").len;
+        self.line_started = false;
+    }
+
+    /// False: what follows makes no difference.
+    fn feed(self: *Collector, data: []const u8) bool {
+        for (data) |ch| {
+            if (self.end) |e| {
+                // In a text only filling comes after the end.
+                if (e == 0 and ch != 0 and ch != 0x1A) self.not_text = true;
+                continue;
+            }
+            switch (ch) {
+                0x00, 0x1A => {
+                    self.endLine();
+                    self.end = ch;
+                },
+                '\r', '\n' => self.endLine(),
+                ' ', '\t' => if (self.line_started and self.n < self.out.len) self.add(ch),
+                '!'...'~', 0x80...0xFF => {
+                    if (!self.line_started and self.n != 0) self.add('\\');
+                    self.line_started = true;
+                    self.add(ch);
+                },
+                else => self.not_text = true,
+            }
+        }
+        return !self.not_text and !self.too_long and self.end == null;
+    }
+
+    fn result(self: *Collector) Found {
+        self.endLine();
+        if (self.not_text) return .nothing;
+        if (self.too_long) return .too_long;
+        const text = self.out[0..self.n];
+        // File names can have letters beyond ASCII. An editor's byte order mark isn't a command.
+        const good = text.len > 0 and std.unicode.utf8ValidateSlice(text) and !std.mem.startsWith(u8, text, "\u{FEFF}");
+        return if (good) .{ .commands = text } else .nothing;
+    }
+};
+
+fn commandsOf(data: []const u8, out: *Line) Found {
+    var c: Collector = .{ .out = out };
+    _ = c.feed(data);
+    return c.result();
 }
 
 /// `D:NAME.TYP` for a name in FCB format. Without a drive, it is the current one.
@@ -82,20 +125,19 @@ fn load(file: *const [12]u8, out: *Line) osntry.Error!Found {
     if (try osntry.fOpen(&fcb) > 3) return .nothing;
     defer _ = osntry.fClose(&fcb) catch {};
 
-    var data: [MAX_TEXT]u8 = undefined;
-    var n: usize = 0;
-    while (n < data.len) : (n += RECORD) {
+    var c: Collector = .{ .out = out };
+    var first = true;
+    while (true) : (first = false) {
         switch (try osntry.fReadSeq(&fcb)) {
             0 => {},
             1 => break, // the end
             else => return error.Aborted, // half of the commands are worse than none
         }
-        data[n..][0..RECORD].* = osntry.dmaBuf().*;
-        if (n == 0) {
-            if (elf_load.isForThisCpu(data[0..RECORD])) return .{ .program = nameOf(file, out) };
-        }
+        const data = osntry.dmaBuf();
+        if (first and elf_load.isForThisCpu(data)) return .{ .program = nameOf(file, out) };
+        if (!c.feed(data)) break;
     }
-    return commandsOf(data[0..n], out);
+    return c.result();
 }
 
 fn sayAbout(file: *const [12]u8, text: []const u8) void {
@@ -170,7 +212,18 @@ test "the commands of an autoload file" {
     try t.expectEqual(Found.nothing, commandsOf("\xc3\x00\x01", &out));
     try t.expectEqual(Found.nothing, commandsOf("AB\x00\x00\x10", &out));
 
+    try t.expectEqualStrings("CLONG \"Grüße\"\\VER", commandsOf("CLONG \"Grüße\" \t\r\n  VER ", &out).commands);
+    try t.expectEqual(Found.nothing, commandsOf("\u{FEFF}VER", &out));
+    try t.expectEqual(Found.nothing, commandsOf("Gr\xfc\xdfe", &out));
+
     const full: Line = @splat('X');
+    // Record by record, with the end of the line in the next one.
+    var c: Collector = .{ .out = &out };
+    for (0..7) |_| try t.expect(c.feed(full[0..128]));
+    try t.expect(c.feed(full[0..127] ++ "  \r\n"));
+    try t.expectEqualStrings(&full, c.result().commands);
+    try t.expect(!c.feed("Y"));
+    try t.expectEqual(Found.too_long, c.result());
     try t.expectEqualStrings(&full, commandsOf(full ++ "\r\n", &out).commands);
     try t.expectEqual(Found.too_long, commandsOf(full ++ "X", &out));
     try t.expectEqual(Found.too_long, commandsOf(full[1..].* ++ "\r\nY", &out));

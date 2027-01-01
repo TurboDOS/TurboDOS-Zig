@@ -634,7 +634,7 @@ fn runRename(old_spec: []const u8, new_spec: []const u8, opt_n: bool, opt_y: boo
 }
 
 fn runMain() usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     const tail = tdos.args.readTail(&tail_buf);
 
     const parsed_args = tdos.prompt.parseConfirmArgs(tail, 2) catch |err| {

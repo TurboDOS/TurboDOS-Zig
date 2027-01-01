@@ -91,6 +91,10 @@ def test_programs(sess: QemuSession) -> None:
     check(sess.run_cmd("T86 MEMORY"), "MEMORY")
     for drive in "AB":
         check(sess.run_cmd(f"T86 FILES {drive}:T86.TMP"), f"FILES {drive}")
+    # Such a program has room for 125 characters after its name, and nothing is cut off.
+    check(sess.run_cmd("T86 USER ".ljust(3 + 1 + 125, "x")), "USER")
+    out = sess.run_cmd("T86 USER ".ljust(3 + 1 + 126, "x") + "\\VER")
+    assert "Command line too long for this program" in out and "DONE" not in out and "TurboDOS-Zig" not in out, out
     print("base page, functions, memory, files on A: and B: PASS")
 
 

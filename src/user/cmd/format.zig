@@ -912,7 +912,7 @@ fn formatOnce(opts: *const CliOpts) usize {
 }
 
 fn runMain() usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     const tail = tdos.args.readTail(&tail_buf);
 
     const opts = parseCli(tail) catch |err| {

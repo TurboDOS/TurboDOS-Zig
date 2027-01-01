@@ -317,7 +317,7 @@ fn runDelete(spec: []const u8, opt_n: bool, opt_y: bool) usize {
 }
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     const tail = tdos.args.readTail(&tail_buf);
 
     const parsed_args = tdos.prompt.parseConfirmArgs(tail, 1) catch |err| {

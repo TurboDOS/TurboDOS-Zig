@@ -2,8 +2,9 @@ const std = @import("std");
 const tdos = @import("libtdos");
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
+    var name_buf: tdos.args.TailBuffer = undefined;
 
     const arg = tdos.args.nextToken(&rest) orelse {
         tdos.io.writeLine("Usage: RMDIR [d:]path");
@@ -14,7 +15,7 @@ export fn main() callconv(.c) usize {
         return 1;
     }
 
-    const sp = tdos.path.splitDrive(arg) catch {
+    const sp = tdos.path.splitDrive(tdos.args.unquote(arg, &name_buf) catch arg) catch {
         tdos.io.writeLine("Invalid drive.");
         return 1;
     };

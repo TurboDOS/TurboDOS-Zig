@@ -6,11 +6,14 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <tdos_rv.h>
 #include "libc_int.h"
 
 #define MAX_FDS 16
 
+/* A file is opened by its path and has a handle where the drive has these calls (FAT, with
+   long names). On the others it has an FCB, and a name of 8.3 characters. */
 typedef struct {
     uint8_t  used;
     uint8_t  is_con;
@@ -22,12 +25,14 @@ typedef struct {
     uint8_t  fcb[36];
     uint32_t pos;
     uint32_t size;
+    uint8_t  by_handle;
+    uint32_t handle;
 } fd_slot_t;
 
 static fd_slot_t g_fds[MAX_FDS] = {
-    { 1, 1, 1, 0, 0, 0, 0, {0}, 0, 0 }, /* fd 0: stdin */
-    { 1, 1, 0, 1, 0, 0, 0, {0}, 0, 0 }, /* fd 1: stdout */
-    { 1, 1, 0, 1, 0, 0, 0, {0}, 0, 0 }  /* fd 2: stderr */
+    { 1, 1, 1, 0, 0, 0, 0, {0}, 0, 0, 0, 0 }, /* fd 0: stdin */
+    { 1, 1, 0, 1, 0, 0, 0, {0}, 0, 0, 0, 0 }, /* fd 1: stdout */
+    { 1, 1, 0, 1, 0, 0, 0, {0}, 0, 0, 0, 0 }  /* fd 2: stderr */
 };
 
 static uint8_t g_dma[128];
@@ -44,6 +49,74 @@ static void io_cleanup_all(void) {
 
 static void register_io_cleanup(void) {
     __libc_atexit_io = io_cleanup_all;
+}
+
+/* A negative answer of functions 256 to 261 is an errno. */
+static intptr_t file_call(uintptr_t func, uintptr_t a0, uintptr_t a1, uintptr_t a2) {
+    intptr_t res = (intptr_t)tdos_ecall(func, a0, a1, a2);
+    if (res >= 0) return res;
+    errno = (int)-res;
+    return -1;
+}
+
+typedef struct {
+    tdos_path_t path;
+    char text[1024];
+} long_path_t;
+
+/* 1: the drive has handles, and `out` is the path for them. 0: use an FCB. -1: an error.
+   The path can begin with a user area, as in 0C:/X, and have \ for /. */
+static int long_path(const char *name, long_path_t *out) {
+    if (!name || !*name) {
+        errno = EINVAL;
+        return -1;
+    }
+    out->path = (tdos_path_t){ (uintptr_t)out->text, 0, 0xFFU, {0} };
+    const char *rest = name;
+    unsigned user = 0;
+    while (*rest >= '0' && *rest <= '9' && user < 1000U) user = user * 10U + (unsigned)(*rest++ - '0');
+    if (rest != name && (*rest == ':' || (isalpha((unsigned char)*rest) && rest[1] == ':'))) {
+        if (user > 31U) {
+            errno = EINVAL;
+            return -1;
+        }
+        out->path.user = (uint8_t)user;
+        name = *rest == ':' ? rest + 1 : rest;
+    }
+    uintptr_t drv;
+    if (isalpha((unsigned char)name[0]) && name[1] == ':') {
+        drv = (uintptr_t)(toupper((unsigned char)name[0]) - 'A');
+    } else {
+        drv = tdos_bdos(BDOS_DRV_GET, 0U) & 0xFFU;
+    }
+    /* 0xFFFF: a kernel from before these calls */
+    intptr_t can = (intptr_t)tdos_ecall(TDOS_FILE_CONTROL, TDOS_FC_TEST, drv, 0U);
+    if (can < 0 || can == 0xFFFF || !(can & 0x08)) return 0;
+
+    size_t n = 0;
+    for (; name[n]; n++) {
+        if (n == sizeof(out->text) - 1U) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        out->text[n] = name[n] == '\\' ? '/' : name[n];
+    }
+    out->path.len = (uint16_t)n;
+    return 1;
+}
+
+/* An operation of function 261 with a path: 1 done, 0 use the old way, -1 an error. */
+static int path_call(uintptr_t operation, const char *name) {
+    long_path_t lp;
+    int by_handle = long_path(name, &lp);
+    if (by_handle != 1) return by_handle;
+    return file_call(TDOS_FILE_CONTROL, operation, (uintptr_t)&lp.path, 0U) < 0 ? -1 : 1;
+}
+
+/* The new position, or -1. */
+static int64_t seek_handle(const fd_slot_t *slot, int64_t offset, int whence) {
+    int64_t pos = offset;
+    return file_call(TDOS_FILE_SEEK, slot->handle, (uintptr_t)&pos, (uintptr_t)whence) < 0 ? -1 : pos;
 }
 
 static void fcb_set_rand(uint8_t fcb[36], uint32_t rec) {
@@ -326,6 +399,30 @@ static int bdos_make_new(uint8_t fcb[36], uint8_t *exact) {
     return 0;
 }
 
+static int open_handle(int fd, const long_path_t *lp, int flags) {
+    int acc = flags & O_ACCMODE;
+    uint8_t writable = acc == O_WRONLY || acc == O_RDWR;
+    uintptr_t how = acc == O_WRONLY ? 0U : TDOS_FO_READ;
+    /* Nobody else may write then, as with an FCB. Reading is possible. */
+    if (writable) how |= TDOS_FO_WRITE | TDOS_FO_DENY_WR;
+    if (flags & O_CREAT) how |= TDOS_FO_CREATE;
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) how |= TDOS_FO_NEW;
+    if (writable && (flags & O_TRUNC)) how |= TDOS_FO_EMPTY;
+    intptr_t handle = file_call(TDOS_FILE_OPEN, (uintptr_t)&lp->path, how, 0U);
+    if (handle < 0) return -1;
+
+    fd_slot_t *slot = &g_fds[fd];
+    memset(slot, 0, sizeof(*slot));
+    slot->used = 1U;
+    slot->readable = acc != O_WRONLY;
+    slot->writable = writable;
+    slot->append = (flags & O_APPEND) ? 1U : 0U;
+    slot->by_handle = 1U;
+    slot->handle = (uint32_t)handle;
+    register_io_cleanup();
+    return fd;
+}
+
 int open(const char *path, int flags, ...) {
     if (flags & O_CREAT) {
         va_list ap;
@@ -345,6 +442,11 @@ int open(const char *path, int flags, ...) {
         errno = EMFILE;
         return -1;
     }
+
+    long_path_t lp;
+    int by_handle = long_path(path, &lp);
+    if (by_handle < 0) return -1;
+    if (by_handle) return open_handle(fd, &lp, flags);
 
     parsed_path_t pp;
     if (parse_path(path, &pp) != 0) {
@@ -454,6 +556,10 @@ int close(int fd) {
         slot->used = 0U;
         return 0;
     }
+    if (slot->by_handle) {
+        slot->used = 0U;
+        return file_call(TDOS_FILE_CLOSE, slot->handle, 0U, 0U) < 0 ? -1 : 0;
+    }
     int len_failed = 0;
     if (slot->dirty) {
         fcb_set_len32(slot->fcb, slot->size);
@@ -496,6 +602,8 @@ ssize_t read(int fd, void *buf, size_t count) {
         }
         return (ssize_t)done;
     }
+
+    if (slot->by_handle) return (ssize_t)file_call(TDOS_FILE_READ, slot->handle, (uintptr_t)buf, count);
 
     if (slot->pos >= slot->size) return 0;
     size_t rem = (size_t)(slot->size - slot->pos);
@@ -590,6 +698,11 @@ ssize_t write(int fd, const void *buf, size_t count) {
         return (ssize_t)count;
     }
 
+    if (slot->by_handle) {
+        if (slot->append && seek_handle(slot, 0, SEEK_END) < 0) return -1;
+        return (ssize_t)file_call(TDOS_FILE_WRITE, slot->handle, (uintptr_t)buf, count);
+    }
+
     if (slot->append) {
         slot->pos = slot->size;
     }
@@ -631,6 +744,12 @@ long __libc_append_end(int fd) {
     if (fd < 0 || fd >= MAX_FDS || !g_fds[fd].used || !g_fds[fd].append) {
         return -1L;
     }
+    if (g_fds[fd].by_handle) {
+        int64_t pos = seek_handle(&g_fds[fd], 0, SEEK_CUR);
+        int64_t end = seek_handle(&g_fds[fd], 0, SEEK_END);
+        if (pos >= 0) (void)seek_handle(&g_fds[fd], pos, SEEK_SET);
+        return end > LONG_MAX ? -1L : (long)end;
+    }
     return (long)g_fds[fd].size;
 }
 
@@ -643,6 +762,16 @@ off_t lseek(int fd, off_t offset, int whence) {
     if (slot->is_con) {
         errno = ESPIPE;
         return (off_t)-1;
+    }
+    if (slot->by_handle) {
+        int64_t before = seek_handle(slot, 0, SEEK_CUR);
+        int64_t pos = before < 0 ? -1 : seek_handle(slot, offset, whence);
+        if (pos > LONG_MAX) { /* on RV32 */
+            (void)seek_handle(slot, before, SEEK_SET);
+            errno = EINVAL;
+            pos = -1;
+        }
+        return (off_t)pos;
     }
     int64_t base;
     switch (whence) {
@@ -663,6 +792,9 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int unlink(const char *path) {
+    int done = path_call(TDOS_FC_DELETE, path);
+    if (done) return done < 0 ? -1 : 0;
+
     parsed_path_t pp;
     if (parse_path(path, &pp) != 0) return -1;
 
@@ -680,7 +812,20 @@ int unlink(const char *path) {
     return 0;
 }
 
+/* It never replaces a file. */
 int rename(const char *oldpath, const char *newpath) {
+    long_path_t from, to;
+    int old_by_handle = long_path(oldpath, &from);
+    int new_by_handle = old_by_handle < 0 ? -1 : long_path(newpath, &to);
+    if (new_by_handle < 0) return -1;
+    if (old_by_handle != new_by_handle) {
+        errno = EXDEV;
+        return -1;
+    }
+    if (old_by_handle) {
+        return file_call(TDOS_FILE_CONTROL, TDOS_FC_RENAME, (uintptr_t)&from.path, (uintptr_t)&to.path) < 0 ? -1 : 0;
+    }
+
     parsed_path_t op, np;
     if (parse_path(oldpath, &op) != 0) return -1;
     if (parse_path(newpath, &np) != 0) return -1;
@@ -720,6 +865,9 @@ int rename(const char *oldpath, const char *newpath) {
 }
 
 int chdir(const char *path) {
+    int done = path_call(TDOS_FC_CHDIR, path);
+    if (done) return done < 0 ? -1 : 0;
+
     char buf[128];
     if (normalize_dir_path(path, buf) != 0) return -1;
     if ((tdos_bdos(TDOS_CHDIR, (uintptr_t)buf) & 0xFFU) != 0U) {
@@ -733,6 +881,25 @@ char *getcwd(char *buf, size_t size) {
     if (!buf || size == 0U) {
         errno = EINVAL;
         return NULL;
+    }
+    /* With its long names, where there are such */
+    long_path_t lp;
+    int by_handle = long_path(".", &lp);
+    if (by_handle < 0) return NULL;
+    if (by_handle) {
+        uintptr_t drv = tdos_bdos(BDOS_DRV_GET, 0U) & 0xFFU;
+        lp.path.len = sizeof(lp.text) - 1U;
+        intptr_t len = file_call(TDOS_FILE_CONTROL, TDOS_FC_GETCWD, drv, (uintptr_t)&lp.path);
+        if (len < 0) return NULL;
+        if (2U + (size_t)len + 1U > size) {
+            errno = ERANGE;
+            return NULL;
+        }
+        buf[0] = (char)('A' + drv);
+        buf[1] = ':';
+        memcpy(buf + 2U, lp.text, (size_t)len);
+        buf[2U + (size_t)len] = '\0';
+        return buf;
     }
     tdos_cwd_t cwd;
     memset(&cwd, 0, sizeof(cwd));
@@ -752,6 +919,9 @@ char *getcwd(char *buf, size_t size) {
 }
 
 int mkdir(const char *path) {
+    int done = path_call(TDOS_FC_MKDIR, path);
+    if (done) return done < 0 ? -1 : 0;
+
     char buf[128];
     if (normalize_dir_path(path, buf) != 0) return -1;
     if ((tdos_bdos(TDOS_MKDIR, (uintptr_t)buf) & 0xFFU) != 0U) {
@@ -762,6 +932,9 @@ int mkdir(const char *path) {
 }
 
 int rmdir(const char *path) {
+    int done = path_call(TDOS_FC_RMDIR, path);
+    if (done) return done < 0 ? -1 : 0;
+
     char buf[128];
     if (normalize_dir_path(path, buf) != 0) return -1;
     if ((tdos_bdos(TDOS_RMDIR, (uintptr_t)buf) & 0xFFU) != 0U) {

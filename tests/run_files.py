@@ -5,6 +5,9 @@ mtools and `mkfs.fat` write the disks: B: FAT32 in a partition, C: FAT16, D: FAT
 entries are then damaged on purpose. FILETST lists the directories, reads the files and
 tries the rest, also next to an FCB, on B:. C: and D: must not have changed then.
 
+CLONG is a C program: it shows its arguments, and uses files with long names on all three
+and with short ones on A:.
+
 After that FILETST writes on all three, and RENAME and COPY save a file the way an old
 program does. mtools has to find the same names and contents on the disks, and `fsck.fat`
 nothing wrong.
@@ -270,6 +273,34 @@ def check_writing(m: Machine, d: str) -> dict[str, bytes | None]:
     return there
 
 
+def check_lines(s: QemuSession, drive_a: str) -> None:
+    """Quotes, and command lines of up to 1,023 characters."""
+    def args(line: str, wanted: list[str]) -> None:
+        out = s.run_cmd(line).replace("\r", "")
+        assert "".join(f"<{a}>" for a in wanted) + f"\n{len(wanted) + 2} arguments" in out, out
+
+    args('CLONG ARGS a  "b  c" B:"My \\old;file.txt"/d "" "no end', ["a", "b  c", "B:My \\old;file.txt/d", "", "no end"])
+    out = s.run_cmd('VER\\"CLONG" ARGS "x\\VER"\\\\VER')
+    assert out.count("TurboDOS-Zig") == 2 and "<x\\VER>" in out, out
+    many = ["x"] * 506
+    args("CLONG ARGS " + " ".join(many), many)
+    full = "y" * (1023 - len("CLONG ARGS "))
+    args("CLONG ARGS " + full, [full])
+    out = s.run_cmd("CLONG ARGS " + full + "no more")
+    assert out.count("\x07") == 7 and f"<{full}>" in out, out
+
+    with open(os.path.join(drive_a, "LINES.DO"), "w", newline="") as f:
+        f.write('CLONG ARGS "{1}" ' + "z" * 900 + "\r\nCLONG ARGS {2}")
+    # What comes after DO waits until the do-file ends.
+    out = s.run_cmd('DO LINES "My file" last\\CLONG ARGS ' + "w" * 900, expect_prompt=b"w>\r\n3 arguments\r\n0A}")
+    assert "<My file><" + "z" * 900 + ">" in out and "<last>" in out, out
+
+    for line, answer in (('TYPE "B:README.TXT"', "upper case"), ('TYPE "B:README.TXT', "Invalid"), (f'TYPE "B:{LONG}"', "Invalid"),
+                         ('DELETE ""', "Invalid"), ('DELETE "B:README.TXT x"', "Invalid"), ("DIR " + "x" * 126, "too long")):
+        out = s.run_cmd(line)
+        assert answer in out, out
+
+
 def check_written(disk: str, offset: int, wanted: dict[str, bytes | None], stage: str) -> None:
     os.mkdir(stage)
     run_tool(["mcopy", "-s", "-i", mtools_spec(disk, offset), "::New here", stage])
@@ -294,7 +325,7 @@ def run_arch(tmp: str, label: str) -> None:
                                     "0x80,(0x0101), 0x00,(0x0000), 0x01,(0x0000), 0x02,(0x0000)", tpamb=tpamb)
     drive_a = os.path.join(tmp, f"{label}_a")
     os.mkdir(drive_a)
-    for name in ("FILETST", "CD", "RMDIR", "MKDIR", "DRIVE", "TYPE", "USER", "COPY", "RENAME", "SET", "SHUTDOWN"):
+    for name in ("FILETST", "CD", "RMDIR", "MKDIR", "DRIVE", "TYPE", "USER", "COPY", "RENAME", "SET", "SHUTDOWN", "CLONG", "DO", "VER", "DELETE", "DIR"):
         shutil.copy(os.path.join(bin_dir, f"{name}.{ext}"), drive_a)
         os.setxattr(os.path.join(drive_a, f"{name}.{ext}"), "user.turbodos.attr", b"\x10")
     disks = make_disks(tmp, label)
@@ -317,6 +348,8 @@ def run_arch(tmp: str, label: str) -> None:
             check_disk(m, d)
         m.fails("D A:", "NotSupported")
         m.fails("D P:", "NoDrive")
+
+        check_lines(s, drive_a)
 
         # Three times, so that nothing stays open.
         for _ in range(3):
@@ -341,6 +374,16 @@ def run_arch(tmp: str, label: str) -> None:
         out = s.run_cmd("DRIVE B:")
         assert "(FAT)" in out, out
         assert before == [sha256_file(d) for d in disks[1:]], "reading has changed a disk"
+
+        for args in ("FILES B:", "FILES C:", "FILES D:", "SHORT A:"):
+            out = s.run_cmd("CLONG " + args)
+            assert "ALL RIGHT" in out and "WRONG" not in out, out
+        # Also from the drive itself, where getcwd shows the long names.
+        s.run_cmd("B:", expect_prompt=b"B}")
+        for _ in range(2):
+            out = s.run_cmd("A:CLONG FILES B:", expect_prompt=b"B}")
+            assert "ALL RIGHT" in out and "WRONG" not in out, out
+        s.run_cmd("A:", expect_prompt=b"0A}")
 
         written = [check_writing(m, d) for d in "BCD"]
         s.run_cmd("SET C: ;+R")

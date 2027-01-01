@@ -357,7 +357,7 @@ fn usage() usize {
 }
 
 fn run() usize {
-    var tail: [127]u8 = undefined;
+    var tail: tdos.args.TailBuffer = undefined;
     const args = tdos.prompt.parseArgs(tdos.args.readTail(&tail), 2, .{ .n = true }) catch return usage();
     var drive: ?u8 = null;
     var source: []const u8 = DEFAULT_SOURCE;
