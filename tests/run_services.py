@@ -43,6 +43,7 @@ class Machine:
         self.tmp = os.path.join(tmp, arch)
         os.makedirs(self.tmp)
         self.runs = 0
+        self.conf_extra = ""  # more lines for the configuration of tdfsd
 
     def build(self, par_extra: str, autusr: str = "0x80") -> str:
         modules, elf, ext, _ = ARCHS[self.arch]
@@ -70,7 +71,7 @@ class Machine:
             with open(os.path.join(self.drive, name), "wb") as f:
                 f.write(text.replace("\n", "\r\n").encode("ascii"))
         self.tag = f"{self.arch}{self.runs}"
-        tdfsd, udp, qemu_udp = start_tdfsd(self.tmp, self.drive, self.tag)
+        tdfsd, udp, qemu_udp = start_tdfsd(self.tmp, self.drive, self.tag, self.conf_extra)
         is_x64 = self.arch == "x64"
         cmd = [ARCHS[self.arch][3], "-m", "128M", "-nographic", "-kernel", elf]
         if is_x64:

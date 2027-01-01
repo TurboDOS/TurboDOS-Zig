@@ -26,6 +26,7 @@ const netreq = @import("netreq.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const vfs = @import("vfs.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
+const drvtbl = @import("drvtbl.zig");
 const vterm = @import("vterm.zig");
 const conmgr = if (builtin.is_test) struct {
     const Self = @This();
@@ -534,7 +535,7 @@ pub fn fUserNum(val: u8) Error!u8 {
     try checkAbort();
     const sess = try netreq.currentSession();
     if (val == 0xFF or val == sess.user) return sess.user;
-    if (!sess.privileged) return 0xFF;
+    if (!sess.mayUseArea(val)) return 0xFF;
     try netreq.setUser(val);
     return sess.user;
 }
@@ -1068,6 +1069,10 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                         return 48;
                     }
                 }
+                if (std.mem.eql(u8, b[0..8], drvtbl.NAME)) {
+                    req.ax_out = drvtbl.MODULE_BASE;
+                    return drvtbl.MODULE_BASE;
+                }
                 if (svcmgr.enabled and std.mem.eql(u8, b[0..8], "SVCCTL  ")) {
                     req.ax_out = svcmgr.MODULE_BASE;
                     return svcmgr.MODULE_BASE;
@@ -1077,6 +1082,10 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
             return 0;
         }
         switch (req.func_bl) {
+            drvtbl.MODULE_BASE...drvtbl.MODULE_BASE + 2 => |bl| {
+                req.ax_out = if (buf) |b| try drvtbl.call(bl - drvtbl.MODULE_BASE, req.arg_bh, b) else 0xFF;
+                return req.ax_out;
+            },
             1 => {
                 req.ax_out = 0;
                 return 0;
@@ -2049,6 +2058,7 @@ test "T-41 DISKIO module lookup, dev/drive info, raw read/write, privilege check
     netreq.init();
     const sess = try netreq.currentSession();
     sess.privileged = true;
+    sess.drives = cfg.dskast;
     defer {
         vfs.fat_fs.reset();
         vfs.blkdev.reset();
@@ -2254,6 +2264,7 @@ test "T-25 syscall 250 lock/unlock drive and endProgramCleanup auto-unlock" {
     vfs.initFromConfig(cfg);
     vfs.setSessionFsProvider(SessEnv.get);
     netreq.init();
+    (try netreq.currentSession()).drives = cfg.dskast;
     defer {
         vfs.setSessionFsProvider(null);
         vfs.fat_fs.reset();

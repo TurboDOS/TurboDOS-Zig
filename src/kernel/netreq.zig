@@ -96,6 +96,12 @@ pub const Session = struct {
     privileged: bool = true,
     compat: u8 = 0x80,
     current_drive: u8 = 0,
+    /// The drives as this session sees them. `DSKAST` is the machine's table, for the disks.
+    drives: [16]sysgen_par.DevAstEntry = @splat(.invalid),
+    /// The user areas a normal user may change to, one bit each.
+    areas: u32 = 0,
+    /// `SRHDRV` for this session.
+    srhdrv: u8 = 0,
     servers: [MAX_SERVERS]ServerEntry = @splat(.{}),
     server_count: usize = 0,
 
@@ -110,7 +116,21 @@ pub const Session = struct {
             .privileged = priv,
             .compat = cfg.compat,
             .current_drive = 0,
+            .drives = cfg.dskast,
+            .srhdrv = cfg.srhdrv,
         };
+    }
+
+    /// The drives, user areas and search drive a session begins with.
+    pub fn resetTables(self: *Session) void {
+        const cfg = sysgen_par.readConfig();
+        self.drives = cfg.dskast;
+        self.areas = 0;
+        self.srhdrv = cfg.srhdrv;
+    }
+
+    pub fn mayUseArea(self: *const Session, user: u8) bool {
+        return self.privileged or (user < 32 and self.areas & @as(u32, 1) << @intCast(user) != 0);
     }
 
     pub fn noteServer(self: *Session, entry: ServerEntry) bool {
@@ -279,7 +299,7 @@ pub fn resolveTableEntry(table: [16]sysgen_par.DevAstEntry, index: u8) DeviceTar
 }
 
 pub fn resolveFcbDrive(
-    cfg: sysgen_par.SysConfig,
+    drives: [16]sysgen_par.DevAstEntry,
     fcb_drive_byte: u8,
     current_drive: u8,
 ) Error!struct { unit: u8, did: u16 } {
@@ -291,7 +311,7 @@ pub fn resolveFcbDrive(
     else
         return error.InvalidDrive;
 
-    return switch (resolveTableEntry(cfg.dskast, drv_idx)) {
+    return switch (resolveTableEntry(drives, drv_idx)) {
         .invalid => error.InvalidDrive,
         .local => error.LocalDevice,
         .remote => |r| .{ .unit = r.unit, .did = r.did },
@@ -563,7 +583,7 @@ pub fn callCFunction(
 
     if ((fcd & msgfmt.FCD_REQ_FCB) != 0) {
         const fcb_ptr = fcb orelse return error.MissingFcb;
-        const resolved = try resolveFcbDrive(cfg, fcb_ptr[0], session.current_drive);
+        const resolved = try resolveFcbDrive(session.drives, fcb_ptr[0], session.current_drive);
         dest_did = resolved.did;
         remote_drive = resolved.unit;
     }
@@ -612,7 +632,7 @@ pub fn callTFunction(
     const fcd = msgfmt.tFnFmt(tx_regs.cl);
     if ((fcd & msgfmt.FCD_REQ_FCB) != 0) {
         const fcb_ptr = fcb orelse return error.MissingFcb;
-        const resolved = try resolveFcbDrive(cfg, fcb_ptr[0], session.current_drive);
+        const resolved = try resolveFcbDrive(session.drives, fcb_ptr[0], session.current_drive);
         dest_did = resolved.did;
         remote_drive = resolved.unit;
     } else switch (tx_regs.cl) {
@@ -622,7 +642,7 @@ pub fn callTFunction(
                 tx_regs.bl = 0;
                 tx_regs.bh = 0;
             }
-            switch (resolveTableEntry(cfg.dskast, tx_regs.dl)) {
+            switch (resolveTableEntry(session.drives, tx_regs.dl)) {
                 .invalid => return error.InvalidDrive,
                 .local => return error.LocalDevice,
                 .remote => |r| {
@@ -652,7 +672,7 @@ pub fn callTFunction(
                 const hi = ch >> 4;
                 switch (hi) {
                     0 => return error.LocalDevice,
-                    1 => switch (resolveTableEntry(cfg.dskast, ch)) {
+                    1 => switch (resolveTableEntry(session.drives, ch)) {
                         .invalid => return error.InvalidDrive,
                         .local => return error.LocalDevice,
                         .remote => |r| {

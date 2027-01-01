@@ -73,7 +73,8 @@ the next try. The session of a pseudo terminal ends then, and also after `LOGOFF
 ## What a user without privileges can't do
 
 - Use another user number: `USER 0` and `0A:` answer `Privileged users only`, and `COPY`,
-  `DELETE` and `RENAME` stop at a name with another user number.
+  `DELETE` and `RENAME` stop at a name with another user number. A program can allow some
+  before the log-on (`TURBODOS_ZIG_DRIVES.md`); `LOGON` doesn't.
 - Make, remove or rename directories, unless they are user 0. The directories belong to
   user 0.
 - Shut the machine down, control services, start sessions of terminals, or end sessions of

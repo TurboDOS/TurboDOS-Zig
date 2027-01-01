@@ -47,10 +47,12 @@ pub const GetcwdInfo = struct {
     is_fat: bool,
 };
 
-var fatdir_base_cache: [16]u8 = @splat(0);
+/// `base` holds for drive `unit` on node `did` only: each session has drives of its own.
+const FatdirBase = struct { base: u8 = 0, unit: u8 = 0, did: u16 = 0 };
+var fatdir_base_cache: [16]FatdirBase = @splat(.{});
 
 pub fn resetCache() void {
-    fatdir_base_cache = @splat(0);
+    fatdir_base_cache = @splat(.{});
 }
 
 pub fn fcbCall(
@@ -231,7 +233,9 @@ pub fn lockDrive(drv: u8, lock: bool) netreq.Error!u8 {
 /// Probes `"FATDIR  "` on remote drive `drv` via `T-41 BL=0` (caching base fn).
 pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
     const idx = drv & 0x0F;
-    if (fatdir_base_cache[idx] != 0) return fatdir_base_cache[idx];
+    const entry = (try netreq.currentSession()).drives[idx];
+    const known = fatdir_base_cache[idx];
+    if (known.base != 0 and known.unit == entry.flag and known.did == entry.target) return known.base;
 
     var dma_in: [128]u8 = @splat(0);
     @memcpy(dma_in[0..8], "FATDIR  ");
@@ -247,7 +251,7 @@ pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
     if (regs.al == 0 or regs.al == 0xFF) {
         return error.NotRemoteFunction;
     }
-    fatdir_base_cache[idx] = regs.al;
+    fatdir_base_cache[idx] = .{ .base = regs.al, .unit = entry.flag, .did = entry.target };
     return regs.al;
 }
 
@@ -293,7 +297,7 @@ pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) Error!u8 {
         .dh = if (sub == 0) OWN_DIRECTORY else 0,
     };
     netreq.callTFunction(&regs, null, &dma_in, &dma_out) catch |err| {
-        if (err == error.PeerRestarted) fatdir_base_cache[idx] = 0;
+        if (err == error.PeerRestarted) fatdir_base_cache[idx] = .{};
         return err;
     };
     if (sub == 0) noteChdir(idx, &regs, std.mem.eql(u8, path, "/"));
@@ -315,7 +319,7 @@ pub fn fatdirGetcwdInfo(drv: u8, out_path: *[124]u8) Error!GetcwdInfo {
         .dl = idx,
     };
     netreq.callTFunction(&regs, null, &dma_in, &dma_out) catch |err| {
-        if (err == error.PeerRestarted) fatdir_base_cache[idx] = 0;
+        if (err == error.PeerRestarted) fatdir_base_cache[idx] = .{};
         return err;
     };
     if (regs.al == 0) {
@@ -346,7 +350,7 @@ pub fn fatdirFind(drv: u8, rec: *[128]u8) Error!u8 {
         .dl = idx,
     };
     netreq.callTFunction(&regs, null, rec, rec) catch |err| {
-        if (err == error.PeerRestarted) fatdir_base_cache[idx] = 0;
+        if (err == error.PeerRestarted) fatdir_base_cache[idx] = .{};
         return err;
     };
     return regs.al;

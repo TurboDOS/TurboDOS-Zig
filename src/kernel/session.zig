@@ -1037,6 +1037,9 @@ test "session.destroy unlocks T-25 drive locks held by that session" {
 
     const s1 = try create();
     const s2 = try create();
+    for ([_]*SessionCtx{ s1, s2 }) |s| {
+        s.net_session = netreq.Session.initFromConfig(@intCast(s.id), cfg);
+    }
 
     test_current = s1;
     try std.testing.expectEqual(@as(u8, 0), try vfs.lockDrive(0, true));

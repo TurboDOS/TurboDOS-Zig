@@ -583,10 +583,11 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const saved_user = osntry.currentUser() catch 0;
     const cur_drv = osntry.currentDrive() catch 0;
     const cfg = sysgen_par.readConfig();
-    const srh_1based: u8 = if (cfg.srhdrv == 0xFF)
+    const srhdrv = if (netreq.currentSession()) |log| log.srhdrv else |_| 0;
+    const srh_1based: u8 = if (srhdrv == 0xFF)
         1
-    else if (cfg.srhdrv <= 16)
-        cfg.srhdrv
+    else if (srhdrv <= 16)
+        srhdrv
     else
         0;
 

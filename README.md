@@ -168,6 +168,14 @@ With `AUTUSR = 0xFF` in the `.PAR` file, `LOGON` asks for a user id and a passwo
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_logon.py
 ```
 
+## Drives of a session
+
+Each session has its own drives, allowed user areas and search drive, which a program can change while the system runs (T-41 module `DRVTBL`). See `docs/TURBODOS_ZIG_DRIVES.md`.
+
+```sh
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_drives.py
+```
+
 ## Automatic loading (`COLDSTRT.AUT` / `WARMSTRT.AUT` / `AUTOLOAD`)
 
 The commands in `COLDSTRT.AUT` run once when the machine has started, and those in `WARMSTRT.AUT` each time a session would ask for a command. `AUTOLOAD` writes such files. See `docs/TURBODOS_ZIG_AUTOLOAD.md`.
