@@ -106,7 +106,7 @@ fn readFile(drive: u8, name: *const [11]u8, buf: []u8) ?[]u8 {
 }
 
 fn usage() usize {
-    io.writeLine("Usage: FPGAUPD {d:/path/file} {;N}");
+    io.writeLine("Usage: FPGAUPD {d:/path/file} {;N}    (;N writes without asking)");
     return 1;
 }
 
