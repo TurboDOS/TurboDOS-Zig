@@ -236,6 +236,8 @@ Programs can switch a session into 8-bit clean passthrough (`atn_enable = false,
 
 With the module `PTYMGR`, a program can start up to eight more sessions and be their screen and keyboard, as a Telnet server is: see `docs/TURBODOS_ZIG_TERMINALS.md`.
 
+`VIEW` shows a PNG picture in a terminal that knows kitty's graphics protocol, such as kitty or Ghostty, over Telnet or a serial line: see `docs/TURBODOS_ZIG_COMMANDS.md`.
+
 With the module `RNDMGR`, programs get random numbers for keys: see `docs/TURBODOS_ZIG_RANDOM.md`.
 
 After the attention character (Ctrl-S), a digit goes to that session and `L` lists the sessions, also while a program runs: see "Attention Keys for Sessions" in `docs/TURBODOS_ZIG_SESSIONS.md`.
@@ -244,4 +246,5 @@ After the attention character (Ctrl-S), a digit goes to that session and `L` lis
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_raw8.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_sessions.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_terminals.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_view.py
 ```

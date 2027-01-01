@@ -22,8 +22,9 @@ import run_tcpip  # noqa: E402
 from run_services import expect, wait_state  # noqa: E402
 from run_sockets import HERE, THERE  # noqa: E402
 from run_tcpip import CONFIG, Machine  # noqa: E402
+from run_view import PICTURES, png, received  # noqa: E402
 
-run_tcpip.PROGRAMS += ["TELNETD", "SESSION", "LOGON", "LOGOFF", "VER", "USER", "PTYTST", "SPIN", "WAITKEY", "SESTST", "SETATTN", "RAW8TST"]
+run_tcpip.PROGRAMS += ["TELNETD", "SESSION", "LOGON", "LOGOFF", "VER", "USER", "PTYTST", "SPIN", "WAITKEY", "SESTST", "SETATTN", "RAW8TST", "VIEW"]
 SERVICES = "TCPIP,RESTART READY,TCPIP\nTELNETD,RESTART READY AFTER=TCPIP,TELNETD\n"
 USERS = "BARBARA,SHAZAM,5\nJOE,,0P\nANN,PW,7\n"
 IAC, DONT, DO, WONT, WILL, SB, AYT, SE = 255, 254, 253, 252, 251, 250, 246, 240
@@ -274,6 +275,26 @@ def test_limits(m: Machine) -> None:
         sess.close()
 
 
+def test_picture(m: Machine) -> None:
+    """VIEW in a terminal that knows pictures, with a window of its own."""
+    sess, net = begin(m)
+    try:
+        file, want, n = png(200, 150, 6, 8)
+        with open(os.path.join(m.tmp, f"drive{m.runs}", "P.PNG"), "wb") as f:
+            f.write(file)
+        with Client() as c:
+            c.log_on("joe", None, "0A}")
+            for rows, size in ((31, (200, 150)), (16, (100, 75))):
+                c.send(bytes([IAC, WILL, 31, IAC, SB, 31, 0, 100, 0, rows, IAC, SE]) + b"VIEW P.PNG\r\n")
+                c.wait(b"\x1b[c")
+                c.send(PICTURES % (5, 2))
+                got = received(c.wait(b"0A}"))
+                assert got[:3] == (*size, n) and (size[0] < 200 or got[3] == want), got[:3]
+    finally:
+        net.running = False
+        sess.close()
+
+
 def test_binary(m: Machine) -> None:
     """All 256 bytes, both ways, with a real client if there is one."""
     sess, net = begin(m, SERVICES.replace("TELNETD\n", "TELNETD 2323\n"))
@@ -302,7 +323,7 @@ def test_binary(m: Machine) -> None:
         sess.close()
 
 
-run_sockets.TESTS = tuple(t for t in (test_users, test_return, test_limits, test_binary)
+run_sockets.TESTS = tuple(t for t in (test_users, test_return, test_limits, test_picture, test_binary)
                           if os.environ.get("ONLY", "") in t.__name__)
 run_sockets.NETFRM = "NETFRM\nSOCMGR\nPTYMGR\n"
 run_sockets.NAME = "TELNET"
