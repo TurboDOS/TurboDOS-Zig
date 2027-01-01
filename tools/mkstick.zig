@@ -15,8 +15,8 @@ const SECTOR = 512;
 const LOADER_BASE = 0x7C00;
 const LOADER_SECTORS = 16;
 const KERNEL_BASE = 0x10_0000;
-/// The loader reads the file to 0x10000..0x90000 first.
-const MAX_FILE = 512 * 1024;
+/// What both loaders take.
+const MAX_FILE = 16 * 1024 * 1024;
 
 const PARTITION = 0x1BE;
 const FIRST = 2048;
