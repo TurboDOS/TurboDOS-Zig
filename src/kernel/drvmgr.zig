@@ -77,8 +77,8 @@ const Place = struct {
 var drivers: [MAX_DRIVERS]Driver = undefined;
 var count: usize = 0;
 var par_config: sysgen_par.SysConfig = undefined;
-/// Of the manager.
-var table: *const svctab.Table = undefined;
+/// The lines about drivers in the services file, if the manager could read it already.
+pub var table: svctab.DriverTable = .{};
 /// Esc was pressed at the start, or somebody has asked for one driver: no others.
 var only_wanted = false;
 
@@ -140,11 +140,9 @@ fn show(parts: []const []const u8) void {
     hal.consoleWrite("\r\n");
 }
 
-/// Loads what the devices need. `services` has the lines of the services file, if that
-/// could be read already. `skip`: Esc was pressed.
-pub fn load(services: *const svctab.Table, skip: bool) void {
+/// Loads what the devices need. `skip`: Esc was pressed.
+pub fn load(skip: bool) void {
     if (!enabled) return;
-    table = services;
     defer only_wanted = false;
     // A copy: `SERVICE START` can ask for the list while a driver starts here.
     const S = struct {
@@ -223,7 +221,7 @@ fn leave(place: Place) void {
 /// line of the services file has given a directory of their own.
 fn findFiles(ethernet: bool) osntry.Error!void {
     try svcmgr.becomeSystem();
-    for (table.driver_lines[0..table.driver_count]) |*line| {
+    for (table.lines[0..table.count]) |*line| {
         if (!line.dir.given) continue;
         const drive = if (line.dir.drive == 0) sysdsk.drive() else line.dir.drive - 1;
         _ = waitForDrive(drive);
@@ -240,7 +238,7 @@ fn findFiles(ethernet: bool) osntry.Error!void {
     while (found <= 3) : (found = try osntry.fSearchNext(&fcb)) {
         var file: [8]u8 = osntry.dmaBuf()[@as(usize, found) * 32 + 1 ..][0..8].*;
         for (&file) |*c| c.* &= 0x7F;
-        if (table.driverLine(&file)) |line| if (line.dir.given) continue;
+        if (table.find(&file)) |line| if (line.dir.given) continue;
         add(&file, place);
     }
 }
@@ -290,7 +288,7 @@ fn read(i: usize, out: []u8) (osntry.Error || error{NoFile})![]u8 {
 /// How well a driver fits a device, by the numbers in its header and the services file.
 fn rate(i: usize, dev: *const hal.DriverDevice) driver_file.Match {
     const d = &drivers[i];
-    const line = table.driverLine(&d.file);
+    const line = table.find(&d.file);
     if (line) |l| if (l.off and !d.wanted and d.state == .not_needed) {
         d.state = .off;
     };

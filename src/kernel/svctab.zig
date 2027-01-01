@@ -181,11 +181,53 @@ pub const DriverLine = struct {
     }
 };
 
+/// What the services file says about drivers.
+pub const DriverTable = struct {
+    drivers: Drivers = .{},
+    lines: [MAX_DRIVER_LINES]DriverLine = @splat(.{}),
+    count: usize = 0,
+
+    /// The part before and after the `=` of a line about drivers. Null for any other line.
+    pub fn split(raw: []const u8) ?[2][]const u8 {
+        const line = std.mem.trim(u8, raw, " \t\r\n");
+        const at = std.mem.indexOfScalar(u8, line, '=') orelse return null;
+        var words = std.mem.tokenizeAny(u8, line[0..at], " \t");
+        const first = words.next() orelse return null;
+        if (!std.ascii.eqlIgnoreCase(first, "DRIVERS") and !std.ascii.eqlIgnoreCase(first, "DRIVER")) return null;
+        return .{ line[0..at], line[at + 1 ..] };
+    }
+
+    /// Returns false if the line is about something else.
+    pub fn addLine(self: *DriverTable, raw: []const u8) LineError!bool {
+        const parts = split(raw) orelse return false;
+        var words = std.mem.tokenizeAny(u8, parts[0], " \t");
+        const is_one = words.next().?.len == "DRIVER".len;
+        const name = words.next();
+        if (!is_one) {
+            if (name != null) return error.BadDrivers;
+            self.drivers = try Drivers.parse(parts[1]);
+            return true;
+        }
+        if (words.next() != null) return error.BadDriver;
+        const d = try DriverLine.parse(name orelse return error.BadDriver, parts[1]);
+        if (self.find(&d.name) != null) return error.NameUsedTwice;
+        if (self.count == MAX_DRIVER_LINES) return error.TooManyDrivers;
+        self.lines[self.count] = d;
+        self.count += 1;
+        return true;
+    }
+
+    /// The line about the driver in the file `name`.
+    pub fn find(self: *const DriverTable, name: *const [NAME_LEN]u8) ?*const DriverLine {
+        for (self.lines[0..self.count]) |*d| {
+            if (std.mem.eql(u8, &d.name, name)) return d;
+        }
+        return null;
+    }
+};
+
 /// The services so far, in the order of the file.
 pub const Table = struct {
-    drivers: Drivers = .{},
-    driver_lines: [MAX_DRIVER_LINES]DriverLine = @splat(.{}),
-    driver_count: usize = 0,
     defs: [MAX_SERVICES]Definition = @splat(.{}),
     count: usize = 0,
 
@@ -196,36 +238,11 @@ pub const Table = struct {
         return null;
     }
 
-    /// The line about the driver in the file `name`.
-    pub fn driverLine(self: *const Table, name: *const [NAME_LEN]u8) ?*const DriverLine {
-        for (self.driver_lines[0..self.driver_count]) |*d| {
-            if (std.mem.eql(u8, &d.name, name)) return d;
-        }
-        return null;
-    }
-
     /// Adds the service of one line. Returns false for an empty line or a
     /// comment.
     pub fn addLine(self: *Table, raw: []const u8) LineError!bool {
         const line = std.mem.trim(u8, raw, " \t\r\n");
         if (line.len == 0 or line[0] == ';') return false;
-
-        if (std.mem.indexOfScalar(u8, line, '=')) |at| {
-            if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..at], " \t"), "DRIVERS")) {
-                self.drivers = try Drivers.parse(line[at + 1 ..]);
-                return false;
-            }
-            var words = std.mem.tokenizeAny(u8, line[0..at], " \t");
-            if (std.ascii.eqlIgnoreCase(words.next() orelse "", "DRIVER")) {
-                const d = try DriverLine.parse(words.next() orelse return error.BadDriver, line[at + 1 ..]);
-                if (words.next() != null) return error.BadDriver;
-                if (self.driverLine(&d.name) != null) return error.NameUsedTwice;
-                if (self.driver_count == MAX_DRIVER_LINES) return error.TooManyDrivers;
-                self.driver_lines[self.driver_count] = d;
-                self.driver_count += 1;
-                return false;
-            }
-        }
 
         const comma1 = std.mem.indexOfScalar(u8, line, ',') orelse return error.MissingFields;
         const comma2 = std.mem.indexOfScalarPos(u8, line, comma1 + 1, ',') orelse return error.MissingFields;
@@ -396,22 +413,22 @@ pub fn afterEnd(
 }
 
 test "services file: a line about one driver" {
-    var t: Table = .{};
+    var t: DriverTable = .{};
     for ([_][]const u8{
         "driver ckte1k = off ; for now",
         "DRIVER CKTASX=K:/test/new 0b95:1790",
         "DRIVER CKT-2 = 8086:10D3",
-        "DRIVER, RESTART MEM=4, VER", // a service
-    }) |line| _ = try t.addLine(line);
-    try std.testing.expectEqual(1, t.count);
-    const a = t.driverLine("CKTE1K  ").?;
+    }) |line| try std.testing.expect(try t.addLine(line));
+    for ([_][]const u8{ "DRIVER, RESTART MEM=4, VER", "; DRIVER X = OFF", "" }) |line| try std.testing.expect(!try t.addLine(line));
+    try std.testing.expectEqual(3, t.count);
+    const a = t.find("CKTE1K  ").?;
     try std.testing.expect(a.off and !a.dir.given and a.device == null);
-    const b = t.driverLine("CKTASX  ").?;
+    const b = t.find("CKTASX  ").?;
     try std.testing.expect(!b.off and b.dir.drive == 11 and b.dir.given);
     try std.testing.expectEqualStrings("TEST/NEW", b.dir.path());
     try std.testing.expectEqual([2]u16{ 0x0B95, 0x1790 }, b.device.?);
-    try std.testing.expect(!t.driverLine("CKT-2   ").?.dir.given);
-    try std.testing.expectEqual(null, t.driverLine("CKT     "));
+    try std.testing.expect(!t.find("CKT-2   ").?.dir.given);
+    try std.testing.expectEqual(null, t.find("CKT     "));
     const S = struct { LineError, []const u8 };
     for ([_]S{
         .{ error.BadDriver, "DRIVER CKTX =" },           .{ error.BadDriver, "DRIVER = OFF" },
@@ -446,9 +463,9 @@ test "services file: fields, options, comments and commands with commas" {
 }
 
 test "services file: where the drivers are" {
-    var t: Table = .{};
+    var t: DriverTable = .{};
     try std.testing.expect(!t.drivers.given);
-    try std.testing.expect(!try t.addLine("drivers = k:/Test/new ; for a try\r"));
+    try std.testing.expect(try t.addLine("drivers = k:/Test/new ; for a try\r"));
     try std.testing.expect(t.drivers.given and t.drivers.drive == 11);
     try std.testing.expectEqualStrings("TEST/NEW", t.drivers.path());
     for ([_][]const u8{ "DRIVERS=", "DRIVERS=K:", "DRIVERS=Q:/X", "DRIVERS=K:/A B", "DRIVERS=/*", "DRIVERS=/" ++ @as([65]u8, @splat('A')) }) |bad| {
@@ -460,8 +477,7 @@ test "services file: where the drivers are" {
     _ = try t.addLine("DRIVERS = OFF");
     try std.testing.expect(t.drivers.given and t.drivers.path().len == 0);
     // A service can have that name.
-    try std.testing.expect(try t.addLine("DRIVERS, MEM=4, X"));
-    try std.testing.expectEqual(@as(usize, 1), t.count);
+    try std.testing.expect(!try t.addLine("DRIVERS, MEM=4, X"));
 }
 
 test "services file: a bad line is refused and changes nothing" {

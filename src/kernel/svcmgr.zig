@@ -119,7 +119,7 @@ fn managerProc(_: usize) callconv(.c) void {
     }
     if (!file_read) {
         loadFile();
-        if (looked_for_drivers and (table.drivers.given or table.driver_count > 0)) say(null, &.{"The lines about drivers come too late for the start: this file is on a drive of the server"});
+        if (looked_for_drivers and (drvmgr.table.drivers.given or drvmgr.table.count > 0)) say(null, &.{"The lines about drivers come too late for the start: this file is on a drive of the server"});
     }
 
     const window_end = hal.ticks50Hz() + conmgr.ESC_WINDOW;
@@ -161,7 +161,7 @@ fn stepDrivers() void {
     looked_for_drivers = true;
     // The stick needs longer than a key does, so nobody has to wait for that.
     _ = sysdsk.drive();
-    drvmgr.load(&table, skipsDrivers());
+    drvmgr.load(skipsDrivers());
     netreq.resetSession() catch {};
 }
 
@@ -195,6 +195,7 @@ fn loadFile() void {
     var tries: usize = 0;
     while (true) : (tries += 1) {
         table = .{};
+        if (drvmgr.enabled) drvmgr.table = .{};
         readFile(&fcb_name) catch |err| {
             if (tries < 3) {
                 dspchr.delay(svctab.TICKS_PER_SECOND);
@@ -240,12 +241,18 @@ fn readFile(fcb_name: *const [12]u8) !void {
 
 fn addLine(line: svctab.LineReader.Line, line_no: *usize) void {
     line_no.* += 1;
-    const res = if (line.too_long) error.LineTooLong else table.addLine(line.text);
+    const res = if (line.too_long) error.LineTooLong else addText(line.text);
     _ = res catch |err| {
         var buf: [20]u8 = undefined;
         const number = std.fmt.bufPrint(&buf, "{d}", .{line_no.*}) catch "?";
         problem(null, &.{ "line ", number, " skipped: ", svctab.describe(err) });
     };
+}
+
+fn addText(text: []const u8) svctab.LineError!bool {
+    // Without the module LODDRV the lines about drivers say nothing.
+    if (!drvmgr.enabled) return svctab.DriverTable.split(text) == null and try table.addLine(text);
+    return try drvmgr.table.addLine(text) or try table.addLine(text);
 }
 
 // --- Messages ---
