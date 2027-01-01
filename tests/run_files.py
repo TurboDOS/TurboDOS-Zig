@@ -3,8 +3,11 @@
 
 mtools and `mkfs.fat` write the disks: B: FAT32 in a partition, C: FAT16, D: FAT12. Some
 entries are then damaged on purpose. FILETST lists the directories, reads the files and
-tries the rest, also next to an FCB, on B:. `fsck.fat` looks at all disks afterwards, and
-C: and D: must not have changed.
+tries the rest, also next to an FCB, on B:. C: and D: must not have changed then.
+
+After that FILETST writes on all three, and RENAME and COPY save a file the way an old
+program does. mtools has to find the same names and contents on the disks, and `fsck.fat`
+nothing wrong.
 
     python3 tests/run_files.py [RV64] [RV32] [X64]      (all three without a name)
 
@@ -157,7 +160,7 @@ class Machine:
 
 
 def check_disk(m: Machine, d: str) -> None:
-    assert m.run(f"D {d}:") == ["DRIVE 7"]
+    assert m.run(f"D {d}:") == ["DRIVE 15"]
     top = {k: v for k, v in FILES.items() if "/" not in k and k != "ORPHAN~1.TXT"}
     got = m.entries(f"{d}:/")
     got.pop("MIXED.BIN", None)
@@ -204,6 +207,83 @@ def check_disk(m: Machine, d: str) -> None:
         m.fails(f"C {d}:{path}", error)
 
 
+def encoded(path: str) -> str:
+    return "".join(c if "!" <= c <= "~" and c not in "%;\\|" else "".join(f"%{b:02X}" for b in c.encode()) for c in path)
+
+
+def check_writing(m: Machine, d: str) -> dict[str, bytes | None]:
+    """Changes the disk, and returns what there is in "/New here" then."""
+    for _ in range(2):
+        assert m.run(f"W {d}:")[-1] == "ALL RIGHT"
+
+    there: dict[str, bytes | None] = {}
+    top = f"{d}:/New here"
+
+    def make(name: str) -> None:
+        m.run("N " + encoded(f"{top}/{name}"))
+        there[name] = f"{top}/{name}".encode()
+
+    def rename(old: str, new: str) -> None:
+        m.run(f"R {encoded(f'{top}/{old}')}|{encoded(f'{top}/{new}')}")
+        for name in [n for n in there if n == old or n.startswith(old + "/")]:
+            there[new + name[len(old):]] = there.pop(name)
+
+    m.run("M " + encoded(top))
+    for name in ("Notes", "Notes/Old ones"):
+        m.run("M " + encoded(f"{top}/{name}"))
+        there[name] = None
+    for name in ("PLAIN.TXT", "small.txt", "half.TXT", "Mixed.Txt", "Grüße an Ärzte.txt", "世界 Привет.txt", "a+b,c;d=e[f].g.h",
+                 ".profile", "exactly13char", "Notes/To the bank.txt", "Notes/Old ones/1984.txt", *(f"Number {i} of many.txt" for i in range(12))):
+        make(name)
+    for path, error in (("PLAIN.TXT", "Exists"), ("plain.txt", "Exists"), ("nothing/x", "NotFound"), ("PLAIN.TXT/x", "NotDirectory"),
+                        ("What?", "Invalid"), ("Notes", "Exists")):
+        m.fails("N " + encoded(f"{top}/{path}"), error)
+    short = {n: e[4] for n, e in m.entries(encoded(top)).items()}
+    assert short["PLAIN.TXT"] == "PLAIN.TXT" and short["small.txt"] == "SMALL.TXT" and short["Mixed.Txt"] == "MIXED.TXT", short
+    assert short[shown("Number 0 of many.txt")] == "NUMBER~1.TXT" and short[shown("Number 9 of many.txt")] == "NUMBE~10.TXT", short
+
+    rename("Number 3 of many.txt", "Number three has a name that needs more room.txt")
+    rename("small.txt", "Small.txt")
+    rename("PLAIN.TXT", "Notes/Old ones/plain no more.txt")
+    rename("Notes/Old ones", "Older ones")
+    rename("Notes", "Notes with a longer name")
+    m.fails(f"R {encoded(top)}|{encoded(top)}/x", "Invalid")
+    m.fails(f"R {encoded(top)}/Mixed.Txt|{encoded(top)}/SMALL.txt", "Exists")
+    m.fails(f"K {encoded(top)}", "NotEmpty")
+    m.run("U " + encoded(f"{top}/Number 5 of many.txt"))
+    del there["Number 5 of many.txt"]
+
+    # An old program saves: the old file becomes .BAK, and the new one gets its name.
+    for command in (f"CD {d}:/NEWHER~1", f"COPY {d}:MIXED.TXT {d}:NEW.$$$", f"RENAME {d}:NUMBER~2.TXT {d}:NUMBER~2.BAK",
+                    f"RENAME {d}:NEW.$$$ {d}:NUMBER~2.TXT", f"CD {d}:/"):
+        out = m.s.run_cmd(command)
+        assert "rror" not in out and "not" not in out, out
+    there["NUMBER~2.BAK"] = there["Number 1 of many.txt"]
+    there["Number 1 of many.txt"] = there["Mixed.Txt"]
+
+    # Another user may look at Global files, and change nothing.
+    m.s.run_cmd("3:", expect_prompt=b"3A}")
+    for command in (f"N {d}:/x", f"U {encoded(top)}/Mixed.Txt", f"R {encoded(top)}|{d}:/x", f"M {d}:/x", f"K {encoded(top)}"):
+        out = m.s.run_cmd("FILETST " + command, expect_prompt=b"3A}")
+        assert "ERROR NoAccess" in out, out
+    m.s.run_cmd("0:", expect_prompt=b"0A}")
+    return there
+
+
+def check_written(disk: str, offset: int, wanted: dict[str, bytes | None], stage: str) -> None:
+    os.mkdir(stage)
+    run_tool(["mcopy", "-s", "-i", mtools_spec(disk, offset), "::New here", stage])
+    top = os.path.join(stage, "New here")
+    found: dict[str, bytes | None] = {}
+    for where, dirs, names in os.walk(top):
+        for name in dirs:
+            found[os.path.relpath(os.path.join(where, name), top)] = None
+        for name in names:
+            with open(os.path.join(where, name), "rb") as f:
+                found[os.path.relpath(os.path.join(where, name), top)] = f.read()
+    assert found == wanted, (sorted(found.items()), sorted(wanted.items()))
+
+
 def run_arch(tmp: str, label: str) -> None:
     arch, platform, elf_name, ext, qemu, tpamb = {
         "RV64": ("ARCH_RV64", "PLAT_QEMU_VIRT", "tdos-rv64.elf", "R64", ["qemu-system-riscv64", "-machine", "virt"], 16),
@@ -214,7 +294,7 @@ def run_arch(tmp: str, label: str) -> None:
                                     "0x80,(0x0101), 0x00,(0x0000), 0x01,(0x0000), 0x02,(0x0000)", tpamb=tpamb)
     drive_a = os.path.join(tmp, f"{label}_a")
     os.mkdir(drive_a)
-    for name in ("FILETST", "CD", "RMDIR", "MKDIR", "DRIVE", "TYPE", "USER", "SHUTDOWN"):
+    for name in ("FILETST", "CD", "RMDIR", "MKDIR", "DRIVE", "TYPE", "USER", "COPY", "RENAME", "SET", "SHUTDOWN"):
         shutil.copy(os.path.join(bin_dir, f"{name}.{ext}"), drive_a)
         os.setxattr(os.path.join(drive_a, f"{name}.{ext}"), "user.turbodos.attr", b"\x10")
     disks = make_disks(tmp, label)
@@ -260,13 +340,27 @@ def run_arch(tmp: str, label: str) -> None:
         s.run_cmd("0:", expect_prompt=b"0A}")
         out = s.run_cmd("DRIVE B:")
         assert "(FAT)" in out, out
+        assert before == [sha256_file(d) for d in disks[1:]], "reading has changed a disk"
+
+        written = [check_writing(m, d) for d in "BCD"]
+        s.run_cmd("SET C: ;+R")
+        for command in ("N C:/x", "U C:/README.TXT", "R C:/README.TXT|C:/x", "M C:/x"):
+            m.fails(command, "ReadOnlyDisk")
+        s.run_cmd("SET C: ;-R")
+        m.fails("R C:/README.TXT|B:/README.NEW", "OtherDrive")
+        rows = m.run("F D:/All that is left")
+        assert int(rows[0].split()[1]) > 1_000_000, rows
+        m.fails("N D:/One more", "DiskFull")
+        m.fails("M D:/A directory", "DiskFull")
         s.proc.stdin.write(b"SHUTDOWN\r")
         s.proc.stdin.flush()
         s.proc.wait(timeout=15.0)
     finally:
         s.close()
-    assert before == [sha256_file(d) for d in disks[1:]], "reading has changed a disk"
-    fsck(disks[0], PART_LBA * 512)
+    for i, disk in enumerate(disks):
+        offset = PART_LBA * 512 if i == 0 else 0
+        fsck(disk, offset)
+        check_written(disk, offset, written[i], os.path.join(tmp, f"{label}_{i}_out"))
     print(f"{label} files by path PASS", flush=True)
 
 

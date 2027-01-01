@@ -15,6 +15,8 @@ pub const MAX_UTF8: usize = MAX_NAME * 3;
 /// Of a short name in UTF-8.
 pub const MAX_SHORT_UTF8: usize = 12 * 3;
 const UNITS_PER_ENTRY: usize = 13;
+/// Where they are in an entry.
+const UNIT_OFFSETS = [UNITS_PER_ENTRY]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
 /// Entries that the longest name takes.
 pub const MAX_ENTRIES: usize = (MAX_NAME + UNITS_PER_ENTRY - 1) / UNITS_PER_ENTRY;
 
@@ -42,7 +44,7 @@ fn isBadUnit(u: u16) bool {
 }
 
 /// Dots and spaces at the end of a name don't count.
-fn trimmed(name: []const u16) []const u16 {
+pub fn trimmed(name: []const u16) []const u16 {
     var n = name.len;
     while (n > 0 and (name[n - 1] == '.' or name[n - 1] == ' ')) n -= 1;
     return name[0..n];
@@ -69,7 +71,7 @@ pub const LongName = struct {
 
         const start = (@as(usize, part) - 1) * UNITS_PER_ENTRY;
         var n: usize = 0;
-        for ([_]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 }) |off| {
+        for (UNIT_OFFSETS) |off| {
             const u = std.mem.readInt(u16, raw[off..][0..2], .little);
             if (last and u == 0) break;
             if (isBadUnit(u)) return self.reset();
@@ -171,26 +173,126 @@ pub fn match(wanted: []const u16, long: ?[]const u16, name11: *const [11]u8, fla
     return .none;
 }
 
+// --- New names ---
+
+/// How many entries a long name takes.
+pub fn entryCount(name: []const u16) usize {
+    return (name.len + UNITS_PER_ENTRY - 1) / UNITS_PER_ENTRY;
+}
+
+/// Makes one entry of a long name, `part` from 1. The highest part is the first on the disk.
+pub fn longEntry(name: []const u16, part: usize, sum: u8, out: *[32]u8) void {
+    out.* = @splat(0);
+    out[0] = @intCast(part);
+    if (part == entryCount(name)) out[0] |= LAST;
+    out[11] = 0x0F;
+    out[13] = sum;
+    for (UNIT_OFFSETS, (part - 1) * UNITS_PER_ENTRY..) |off, i| {
+        const u: u16 = if (i < name.len) name[i] else if (i == name.len) 0 else 0xFFFF;
+        std.mem.writeInt(u16, out[off..][0..2], u, .little);
+    }
+}
+
+pub fn isShortChar(c: u16) bool {
+    return switch (c) {
+        0...' ', '"', '*', '+', ',', '.', '/', ':', ';', '<', '=', '>', '?', '[', '\\', ']', '|' => false,
+        else => c < 0x7F,
+    };
+}
+
+/// What a new name becomes on the disk.
+pub const NewName = struct {
+    name11: [11]u8,
+    /// Byte 12 of the short entry.
+    flags: u8 = 0,
+    /// The short entry can't hold it: it needs the long ones too.
+    long: bool = true,
+    /// `name11` isn't the name itself, and gets `~1`, `~2` and so on.
+    numbered: bool = false,
+};
+
+/// A name of 8.3 characters is its own short name, and if each half has letters of one kind
+/// only, also without a long one. Others get up to eight of their characters in capitals, and
+/// `_` for each that can't be in one. That includes accented letters, although FAT allows
+/// them: a program with FCBs has 7 bits for a character.
+pub fn newName(name: []const u16) NewName {
+    if (plainName(name)) |plain| return plain;
+    var out: NewName = .{ .name11 = @splat(' '), .numbered = true };
+    var start: usize = 0;
+    while (start < name.len - 1 and (name[start] == '.' or name[start] == ' ')) start += 1;
+    const rest = name[start..];
+    const dot = std.mem.lastIndexOfScalar(u16, rest, '.');
+    putShort(rest[0 .. dot orelse rest.len], out.name11[0..8]);
+    if (dot) |d| putShort(rest[d + 1 ..], out.name11[8..11]);
+    return out;
+}
+
+fn putShort(part: []const u16, out: []u8) void {
+    var n: usize = 0;
+    for (part) |u| {
+        if (u == '.' or u == ' ') continue;
+        if (n == out.len) return;
+        out[n] = if (isShortChar(u)) std.ascii.toUpper(@intCast(u)) else '_';
+        n += 1;
+    }
+}
+
+fn plainName(name: []const u16) ?NewName {
+    const dot = std.mem.indexOfScalar(u16, name, '.');
+    const base = name[0 .. dot orelse name.len];
+    const ext = if (dot) |d| name[d + 1 ..] else name[name.len..];
+    if (base.len == 0 or base.len > 8 or ext.len > 3 or (dot != null and ext.len == 0)) return null;
+    var out: NewName = .{ .name11 = @splat(' '), .long = false };
+    for ([_][]const u16{ base, ext }, [_]usize{ 0, 8 }, [_]u8{ LOWER_NAME, LOWER_EXT }) |part, at, flag| {
+        var lower = false;
+        var upper = false;
+        for (part, at..) |u, i| {
+            if (!isShortChar(u)) return null;
+            const c: u8 = @intCast(u);
+            lower = lower or std.ascii.isLower(c);
+            upper = upper or std.ascii.isUpper(c);
+            out.name11[i] = std.ascii.toUpper(c);
+        }
+        if (lower and upper) out.long = true;
+        if (lower) out.flags |= flag;
+    }
+    if (out.long) out.flags = 0;
+    return out;
+}
+
+pub const MAX_NUMBER: u32 = 999_999;
+
+/// `LONGNAMETXT` and 12 give `LONGN~12TXT`.
+pub fn numberedName(base: *const [11]u8, number: u32) [11]u8 {
+    var buf: [8]u8 = undefined;
+    const tail = std.fmt.bufPrint(&buf, "~{d}", .{number}) catch unreachable;
+    var out = base.*;
+    const len = @min(std.mem.trimEnd(u8, base[0..8], " ").len, 8 - tail.len);
+    @memset(out[len..8], ' ');
+    @memcpy(out[len..][0..tail.len], tail);
+    return out;
+}
+
+/// The number that `numberedName` has used for this name, or null if it isn't of `base`.
+pub fn numberOf(base: *const [11]u8, name11: *const [11]u8) ?u32 {
+    const tilde = std.mem.lastIndexOfScalar(u8, name11[0..8], '~') orelse return null;
+    const digits = std.mem.trimEnd(u8, name11[tilde + 1 .. 8], " ");
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    const number = std.fmt.parseInt(u32, digits, 10) catch return null;
+    if (number > MAX_NUMBER or !std.mem.eql(u8, name11, &numberedName(base, number))) return null;
+    return number;
+}
+
 // --- Tests ---
 
 const t = std.testing;
 
 /// The entries of a long name, in the order of the disk.
-pub fn testEntries(name: []const u8, name11: *const [11]u8, out: [][32]u8) ![][32]u8 {
-    var units: [MAX_NAME + 14]u16 = @splat(0xFFFF);
-    const n = try std.unicode.utf8ToUtf16Le(&units, name);
-    const count = (n + 12) / 13;
-    if (n % 13 != 0) units[n] = 0;
-    for (0..count) |i| {
-        const part = count - i;
-        const e = &out[i];
-        e.* = @splat(0);
-        e[0] = @as(u8, @intCast(part)) | if (i == 0) LAST else 0;
-        e[11] = 0x0F;
-        e[13] = shortChecksum(name11);
-        for ([_]usize{ 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 }, 0..) |off, k|
-            std.mem.writeInt(u16, e[off..][0..2], units[(part - 1) * 13 + k], .little);
-    }
+fn testEntries(name: []const u8, name11: *const [11]u8, out: [][32]u8) ![][32]u8 {
+    var units: [MAX_NAME]u16 = undefined;
+    const long = units[0..try std.unicode.utf8ToUtf16Le(&units, name)];
+    const count = entryCount(long);
+    for (out[0..count], 0..) |*e, i| longEntry(long, count - i, shortChecksum(name11), e);
     return out[0..count];
 }
 
@@ -258,4 +360,42 @@ test "short names and matching" {
     const text = std.mem.sliceAsBytes(&long_ones);
     try t.expectError(error.NameTooLong, fromPath(text, &w));
     try t.expectEqual(255, (try fromPath(text[2..], &w)).len);
+}
+
+test "new names" {
+    var w: [MAX_NAME]u16 = undefined;
+    const Case = struct { []const u8, *const [11]u8, u8, bool, bool };
+    for ([_]Case{
+        .{ "README.TXT", "README  TXT", 0, false, false },
+        .{ "readme.txt", "README  TXT", LOWER_NAME | LOWER_EXT, false, false },
+        .{ "MAKE.txt", "MAKE    TXT", LOWER_EXT, false, false },
+        .{ "a1-2", "A1-2       ", LOWER_NAME, false, false },
+        .{ "Mixed.Txt", "MIXED   TXT", 0, true, false },
+        .{ "Long name for it.text", "LONGNAMETEX", 0, true, true },
+        .{ "a.b.c.d", "ABC     D  ", 0, true, true },
+        .{ ".profile", "PROFILE    ", 0, true, true },
+        .{ " x", "X          ", 0, true, true },
+        .{ "a+b.c", "A_B     C  ", 0, true, true },
+        .{ "Grün.txt", "GR_N    TXT", 0, true, true },
+        .{ "世界 😀.txt", "____    TXT", 0, true, true },
+        .{ "index.html", "INDEX   HTM", 0, true, true },
+        .{ "ninechars", "NINECHAR   ", 0, true, true },
+    }) |c| {
+        const got = newName(try fromPath(c[0], &w));
+        try t.expectEqualStrings(c[1], &got.name11);
+        try t.expectEqual(c[2], got.flags);
+        try t.expectEqual(c[3], got.long);
+        try t.expectEqual(c[4], got.numbered);
+    }
+    for ([_]struct { *const [11]u8, u32, *const [11]u8 }{
+        .{ "LONGNAMETXT", 1, "LONGNA~1TXT" },
+        .{ "LONGNAMETXT", 12, "LONGN~12TXT" },
+        .{ "LONGNAMETXT", 999_999, "L~999999TXT" },
+        .{ "AB      C  ", 7, "AB~7    C  " },
+    }) |c| {
+        try t.expectEqualStrings(c[2], &numberedName(c[0], c[1]));
+        try t.expectEqual(c[1], numberOf(c[0], c[2]).?);
+    }
+    for ([_]*const [11]u8{ "LONGNAM~TXT", "LONGNA~1TX ", "LONGN~01TXT", "LONGNB~1TXT", "LONGN~1 TXT", "LONGN~1XTXT" }) |other|
+        try t.expectEqual(null, numberOf("LONGNAMETXT", other));
 }

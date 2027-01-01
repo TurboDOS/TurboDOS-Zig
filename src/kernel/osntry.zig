@@ -275,9 +275,14 @@ pub fn lastReturnCode() u16 {
     return activeState().return_code;
 }
 
+fn uptimeSeconds() u64 {
+    return hal.ticks50Hz() / 50;
+}
+
 pub fn initSystem() void {
     local_clock = .{};
     vfs.setClockFn(localDosDateTime);
+    vfs.setUptimeFn(uptimeSeconds);
     vfs.resetRoVector();
 }
 
