@@ -1,5 +1,5 @@
 //! `SERVICE`: lists, starts and stops the services of this system, and shows
-//! what they have written.
+//! what they have written. It lists the drivers that came from files, too.
 
 const std = @import("std");
 const tdos = @import("libtdos");
@@ -20,6 +20,7 @@ fn list() usize {
     var e: service.Entry = .{};
     if (!service.get(0, &e)) {
         io.writeLine("No services");
+        listDrivers();
         return 0;
     }
     io.writeLine("NAME      STATE          TIME  RESTARTS  LAST END                COMMAND");
@@ -42,7 +43,32 @@ fn list() usize {
             cmd[0..@min(cmd.len, 15)],
         });
     }
+    listDrivers();
     return 0;
+}
+
+/// The drivers in files, if the system has looked for any.
+fn listDrivers() void {
+    var d: service.DriverEntry = .{};
+    if (!service.getDriver(0, &d)) return;
+    io.writeLine("");
+    io.writeLine("DRIVER    VERSION   STATE       DEVICE");
+    var i: usize = 0;
+    while (service.getDriver(i, &d)) : (i += 1) {
+        const version = std.mem.sliceTo(&d.version, 0);
+        const state = switch (d.state) {
+            .not_needed => "not needed",
+            .running => "running",
+            .failed => "failed",
+            _ => "?",
+        };
+        const whole = std.mem.sliceTo(&d.text, 0);
+        // What the device is. Its address and so on are in the log.
+        const text = if (d.state == .running) std.mem.sliceTo(whole, ',') else whole;
+        io.writeFmt("{s}  {s:<8}  {s:<10}  ", .{ &d.name, version, state });
+        if (d.vendor != 0) io.writeFmt("{x:0>4}:{x:0>4} ", .{ d.vendor, d.device });
+        io.writeFmt("{s}\r\n", .{text[0..@min(text.len, 37)]});
+    }
 }
 
 fn find(name: []const u8, out: *service.Entry) ?usize {

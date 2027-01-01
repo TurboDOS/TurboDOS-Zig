@@ -81,6 +81,10 @@ const logon = @import("logon.zig");
 const svcmgr = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("svcmgr.zig");
+const drvmgr = if (builtin.is_test) struct {
+    pub const enabled = false;
+    pub const Entry = [128]u8;
+} else @import("drvmgr.zig");
 const netfrm = if (builtin.is_test) struct {
     pub const enabled = false;
 } else @import("netfrm.zig");
@@ -1447,6 +1451,7 @@ fn waitCall(a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
 ///   bytes and up to 123 bytes
 /// - +3: for a service itself: report ready (`bh` = 1), or only ask (0).
 ///   `bx` = 1 when it should stop
+/// - +4: driver `dx` that came from a file (`drvmgr.Entry`) in the buffer
 fn serviceFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
     switch (req.func_bl -% svcmgr.MODULE_BASE) {
         0 => {
@@ -1464,6 +1469,12 @@ fn serviceFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
             b[4] = @intCast(n);
         },
         3 => req.bx_out = @intFromBool(svcmgr.ownStatus(req.arg_bh == 1) orelse return 0xFF),
+        4 => {
+            const b = buf orelse return 0xFF;
+            var entry: drvmgr.Entry = undefined;
+            if (!drvmgr.enabled or !drvmgr.entry(req.dx, &entry)) return 0xFF;
+            b.* = std.mem.asBytes(&entry).*;
+        },
         else => return 0xFF,
     }
     return 0;

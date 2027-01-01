@@ -12,6 +12,8 @@
 //!     NIGHTLY, OFF, DO NIGHTLY
 //!
 //! The command is the rest of the line, so it can hold commas and `;` options.
+//!
+//! `DRIVERS = K:/TEST` is not a service: it says where the files of the drivers are.
 
 const std = @import("std");
 
@@ -68,6 +70,7 @@ pub const LineError = error{
     CommandTooLong,
     LineTooLong,
     TooManyServices,
+    BadDrivers,
 };
 
 /// What to tell the user about a line that can't be used.
@@ -83,11 +86,51 @@ pub fn describe(err: LineError) []const u8 {
         error.CommandTooLong => "the command is too long",
         error.LineTooLong => "the line is too long",
         error.TooManyServices => "there are more than 8 services",
+        error.BadDrivers => "DRIVERS = needs a drive and a directory, as K:/DRIVERS, or OFF",
     };
 }
 
+/// What a line `DRIVERS = ` says.
+pub const Drivers = struct {
+    given: bool = false,
+    /// 1 is A, 0 the system disk.
+    drive: u8 = 0,
+    /// The directory, without a `/` in front.
+    path_buf: [MAX_PATH]u8 = undefined,
+    /// 0: load no drivers.
+    path_len: u8 = 0,
+
+    pub const MAX_PATH = 64;
+
+    pub fn path(self: *const Drivers) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    fn parse(raw: []const u8) LineError!Drivers {
+        var res: Drivers = .{ .given = true };
+        const comment = std.mem.indexOfScalar(u8, raw, ';') orelse raw.len;
+        var text = std.mem.trim(u8, raw[0..comment], " \t");
+        if (std.ascii.eqlIgnoreCase(text, "OFF")) return res;
+        if (text.len >= 2 and text[1] == ':') {
+            const letter = std.ascii.toUpper(text[0]);
+            if (letter < 'A' or letter > 'P') return error.BadDrivers;
+            res.drive = letter - 'A' + 1;
+            text = text[2..];
+        }
+        text = std.mem.trim(u8, text, "/\\");
+        if (text.len == 0 or text.len > MAX_PATH) return error.BadDrivers;
+        for (text, res.path_buf[0..text.len]) |c, *o| {
+            if (c <= ' ' or c > '~' or std.mem.indexOfScalar(u8, ":,*?=\"", c) != null) return error.BadDrivers;
+            o.* = if (c == '\\') '/' else std.ascii.toUpper(c);
+        }
+        res.path_len = @intCast(text.len);
+        return res;
+    }
+};
+
 /// The services so far, in the order of the file.
 pub const Table = struct {
+    drivers: Drivers = .{},
     defs: [MAX_SERVICES]Definition = @splat(.{}),
     count: usize = 0,
 
@@ -103,6 +146,13 @@ pub const Table = struct {
     pub fn addLine(self: *Table, raw: []const u8) LineError!bool {
         const line = std.mem.trim(u8, raw, " \t\r\n");
         if (line.len == 0 or line[0] == ';') return false;
+
+        if (std.mem.indexOfScalar(u8, line, '=')) |at| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, line[0..at], " \t"), "DRIVERS")) {
+                self.drivers = try Drivers.parse(line[at + 1 ..]);
+                return false;
+            }
+        }
 
         const comma1 = std.mem.indexOfScalar(u8, line, ',') orelse return error.MissingFields;
         const comma2 = std.mem.indexOfScalarPos(u8, line, comma1 + 1, ',') orelse return error.MissingFields;
@@ -291,6 +341,25 @@ test "services file: fields, options, comments and commands with commas" {
     try std.testing.expectEqual(Options{ .restart = true, .after = 0 }, telnet.options);
     try std.testing.expectEqual(Options{}, t.defs[2].options);
     try std.testing.expect(t.defs[3].options.off);
+}
+
+test "services file: where the drivers are" {
+    var t: Table = .{};
+    try std.testing.expect(!t.drivers.given);
+    try std.testing.expect(!try t.addLine("drivers = k:/Test/new ; for a try\r"));
+    try std.testing.expect(t.drivers.given and t.drivers.drive == 11);
+    try std.testing.expectEqualStrings("TEST/NEW", t.drivers.path());
+    for ([_][]const u8{ "DRIVERS=", "DRIVERS=K:", "DRIVERS=Q:/X", "DRIVERS=K:/A B", "DRIVERS=/*", "DRIVERS=/" ++ @as([65]u8, @splat('A')) }) |bad| {
+        try std.testing.expectError(error.BadDrivers, t.addLine(bad));
+    }
+    try std.testing.expectEqualStrings("TEST/NEW", t.drivers.path());
+    _ = try t.addLine("DRIVERS=\\NEW");
+    try std.testing.expect(t.drivers.drive == 0 and t.drivers.path().len == 3);
+    _ = try t.addLine("DRIVERS = OFF");
+    try std.testing.expect(t.drivers.given and t.drivers.path().len == 0);
+    // A service can have that name.
+    try std.testing.expect(try t.addLine("DRIVERS, MEM=4, X"));
+    try std.testing.expectEqual(@as(usize, 1), t.count);
 }
 
 test "services file: a bad line is refused and changes nothing" {
