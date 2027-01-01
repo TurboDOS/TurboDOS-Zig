@@ -8,6 +8,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const netreq = @import("../netreq.zig");
+const netdir = @import("../netdir.zig");
 
 pub const Error = error{
     PathTooLong,
@@ -261,21 +262,17 @@ pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
 const OWN_DIRECTORY = 1;
 const OWN_DONE = 2;
 
-/// The drives where a process has a directory of its own that is not the root.
-var own_directories: [256]u16 = @splat(0);
-
-/// A reply to `CHDIR`.
-fn noteChdir(drv: u8, regs: *const netreq.Regs, root: bool) void {
+/// A reply to `CHDIR path`, which was sent in the link epoch `epoch`.
+fn noteChdir(drv: u8, regs: *const netreq.Regs, path: []const u8, epoch: u64) void {
     if (regs.al != 0 or regs.dh != OWN_DONE) return;
     const session = netreq.currentSession() catch return;
-    const bit = @as(u16, 1) << @intCast(drv & 0x0F);
-    if (root) own_directories[session.pid] &= ~bit else own_directories[session.pid] |= bit;
+    netdir.note(session.pid, drv, session.drives[drv & 0x0F].target, path, epoch);
 }
 
 /// If this session, or an earlier process with its number, has left the root of a drive.
 pub fn hasOwnDirectory(drv: u8) bool {
     const session = netreq.currentSession() catch return false;
-    return own_directories[session.pid] & @as(u16, 1) << @intCast(drv & 0x0F) != 0;
+    return netdir.isAway(session.pid, drv);
 }
 
 /// `T-41 FATDIR` subfunction with NUL-terminated path (`0=CHDIR`, `3=MKDIR`, `4=RMDIR`).
@@ -296,11 +293,11 @@ pub fn fatdirPathOp(drv: u8, sub: u8, path: []const u8) Error!u8 {
         .dl = idx,
         .dh = if (sub == 0) OWN_DIRECTORY else 0,
     };
-    netreq.callTFunction(&regs, null, &dma_in, &dma_out) catch |err| {
+    const epoch = netreq.callTFunctionEpoch(&regs, null, &dma_in, &dma_out) catch |err| {
         if (err == error.PeerRestarted) fatdir_base_cache[idx] = .{};
         return err;
     };
-    if (sub == 0) noteChdir(idx, &regs, std.mem.eql(u8, path, "/"));
+    if (sub == 0) noteChdir(idx, &regs, path, epoch);
     return regs.al;
 }
 
@@ -377,9 +374,12 @@ pub fn userFunc(
     // `FATDIR` has base 1 on every server, so this is `CHDIR`.
     const chdir = func_bl == 1 and regs.dh == 0;
     if (chdir) regs.dh = OWN_DIRECTORY;
-    try netreq.callTFunction(&regs, null, dma_in orelse &empty_dma, dma_out);
+    // The reply may go to the same buffer.
+    const path = (dma_in orelse &empty_dma).*;
+    const epoch = try netreq.callTFunctionEpoch(&regs, null, &path, dma_out);
     if (chdir) {
-        noteChdir(if (route_ch & 0xF0 == 0x10) route_ch else regs.dl, &regs, false);
+        const len = std.mem.indexOfScalar(u8, &path, 0) orelse path.len;
+        noteChdir(if (route_ch & 0xF0 == 0x10) route_ch else regs.dl, &regs, path[0..len], epoch);
         regs.dh = 0;
     }
     return regs;

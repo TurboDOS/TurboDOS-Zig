@@ -15,6 +15,10 @@
 //!   12-byte response -> waits for real reply.
 //! - `PRCREP` unpacks returned registers, copies 35 FCB bytes to `fcb[1..36]`
 //!   while preserving `fcb[0]`, and copies optional 128-byte DMA record.
+//! - A server that stops answering while a program uses one of its drives is a
+//!   drive that is not ready: `Not Ready Error, Drive X [Retry, Abort]`. In
+//!   `NETREQ.A` such a call ends with `AL = 0xFF`, which to most programs means
+//!   "no more files" or "file not found".
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,6 +26,7 @@ const builtin = @import("builtin");
 const hal = if (builtin.is_test) TestHal else @import("hal");
 const dspchr = if (builtin.is_test) TestDspchr else @import("dspchr.zig");
 const sysgen_par = @import("sysgen_par.zig");
+const netdir = @import("netdir.zig");
 const link_v3 = if (builtin.is_test) TestLink else @import("link_v3.zig");
 const msgfmt = @import("msgfmt.zig");
 const netmgr = if (builtin.is_test) TestNetMgr else @import("netmgr.zig");
@@ -45,6 +50,7 @@ pub const Error = error{
     PeerCrashed,
     PeerRestarted,
     TxFailed,
+    EpochOver,
 };
 
 pub const Regs = struct {
@@ -73,6 +79,29 @@ comptime {
 /// Operator prompt callback for 20-byte `SVERR` remote disk error reports.
 /// Must return `'R'` (retry), `'I'` (ignore), or `'A'` (abort).
 pub const DiskErrorHandler = *const fn (info: *const DiskErrorInfo, server_node: u16) u8;
+
+/// The search (C-17) whose matches the server hands out with C-18. The server
+/// loses its place when it restarts or gives up this machine, and would then
+/// answer C-18 with "no more files".
+const Search = struct {
+    active: bool = false,
+    lost: bool = false,
+    did: u16 = 0,
+    /// `link_v3.crashEpoch()` before C-17 was sent.
+    epoch: u64 = 0,
+    fcb: [36]u8 = @splat(0),
+    current_drive: u8 = 0,
+    user: u8 = 0,
+    /// Matches handed out so far, and the last of them.
+    count: u32 = 0,
+    last: [32]u8 = @splat(0),
+
+    fn note(self: *Search, al: u8, rec: *const [128]u8) void {
+        if (al > 3) return;
+        self.count += 1;
+        @memcpy(&self.last, rec[@as(usize, al) * 32 ..][0..32]);
+    }
+};
 
 pub const ServerEntry = struct {
     did: u16 = 0,
@@ -104,6 +133,9 @@ pub const Session = struct {
     srhdrv: u8 = 0,
     servers: [MAX_SERVERS]ServerEntry = @splat(.{}),
     server_count: usize = 0,
+    /// A system call of a program is being worked on, so there is somebody to ask.
+    in_program_call: bool = false,
+    search: Search = .{},
 
     pub fn initFromConfig(pid: u8, cfg: sysgen_par.SysConfig) Session {
         const priv = (cfg.autusr & 0x80) != 0;
@@ -148,6 +180,8 @@ pub const Session = struct {
     }
 
     pub fn forgetServer(self: *Session, did: u16) void {
+        if (self.search.did == did) self.search.lost = true;
+        netdir.serverLost(self.pid, did);
         var i: usize = 0;
         while (i < self.server_count) {
             if (self.servers[i].did == did) {
@@ -507,6 +541,7 @@ fn mapNetmgrError(err: netmgr.Error) Error {
         error.PeerCrashed => error.PeerCrashed,
         error.PeerRestarted => error.PeerRestarted,
         error.TxFailed => error.TxFailed,
+        error.EpochOver => error.EpochOver,
     };
 }
 
@@ -520,6 +555,19 @@ pub fn exchangeRaw(
     fcb: ?*[36]u8,
     dma_out: ?*[128]u8,
 ) Error!void {
+    return exchange(session, dest_did, req, regs, fcb, dma_out, null);
+}
+
+/// With `epoch`, the request is sent only in that link epoch.
+fn exchange(
+    session: *Session,
+    dest_did: u16,
+    req: []const u8,
+    regs: *Regs,
+    fcb: ?*[36]u8,
+    dma_out: ?*[128]u8,
+    epoch: ?u64,
+) Error!void {
     if (req.len < msgfmt.MSG_HDR_LEN) return error.InvalidLength;
 
     const local_node = readLe16(req[4..6]);
@@ -528,7 +576,7 @@ pub fn exchangeRaw(
     const mbx = netmgr.openMailbox(opr, local_node, dest_did) catch |err| return mapNetmgrError(err);
     defer netmgr.closeMailbox(mbx);
 
-    netmgr.sendNoWait(req) catch |err| {
+    netmgr.sendNoWaitIn(req, epoch) catch |err| {
         if (err == error.PeerCrashed or err == error.PeerRestarted) {
             session.forgetServer(dest_did);
         }
@@ -564,12 +612,157 @@ pub fn exchangeRaw(
     }
 }
 
-/// High-level helper for Step 1.5 (`vfs.zig` / `tdfsd_fs.zig`): sends a C-function over the network.
+/// `FATDIR` has base 1 on every server.
+const FATDIR_CHDIR = 1;
+
+/// Marks the start and the end of a program's system call (`Session.in_program_call`).
+pub fn setInProgramCall(on: bool) void {
+    (currentSession() catch return).in_program_call = on;
+}
+
+/// The server of drive `drv` (0 = A) doesn't answer: asks the user of the program
+/// what to do. Returns to try again. The kernel's own calls get the error itself.
+fn askAboutServer(session: *Session, drv: u8, err: Error) Error!void {
+    switch (err) {
+        error.LinkDown, error.PeerCrashed, error.PeerRestarted, error.TxFailed => {},
+        error.EpochOver => return, // it wasn't sent
+        else => return err,
+    }
+    if (!session.in_program_call) return err;
+    const did: u16 = switch (resolveTableEntry(session.drives, drv)) {
+        .remote => |r| r.did,
+        else => return err,
+    };
+    const info: DiskErrorInfo = .{ .err_type = 2, .drive = drv & 0x0F, .track = 0, .sector = 0, .count = 0 };
+    const choice = promptDiskError(&info, did) orelse return err;
+    if (choice != 'R') return error.ServerAbort;
+}
+
+/// The drive that a request for a T-function names, or null. T-19 is left out:
+/// its callers tell a server that is gone from a drive that isn't there.
+fn driveOfTFunction(regs: *const Regs, fcb: ?*const [36]u8, current_drive: u8) ?u8 {
+    return switch (regs.cl) {
+        11, 21, 25, 26, 42 => regs.dl & 0x0F,
+        41 => if (regs.ch >> 4 == 1) regs.ch & 0x0F else null,
+        44...49 => driveOfFcb(fcb orelse return null, current_drive),
+        else => null,
+    };
+}
+
+fn driveOfFcb(fcb: *const [36]u8, current_drive: u8) u8 {
+    const raw = fcb[0] & 0x7F;
+    return (if (raw == 0 or raw == '?') current_drive else raw - 1) & 0x0F;
+}
+
+/// Sends a C-function to the server of the drive in `fcb`.
 pub fn callCFunction(
     regs: *Regs,
     fcb: ?*[36]u8,
     dma_in: ?*const [128]u8,
     dma_out: ?*[128]u8,
+) Error!void {
+    const session = try currentSession();
+    const drv = driveOfFcb(fcb orelse return sendCFunction(regs, fcb, dma_in, dma_out, null), session.current_drive);
+    while (true) {
+        const epoch = link_v3.crashEpoch();
+        const res = if (restoreDirectory(session, drv, epoch)) |_| switch (regs.cl) {
+            17 => searchFirst(session, regs, fcb.?, dma_out, epoch),
+            18 => searchNext(session, regs, fcb.?, dma_out, epoch),
+            else => sendCFunction(regs, fcb, dma_in, dma_out, epoch),
+        } else |err| err;
+        return res catch |err| {
+            try askAboutServer(session, drv, err);
+            continue;
+        };
+    }
+}
+
+/// Takes the process back to its directory on drive `drv`, if the server has forgotten it.
+fn restoreDirectory(session: *Session, drv: u8, epoch: u64) Error!void {
+    var path: [128]u8 = undefined;
+    const found = switch (netdir.state(session.pid, drv, epoch, &path)) {
+        .ok => return,
+        .lost => |p| blk: {
+            var regs: Regs = .{ .cl = 41, .ch = 0x10 | drv, .bl = FATDIR_CHDIR, .dl = drv, .dh = 1 };
+            var reply: [128]u8 = undefined;
+            try sendTFunction(&regs, null, &path, &reply, epoch);
+            if (regs.al == 0) netdir.note(session.pid, drv, session.drives[drv].target, p, epoch);
+            break :blk regs.al == 0;
+        },
+        .unknown => false,
+    };
+    if (found) return;
+    // The directory has gone. The process is in the root now: a program that
+    // doesn't know must not go on there.
+    netdir.forget(session.pid, drv);
+    if (session.in_program_call) return error.ServerAbort;
+}
+
+fn searchFirst(session: *Session, regs: *Regs, fcb: *[36]u8, dma_out: ?*[128]u8, epoch: u64) Error!void {
+    const search = &session.search;
+    search.active = false;
+    const pattern = fcb.*;
+    const rec = dma_out orelse return error.MissingRecord;
+    const target = try resolveFcbDrive(session.drives, pattern[0], session.current_drive);
+    try sendCFunction(regs, fcb, null, rec, epoch);
+    search.* = .{
+        .active = true,
+        .did = target.did,
+        .epoch = epoch,
+        .fcb = pattern,
+        .current_drive = session.current_drive,
+        .user = session.user,
+    };
+    search.note(regs.al, rec);
+}
+
+fn searchNext(session: *Session, regs: *Regs, fcb: *[36]u8, dma_out: ?*[128]u8, epoch: u64) Error!void {
+    const search = &session.search;
+    const rec = dma_out orelse return error.MissingRecord;
+    const target = try resolveFcbDrive(session.drives, fcb[0], session.current_drive);
+    if (!search.active or target.did != search.did) return sendCFunction(regs, fcb, null, rec, epoch);
+    if (search.lost or search.epoch != epoch) try searchAgain(session, epoch);
+    try sendCFunction(regs, fcb, null, rec, epoch);
+    search.note(regs.al, rec);
+}
+
+/// Repeats a lost search up to the match that the program got last. If that
+/// isn't in its place any more, files have come or gone: going on would leave
+/// some out or repeat them.
+fn searchAgain(session: *Session, epoch: u64) Error!void {
+    const search = &session.search;
+    const drive = session.current_drive;
+    const user = session.user;
+    session.current_drive = search.current_drive;
+    session.user = search.user;
+    defer session.current_drive = drive;
+    defer session.user = user;
+
+    search.lost = true;
+    var fcb = search.fcb;
+    var rec: [128]u8 = undefined;
+    var al: u8 = 0xFF;
+    for (0..@max(search.count, 1)) |i| {
+        var regs: Regs = .{ .cl = if (i == 0) 17 else 18 };
+        try sendCFunction(&regs, &fcb, null, &rec, epoch);
+        al = regs.al;
+        if (al > 3) break;
+    }
+    if (search.count != 0) {
+        // User, name and extent
+        if (al > 3 or !std.mem.eql(u8, rec[@as(usize, al) * 32 ..][0..13], search.last[0..13]))
+            return error.PeerRestarted;
+    }
+    search.epoch = epoch;
+    search.lost = false;
+}
+
+fn sendCFunction(
+    regs: *Regs,
+    fcb: ?*[36]u8,
+    dma_in: ?*const [128]u8,
+    dma_out: ?*[128]u8,
+    epoch: ?u64,
 ) Error!void {
     const fcd = msgfmt.cFnFmt(regs.cl);
     if (fcd == 0) return error.NotRemoteFunction;
@@ -601,15 +794,55 @@ pub fn callCFunction(
         &req_buf,
     );
 
-    try exchangeRaw(session, dest_did, req_buf[0..req_len], regs, fcb, dma_out);
+    try exchange(session, dest_did, req_buf[0..req_len], regs, fcb, dma_out, epoch);
 }
 
-/// High-level helper for Step 1.5 (`vfs.zig` / `tdfsd_fs.zig`): sends a T-function over the network.
+/// Sends a T-function to the server that it is for.
 pub fn callTFunction(
     regs: *Regs,
     fcb: ?*[36]u8,
     dma_in: ?*const [128]u8,
     dma_out: ?*[128]u8,
+) Error!void {
+    _ = try callTFunctionEpoch(regs, fcb, dma_in, dma_out);
+}
+
+/// The same, and returns the link epoch in which it was done.
+pub fn callTFunctionEpoch(
+    regs: *Regs,
+    fcb: ?*[36]u8,
+    dma_in: ?*const [128]u8,
+    dma_out: ?*[128]u8,
+) Error!u64 {
+    while (true) {
+        const epoch = link_v3.crashEpoch();
+        const session = try currentSession();
+        const drv = driveOfTFunction(regs, fcb, session.current_drive) orelse {
+            try sendTFunction(regs, fcb, dma_in, dma_out, null);
+            return epoch;
+        };
+        const chdir = regs.cl == 41 and regs.bl == FATDIR_CHDIR;
+        const ready = if (chdir and netdir.isAbsolute(dma_in orelse "")) {} else restoreDirectory(session, drv, epoch);
+        const res = if (ready) |_| sendTFunction(regs, fcb, dma_in, dma_out, epoch) else |err| err;
+        res catch |err| {
+            // `DH` = 1: for this process only
+            if (chdir and regs.dh == 1) switch (err) {
+                error.LinkDown, error.PeerCrashed, error.PeerRestarted, error.TxFailed => netdir.unsure(session.pid, drv, session.drives[drv].target, dma_in orelse ""),
+                else => {},
+            };
+            try askAboutServer(session, drv, err);
+            continue;
+        };
+        return epoch;
+    }
+}
+
+fn sendTFunction(
+    regs: *Regs,
+    fcb: ?*[36]u8,
+    dma_in: ?*const [128]u8,
+    dma_out: ?*[128]u8,
+    epoch: ?u64,
 ) Error!void {
     if (regs.cl == 0) {
         try resetSession();
@@ -728,12 +961,13 @@ pub fn callTFunction(
         &req_buf,
     );
 
-    try exchangeRaw(session, dest_did, req_buf[0..req_len], regs, fcb, dma_out);
+    try exchange(session, dest_did, req_buf[0..req_len], regs, fcb, dma_out, epoch);
 }
 
 /// `RSTFCN` (`T-0`): sends a `FCD_LAST` logoff message to every contacted server
 /// in `session` (using `session.pid` on the wire) and clears its server list.
 pub fn resetSessionFor(session: *Session) Error!void {
+    session.search.active = false;
     const local_node = link_v3.myNode();
 
     var first_err: ?Error = null;
@@ -816,8 +1050,14 @@ const TestDspchr = struct {
 const TestLink = struct {
     var node: u16 = 0x0120;
 
+    var epoch: u64 = 0;
+
     pub fn myNode() u16 {
         return node;
+    }
+
+    pub fn crashEpoch() u64 {
+        return epoch;
     }
 };
 
@@ -831,6 +1071,7 @@ const TestNetMgr = struct {
         PeerCrashed,
         PeerRestarted,
         TxFailed,
+        EpochOver,
     };
 
     pub const Mailbox = struct {
@@ -879,6 +1120,11 @@ const TestNetMgr = struct {
     pub fn closeMailbox(_: *Mailbox) void {}
 
     pub fn sendNoWait(msg: []const u8) TestNetMgr.Error!void {
+        return sendNoWaitIn(msg, null);
+    }
+
+    pub fn sendNoWaitIn(msg: []const u8, epoch: ?u64) TestNetMgr.Error!void {
+        if (epoch) |e| if (e != TestLink.epoch) return error.EpochOver;
         if (sent_count >= sent_msgs.len) return error.TxFailed;
         @memcpy(sent_msgs[sent_count][0..msg.len], msg);
         sent_lens[sent_count] = msg.len;
@@ -1270,4 +1516,179 @@ test "netreq C-42/43 CH count, T-21 BX zeroing, PRCREP DX preservation, and 9th 
     var wire9: [msgfmt.MSG_MAX_LEN]u8 = undefined;
     _ = try buildRequest(&sess, 0x0120, 0x02AA, false, .{ .cl = 10 }, null, 0, null, &wire9);
     try std.testing.expect((wire9[10] & msgfmt.FCD_FIRST) == 0);
+}
+
+const TestAsk = struct {
+    var asked: u32 = 0;
+    var retries: u32 = 0;
+    var last_info: DiskErrorInfo = undefined;
+    var last_node: u16 = 0;
+
+    fn answer(info: *const DiskErrorInfo, server_node: u16) u8 {
+        asked += 1;
+        last_info = info.*;
+        last_node = server_node;
+        if (retries == 0) return 'A';
+        retries -= 1;
+        return 'R';
+    }
+
+    /// B: is drive A: of the server.
+    fn begin(answers: u32) void {
+        TestNetMgr.reset();
+        TestDspchr.pid = 7;
+        TestLink.node = 0x0120;
+        sysgen_par.sys_config.dskast[1] = .{ .flag = 0x80, .target = 0x0101 };
+        init();
+        setDiskErrorHandler(answer);
+        asked = 0;
+        retries = answers;
+    }
+
+    /// The reply to C-17 or C-18: a file with the one-letter name `name`, or no more.
+    fn pushFound(name: ?u8) void {
+        var msg: [184]u8 = @splat(0);
+        msg[0] = 184;
+        msg[10] = msgfmt.FCD_REPLY | msgfmt.FCD_REP_FCB | msgfmt.FCD_REP_REC;
+        msg[11] = if (name == null) 0xFF else 1;
+        const rec = msg[184 - 128 ..];
+        @memset(rec, 0xE5);
+        if (name) |c| {
+            rec[32] = 0;
+            @memcpy(rec[33..44], "           ");
+            rec[33] = c;
+        }
+        TestNetMgr.pushReply(&msg);
+    }
+
+    fn search(func: u8, fcb: *[36]u8) Error!?u8 {
+        var regs: Regs = .{ .cl = func };
+        var rec: [128]u8 = undefined;
+        try callCFunction(&regs, fcb, null, &rec);
+        return if (regs.al > 3) null else rec[@as(usize, regs.al) * 32 + 1];
+    }
+
+    fn sentFunctions(expected: []const u8) !void {
+        try std.testing.expectEqual(expected.len, TestNetMgr.sent_count);
+        for (expected, 0..) |func, i| try std.testing.expectEqual(func, TestNetMgr.sent_msgs[i][12]);
+    }
+};
+
+test "a server that stops answering is a drive that isn't ready, for programs only" {
+    const saved_cfg = sysgen_par.sys_config;
+    defer sysgen_par.sys_config = saved_cfg;
+    defer setDiskErrorHandler(null);
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 2;
+    @memcpy(fcb[1..12], "???????????");
+
+    // The kernel's own call: the error, and no question.
+    TestAsk.begin(0);
+    TestNetMgr.pushError(error.PeerCrashed);
+    try std.testing.expectError(error.PeerCrashed, TestAsk.search(17, &fcb));
+    try std.testing.expectEqual(@as(u32, 0), TestAsk.asked);
+
+    // A program's call: Retry sends it again, Abort ends the program.
+    TestAsk.begin(1);
+    setInProgramCall(true);
+    TestNetMgr.pushError(error.PeerCrashed);
+    TestNetMgr.pushError(error.LinkDown);
+    try std.testing.expectError(error.ServerAbort, TestAsk.search(17, &fcb));
+    try std.testing.expectEqual(@as(u32, 2), TestAsk.asked);
+    try std.testing.expectEqual(@as(u8, 2), TestAsk.last_info.err_type);
+    try std.testing.expectEqual(@as(u8, 1), TestAsk.last_info.drive);
+    try std.testing.expectEqual(@as(u16, 0x0101), TestAsk.last_node);
+    try TestAsk.sentFunctions(&.{ 17, 17 });
+
+    // T-41 for drive B is asked about, T-19 reports the error itself.
+    TestAsk.begin(0);
+    setInProgramCall(true);
+    TestNetMgr.pushError(error.LinkDown);
+    var regs: Regs = .{ .cl = 41, .ch = 0x11, .bl = 1 };
+    var rec: [128]u8 = @splat(0);
+    try std.testing.expectError(error.ServerAbort, callTFunction(&regs, null, &rec, &rec));
+    TestNetMgr.pushError(error.LinkDown);
+    regs = .{ .cl = 19, .dl = 1 };
+    try std.testing.expectError(error.LinkDown, callTFunction(&regs, null, null, null));
+    try std.testing.expectEqual(@as(u32, 1), TestAsk.asked);
+}
+
+test "C-18 repeats a search that the server has lost" {
+    const saved_cfg = sysgen_par.sys_config;
+    defer sysgen_par.sys_config = saved_cfg;
+    defer setDiskErrorHandler(null);
+    defer TestLink.epoch = 0;
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 2;
+    @memcpy(fcb[1..12], "???????????");
+
+    // The link breaks on the third call. Retry begins again and goes on after B.
+    TestAsk.begin(1);
+    setInProgramCall(true);
+    TestAsk.pushFound('A');
+    TestAsk.pushFound('B');
+    try std.testing.expectEqual(@as(?u8, 'A'), try TestAsk.search(17, &fcb));
+    try std.testing.expectEqual(@as(?u8, 'B'), try TestAsk.search(18, &fcb));
+    TestNetMgr.pushError(error.PeerCrashed);
+    for ("ABC") |c| TestAsk.pushFound(c);
+    try std.testing.expectEqual(@as(?u8, 'C'), try TestAsk.search(18, &fcb));
+    try std.testing.expectEqual(@as(u32, 1), TestAsk.asked);
+    try TestAsk.sentFunctions(&.{ 17, 18, 18, 17, 18, 18 });
+
+    // The server restarts between two calls: nobody needs to be asked.
+    TestNetMgr.reset();
+    TestLink.epoch += 1;
+    for ("ABC") |c| TestAsk.pushFound(c);
+    TestAsk.pushFound(null);
+    try std.testing.expectEqual(@as(?u8, null), try TestAsk.search(18, &fcb));
+    try TestAsk.sentFunctions(&.{ 17, 18, 18, 18 });
+
+    // A file before the last one has gone meanwhile: no silent gap.
+    TestNetMgr.reset();
+    TestLink.epoch += 1;
+    for ("ACD") |c| TestAsk.pushFound(c);
+    try std.testing.expectError(error.ServerAbort, TestAsk.search(18, &fcb));
+    try std.testing.expectEqual(@as(u32, 2), TestAsk.asked);
+}
+
+test "the directory on a server drive is set again after the link was lost" {
+    const saved_cfg = sysgen_par.sys_config;
+    defer sysgen_par.sys_config = saved_cfg;
+    defer setDiskErrorHandler(null);
+    defer TestLink.epoch = 0;
+    netdir.testReset();
+    defer netdir.testReset();
+
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = 2;
+    @memcpy(fcb[1..12], "ONE     TXT");
+    var done: [56]u8 = @splat(0);
+    done[0] = 56;
+    done[10] = msgfmt.FCD_REPLY | msgfmt.FCD_REP_FCB;
+
+    TestAsk.begin(0);
+    setInProgramCall(true);
+    netdir.note(7, 1, 0x0101, "SUB", 0);
+    TestLink.epoch = 1;
+    TestNetMgr.pushReply(done[0..56]); // CHDIR
+    TestNetMgr.pushReply(&done);
+    TestNetMgr.pushReply(&done);
+    for (0..2) |_| {
+        var regs: Regs = .{ .cl = 19 };
+        try callCFunction(&regs, &fcb, null, null);
+    }
+    try TestAsk.sentFunctions(&.{ 41, 19, 19 });
+    try std.testing.expect(std.mem.indexOf(u8, TestNetMgr.sent_msgs[0][0..TestNetMgr.sent_lens[0]], "/SUB\x00") != null);
+
+    // It has gone: nothing is deleted in the root. After that the program has ended.
+    TestNetMgr.reset();
+    TestLink.epoch = 2;
+    done[11] = 3;
+    TestNetMgr.pushReply(&done);
+    var regs: Regs = .{ .cl = 19 };
+    try std.testing.expectError(error.ServerAbort, callCFunction(&regs, &fcb, null, null));
+    try TestAsk.sentFunctions(&.{41});
+    try std.testing.expect(!netdir.isAway(7, 1));
 }

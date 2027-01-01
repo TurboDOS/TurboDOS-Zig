@@ -203,6 +203,20 @@ Each session has its own drives, allowed user areas and search drive, which a pr
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_drives.py
 ```
 
+## When the server stops answering
+
+A program that uses a server drive while the server doesn't answer gets TurboDOS's question for a drive that isn't ready:
+
+    Not Ready Error, Drive A (node 0x0101) [Retry, Abort]
+
+`R` tries again. When the server is back, the command goes on where it stopped, in the directory it was in, also if `tdfsd` was started again. `A` ends the program. A session that nobody looks at takes `A` by itself, as with other disk errors. If the directory no longer exists, or the files being listed have changed meanwhile, the command can't go on and ends.
+
+The original `NETREQ.A` returns `AL = 0xFF` instead, which `DIR` and `COPY *.*` take for "no more files": they leave files out without an error.
+
+```bash
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_server_gone.py
+```
+
 ## Automatic loading (`COLDSTRT.AUT` / `WARMSTRT.AUT` / `AUTOLOAD`)
 
 The commands in `COLDSTRT.AUT` run once when the machine has started, and those in `WARMSTRT.AUT` each time a session would ask for a command. `AUTOLOAD` writes such files. See `docs/TURBODOS_ZIG_AUTOLOAD.md`.
