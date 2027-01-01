@@ -14,6 +14,7 @@ const std = @import("std");
 const uefi = std.os.uefi;
 const efi_info = @import("efi_info.zig");
 const pvh = @import("pvh.zig");
+const framebuffer = @import("framebuffer");
 
 const MIB = 1 << 20;
 const PAGE = 4096;
@@ -107,24 +108,51 @@ comptime {
 var boot: *uefi.tables.BootServices = undefined;
 var map_buf: [64 * 1024]u8 align(16) = undefined;
 
+/// Messages are drawn in the picture, as the kernel does it: the console of some
+/// firmwares can't be seen. Without a picture they go to that console.
+const Screen = framebuffer.Screen(80, 25);
+var screen: Screen = undefined;
+var drawing = false;
+var cells: [80 * 25]u16 = @splat(0x0720);
+var column: usize = 0;
+
 fn print(comptime fmt: []const u8, args: anytype) void {
-    const out = uefi.system_table.con_out orelse return;
     var bytes: [256]u8 = undefined;
     const text = std.fmt.bufPrint(&bytes, fmt, args) catch return;
+    if (drawing) {
+        for (text) |c| {
+            if (c == '\r') continue;
+            if (c != '\n') {
+                cells[24 * 80 + column] = 0x0700 | @as(u16, c);
+                column += 1;
+            }
+            if (c == '\n' or column == 80) {
+                @memmove(cells[0 .. 24 * 80], cells[80..]);
+                @memset(cells[24 * 80 ..], 0x0720);
+                column = 0;
+            }
+        }
+        return screen.show(&cells, null);
+    }
+    const out = uefi.system_table.con_out orelse return;
     var wide: [257]u16 = undefined;
     for (text, 0..) |c, i| wide[i] = c;
     wide[text.len] = 0;
     _ = out.outputString(wide[0..text.len :0]) catch {};
 }
 
-/// Says what is wrong, and goes back to the firmware after a key or a minute.
+/// Says what is wrong, and goes back to the firmware after a key or four minutes.
 fn fail(comptime fmt: []const u8, args: anytype) uefi.Status {
-    print("\r\n" ++ fmt ++ "\r\nPress a key.\r\n", args);
-    const in = uefi.system_table.con_in orelse return .load_error;
-    in.reset(false) catch {};
-    for (0..600) |_| {
-        if (in.readKeyStroke()) |_| break else |_| {}
+    print("\r\n" ++ fmt ++ "\r\nPress a key to go back.\r\n", args);
+    var quiet: usize = 0;
+    for (0..2400) |_| {
         boot.stall(100_000) catch {};
+        quiet += 1;
+        const in = uefi.system_table.con_in orelse continue;
+        _ = in.readKeyStroke() catch continue;
+        // The key that chose the stick in the menu may still come, or be held down.
+        if (quiet > 10) break;
+        quiet = 0;
     }
     return .load_error;
 }
@@ -197,12 +225,10 @@ fn regionsOf(map: uefi.tables.MemoryMapSlice, out: []pvh.MemmapEntry) usize {
     return kept;
 }
 
-fn findPicture(block: *Block) efi_info.Picture {
+fn findPicture() efi_info.Picture {
     const gop = (boot.locateProtocol(uefi.protocol.GraphicsOutput, null) catch null) orelse return .{};
     const info = gop.mode.info;
     const big = info.horizontal_resolution >= 80 * 16 and info.vertical_resolution >= 25 * 32;
-    const font: []const u8 = if (big) font_big else font_small;
-    @memcpy(block.glyphs[0..font.len], font);
     return .{
         .address = gop.mode.frame_buffer_base,
         .width = info.horizontal_resolution,
@@ -218,24 +244,79 @@ fn findPicture(block: *Block) efi_info.Picture {
             },
             else => return .{},
         },
-        .glyphs = @intFromPtr(&block.glyphs),
+        .glyphs = 0, // comes later
         .glyph_width = if (big) 16 else 8,
         .glyph_height = if (big) 32 else 16,
     };
 }
 
+fn startDrawing(p: *const efi_info.Picture) void {
+    if (p.address == 0) return;
+    screen.init(.{
+        .pixels = @ptrFromInt(p.address),
+        .width = p.width,
+        .height = p.height,
+        .stride = p.stride,
+        .red_shift = if (p.red_shift == 0) 0 else 16,
+        .glyphs = fontOf(p),
+        .glyph_width = p.glyph_width,
+        .glyph_height = p.glyph_height,
+    }) catch return;
+    drawing = true;
+}
+
+fn fontOf(p: *const efi_info.Picture) []const u8 {
+    return if (p.glyph_width == 16) font_big else font_small;
+}
+
+const SYSTEM_FILE = std.unicode.utf8ToUtf16LeStringLiteral("\\OSMASTER.SYS");
+
+fn openOn(device: uefi.Handle) ?*uefi.protocol.File {
+    const volume = (boot.handleProtocol(uefi.protocol.SimpleFileSystem, device) catch null) orelse return null;
+    const root = volume.openVolume() catch |err| {
+        print("Can't read the stick: {s}\r\n", .{@errorName(err)});
+        return null;
+    };
+    return root.open(SYSTEM_FILE, .read, .{}) catch |err| {
+        if (err != error.NotFound) print("Can't read OSMASTER.SYS: {s}\r\n", .{@errorName(err)});
+        return null;
+    };
+}
+
+/// From the volume that this was started from. Should the firmware not say which
+/// that is, from the first one that has the file.
+fn openSystem() ?*uefi.protocol.File {
+    if (boot.handleProtocol(uefi.protocol.LoadedImage, uefi.handle) catch null) |image| {
+        if (image.device_handle) |device| {
+            if ((boot.handleProtocol(uefi.protocol.SimpleFileSystem, device) catch null) != null) return openOn(device);
+        }
+    }
+    print("The UEFI doesn't say where it found this. Looking on all disks.\r\n", .{});
+    const all = (boot.locateHandleBuffer(.{ .by_protocol = &uefi.protocol.SimpleFileSystem.guid }) catch null) orelse return null;
+    for (all) |device| if (openOn(device)) |file| return file;
+    return null;
+}
+
+/// What the firmware keeps of the memory where the kernel goes.
+fn tellTaken(map: uefi.tables.MemoryMapSlice, end: u64) void {
+    var it = map.iterator();
+    while (it.next()) |d| {
+        const top = d.physical_start + d.number_of_pages * PAGE;
+        if (isRam(d.type) or top <= KERNEL_PHYS or d.physical_start >= end) continue;
+        print("  {x} to {x}: kind {d}\r\n", .{ d.physical_start, top, @intFromEnum(d.type) });
+    }
+}
+
 pub fn main() uefi.Status {
     boot = uefi.system_table.boot_services orelse return .load_error;
-    print("TurboDOS-Zig ", .{});
+    var picture = findPicture();
+    startDrawing(&picture);
+    print("TurboDOS-Zig, the loader for UEFI\r\n", .{});
+    if (drawing) {
+        print("Picture {d} x {d} at {x}\r\n", .{ picture.width, picture.height, picture.address });
+    } else print("This UEFI gives no picture that TurboDOS can use: the screen will stay dark.\r\n", .{});
 
-    const image = (boot.handleProtocol(uefi.protocol.LoadedImage, uefi.handle) catch null) orelse return fail("The UEFI doesn't say where it found this.", .{});
-    const device = image.device_handle orelse return fail("The UEFI doesn't say where it found this.", .{});
-    const volume = (boot.handleProtocol(uefi.protocol.SimpleFileSystem, device) catch null) orelse return fail("This wasn't started from a stick.", .{});
-    const root = volume.openVolume() catch |err| return fail("Can't read the stick: {s}", .{@errorName(err)});
-    const file = root.open(std.unicode.utf8ToUtf16LeStringLiteral("\\OSMASTER.SYS"), .read, .{}) catch |err| switch (err) {
-        error.NotFound => return fail("No OSMASTER.SYS in the root directory.", .{}),
-        else => return fail("Can't read OSMASTER.SYS: {s}", .{@errorName(err)}),
-    };
+    const file = openSystem() orelse return fail("No OSMASTER.SYS in the root directory.", .{});
 
     const not_ours = "OSMASTER.SYS is not a system for this loader, or not complete.";
     var first: [SECTOR]u8 align(@alignOf(Header)) = undefined;
@@ -248,26 +329,39 @@ pub fn main() uefi.Status {
     const kernel = allocate(header.bytes, 1 << 32, kernel_end) orelse return fail("Not enough memory for the system.", .{});
     if (!readAll(file, kernel[0..header.bytes])) return fail(not_ours, .{});
     file.close() catch {};
-    print("{d} KB ", .{header.bytes / 1024});
+    print("OSMASTER.SYS read, {d} KB\r\n", .{header.bytes / 1024});
 
     const place = allocate(@sizeOf(Block), KERNEL_SEES, kernel_end) orelse return fail("No memory below 1 GB.", .{});
     const block: *Block = @ptrCast(@alignCast(place.ptr));
     const code = @as([*]const u8, @ptrCast(&leave_start))[0 .. @intFromPtr(&leave_end) - @intFromPtr(&leave_start)];
     @memcpy(block.code[0..code.len], code);
 
+    const font = fontOf(&picture);
+    @memcpy(block.glyphs[0..font.len], font);
+    picture.glyphs = @intFromPtr(&block.glyphs);
+
     const before = readTsc();
     boot.stall(50_000) catch {};
-    block.efi = .{ .tsc_hz = (readTsc() - before) * 20, .picture = findPicture(block) };
+    block.efi = .{ .tsc_hz = (readTsc() - before) * 20, .picture = picture };
     block.module = .{ .paddr = @intFromPtr(&block.efi), .size = @sizeOf(efi_info.EfiInfo), .cmdline_paddr = 0, .reserved = 0 };
 
+    print("Clock {d} MHz. Starting the system\r\n", .{block.efi.tsc_hz / 1_000_000});
+
     // Nothing may be allocated or printed between the map and the end of the firmware's
-    // services. If an event changes the map all the same, the second time is the last.
-    for (0..2) |_| {
-        const map = boot.getMemoryMap(&map_buf) catch |err| return fail("No memory map: {s}", .{@errorName(err)});
+    // services. An event can change the map all the same: then once more.
+    for (0..8) |try_n| {
+        const map = boot.getMemoryMap(&map_buf) catch |err| {
+            if (try_n > 0) break;
+            return fail("No memory map: {s}", .{@errorName(err)});
+        };
         const n = regionsOf(map, &block.regions);
         for (block.regions[0..n]) |r| {
             if (r.addr <= KERNEL_PHYS and r.addr + r.size >= kernel_end) break;
-        } else return fail("The memory from 1 MB is not free in this PC.", .{});
+        } else {
+            if (try_n > 0) break;
+            tellTaken(map, kernel_end);
+            return fail("The memory from 1 MB to {x} is not free in this PC.", .{kernel_end});
+        }
         block.start_info = .{
             .magic = pvh.MAGIC,
             .version = 1,
@@ -293,7 +387,9 @@ pub fn main() uefi.Status {
         );
         unreachable;
     }
-    return .load_error;
+    // Most of the firmware has gone now, so there is no way back.
+    print("\r\nThe UEFI doesn't end its services. Switch the PC off.\r\n", .{});
+    while (true) asm volatile ("pause");
 }
 
 fn readAll(file: *uefi.protocol.File, out: []u8) bool {

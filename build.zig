@@ -261,6 +261,7 @@ fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
         .optimize = .ReleaseSmall,
         .strip = true,
     });
+    uefi_mod.addAnonymousImport("framebuffer", .{ .root_source_file = b.path("src/drivers/framebuffer.zig") });
     uefi_mod.addAnonymousImport("font_small", .{ .root_source_file = b.path("third_party/spleen/cp437-8x16.fnt") });
     uefi_mod.addAnonymousImport("font_big", .{ .root_source_file = b.path("third_party/spleen/cp437-16x32.fnt") });
     const uefi_loader = b.addExecutable(.{ .name = "BOOTX64", .root_module = uefi_mod });
