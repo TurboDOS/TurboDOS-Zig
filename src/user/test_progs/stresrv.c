@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <setjmp.h>
 #include <tdos_rv.h>
 
@@ -176,6 +177,49 @@ static void test_file_and_dir_ops(void) {
     }
 
     printf("STRESRV [2/5] stdio/dir PASS\n");
+}
+
+static long file_size(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1L;
+    long n = lseek(fd, 0, SEEK_END);
+    (void)close(fd);
+    return n;
+}
+
+static int make_file(const char *path, size_t len) {
+    static const uint8_t data[300];
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC);
+    if (fd < 0) return 0;
+    int ok = write(fd, data, len) == (ssize_t)len;
+    return close(fd) == 0 && ok;
+}
+
+/* Directories belong to user 0. Under another user number a path into one must not
+   reach a file of that name in the user area. A: is a drive of tdfsd here. */
+static void test_dirs_of_user_0(void) {
+    char before[128], after[128];
+    if (mkdir("/USDIR") != 0 || !make_file("/USDIR/U.DAT", 200U)) {
+        fail("USDIR for user 0 failed");
+        return;
+    }
+    (void)tdos_bdos(BDOS_F_USERNUM, 5U);
+    if ((tdos_bdos(BDOS_F_USERNUM, 0xFFU) & 0xFFU) != 5U) {
+        fail("no change to user 5");
+    } else {
+        if (!make_file("/U.DAT", 100U)) fail("user 5: no file in the root");
+        if (!getcwd(before, sizeof(before))) fail("user 5: getcwd");
+        if (open("/USDIR/U.DAT", O_RDONLY) >= 0) fail("user 5: opened a file below a directory");
+        if (make_file("A:/USDIR/U.DAT", 10U)) fail("user 5: made a file below a directory");
+        if (unlink("/USDIR/U.DAT") == 0) fail("user 5: deleted below a directory");
+        if (rename("/USDIR/U.DAT", "/USDIR/V.DAT") == 0) fail("user 5: renamed below a directory");
+        if (!getcwd(after, sizeof(after)) || strcmp(before, after) != 0) fail("user 5: directory changed");
+        if (file_size("/U.DAT") != 100L || file_size("U.DAT") != 100L) fail("user 5: own file changed");
+        if (unlink("/U.DAT") != 0) fail("user 5: own file not deleted");
+    }
+    (void)tdos_bdos(BDOS_F_USERNUM, 0U);
+    if (file_size("/USDIR/U.DAT") != 200L) fail("file of user 0 changed");
+    if (unlink("/USDIR/U.DAT") != 0 || rmdir("/USDIR") != 0) fail("USDIR not removed");
 }
 
 static void fill_block(uint8_t *p, size_t sz, uint8_t tag) {
@@ -491,6 +535,7 @@ int main(int argc, char **argv) {
 
     if (test_args(argc, argv) == 0) {
         test_file_and_dir_ops();
+        test_dirs_of_user_0();
         test_malloc();
         test_setjmp();
         test_t41_fatdir();
