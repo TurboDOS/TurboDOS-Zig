@@ -278,6 +278,14 @@ t_files:
         CHECK   e, 21
         cmp     byte [fcb + 15], 0
         CHECK   e, 22
+        call    drive                   ; no lock on B: while a file is open
+        mov     dh, 0xFF                ; (tdfsd only counts those of others)
+        or      dl, dl
+        jz      .remote
+        TFN     25
+        cmp     al, 0xFF
+        CHECK   e, 26
+.remote:
         mov     dx, fcb
         CFN     16
         call    clear
@@ -295,6 +303,16 @@ t_files:
         TFN     26
         cmp     al, 0
         CHECK   e, 25
+        call    drive                   ; T-25 as CHANGE uses it
+        mov     dh, 0xFF
+        TFN     25
+        cmp     al, 0
+        CHECK   e, 27
+        call    drive
+        mov     dh, 0
+        TFN     25
+        cmp     al, 0
+        CHECK   e, 28
         ret
 
 drive:  mov     dl, [fcb]
