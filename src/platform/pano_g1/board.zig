@@ -565,6 +565,7 @@ pub const comm = @import("../../drivers/comm_channels.zig");
 pub const setDiskWaitHandler = usb.setDiskWaitHandler;
 pub const diskCount = usb.diskCount;
 pub const diskInfo = usb.diskInfo;
+pub const diskIsStarting = usb.diskIsStarting;
 pub const diskIsComplete = usb.diskIsComplete;
 pub const diskReadSectors = usb.diskReadSectors;
 pub const diskWriteSectors = usb.diskWriteSectors;

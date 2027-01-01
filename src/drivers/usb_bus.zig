@@ -34,6 +34,11 @@ const MAX_DRIVERS = 8;
 const MAX_TRIES = 3;
 const LOOK_EVERY = 5; // ticks
 const SCAN_EVERY = 5; // looks
+/// A device that is there at the start may need this many looks at the hubs: it can be
+/// slow to appear, or need another attempt.
+const FIRST_SCANS = MAX_TRIES;
+/// If there are never that many, such as without a controller.
+const LONGEST_SEARCH = 10 * 50; // ticks
 
 pub const MAX_DEVICES = 16;
 /// The most data of a control transfer, and so of a configuration.
@@ -412,6 +417,9 @@ fn scanHub(place: usize) Error!void {
 }
 
 /// Returns when the hub at the root is lost.
+/// Ticks that are left for the search at the start.
+var search_left: u32 = LONGEST_SEARCH;
+
 fn session() Error!void {
     try host.start(delay);
     try addDevice(.{}, 0, 0);
@@ -422,11 +430,18 @@ fn session() Error!void {
             for (0..MAX_DEVICES) |i| {
                 if (devices[i].kind == .hub) scanHub(i) catch |err| if (i == 0) return err;
             }
+            if (count / SCAN_EVERY + 1 == FIRST_SCANS) search_left = 0;
         }
         if (host.look) |look| look(delay);
         for (drivers) |d| if (d.look) |look| look();
         delay(LOOK_EVERY);
     }
+}
+
+/// The system has just started: there may be devices that no driver knows of yet.
+pub fn isSearching() bool {
+    const left: *const volatile u32 = &search_left;
+    return left.* > 0;
 }
 
 /// Before `run`, with interrupts off: `tick` uses the list too.
@@ -453,6 +468,7 @@ pub fn run() void {
 
 /// From the timer interrupt, also before `init`.
 pub fn tick() void {
+    search_left -|= 1;
     for (drivers) |d| if (d.tick) |f| f();
 }
 
@@ -484,6 +500,7 @@ const TestBus = struct {
         lost = false;
         script = s;
         step = 0;
+        search_left = LONGEST_SEARCH;
         devices = @splat(.{});
         Log.len = 0;
     }
@@ -642,6 +659,28 @@ test "devices go to the driver of their class, also when plugged later" {
     try TestBus.go(&.{ &TestDriver('k', 3, null).driver, &TestDriver('d', 8, null).driver });
     // At the end everything is taken from the drivers.
     try std.testing.expectEqualStrings("k+1 d+2 k-1 k+1 k-1 d-2 ", Log.text[0..Log.len]);
+}
+
+test "the search at the start ends, also with a device that comes late" {
+    const script = struct {
+        fn f(step: u64) void {
+            switch (step) {
+                // The hub has power now, but the device needs longer.
+                2 => std.debug.assert(isSearching()),
+                4 => TestBus.plug(1, true),
+                100 => {
+                    std.debug.assert(!isSearching());
+                    std.debug.assert(hasDevice(0, 1));
+                    TestBus.lost = true;
+                },
+                else => {},
+            }
+        }
+    }.f;
+    TestBus.reset(script);
+    try std.testing.expect(isSearching());
+    try TestBus.go(&.{&TestDriver('k', 3, null).driver});
+    try std.testing.expectEqualStrings("k+1 k-1 ", Log.text[0..Log.len]);
 }
 
 test "a plug that is out and in again between two looks" {

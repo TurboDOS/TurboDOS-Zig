@@ -405,6 +405,13 @@ pub fn diskInfo(idx: usize) ?DiskInfo {
     return impl.diskInfo(idx);
 }
 
+/// It has no medium now, but may get one without anybody putting one in: the
+/// hardware is still looking.
+pub fn diskIsStarting(idx: usize) bool {
+    if (!build_options.has_disk) return false;
+    return if (@hasDecl(impl, "diskIsStarting")) impl.diskIsStarting(idx) else false;
+}
+
 pub fn diskIsComplete(idx: usize) bool {
     if (!build_options.has_disk) return true;
     return impl.diskIsComplete(idx);
