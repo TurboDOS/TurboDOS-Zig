@@ -808,6 +808,23 @@ pub fn isDeviceRo(dev_idx: u8) bool {
     return false;
 }
 
+/// The local drives with the volume that begins with this sector, bit 0 for A. Null: there
+/// can't be one.
+pub fn drivesWithVolume(boot_sector: *const [512]u8) ?u16 {
+    if (comptime !has_vfs_fat32) return null;
+    const id = fat_fs.volumeId(boot_sector) orelse return null;
+    var mask: u16 = 0;
+    var any = false;
+    for (drive_table, 0..) |kind, i| {
+        if (kind != .local) continue;
+        any = true;
+        lockFatFs();
+        defer unlockFatFs();
+        if (fat_fs.hasVolume(@intCast(i), id)) mask |= @as(u16, 1) << @intCast(i);
+    }
+    return if (any) mask else null;
+}
+
 pub fn invalidateLocalDrive(drv_idx: u8) bool {
     if (comptime has_vfs_fat32) {
         lockFatFs();

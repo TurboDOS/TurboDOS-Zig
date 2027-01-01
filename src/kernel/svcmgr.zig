@@ -18,10 +18,12 @@ const dspchr = @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
+const autlod = @import("autlod.zig");
 const conmgr = @import("conmgr.zig");
 const osntry = @import("osntry.zig");
 const session = @import("session.zig");
 const svctab = @import("svctab.zig");
+const sysdsk = @import("sysdsk.zig");
 
 pub const enabled = build_options.has_svcmgr;
 
@@ -90,15 +92,17 @@ pub fn watchForSkip() void {
 }
 
 /// Creates the manager's process. Without a services file in the `.PAR` file
-/// there is nothing to do.
+/// it only notes the system disk, and not even that when no loader has named it.
 pub fn start() void {
-    if (!hasServicesFile()) return;
+    if (!hasServicesFile() and hal.bootSector() == null) return;
     manager = dspchr.createProcess("svcmgr", managerProc, 0) catch
         @panic("failed to create service manager process");
 }
 
 fn managerProc(_: usize) callconv(.c) void {
     while (!link_v3.isUp()) dspchr.delay(1);
+    noteSystemDisk();
+    if (!hasServicesFile()) return;
     loadFile();
 
     const window_end = hal.ticks50Hz() + conmgr.ESC_WINDOW;
@@ -122,10 +126,21 @@ fn wake() void {
     if (manager_sleeps) if (manager) |p| dspchr.wakeDelayed(p);
 }
 
+fn noteSystemDisk() void {
+    const letter = [_]u8{'A' + sysdsk.drive()};
+    switch (sysdsk.how) {
+        .not_passed => {},
+        .found => say(null, &.{ "system disk ", &letter }),
+        .has_copy => say(null, &.{ "system disk ", &letter, ", and another drive has a copy of it" }),
+        .missing => say(null, &.{ "system disk ", &letter, ": the disk that this started from is on no drive" }),
+    }
+}
+
 // --- The services file ---
 
 fn loadFile() void {
-    const fcb_name = sysgen_par.readConfig().svcfn;
+    var fcb_name = sysgen_par.readConfig().svcfn;
+    if (fcb_name[0] == 0) fcb_name[0] = sysdsk.drive() + 1;
     var tries: usize = 0;
     while (true) : (tries += 1) {
         table = .{};
@@ -151,12 +166,8 @@ fn readFile(fcb_name: *const [12]u8) !void {
     fcb[0..12].* = fcb_name.*;
     fcb[6] |= 0x80; // read only
     if (try osntry.fOpen(&fcb) > 3) {
-        problem(null, &.{
-            std.mem.trimEnd(u8, fcb_name[1..9], " "),
-            ".",
-            std.mem.trimEnd(u8, fcb_name[9..12], " "),
-            " not found",
-        });
+        var name: [16]u8 = undefined;
+        problem(null, &.{ autlod.nameOf(fcb_name, &name), " not found" });
         return;
     }
     defer _ = osntry.fClose(&fcb) catch {};

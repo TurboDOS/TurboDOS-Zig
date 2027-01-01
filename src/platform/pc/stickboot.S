@@ -11,16 +11,19 @@
  * with the BIOS's memory map (see boot.S and pvh.zig).
  *
  *   0x01000  start-info block, memory map       0x02000  a sector of the FAT
- *   0x02200  a sector of a directory            0x07C00  this code
+ *   0x02200  a sector of a directory            0x02400  the partition's boot sector
+ *   0x07C00  this code
  *   0x10000  the file, until the kernel is copied to 1 MiB (at most 512 KB)
  */
 #define STACK           0x7C00
 #define STAGE2          0x7E00
 #define STAGE2_SECTORS  15
 #define INFO            0x1000
+#define MODULE          0x1040          /* the kernel's SYSDSK: pvh.zig, BOOT_SECTOR */
 #define MEMMAP          0x1100
 #define FATBUF          0x2000
 #define DIRBUF          0x2200
+#define BOOTSEC         0x2400
 #define PARTITIONS      0x7DBE
 #define MAX_REGIONS     64
 #define LOAD_SEG        0x1000
@@ -289,6 +292,10 @@ find_volume:
     cmpl    $4085, %eax
     jb      fail
 7:
+    movw    $DIRBUF, %si            /* the kernel finds its drive by this */
+    movw    $BOOTSEC, %di
+    movw    $256, %cx
+    rep movsw
     ret
 
 /* Leaves the file's first cluster in `cluster`, and its size. */
@@ -537,10 +544,16 @@ protected:
     rep stosb
 
     movl    $INFO, %edi             /* hvm_start_info, version 1 */
-    movl    $14, %ecx
+    movl    $(MODULE - INFO + 32) / 4, %ecx
     rep stosl
     movl    $0x336EC578, INFO
     movl    $1, INFO + 4
+    movl    $1, INFO + 12           /* one module */
+    movl    $MODULE, INFO + 16
+    movl    $BOOTSEC, MODULE
+    movl    $512, MODULE + 8
+    movl    $0x44535953, MODULE + 24        /* "SYSDSK" */
+    movl    $0x4B53, MODULE + 28
     movl    $MEMMAP, INFO + 40
     movl    regions, %eax
     movl    %eax, INFO + 48

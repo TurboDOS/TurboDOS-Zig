@@ -93,6 +93,8 @@ var tick_counter: u64 = 0;
 var initialized: bool = false;
 /// Null: started by a BIOS, or by QEMU.
 var efi: ?efi_info.EfiInfo = null;
+/// From the loader (`hal.bootSector`), copied before its memory is used again.
+var boot_sector: ?[512]u8 = null;
 /// The devices don't interrupt, see above.
 var polled = false;
 var tick_tsc: u64 = 0;
@@ -243,12 +245,17 @@ fn deviceTyped(bytes: []const u8) void {
     if (console_rx_handler) |h| h();
 }
 
+pub fn bootSector() ?*const [512]u8 {
+    return if (boot_sector) |*sector| sector else null;
+}
+
 pub fn init(_: usize, start_info: usize) void {
     cpu.init();
     const has_com1 = hasCom1();
     if (has_com1) uart.init(COM1, .{ .read = uartRead, .write = uartWrite });
     mmu.initDevices();
     efi = pvh.efiInfo(start_info, mmu.KERNEL_OFFSET, mmu.BOOT_RAM);
+    if (pvh.bootSector(start_info, mmu.KERNEL_OFFSET, mmu.BOOT_RAM)) |sector| boot_sector = sector.*;
     if (build_options.has_convga) {
         if (efi) |*e| initPicture(&e.picture) else vga.init(mmu.KERNEL_OFFSET + VGA_TEXT, .{ .in8 = readPort, .out8 = writePort }, deviceTyped);
     }

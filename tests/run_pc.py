@@ -69,14 +69,14 @@ def free_ports(n):
         return found
 
 
-def shadow_address():
+def shadow_address(elf):
     """Where the kernel keeps the text of a drawn screen."""
-    names = subprocess.run(["nm", os.path.join(ROOT, "zig-out", "bin", "tdos-x64.elf")], check=True, capture_output=True, text=True)
+    names = subprocess.run(["nm", elf], check=True, capture_output=True, text=True)
     return int(re.search(r"^f*(\w+) b drivers\.vga_text\.shadow$", names.stdout, re.M)[1], 16) & 0x7FFFFFFF
 
 
 class Machine:
-    def __init__(self, name, work, image):
+    def __init__(self, name, work, image, elf=os.path.join(ROOT, "zig-out", "bin", "tdos-x64.elf")):
         self.name, self.work = name, work
         img = os.path.join(work, "stick.img")
         shutil.copy(image, img)
@@ -100,7 +100,7 @@ class Machine:
         self.text = 0xB8000
         if "{work}/vars.fd" in " ".join(MACHINES[name]):
             shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", os.path.join(work, "vars.fd"))
-            self.text = shadow_address()
+            self.text = shadow_address(elf)
         if not any("netdev=n0" in a for a in MACHINES[name]):
             MACHINES[name] = [*MACHINES[name], "-device", "e1000e,netdev=n0,mac=52:54:00:00:15:02"]
         qmp = os.path.join(work, "qmp")

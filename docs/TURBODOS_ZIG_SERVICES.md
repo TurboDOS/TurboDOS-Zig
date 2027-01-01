@@ -14,7 +14,7 @@ processes (ch. 4), which are part of the system image.
 
 1. The `.GEN` file needs the module `SVCMGR`. All files in `sys/` have it.
 2. The `.PAR` file names the services file, in the form of `COLDFN`: drive (0 is
-   the drive the system starts on, 1 is A), name and type.
+   the drive the system was started from, `SYSDSK`, and 1 is A), name and type.
 
    ```
    SVCFN = 0,"SERVICES","SYS"
@@ -22,6 +22,11 @@ processes (ch. 4), which are part of the system image.
 
    Without this line the system starts no services. In `sys/` it is a comment.
    Systems that share a drive can each have their own file name.
+   `SYSDSK` is the stick when a PC was started from one, by a BIOS or a UEFI, and
+   drive A otherwise. `SERVICE LOG` says which drive it is. It is also drive A when
+   the stick is in a plug that the system has no driver for (after 10 seconds), and
+   when the stick has an older loader, which doesn't tell. So each PC can have
+   its own services on its own stick, or with `1` share those on drive A.
 3. Put the file in user 0. It is read once, at the start of the system.
 
 The commands run privileged, in user 0. **Anyone who can change the services

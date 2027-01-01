@@ -323,6 +323,12 @@ pub fn setDiskWaitHandler(handler: ?DiskWaitHandler) void {
     impl.setDiskWaitHandler(handler);
 }
 
+/// The first sector of the FAT volume that the boot loader read the system from, or
+/// null: the loader doesn't say. See `sysdsk.zig`.
+pub fn bootSector() ?*const [512]u8 {
+    return if (@hasDecl(impl, "bootSector")) impl.bootSector() else null;
+}
+
 pub fn diskCount() usize {
     if (!build_options.has_disk) return 0;
     return impl.diskCount();
