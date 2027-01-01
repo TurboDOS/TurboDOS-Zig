@@ -148,6 +148,10 @@ def test_lookup(sess: QemuSession, ext: str) -> None:
 def test_damaged(sess: QemuSession) -> None:
     out = sess.run_cmd("SHORT")
     assert "SHORT FILE RUNS" in out, f"SHORT.CMD didn't run:\n{out}"
+    # It doesn't end its line, VER does: the prompt is at the start of the next one.
+    assert out.endswith("SHORT FILE RUNS\r\n0A}"), f"prompt after an open line: {out!r}"
+    out = sess.run_cmd("VER")
+    assert out.endswith("\r\n0A}") and not out.endswith("\r\n\r\n0A}"), f"prompt after VER: {out!r}"
     for name in ("EMPTY", "HEADER", "TOOBIG", "NOCODE", "ONES"):
         out = sess.run_cmd(name)
         assert "Program load unsuccessful" in out, f"{name}.CMD was not refused:\n{out}"

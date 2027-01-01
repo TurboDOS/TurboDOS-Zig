@@ -917,6 +917,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
     while (true) {
         if (session.isCurrentExiting()) break;
         conmgr.clearAbort();
+        if (service == null) conmgr.freshLine();
         // What a program has left behind after the log-off is not for the next user.
         if (logon.hasLoggedOff()) {
             cancelDoAndLines();

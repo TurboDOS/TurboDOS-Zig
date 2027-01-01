@@ -979,35 +979,39 @@ pub fn readRawByte() Error!u8 {
     }
 }
 
+/// As `COLCNT` in `CONMGR.A`, but 255 stays 255.
+fn countColumn(con: *ConsoleState, ch: u8) void {
+    if (ch == '\r') {
+        con.col_cnt = 0;
+    } else if (ch == 0x08) {
+        con.col_cnt -|= 1;
+    } else if (ch >= 0x20 and ch != 0x7F) {
+        con.col_cnt +|= 1;
+    }
+}
+
 pub fn writeRawByte(ch: u8) void {
     const con = activeConsole();
+    countColumn(con, ch);
     writeConsoleBytes(con, &.{ch});
 }
 
 pub fn writeByte(ch: u8) void {
     const con = activeConsole();
-    if (ch == '\r') {
-        con.col_cnt = 0;
-    } else if (ch == 0x08) {
-        if (con.col_cnt > 0) con.col_cnt -= 1;
-    } else if (ch >= 0x20 and ch != 0x7F) {
-        con.col_cnt +%= 1;
-    }
+    countColumn(con, ch);
     writeConsoleBytes(con, &.{ch});
 }
 
 pub fn writeStr(s: []const u8) void {
     const con = activeConsole();
-    for (s) |ch| {
-        if (ch == '\r') {
-            con.col_cnt = 0;
-        } else if (ch == 0x08) {
-            if (con.col_cnt > 0) con.col_cnt -= 1;
-        } else if (ch >= 0x20 and ch != 0x7F) {
-            con.col_cnt +%= 1;
-        }
-    }
+    for (s) |ch| countColumn(con, ch);
     writeConsoleBytes(con, s);
+}
+
+/// Ends the line that a program has left open, if any. `CMDINT.A` always sends CR and
+/// LF before its prompt, but programs here end their lines themselves.
+pub fn freshLine() void {
+    if (activeConsole().col_cnt != 0) writeStr("\r\n");
 }
 
 fn eraseOne(buf: []const u8, count: *usize) void {
