@@ -208,7 +208,7 @@ def check(name, image, tmp):
         took = time.monotonic() - t
         with open(os.path.join(m.drive, "NEW.DAT"), "rb") as f:
             assert f.read(len(data)) == data, "the copy differs"
-        m.run("dir")
+        m.run("dir s*.*")  # less than a screen
         m.shot("dir")
         # Ctrl-S, Ctrl-C end a program.
         m.type("spin\n")

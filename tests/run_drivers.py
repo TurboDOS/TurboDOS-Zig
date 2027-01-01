@@ -264,7 +264,7 @@ class Checks:
                         assert f.read(len(data)) == data, "the copy differs"
                     # The second time with an error on each pipe.
                     chip.stall_in = chip.stall_out = 1
-                assert not chip.stall_in and not chip.stall_out or m.run("dir")
+                assert not chip.stall_in and not chip.stall_out or m.run("dir s*.*")
                 lines = m.run("service")
                 assert any(re.search(r"^CKTASX +1\.0 +running +0b95:1790 ASIX AX88179", l) for l in lines), lines
                 m.type("shutdown\n")
