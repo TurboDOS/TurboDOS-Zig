@@ -100,6 +100,11 @@ def drives(name, work, controller):
         m.run("copy l:two.dat a:back.dat", 60)
         with open(os.path.join(m.drive, "BACK.DAT"), "rb") as f:
             assert f.read(len(BIG)) == BIG, "the copy differs"
+        m.run("session new")
+        m.type("②")
+        m.wait(run_pc.front(2))
+        m.type("①")
+        m.wait(run_pc.front(1))
         m.run("delete l:big.dat")
         m.run("dir k:")
         assert any("OSMASTER.SYS" in l for l in m.screen()), m.screen()

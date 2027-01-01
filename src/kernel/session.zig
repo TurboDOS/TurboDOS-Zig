@@ -531,6 +531,12 @@ pub fn switchFocus(id: SessionId) bool {
 pub fn attentionProc(_: usize) callconv(.c) void {
     while (true) {
         conmgr.waitAttention();
+        while (conmgr.sessionKey()) |id| {
+            const from = for (sessions) |*s| {
+                if (s.in_use and conmgr.isUartAttached(&s.console)) break s;
+            } else null;
+            if (from == null or from.?.id == id) conmgr.dropSessionKey() else switchByKey(from.?, id);
+        }
         for (sessions) |*s| {
             while (s.in_use and !s.exiting) {
                 const key = conmgr.nextAttentionKey(&s.console) orelse break;
@@ -573,6 +579,7 @@ fn switchByKey(from: *SessionCtx, id: SessionId) void {
         const why = if (to == null) "No session" else "Can't go to session";
         conmgr.showAttentionList(&from.console, std.fmt.bufPrint(&buf, "\x07\r\n[{s} {d}]", .{ why, id }) catch "\x07");
     }
+    if (conmgr.sessionKey() != null) conmgr.dropSessionKey();
     conmgr.resumeAfterAttention(&from.console);
 }
 

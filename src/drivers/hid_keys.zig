@@ -6,9 +6,12 @@ const std = @import("std");
 
 const CTRL = 0x11;
 const SHIFT = 0x22;
+const ALT = 0x44;
 
 const KEY_CAPS = 0x39;
 const KEY_NUM = 0x53;
+const KEY_F1 = 0x3A;
+const KEY_F9 = 0x42;
 
 /// 0x04 to 0x38, without and with Shift.
 const plain = "abcdefghijklmnopqrstuvwxyz1234567890\r\x1b\x08\t -=[]\\#;'`,./";
@@ -19,6 +22,10 @@ const keypad = "/*-+\r1234567890.";
 /// In ticks of 1/50 s.
 const REPEAT_AFTER = 25;
 const REPEAT_EVERY = 2;
+
+/// Called for Alt-F1 to Alt-F9 with 1 to 9: the key of a session. It is no
+/// character, so it also works while a program takes all of them. Interrupts are off.
+pub var sessionKey: ?*const fn (number: u8) void = null;
 
 fn sequence(code: u8) []const u8 {
     return switch (code) {
@@ -89,6 +96,8 @@ pub const Keys = struct {
                 self.caps = !self.caps;
             } else if (code == KEY_NUM) {
                 self.num = !self.num;
+            } else if (self.modifiers & ALT != 0 and code >= KEY_F1 and code <= KEY_F9) {
+                if (sessionKey) |f| f(code - KEY_F1 + 1);
             } else {
                 const bytes = self.translate(code);
                 if (bytes.len == 0) continue;
@@ -167,6 +176,26 @@ test "letters, Shift, Caps Lock and Ctrl" {
     k.report(&.{ 0x20, 0, 0x05, 0, 0, 0, 0, 0 }, testOut); // Shift makes it small again
     k.report(&.{ 1, 0, 0x06, 0, 0, 0, 0, 0 }, testOut); // Ctrl-C
     try expectTyped("A1b\x03");
+}
+
+var test_session: u8 = 0;
+
+fn testSession(number: u8) void {
+    test_session = test_session * 10 + number;
+}
+
+test "Alt with a function key is the key of a session, not a character" {
+    sessionKey = testSession;
+    defer sessionKey = null;
+    var k: Keys = .{};
+    k.report(&.{ 4, 0, 0x3B, 0, 0, 0, 0, 0 }, testOut); // left Alt-F2
+    for (0..100) |_| k.tick(testOut); // it doesn't repeat
+    k.report(&.{ 0x40, 0, 0x3A, 0, 0, 0, 0, 0 }, testOut); // right Alt-F1
+    k.report(&.{ 0x40, 0, 0x43, 0, 0, 0, 0, 0 }, testOut); // F10 is none
+    try std.testing.expectEqual(@as(u8, 21), test_session);
+    try expectTyped("");
+    k.report(&.{ 0, 0, 0x3B, 0, 0, 0, 0, 0 }, testOut); // F2 alone
+    try expectTyped("\x1bOQ");
 }
 
 test "arrows, keypad, and too many keys" {

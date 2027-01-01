@@ -147,7 +147,7 @@ pub const ConsoleMode = packed struct(u32) {
      1. **Transport disconnect / hangup** (TCP close, SSH EOF, or serial carrier drop) notifies the `VTerm` out-of-band, restores `atn_enable = true`, and aborts the hung program (or detaches if configured).
      2. **Cross-session control** (from another local VC, serial console, or privileged session via `RESET` / session kill) can abort or reset the hung session directly.
      3. **Optional inactivity/watchdog timeout** on `program_mode` (when requested by the caller or configured on a remote session) automatically restores `atn_enable = true` if no I/O progresses.
-     - *Partially resolved in Step S3 (background sessions):* Another session can abort and terminate a hung raw-mode program in a background/unfocused session via `SESSION END <id>` (or `T-41 "SESCTL  "` subfunction `35`), which sets `exiting` + `abort_requested` (checked before `effectiveAttentionChar() == null` in `conmgr.checkAttention()` and `readRawByte()`), wakes blocked console/delay waiters, and runs full `endProgramCleanup()` + `session.destroy()`. On a **single serial console**, a hung raw-mode program in the session that currently holds UART focus still cannot be escaped over that same serial byte stream because every byte goes to the program; escaping a focused raw-mode session requires an out-of-band signal (e.g. serial BREAK, a second console, or remote transport hangup) in Step S4.
+     - *Partially resolved in Step S3 (background sessions):* Another session can abort and terminate a hung raw-mode program in a background/unfocused session via `SESSION END <id>` (or `T-41 "SESCTL  "` subfunction `35`), which sets `exiting` + `abort_requested` (checked before `effectiveAttentionChar() == null` in `conmgr.checkAttention()` and `readRawByte()`), wakes blocked console/delay waiters, and runs full `endProgramCleanup()` + `session.destroy()`. On a **single serial console**, a hung raw-mode program in the session that currently holds UART focus still cannot be escaped over that same serial byte stream because every byte goes to the program; escaping a focused raw-mode session (other than with Alt-F2 on a PC or a Pano, see 3.5) requires an out-of-band signal (e.g. serial BREAK, a second console, or remote transport hangup) in Step S4.
    - A manual `SETATTN OFF` / `SETATTN ON` command (matching MJW's utility) uses `scope = session` so a user can run legacy 8-bit/16-bit tools that don't know about `T-41`.
 
 ### 3.4 Programmatic Interface (`T-41` Local Module `"CONCTL  "`)
@@ -176,11 +176,12 @@ After the attention character (`ATNCHR`, Ctrl-S) the program is suspended and th
 | any other key | Rings the bell. The request stays open. |
 
 - **Numbers:** a new session gets the lowest free number, so one digit always reaches it.
+- **Alt-F1 to Alt-F4** (John, 2027-01-01) go to sessions 1 to 4 on a keyboard that the kernel reads itself (`KBDPS2`, `KBDUSB`): a PC or a Pano. They are keys of their own, not characters, so they also work in raw 8-bit mode, after `SETATTN OFF`, and while a Ctrl-S waits for its key. What is typed after one goes to the new session. The own session's key does nothing; the other answers are those of the digits. F1 to F4 alone are for the program. On a serial console or in `tdattach` a terminal sends characters for Alt-F1, and those go to the program.
 - **Ctrl still down:** a 2 then comes as the code 0 from a PC's keyboard, and counts as the 2. (John, 2027-01-01: the number after the list must work without a Ctrl-C.)
 - **At any time:** a kernel process of its own (`session.attentionProc`) answers the attention keys, not the session's process. So the keys also work while a program computes, loads, or waits for a disk or a server.
 - **Typed-ahead input** stays with the session it was typed in. If more is typed ahead than the session's buffer holds (255 bytes), a digit doesn't switch.
 - **At a disk error prompt** (`[Retry, Ignore, Abort]`) a digit doesn't switch: answer the prompt first.
-- **No switch in raw 8-bit mode or after `SETATTN OFF`:** Ctrl-S goes to the program then.
+- **Ctrl-S doesn't switch in raw 8-bit mode or after `SETATTN OFF`:** it goes to the program then.
 - **The screen isn't redrawn:** a full-screen program has to redraw it itself.
 - **`D`** (John, 2026-12-31) disconnects a session that a program holds, such as an SSH or Telnet server. On the machine's own console it rings the bell.
 - **Sessions from 11 on** (`docs/TURBODOS_ZIG_TERMINALS.md`) are in the list, but no digit leads to them, and in them a digit doesn't switch.

@@ -145,6 +145,12 @@ pub fn setAttentionChar(ch: ?u8) void {
     impl.setAttentionChar(ch);
 }
 
+/// For boards with a keyboard of their own: `handler` gets the number of a key
+/// that stands for a session (Alt-F1 is 1), with interrupts off.
+pub fn setSessionKeyHandler(handler: *const fn (number: u8) void) void {
+    if (@hasDecl(impl, "setSessionKeyHandler")) impl.setSessionKeyHandler(handler);
+}
+
 pub fn takeAttentionFlag() bool {
     return impl.takeAttentionFlag();
 }

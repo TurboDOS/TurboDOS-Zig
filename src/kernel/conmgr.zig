@@ -136,6 +136,11 @@ var esc_seen: bool = false;
 /// Wakes the attention process.
 var attention_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
 
+/// The session that a key of its own asks for (Alt-F1 is 1). Until the attention
+/// process has done it, the keys typed since wait in the UART's ring, as they are
+/// for that session.
+var session_key: ?u8 = null;
+
 pub const ConsoleProvider = *const fn () ?*ConsoleState;
 var console_provider: ?ConsoleProvider = null;
 
@@ -371,7 +376,7 @@ fn syncHardwareAttentionLocked(con: *ConsoleState) void {
 /// keys that follow belong to the attention process (`nextAttentionKey()`).
 /// Caller MUST hold interrupts disabled.
 noinline fn drainHardwareRxLocked(con: *ConsoleState) void {
-    if (!isUartConsole(con)) return;
+    if (!isUartConsole(con) or session_key != null) return;
     const eff_atn = con.vterm.effectiveAttentionChar();
     const seen = hal.takeAttentionFlag();
     if (eff_atn != null and (con.atn_pending or seen)) {
@@ -401,6 +406,26 @@ fn onConsoleRx() void {
     drainHardwareRxLocked(con);
 }
 
+fn onSessionKey(number: u8) void {
+    onConsoleRx(); // what was typed before it
+    session_key = number;
+    wakeAttentionProcLocked();
+}
+
+pub fn sessionKey() ?u8 {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    return session_key;
+}
+
+/// The session in front stays, and gets what was typed since.
+pub fn dropSessionKey() void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    session_key = null;
+    if (uart_console) |con| drainHardwareRxLocked(con);
+}
+
 pub fn init(atnchr: u8) void {
     const irq = hal.disableInterrupts();
     fallback_console = .{};
@@ -408,6 +433,7 @@ pub fn init(atnchr: u8) void {
     uart_console = &fallback_console;
     syncHardwareAttentionLocked(&fallback_console);
     hal.setInterruptHandler(.console_rx, onConsoleRx);
+    hal.setSessionKeyHandler(onSessionKey);
     drainHardwareRxLocked(&fallback_console);
     hal.restoreInterrupts(irq);
 
@@ -596,6 +622,7 @@ fn giveUartLocked(con: *ConsoleState) void {
         if (p != &fallback_console) p.vterm.transport_kind = .pty;
     }
     uart_console = con;
+    session_key = null;
     con.vterm.transport_kind = .uart;
     con.replaying = true;
     syncHardwareAttentionLocked(con);
@@ -797,7 +824,10 @@ pub fn canLeaveUart(con: *ConsoleState) bool {
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked(con);
-    return isUartConsole(con) and !con.atn_key_held and !con.prompting and hal.consoleInputBeforeAttention() == 0;
+    // A full buffer can mean that there is more in the ring.
+    if (session_key != null and !hasRxSpaceLocked(con)) return false;
+    return isUartConsole(con) and (session_key != null or !con.atn_key_held) and !con.prompting and
+        hal.consoleInputBeforeAttention() == 0;
 }
 
 /// Ends the attention request: the program runs on, and gets the keys again.
