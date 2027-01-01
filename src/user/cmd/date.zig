@@ -41,7 +41,7 @@ export fn main() callconv(.c) usize {
         return 1;
     }
 
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
 
     const tok1 = tdos.args.nextToken(&rest) orelse {

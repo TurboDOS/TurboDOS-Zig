@@ -137,6 +137,18 @@ pub fn rename(old: []const u8, new: []const u8, user: ?u8) Error!void {
     _ = try check(sys.ecall(261, 5, @intFromPtr(&from), @intFromPtr(&to)));
 }
 
+/// The current directory of a drive is from now on this one.
+pub fn changeDirectory(path: []const u8) Error!void {
+    const p = try Path.init(path, null);
+    _ = try check(sys.ecall(261, 11, @intFromPtr(&p), 0));
+}
+
+/// The current directory of drive 0 (A) to 15, such as `/Letters/Very old ones`.
+pub fn currentDirectory(drive: u8, buf: []u8) Error![]const u8 {
+    const p = try Path.init(buf[0..@min(buf.len, std.math.maxInt(u16))], null);
+    return buf[0..try check(sys.ecall(261, 12, drive, @intFromPtr(&p)))];
+}
+
 pub fn makeDirectory(path: []const u8, user: ?u8) Error!void {
     const p = try Path.init(path, user);
     _ = try check(sys.ecall(261, 6, @intFromPtr(&p), 0));

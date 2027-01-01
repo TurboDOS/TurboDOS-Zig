@@ -117,7 +117,7 @@ export fn main() callconv(.c) usize {
         io.writeLine("NO DRVTBL");
         return 1;
     }
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
     const op = tdos.args.nextToken(&rest) orelse {
         io.writeFmt("USER? ", .{});

@@ -36,7 +36,7 @@ const Client = struct {
 var clients: [MAX_CLIENTS]?Client = @splat(null);
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
     const port = if (tdos.args.nextToken(&rest)) |t| std.fmt.parseInt(u16, t, 10) catch 0 else DEFAULT_PORT;
     if (port == 0 or tdos.args.nextToken(&rest) != null) {

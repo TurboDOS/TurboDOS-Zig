@@ -4,6 +4,8 @@ const builtin = @import("builtin");
 
 pub const BASE_PAGE_TAIL_LEN: usize = 0x1080;
 pub const BASE_PAGE_TAIL_PTR: usize = 0x1081;
+/// The whole tail, up to 1,023 characters: its length in 16 bits, and the text.
+pub const BASE_PAGE_LONG_TAIL: usize = 0x1100;
 
 /// `tdos_time_t` (5 bytes packed): binary CP/M 1978 epoch (`1 = 1978-01-01`).
 pub const TdosTime = extern struct {
