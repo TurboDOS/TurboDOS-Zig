@@ -7,8 +7,8 @@
 //!   in `.GEN`, else `error.LocalDriveNotImplemented` with zero footprint)
 //! - `0xFF` -> unassigned (`error.InvalidDrive`)
 //!
-//! Phase 2 `VFS_*` syscalls (`256..261`) on `tdfsd` and Phase 2 Step 1 read-only
-//! FAT drives return `-ENOTSUP` (`-95`) and never shorten filenames silently.
+//! The calls with paths and handles (functions 256 to 261, `filecall.zig`) work on FAT
+//! drives. On others they give `error.NotSupported`, and never shorten a name.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -73,8 +73,6 @@ comptime {
         _ = tdfsd_fs;
     }
 }
-
-pub const ENOTSUP: i32 = -95;
 
 pub const DriveKind = union(enum) {
     unassigned,
@@ -199,9 +197,82 @@ pub fn clearRoMask(mask: u16) void {
     ro_vector &= ~mask;
 }
 
-/// Returns `-ENOTSUP` (`-95`) for Phase 2 `VFS_*` (`256..261`) until Step 4 LFN.
-pub fn vfsNotSupported() i32 {
-    return ENOTSUP;
+// --- Files by path and handle (`filecall.zig`) ---
+
+pub const has_handles = has_vfs_fat32;
+pub const PathError = Error || if (has_handles) fat_fs.PathError else error{};
+
+/// Who asks: the user number and the compatibility flags.
+pub const Asker = struct { user: u8, compat: u8 };
+
+const LocalPath = struct { drv: u8, rel_path: []const u8 };
+
+/// A path on a drive with handles, or `error.NotSupported`.
+fn localPath(path: []const u8) Error!LocalPath {
+    const resolved = try checkPathDrive(path, (try netreq.currentSession()).current_drive);
+    if (driveOf(resolved.drv) != .local) return error.NotSupported;
+    return .{ .drv = resolved.drv, .rel_path = resolved.rel_path };
+}
+
+/// The session can have taken the drive offline since it opened the file.
+fn checkHandleDrive(number: u32) PathError!void {
+    if (driveOf(try fat_fs.handleDrive(number)) != .local) return error.InvalidDrive;
+}
+
+/// Whether the calls work on this drive. Mounts it.
+pub fn testHandles(drv_idx: u8) Error!void {
+    const drv = try resolveDriveIndex(drv_idx);
+    if (driveOf(drv) != .local) return error.NotSupported;
+    lockFatFs();
+    defer unlockFatFs();
+    _ = try fat_fs.fatdirTest(drv, 0, null);
+}
+
+pub fn openPath(asker: Asker, path: []const u8, sharing: u8, directory: bool) PathError!u31 {
+    const p = try localPath(path);
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.openPath(p.drv, asker.user, asker.compat, p.rel_path, sharing, directory);
+}
+
+pub fn stat(asker: Asker, path: []const u8, buf: fat_fs.NameBuffer) PathError!fat_fs.PathEntry {
+    const p = try localPath(path);
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.stat(p.drv, asker.user, asker.compat, p.rel_path, buf);
+}
+
+pub fn readHandle(number: u32, out: []u8) PathError!usize {
+    lockFatFs();
+    defer unlockFatFs();
+    try checkHandleDrive(number);
+    return fat_fs.readHandle(number, out);
+}
+
+pub fn seekHandle(number: u32, offset: i64, from: fat_fs.SeekFrom) PathError!?u63 {
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.seekHandle(number, offset, from);
+}
+
+pub fn statHandle(number: u32, buf: fat_fs.NameBuffer) PathError!fat_fs.PathEntry {
+    lockFatFs();
+    defer unlockFatFs();
+    try checkHandleDrive(number);
+    return fat_fs.statHandle(number, buf);
+}
+
+pub fn readDirectory(number: u32, buf: fat_fs.NameBuffer) PathError!?fat_fs.PathEntry {
+    lockFatFs();
+    defer unlockFatFs();
+    try checkHandleDrive(number);
+    return fat_fs.readDirectory(number, buf);
+}
+
+pub fn closeHandle(number: u32) PathError!void {
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.closeHandle(number);
 }
 
 pub fn closeProgramHandles() void {
@@ -998,7 +1069,9 @@ test "vfs drive table population from DSKAST" {
     try std.testing.expect(isLocalDrive(1));
     try std.testing.expect(!isLocalDrive(0));
     try std.testing.expectError(error.InvalidDrive, resolveDriveIndex(2));
-    try std.testing.expectEqual(@as(i32, -95), vfsNotSupported());
+    try std.testing.expectError(error.NotSupported, testHandles(0));
+    try std.testing.expectError(error.NotSupported, openPath(.{ .user = 0, .compat = 0 }, "A:/LONG NAME.TXT", 0, false));
+    try std.testing.expectError(error.InvalidDrive, openPath(.{ .user = 0, .compat = 0 }, "C:/X", 0, false));
 
     const long_path: [128]u8 = @splat('A');
     try std.testing.expectError(error.PathTooLong, tdfsd_fs.fatdirPathOp(0, 0, &long_path));

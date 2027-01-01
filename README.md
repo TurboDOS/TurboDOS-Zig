@@ -149,10 +149,12 @@ Adding `DISK_VIRTIO` (or `DSKUSB` for USB sticks, see above) and `VFS_FAT32` to 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 ```
 
 - Partitioning: `TDFDISK` and `VFS_FAT32` follow Microsoft MBR rules (1 MiB / 2048-sector alignment on disks `>= 4 MiB`, 63-sector track alignment on `< 4 MiB`, 255×63 CHS with `FE FF FF` saturation, at most one active partition, strict non-overlap/32-bit LBA bounds) and unpartitioned superfloppy volumes; GPT protective disks (`0xEE`) are detected and refused without modification.
+- Long names: programs read files and directories by path with functions 256 to 261, see `docs/TURBODOS_ZIG_FILES.md`. The commands still show and take short names.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
 
 ## Comm Channels (`COMUART`, `COMUSB`)
@@ -250,6 +252,8 @@ Programs can switch a session into 8-bit clean passthrough (`atn_enable = false,
 
 With the module `PTYMGR`, a program can start up to eight more sessions and be their screen and keyboard, as a Telnet server is: see `docs/TURBODOS_ZIG_TERMINALS.md`.
 
+`VIEW` shows a PNG picture in a terminal that knows kitty's graphics protocol, such as kitty or Ghostty, over Telnet or a serial line: see `docs/TURBODOS_ZIG_COMMANDS.md`.
+
 With the module `RNDMGR`, programs get random numbers for keys: see `docs/TURBODOS_ZIG_RANDOM.md`.
 
 After the attention character (Ctrl-S), a digit goes to that session and `L` lists the sessions, also while a program runs: see "Attention Keys for Sessions" in `docs/TURBODOS_ZIG_SESSIONS.md`.
@@ -258,4 +262,5 @@ After the attention character (Ctrl-S), a digit goes to that session and `L` lis
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_raw8.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_sessions.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_terminals.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_view.py
 ```

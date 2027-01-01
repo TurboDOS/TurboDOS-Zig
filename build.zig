@@ -614,6 +614,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "COMTST", .src = "src/user/test_progs/comtst.zig" },
             .{ .name = "PTYTST", .src = "src/user/test_progs/ptytst.zig" },
             .{ .name = "DRVTST", .src = "src/user/test_progs/drvtst.zig" },
+            .{ .name = "FILETST", .src = "src/user/test_progs/filetst.zig" },
         };
 
         for (test_progs) |tp| {
@@ -719,6 +720,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
             .{ .name = "AUTOLOAD", .src = "src/user/cmd/autoload.zig" },
             .{ .name = "UPDATE", .src = "src/user/cmd/update.zig" },
+            .{ .name = "VIEW", .src = "src/user/cmd/view.zig" },
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
@@ -1311,6 +1313,13 @@ pub fn build(b: *std.Build) void {
     });
     update_test_mod.addImport("libtdos", libtdos_host_mod);
     const update_tests = b.addTest(.{ .root_module = update_test_mod });
+    const view_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/view.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    view_test_mod.addImport("libtdos", libtdos_host_mod);
+    const view_tests = b.addTest(.{ .root_module = view_test_mod });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -1441,4 +1450,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_do_tests.step);
     test_step.dependOn(&run_format_tests.step);
     test_step.dependOn(&b.addRunArtifact(update_tests).step);
+    test_step.dependOn(&b.addRunArtifact(view_tests).step);
 }

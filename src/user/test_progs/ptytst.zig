@@ -18,6 +18,7 @@ export fn main() callconv(.c) usize {
         return 0;
     }
     if (std.mem.eql(u8, mode, "ARGS")) args();
+    if (std.mem.eql(u8, mode, "PIC")) picture(&rest);
     if (std.mem.eql(u8, mode, "SERVICE")) return serve();
     if (std.mem.eql(u8, mode, "AFTER")) afterLogOff();
     if (std.mem.eql(u8, mode, "MAKEDIR")) makeDirectories();
@@ -73,6 +74,8 @@ fn number(rest: *[]const u8) u32 {
 ///     O n seconds         read what comes in this time, or until it ends
 ///     L n first last      read the lines "LINE first" to "LINE last"
 ///     I n                 status         F           fault
+///     G n seconds         read what comes until the prompt or for this time, and
+///                         look at each picture code of `PTYTST PIC`
 ///     Q                   end
 fn hold() void {
     var line: [130]u8 = undefined;
@@ -184,6 +187,7 @@ fn run(cmd: u8, rest: *[]const u8) !void {
             }
             io.writeLine(">>");
         },
+        'G' => try lookAtPictures(t, number(rest)),
         'L' => {
             const first = number(rest);
             try readLines(t, first, number(rest));
@@ -286,6 +290,105 @@ fn readLines(t: Terminal, first: u32, last: u32) !void {
         n -= from;
     }
     io.writeFmt("ALL LINES TO {d}\r\n", .{last});
+}
+
+/// `PIC pieces size {END|FAULT|SPIN|KEY}`: writes pieces of a picture. At the last word
+/// it stops in the middle of the last one: it ends, or goes on after a key.
+fn picture(rest: *[]const u8) void {
+    const pieces = number(rest);
+    const size = number(rest);
+    const stop = tdos.args.nextToken(rest) orelse "";
+    var buf: [256]u8 = undefined;
+    for (0..pieces) |i| {
+        io.writeFmt("\x1b_Ga=T,i={d};", .{i});
+        var at: usize = 0;
+        while (at < size) {
+            if (stop.len > 0 and i == pieces - 1 and at >= size / 2) switch (stop[0]) {
+                'E' => return,
+                'F' => @as(*volatile u8, @ptrFromInt(8)).* = 1,
+                'S' => while (true) asm volatile ("" ::: .{ .memory = true }),
+                else => if (at < size / 2 + buf.len) {
+                    _ = sys.cRawIo(0xFD);
+                },
+            };
+            const n = @min(buf.len, size - at);
+            for (buf[0..n], at..) |*b, j| b.* = letterOf(i, j);
+            io.writeStr(buf[0..n]);
+            at += n;
+        }
+        io.writeStr("\x1b\\");
+    }
+    io.writeLine("PICTURE DONE");
+}
+
+fn letterOf(piece: usize, at: usize) u8 {
+    return 'A' + @as(u8, @intCast((piece + at) % 26));
+}
+
+/// Shows text as it is, whole pieces as `[first-last]`, and other codes as `[PART n]`
+/// with the number of good letters, or `[BAD n]`.
+fn lookAtPictures(t: Terminal, seconds: u32) !void {
+    io.writeStr("<<");
+    defer io.writeLine(">>");
+    var buf: [512]u8 = undefined;
+    var inside = false;
+    var keys = false;
+    var esc = false;
+    var bad = false;
+    var piece: u32 = 0;
+    var size: u32 = 0;
+    var first: ?u32 = null;
+    var next: u32 = 0;
+    var last: [2]u8 = @splat(0);
+    defer if (first) |f| io.writeFmt("[{d}-{d}]", .{ f, next - 1 });
+    var left: u32 = seconds * 50;
+    while (left > 0) {
+        var items = [_]wait.Item{.ofTerminal(t, .{ .readable = true })};
+        if (try wait.wait(&items, @min(left, 5)) == 0) {
+            left -= @min(left, 5);
+            if (std.mem.eql(u8, &last, "A}")) return;
+            continue;
+        }
+        for (buf[0..try t.read(&buf)]) |ch| {
+            if (inside and !esc and ch != 0x1B) {
+                if (ch == ';' and keys) keys = false else if (keys) {
+                    if (ch >= '0' and ch <= '9') piece = piece * 10 + (ch - '0');
+                } else {
+                    if (ch != letterOf(piece, size)) bad = true;
+                    size += 1;
+                }
+                continue;
+            }
+            if (ch == 0x1B) {
+                esc = true;
+                continue;
+            }
+            if (esc and ch == '_') {
+                inside = true;
+                keys = true;
+                bad = false;
+                piece = 0;
+                size = 0;
+            } else if (esc and inside) {
+                inside = false;
+                const whole = ch == '\\' and !bad and size % 100 == 0;
+                if (first) |f| if (!whole or piece != next) {
+                    io.writeFmt("[{d}-{d}]", .{ f, next - 1 });
+                    first = null;
+                };
+                if (!whole) io.writeFmt("[{s} {d}]", .{ if (bad or ch != '\\') "BAD" else "PART", size });
+                if (whole and first == null) first = piece;
+                next = piece + 1;
+            } else if (!esc or ch != '\\') {
+                if (first) |f| io.writeFmt("[{d}-{d}]", .{ f, next - 1 });
+                first = null;
+                show(&.{ch});
+                last = .{ last[1], ch };
+            }
+            esc = false;
+        }
+    }
+    if (inside) io.writeStr("[OPEN]");
 }
 
 /// A service that holds a session, and waits without a limit.
