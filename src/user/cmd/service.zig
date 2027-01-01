@@ -1,5 +1,5 @@
 //! `SERVICE`: lists, starts and stops the services of this system, and shows
-//! what they have written. It lists the drivers that came from files, too.
+//! what they have written. It lists the drivers in files too, and starts one.
 
 const std = @import("std");
 const tdos = @import("libtdos");
@@ -60,6 +60,7 @@ fn listDrivers() void {
             .not_needed => "not needed",
             .running => "running",
             .failed => "failed",
+            .off => "off",
             _ => "?",
         };
         const whole = std.mem.sliceTo(&d.text, 0);
@@ -77,6 +78,50 @@ fn find(name: []const u8, out: *service.Entry) ?usize {
         if (std.ascii.eqlIgnoreCase(out.name(), name)) return i;
     }
     return null;
+}
+
+fn findDriver(name: []const u8, out: *service.DriverEntry) ?usize {
+    var i: usize = 0;
+    while (service.getDriver(i, out)) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, &out.name, " "), name)) return i;
+    }
+    return null;
+}
+
+fn startDriver(index: usize, d: *service.DriverEntry) usize {
+    const name = std.mem.trimEnd(u8, &d.name, " ");
+    switch (service.startDriver(index)) {
+        .ok => {},
+        .not_privileged => {
+            io.writeLine("Privileged users only");
+            return 1;
+        },
+        .already => {
+            io.writeFmt("{s} is already running\r\n", .{name});
+            return 1;
+        },
+        else => {
+            io.writeLine("No device needs a driver now");
+            return 1;
+        },
+    }
+    // It can have to wait for the device.
+    for (0..50) |_| {
+        _ = tdos.sys.pDelay(5);
+        if (!service.getDriver(index, d)) break;
+        const text = std.mem.sliceTo(&d.text, 0);
+        switch (d.state) {
+            .running => io.writeFmt("{s}: {s}\r\n", .{ name, text }),
+            .failed => {
+                io.writeFmt("{s} failed: {s}\r\n", .{ name, text });
+                return 1;
+            },
+            else => continue,
+        }
+        return 0;
+    }
+    io.writeFmt("{s} fits no device\r\n", .{name});
+    return 1;
 }
 
 fn control(op: service.Operation, index: usize, e: *service.Entry) usize {
@@ -132,6 +177,29 @@ fn control(op: service.Operation, index: usize, e: *service.Entry) usize {
     return 0;
 }
 
+/// What the manager has written about a driver.
+fn showDriverLog(name: []const u8) usize {
+    var pos: u32 = 0;
+    var buf: [128]u8 = undefined;
+    var line: [200]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const part = service.readLog(service.MANAGER_LOG, &pos, &buf) orelse return 1;
+        if (part.len == 0) return 0;
+        for (part) |ch| switch (ch) {
+            '\r' => {},
+            '\n' => {
+                if (std.ascii.findIgnoreCase(line[0..n], name) != null) io.writeLine(line[0..n]);
+                n = 0;
+            },
+            else => if (n < line.len) {
+                line[n] = if (ch >= ' ' and ch <= '~') ch else '.';
+                n += 1;
+            },
+        };
+    }
+}
+
 /// Only text and line ends reach the terminal: a log can hold bytes that came
 /// over a network, and those must not control it.
 fn showLog(index: u8) usize {
@@ -176,7 +244,14 @@ export fn main() callconv(.c) usize {
 
     var entry: service.Entry = .{};
     const index = find(name orelse return usage(), &entry) orelse {
-        io.writeFmt("{s} is not a service\r\n", .{name.?});
+        var d: service.DriverEntry = .{};
+        const i = findDriver(name.?, &d) orelse {
+            io.writeFmt("{s} is not a service\r\n", .{name.?});
+            return 1;
+        };
+        if (is_log) return showDriverLog(name.?);
+        if (op == .start) return startDriver(i, &d);
+        io.writeLine("A driver runs until the system stops");
         return 1;
     };
     return if (op) |o| control(o, index, &entry) else showLog(@intCast(index));

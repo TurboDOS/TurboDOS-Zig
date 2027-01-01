@@ -101,7 +101,7 @@ class Machine:
         if "{work}/vars.fd" in " ".join(MACHINES[name]):
             shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", os.path.join(work, "vars.fd"))
             self.text = shadow_address(elf)
-        if not any("netdev=n0" in a for a in MACHINES[name]):
+        if not any("netdev=n0" in a or "usb-redir" in a for a in MACHINES[name]):
             MACHINES[name] = [*MACHINES[name], "-device", "e1000e,netdev=n0,mac=52:54:00:00:15:02"]
         qmp = os.path.join(work, "qmp")
         args = [a.format(img=img, work=work) for a in MACHINES[name]]

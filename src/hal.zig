@@ -287,8 +287,11 @@ pub fn linkTryReceive(buf: []u8) ?usize {
 
 /// A device whose driver can come from a file (`LODDRV`).
 pub const DriverDevice = struct {
-    /// Where it is, for the board.
+    bus: driver_file.Bus,
+    /// Where it is, for the board. On USB it is another one after each plugging in.
     place: u32,
+    /// It is known to be a network card.
+    ethernet: bool,
     vendor: u16,
     device: u16,
     /// Class, subclass and programming interface.
@@ -296,8 +299,12 @@ pub const DriverDevice = struct {
 };
 
 pub const DriverLoad = union(enum) {
-    /// What the device is.
-    started: []const u8,
+    started: struct {
+        /// What the device is.
+        text: []const u8,
+        /// For `driverAgain`.
+        number: u8,
+    },
     /// It is not a device for this driver.
     refused,
     /// Why.
@@ -315,6 +322,16 @@ pub fn driverDevices() []const DriverDevice {
 /// it waits with `delay`.
 pub fn driverLoad(file: []const u8, dev: *const DriverDevice, delay: DelayFn) DriverLoad {
     return if (build_options.has_loddrv) impl.driverLoad(file, dev, delay) else .refused;
+}
+
+/// Starts a driver that is in memory already, for another device or the same one.
+pub fn driverAgain(number: u8, dev: *const DriverDevice, delay: DelayFn) DriverLoad {
+    return if (build_options.has_loddrv) impl.driverAgain(number, dev, delay) else .refused;
+}
+
+/// The network card that the last started driver has taken is still there.
+pub fn driverIsRunning() bool {
+    return build_options.has_loddrv and impl.driverIsRunning();
 }
 
 /// Ports for comm channels. `port` is an entry of `COMAST` in the `.PAR` file: the driver

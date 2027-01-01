@@ -135,6 +135,8 @@ pub const Driver = struct {
     /// The driver can choose another configuration, so a device that it takes is
     /// not offered to those after it.
     whole: bool = false,
+    /// Is offered only what none of those before it has taken.
+    rest: bool = false,
     /// Is offered every device that isn't a hub, once it is configured.
     /// `place` names the device until `detach`; `config` is its configuration
     /// descriptor with all that belongs to it, and is only valid during the
@@ -303,6 +305,7 @@ fn addDevice(first: Target, parent: u8, port: u8) Error!void {
     } else {
         errdefer detachDrivers(place, dev.drivers);
         for (drivers, 0..) |d, i| {
+            if (d.rest and dev.drivers != 0) continue;
             if (!try d.attach(place, t, buf[0..total])) continue;
             dev.drivers |= @as(u8, 1) << @intCast(i);
             if (d.whole) break;
@@ -672,8 +675,16 @@ test "two drivers share a device, and one that nobody takes stays quiet" {
         }
     }.f;
     TestBus.reset(script);
-    try TestBus.go(&.{ &TestDriver('k', 3, null).driver, &TestDriver('d', 8, null).driver });
+    // One for what is left gets only a device that nobody has taken.
+    var rest = TestDriver('r', 8, null).driver;
+    rest.rest = true;
+    try TestBus.go(&.{ &TestDriver('k', 3, null).driver, &TestDriver('d', 8, null).driver, &rest });
     try std.testing.expectEqualStrings("k+1 d+1 k-1 d-1 ", Log.text[0..Log.len]);
+    TestBus.reset(script);
+    rest = TestDriver('r', 1, null).driver;
+    rest.rest = true;
+    try TestBus.go(&.{ &TestDriver('k', 3, null).driver, &rest });
+    try std.testing.expectEqualStrings("k+1 r+2 k-1 r-2 ", Log.text[0..Log.len]);
     try std.testing.expectEqual(@as(usize, 1), TestBus.plugs[2].resets);
 }
 

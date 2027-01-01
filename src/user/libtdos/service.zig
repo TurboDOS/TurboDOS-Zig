@@ -51,7 +51,7 @@ comptime {
 }
 
 pub const Operation = enum(u8) { start = 0, stop = 1, restart = 2 };
-pub const Result = enum(u8) { ok = 0, not_privileged = 1, timeout = 2, already = 3, none = 0xFF, _ };
+pub const Result = enum(u8) { ok = 0, not_privileged = 1, timeout = 2, already = 3, no_device = 4, none = 0xFF, _ };
 
 /// For `readLog`: the manager's own log.
 pub const MANAGER_LOG: u8 = 0xFF;
@@ -86,7 +86,7 @@ pub fn get(index: usize, out: *Entry) bool {
     return call(base, 0, @intCast(index), @ptrCast(out)).al == 0;
 }
 
-pub const DriverState = enum(u8) { not_needed = 0, running = 1, failed = 2, _ };
+pub const DriverState = enum(u8) { not_needed = 0, running = 1, failed = 2, off = 3, _ };
 
 /// A driver in a file.
 pub const DriverEntry = extern struct {
@@ -109,6 +109,12 @@ comptime {
 pub fn getDriver(index: usize, out: *DriverEntry) bool {
     const base = lookup() orelse return false;
     return call(base + 4, 0, @intCast(index), @ptrCast(out)).al == 0;
+}
+
+/// The manager looks for a device for it. That can take some seconds.
+pub fn startDriver(index: usize) Result {
+    const base = lookup() orelse return .none;
+    return @enumFromInt(call(base + 5, 0, @intCast(index), null).al);
 }
 
 pub fn control(op: Operation, index: usize) Result {

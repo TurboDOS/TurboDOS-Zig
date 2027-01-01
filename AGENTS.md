@@ -72,7 +72,7 @@ In use: [zmoltcp](https://github.com/hotschmoe/zmoltcp) (MIT) for TCP/IP, in
 
 - **Pinned toolchain:** `./fetch-zig.sh` installs Zig `0.17.1` to `.tools/zig`.
 - **HAL boundary:** No file under `src/kernel/` may contain inline assembly, CSR/MSR access, MMIO addresses, or board-name checks.
-- **Driver interface:** `src/drivers/driver_abi.zig` is what driver files that exist already are built for. What is in version 1.0 never changes; new things go at the end of a structure or get a new number, and the minor version goes up. See `docs/TURBODOS_ZIG_DRIVERS.md`.
+- **Driver interface:** `src/drivers/driver_abi.zig` is what driver files that exist already are built for. What is in a version that is on `main` never changes; new things go at the end of a structure or get a new number, and the minor version goes up. See `docs/TURBODOS_ZIG_DRIVERS.md`.
 - **User memory:** Access U-mode memory ONLY through `hal.copyFromUser` / `hal.copyToUser` / `hal.zeroUser` (range-checked against `[0x1000, 0x2000)` and `[0x400000, 0x400000 + TPA)` with wraparound rejection and tight `sstatus.SUM`). A program's pages come when they are first touched (`src/arch/lazy_user.zig`): never assume that a user address is mapped, and take pages for programs with `memmgr.allocUserPages`, which keeps the last 1 MB for the kernel.
 - **Structs:** Use `extern struct` + `comptime` size/offset checks for FCBs, wire frames, and headers (`u16 align(1)` in the 11-byte TurboDOS header). Use `packed struct` only for single-integer bitfields (e.g., PTEs).
 - **Kernel build:** `-OReleaseSafe`, `.code_model = .medium` on RV64, `-d-f` (no FP in kernel; only the FP-clear routine uses `.option push`/`.option arch, +d`/`.option pop`).

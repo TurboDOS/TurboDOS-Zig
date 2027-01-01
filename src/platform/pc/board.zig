@@ -33,6 +33,8 @@ const pci_serial = @import("../../drivers/pci_serial.zig");
 const xhci = @import("../../drivers/xhci.zig");
 const ehci_off = @import("../../drivers/ehci_off.zig");
 const usb = @import("../usb_system.zig");
+const usb_port = @import("../../drivers/usb_port.zig");
+const usb_bus = @import("../../drivers/usb_bus.zig");
 const virtio_rng = @import("../../drivers/virtio_rng.zig");
 const hal = @import("../../hal.zig");
 const efi_info = @import("efi_info.zig");
@@ -374,12 +376,13 @@ const driver_kernel: abi.Kernel = .{
     .pciWrite = driverPciWrite,
     .mapDevice = driverMapDevice,
     .virtToPhys = driverVirtToPhys,
+    .usb = &usb_port.functions,
 };
 
 /// The driver that has the card, or that is being started.
 var driver_name: [8]u8 = @splat(' ');
-/// Its memory, when it came from a file.
-var driver_memory: []const u8 = &.{};
+/// The drivers from files. They stay in memory when their device is pulled out.
+var loaded: [8]?struct { name: [8]u8, memory: []const u8, entry: abi.Entry } = @splat(null);
 /// Set while a process starts a driver: then long waits leave the CPU to others.
 var driver_sleep: ?hal.DelayFn = null;
 /// Where a driver's message goes while it starts. It is for who has asked for that.
@@ -438,30 +441,55 @@ fn driverVirtToPhys(addr: usize) callconv(.c) u64 {
     return virtToPhys(addr);
 }
 
-var net_devices: [8]hal.DriverDevice = undefined;
-var net_device_count: usize = 0;
+const NET_DEVICES = 8;
+var net_devices: [NET_DEVICES + usb_bus.MAX_DEVICES]hal.DriverDevice = undefined;
+/// The first ones, which don't change.
+var pci_device_count: usize = 0;
+var pci_searched = false;
 
 fn noteEthernet(bus: u8, devfn: u8, id: u32) void {
     const class = pciReadOn(bus, devfn, 0x08) >> 8;
-    if (class >> 8 != 0x0200 or net_device_count == net_devices.len) return;
-    net_devices[net_device_count] = .{
+    if (class >> 8 != 0x0200 or pci_device_count == NET_DEVICES) return;
+    net_devices[pci_device_count] = .{
+        .bus = .pci,
+        .ethernet = true,
         .place = @as(u32, bus) << 8 | devfn,
         .vendor = @truncate(id),
         .device = @truncate(id >> 16),
         .class = class,
     };
-    net_device_count += 1;
+    pci_device_count += 1;
 }
 
-/// The Ethernet cards on the PCI bus, when none of them has a driver yet.
+/// The Ethernet cards on the PCI bus, and all devices on USB that the kernel can't use,
+/// when there is no card for the circuit yet.
 pub fn driverDevices() []const hal.DriverDevice {
     if (!has_net_port or nic.isAvailable()) return &.{};
-    net_device_count = 0;
-    eachPciDevice(noteEthernet);
-    return net_devices[0..net_device_count];
+    if (build_options.has_cktusb and usb_eth.isAttached()) return &.{};
+    if (!pci_searched) eachPciDevice(noteEthernet);
+    pci_searched = true;
+    var n = pci_device_count;
+    if (build_options.has_loddrv) for (0..usb_bus.MAX_DEVICES) |i| {
+        const d = usb_port.get(i) orelse continue;
+        net_devices[n] = .{
+            .bus = .usb,
+            .ethernet = usb_eth.isEthernetMaker(d.vendor, d.product),
+            .place = d.place,
+            .vendor = d.vendor,
+            .device = d.product,
+            .class = d.class,
+        };
+        n += 1;
+    };
+    return net_devices[0..n];
 }
 
-/// Returns the driver's answer, 0 when it has taken the device.
+pub fn driverIsRunning() bool {
+    return nic.isAvailable();
+}
+
+/// Returns the driver's answer, 0 when it has taken the device. For one on USB, this is in
+/// the process of the bus.
 fn startDriver(name: *const [8]u8, entry: abi.Entry, dev: *const hal.DriverDevice) i32 {
     driver_name = name.*;
     var packet: abi.Start = .{
@@ -471,9 +499,15 @@ fn startDriver(name: *const [8]u8, entry: abi.Entry, dev: *const hal.DriverDevic
         .class = dev.class,
         .kernel = &driver_kernel,
     };
-    const answer = net_port.start(entry, &packet);
-    if (answer != 0) return answer;
+    const on_usb = build_options.has_loddrv and dev.bus == .usb;
+    if (on_usb and !usb_port.offer(dev.place)) return abi.ERR_DEVICE;
+    const answer = net_port.start(entry, &packet, on_usb);
+    if (answer != 0) {
+        if (on_usb) usb_port.takeBack();
+        return answer;
+    }
     net_model = packet.model;
+    if (on_usb) usb_port.enable();
     if (net_port.irq() != 0) pic.enableIrq(net_port.irq());
     net_port.enable();
     return 0;
@@ -483,9 +517,11 @@ var net_model: [28]u8 = @splat(0);
 
 fn describeCard(buf: []u8) []const u8 {
     const m = net_port.macAddress();
-    return std.fmt.bufPrint(buf, "{s}, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, IRQ {d}, {s}", .{
-        abi.textOf(&net_model), m[0],                                          m[1], m[2], m[3], m[4], m[5],
-        net_port.irq(),         if (net_port.linkUp()) "link up" else "no link yet",
+    var irq: [12]u8 = undefined;
+    const how = if (net_port.onUsb()) "on USB" else std.fmt.bufPrint(&irq, "IRQ {d}", .{net_port.irq()}) catch "";
+    const link = if (net_port.linkUp()) "link up" else "no link yet";
+    return std.fmt.bufPrint(buf, "{s}, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, {s}, {s}", .{
+        abi.textOf(&net_model), m[0], m[1], m[2], m[3], m[4], m[5], how, link,
     }) catch "";
 }
 
@@ -498,18 +534,50 @@ fn initLinkedIn() void {
         return writePolled("\r\n");
     };
     writePolled("No Ethernet chip that CKTE1K knows\r\n");
-    for (net_devices[0..net_device_count]) |dev| {
+    for (net_devices[0..pci_device_count]) |dev| {
         var buf: [80]u8 = undefined;
         writePolled(std.fmt.bufPrint(&buf, "  this PC has {x:0>4}:{x:0>4}\r\n", .{ dev.vendor, dev.device }) catch "");
     }
     if (build_options.has_cktusb) writePolled("A USB Ethernet adapter will do\r\n");
 }
 
+const DriverStart = struct { name: [8]u8, entry: abi.Entry, dev: *const hal.DriverDevice, answer: i32 };
+var usb_start: DriverStart = undefined;
+
+/// Starts a driver from a file. `number` is its place in `loaded`.
+fn startLoaded(number: u8, dev: *const hal.DriverDevice, sleep: hal.DelayFn) hal.DriverLoad {
+    const d = loaded[number].?;
+    driver_sleep = sleep;
+    driver_told_len = 0;
+    const answer = if (dev.bus == .usb) blk: {
+        usb_start = .{ .name = d.name, .entry = d.entry, .dev = dev, .answer = abi.ERR_DEVICE };
+        const S = struct {
+            fn start() void {
+                usb_start.answer = startDriver(&usb_start.name, usb_start.entry, usb_start.dev);
+            }
+        };
+        _ = usb_port.run(S.start, sleep);
+        break :blk usb_start.answer;
+    } else startDriver(&d.name, d.entry, dev);
+    const told = driver_told[0..driver_told_len.?];
+    driver_told_len = null;
+    driver_sleep = null;
+    if (answer == 0) return .{ .started = .{ .text = describeCard(&driver_told), .number = number } };
+    if (answer == abi.ERR_REFUSED) return .refused;
+    return .{ .failed = if (told.len > 0) told else "the device doesn't start" };
+}
+
+pub fn driverAgain(number: u8, dev: *const hal.DriverDevice, sleep: hal.DelayFn) hal.DriverLoad {
+    return startLoaded(number, dev, sleep);
+}
+
 /// Starts the driver in `file` for a device. What it answers is good until the next call.
 pub fn driverLoad(file: []const u8, dev: *const hal.DriverDevice, sleep: hal.DelayFn) hal.DriverLoad {
     const h = driver_file.check(file) catch |err| return .{ .failed = driver_file.describe(err) };
     driver_file.checkInterface(h.kind, h.major, h.minor) catch |err| return .{ .failed = driver_file.describe(err) };
-    if (net_port.isAvailable()) return .{ .failed = "there is a network card already" };
+    const number: u8 = for (loaded, 0..) |d, i| {
+        if (d == null) break @intCast(i);
+    } else return .{ .failed = "too many drivers are in memory" };
 
     const pages = std.mem.alignForward(usize, h.memory_size, mmu.PAGE_SIZE) / mmu.PAGE_SIZE;
     const got = page_alloc.?(pages) orelse return .{ .failed = "not enough memory" };
@@ -521,19 +589,13 @@ pub fn driverLoad(file: []const u8, dev: *const hal.DriverDevice, sleep: hal.Del
     }
     const memory = @as([*]align(4096) u8, @ptrFromInt(mmu.KERNEL_OFFSET + phys))[0..h.memory_size];
     const entry = driver_file.place(file, &h, memory);
-
-    driver_memory = memory;
-    driver_sleep = sleep;
-    driver_told_len = 0;
-    const answer = startDriver(&h.name, @ptrFromInt(entry), dev);
-    const told = driver_told[0..driver_told_len.?];
-    driver_told_len = null;
-    driver_sleep = null;
-    if (answer == 0) return .{ .started = describeCard(&driver_told) };
-    driver_memory = &.{};
-    page_free.?(got, pages);
-    if (answer == abi.ERR_REFUSED) return .refused;
-    return .{ .failed = if (told.len > 0) told else "the device doesn't start" };
+    loaded[number] = .{ .name = h.name, .memory = memory, .entry = @ptrFromInt(entry) };
+    const res = startLoaded(number, dev, sleep);
+    if (res != .started) {
+        loaded[number] = null;
+        page_free.?(got, pages);
+    }
+    return res;
 }
 
 fn initSerialPorts() void {
@@ -726,11 +788,17 @@ var ethernet_told = false;
 /// The first time only: later it would be in the middle of somebody's work.
 fn foundEthernet(vendor: u16, product: u16, mac: ?[6]u8) void {
     if (ethernet_told or !onUsb()) return;
+    // There may be a file for it. If not, that is told later.
+    if (build_options.has_loddrv and mac == null) return;
     var buf: [120]u8 = undefined;
     writePolled(if (mac) |m| std.fmt.bufPrint(&buf, "USB Ethernet: {x:0>4}:{x:0>4}, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}\r\n", .{
         vendor, product, m[0], m[1], m[2], m[3], m[4], m[5],
     }) catch "" else std.fmt.bufPrint(&buf, "The USB Ethernet adapter {x:0>4}:{x:0>4} has no CDC-ECM, so CKTUSB can't use it\r\n", .{ vendor, product }) catch "");
     ethernet_told = mac != null;
+}
+
+fn usbDone(packet: *abi.Done) void {
+    if (net_port.done(packet)) wakeLink();
 }
 
 fn usbProcess(delay: hal.DelayFn) void {
@@ -754,6 +822,12 @@ fn usbProcess(delay: hal.DelayFn) void {
         .wakeComm = wakeComm,
         .wakeLink = wakeLink,
         .foundEthernet = foundEthernet,
+        .port = .{
+            .irq = .{ .disable = irqDisable, .restore = irqRestore },
+            .done = usbDone,
+            .gone = net_port.gone,
+            .look = net_port.look,
+        },
     };
     xhci.init(regs[0..n], .{ .irq = ops.irq, .virtToPhys = virtToPhys, .takePorts = takeUsbPorts, .step = usbStep, .enableInterrupt = enableUsbInterrupt });
     usb.run(&xhci.host, ops, delay);
@@ -999,10 +1073,11 @@ export fn trapDispatch(tf: *cpu.TrapFrame) callconv(.c) usize {
     }
 
     var buf: [160]u8 = undefined;
-    const at = @intFromPtr(driver_memory.ptr);
-    if (tf.rip >= at and tf.rip < at + driver_memory.len) {
-        writePolled(std.fmt.bufPrint(&buf, "\r\nIn the driver {s}, at 0x{x}:", .{ abi.textOf(&driver_name), tf.rip - at }) catch "");
-    }
+    for (&loaded) |*l| if (l.*) |*d| {
+        const at = @intFromPtr(d.memory.ptr);
+        if (tf.rip < at or tf.rip >= at + d.memory.len) continue;
+        writePolled(std.fmt.bufPrint(&buf, "\r\nIn the driver {s}, at 0x{x}:", .{ abi.textOf(&d.name), tf.rip - at }) catch "");
+    };
     const msg = std.fmt.bufPrint(
         &buf,
         "\r\n[TRAP] unhandled exception vector={d} err=0x{x} rip=0x{x} cr2=0x{x}\r\n",
