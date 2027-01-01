@@ -903,6 +903,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const pano_vga_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/pano_vga.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const usb_msc_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/usb_msc.zig"),
@@ -1309,6 +1316,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_uart_tests.step);
     test_step.dependOn(&run_vt100_tests.step);
     test_step.dependOn(&b.addRunArtifact(vga_text_tests).step);
+    test_step.dependOn(&b.addRunArtifact(pano_vga_tests).step);
     test_step.dependOn(&b.addRunArtifact(i8042_tests).step);
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_msc_tests.step);

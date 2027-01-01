@@ -361,7 +361,7 @@ pub const driver_process: ?hal.DriverProcess = if (build_options.has_usbmgr) usb
 fn consoleWritePolled(bytes: []const u8) void {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
-    if (build_options.has_convga) vga.write(bytes);
+    if (build_options.has_convga) vga.screens.write(bytes);
     uart.write(bytes);
 }
 
@@ -434,8 +434,18 @@ pub fn consoleTryWrite(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
     if (!uart.tryWriteByteLocked(ch)) return false;
-    if (build_options.has_convga) vga.write(&.{ch});
+    if (build_options.has_convga) vga.screens.write(&.{ch});
     return true;
+}
+
+pub const has_screens = build_options.has_convga;
+pub const screens = vga.screens;
+
+/// Without the screen.
+pub fn consoleTryWriteSerial(ch: u8) bool {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return uart.tryWriteByteLocked(ch);
 }
 
 pub fn consoleTxReady() bool {

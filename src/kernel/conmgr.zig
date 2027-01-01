@@ -87,6 +87,8 @@ pub const ConsoleState = struct {
     /// `switchUart` is still showing earlier output; new output has to wait.
     replaying: bool = false,
     line: CursorLine = .{},
+    /// Its screen on the machine's display, which keeps all that it writes.
+    screen: ?u8 = null,
     /// A service has no terminal: its output goes to this log, and it can't
     /// read the keyboard.
     log: ?*svctab.LogRing = null,
@@ -140,6 +142,7 @@ var attention_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
 /// process has done it, the keys typed since wait in the UART's ring, as they are
 /// for that session.
 var session_key: ?u8 = null;
+var screen_consoles: [4]?*ConsoleState = @splat(null);
 
 pub const ConsoleProvider = *const fn () ?*ConsoleState;
 var console_provider: ?ConsoleProvider = null;
@@ -273,6 +276,30 @@ fn waitForHolder(con: *ConsoleState) void {
     }
 }
 
+/// The output of a console that isn't in front goes to its own screen at once.
+fn drawBehindLocked(con: *const ConsoleState, ch: u8) void {
+    if (hal.has_screens) if (con.screen) |n| hal.screens.writeTo(n, &.{ch});
+}
+
+/// What a screen that isn't in front answers to its program. Interrupts are off.
+fn onBackReply(screen: u8, bytes: []const u8) void {
+    const con = screen_consoles[screen] orelse return;
+    if (isHeld(con)) return; // the holder's terminal answers
+    for (bytes) |ch| _ = pushRxLocked(con, ch);
+}
+
+/// The console of a session with a screen of its own. It starts empty, unless it
+/// is the one in front: that has the messages of the start.
+pub fn giveScreen(con: *ConsoleState, n: u8) void {
+    if (!hal.has_screens) return;
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    con.screen = n;
+    screen_consoles[n] = con;
+    hal.screens.backReply = onBackReply;
+    if (hal.screens.front != n) hal.screens.clear(n);
+}
+
 /// Writes one byte to the UART. Returns false, with nothing written, if `con`
 /// does not have the UART (any more).
 noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
@@ -282,7 +309,7 @@ noinline fn writeUartByte(con: *ConsoleState, ch: u8, track: bool) bool {
             hal.restoreInterrupts(irq);
             return false;
         }
-        if (hal.consoleTryWrite(ch)) {
+        if (if (con.replaying and con.screen != null) hal.consoleTryWriteSerial(ch) else hal.consoleTryWrite(ch)) {
             if (track) con.line.note(ch);
             // At once, so that a new holder gets each byte exactly once.
             if (isHeld(con) and !con.replaying) pushTxLocked(con, ch, false);
@@ -309,6 +336,7 @@ noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
         defer hal.restoreInterrupts(irq);
         if (isUartConsole(con)) continue;
         pushTxLocked(con, ch, true);
+        drawBehindLocked(con, ch);
         break;
     };
 }
@@ -320,6 +348,7 @@ pub noinline fn writeAttention(con: *ConsoleState, bytes: []const u8) void {
         if (writeUartByte(con, ch, false)) continue;
         const irq = hal.disableInterrupts();
         pushTxLocked(con, ch, false);
+        drawBehindLocked(con, ch);
         hal.restoreInterrupts(irq);
     }
 }
@@ -456,10 +485,12 @@ pub fn attachUart(con: *ConsoleState, atnchr: u8) void {
     defer hal.restoreInterrupts(irq);
     const prev = uart_console;
     const old = con.vterm;
+    const screen = con.screen;
     con.* = .{};
     con.vterm.session_id = old.session_id;
     con.vterm.cols = old.cols;
     con.vterm.rows = old.rows;
+    con.screen = screen;
     con.vterm.atn_char = atnchr;
     con.vterm.transport_kind = .uart;
     if (prev) |p| {
@@ -618,6 +649,10 @@ pub noinline fn switchUart(con: *ConsoleState, banner: []const u8) void {
 /// The new output can't be written before `replaying` ends.
 fn giveUartLocked(con: *ConsoleState) void {
     if (uart_console) |p| {
+        // Its screen has to end with the line at the cursor, as `line` isn't shown there again.
+        if (p.listed) for ([_][]const u8{ "\r\n", p.line.text() }) |part| {
+            for (part) |ch| drawBehindLocked(p, ch);
+        };
         if (p.atn_pending) endAttentionLocked(p);
         if (p != &fallback_console) p.vterm.transport_kind = .pty;
     }
@@ -625,6 +660,7 @@ fn giveUartLocked(con: *ConsoleState) void {
     session_key = null;
     con.vterm.transport_kind = .uart;
     con.replaying = true;
+    if (hal.has_screens) if (con.screen) |n| hal.screens.bringToFront(n);
     syncHardwareAttentionLocked(con);
     drainHardwareRxLocked(con);
 }

@@ -135,6 +135,16 @@ pub const DelayFn = *const fn (ticks: u64) void;
 pub const DriverProcess = *const fn (delay: DelayFn) void;
 pub const driver_process: ?DriverProcess = if (@hasDecl(impl, "driver_process")) impl.driver_process else null;
 
+/// The console is on a display of the machine, with a screen for each of the first
+/// sessions: `vt100.Screens`. If not, `screens` must not be used.
+pub const has_screens: bool = if (@hasDecl(impl, "has_screens")) impl.has_screens else false;
+pub const screens = if (has_screens) impl.screens else struct {};
+
+/// As `consoleTryWrite`, but only to the serial port: the display has it.
+pub fn consoleTryWriteSerial(ch: u8) bool {
+    return if (has_screens) impl.consoleTryWriteSerial(ch) else impl.consoleTryWrite(ch);
+}
+
 /// Columns and rows of the machine's own console.
 pub const console_size: struct { cols: u16, rows: u16 } = if (@hasDecl(impl, "console_size"))
     .{ .cols = impl.console_size[0], .rows = impl.console_size[1] }
