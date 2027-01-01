@@ -103,7 +103,7 @@ pub fn Vt100(comptime Dev: type) type {
             self.showCursor();
         }
 
-        fn showCursor(self: *const Self) void {
+        pub fn showCursor(self: *const Self) void {
             Dev.cursor(self.at.row, self.at.col, self.cursor_on);
         }
 
@@ -458,6 +458,59 @@ pub fn Vt100(comptime Dev: type) type {
             const row = if (self.at.origin) self.at.row -| self.first else self.at.row;
             const text = std.fmt.bufPrint(&buf, "\x1b[{d};{d}R", .{ @as(u16, row) + 1, @as(u16, self.at.col) + 1 }) catch return;
             Dev.reply(text);
+        }
+    };
+}
+
+/// `count` screens on one display, which shows the front one. `Dev` is the device
+/// of a `Vt100`, and keeps the cells of all screens: its functions work on
+/// `selected`, and reach the display only if that is the front one. It also has:
+///
+///   isOn()          there is a display
+///   paint()         shows all cells of the front screen
+///
+/// Callers hold interrupts disabled.
+pub fn Screens(comptime Dev: type, comptime count: u8) type {
+    return struct {
+        var terminals: [count]Vt100(Dev) = @splat(.{});
+        pub var front: u8 = 0;
+        pub var selected: u8 = 0;
+        /// Gets what a screen that isn't in front answers to its program.
+        pub var backReply: ?*const fn (screen: u8, bytes: []const u8) void = null;
+
+        /// To the front screen. Never has to wait.
+        pub fn write(bytes: []const u8) void {
+            writeTo(front, bytes);
+        }
+
+        pub fn writeTo(screen: u8, bytes: []const u8) void {
+            if (!Dev.isOn()) return;
+            selected = screen;
+            terminals[screen].write(bytes);
+            selected = front;
+        }
+
+        /// Empty, and as after power-on.
+        pub fn clear(screen: u8) void {
+            if (!Dev.isOn()) return;
+            selected = screen;
+            terminals[screen].reset();
+            selected = front;
+        }
+
+        pub fn bringToFront(screen: u8) void {
+            if (!Dev.isOn() or screen == front) return;
+            front = screen;
+            selected = screen;
+            Dev.paint();
+            terminals[screen].showCursor();
+        }
+
+        /// True if the answer was for a screen that isn't in front.
+        pub fn replyBehind(bytes: []const u8) bool {
+            if (selected == front) return false;
+            if (backReply) |f| f(selected, bytes);
+            return true;
         }
     };
 }

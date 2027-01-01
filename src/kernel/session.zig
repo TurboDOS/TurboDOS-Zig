@@ -250,6 +250,7 @@ pub fn create() Error!*SessionCtx {
         if (!s.in_use) {
             const id = allocSessionId();
             initSessionSlot(s, id);
+            if (comptime !builtin.is_test) conmgr.giveScreen(&s.console, @intCast(id - 1));
             return s;
         }
     }

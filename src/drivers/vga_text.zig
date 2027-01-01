@@ -8,6 +8,8 @@
 const framebuffer = @import("framebuffer.zig");
 const vt100 = @import("vt100.zig");
 
+/// One for each session of the console. Only the front one is shown.
+pub const SCREENS = 4;
 pub const COLS = 80;
 pub const ROWS = 24;
 const CELLS = ROWS * COLS;
@@ -29,8 +31,8 @@ const CURSOR_OFF: u8 = 1 << 5;
 
 var video: ?*align(8) volatile [VGA_CELLS]u16 = null;
 var ports: PortOps = undefined;
-/// The screen as it is, because the video memory is slow to read.
-var shadow: [CELLS]u16 align(8) = @splat(0);
+/// The screens as they are, because the video memory is slow to read and has one.
+var shadow: [SCREENS][CELLS]u16 align(8) = @splat(@splat(0));
 var cursor_start: u8 = 0;
 var cursor_at: ?u16 = null;
 var cursor_shown: bool = true;
@@ -38,7 +40,7 @@ var replies: ?*const fn (bytes: []const u8) void = null;
 /// The picture, and if it is in use.
 var picture: framebuffer.Screen(COLS, ROWS) = undefined;
 var drawing = false;
-var terminal: vt100.Vt100(Device) = .{};
+pub const screens = vt100.Screens(Device, SCREENS);
 
 /// Swaps red and blue in both colours: bit 0 is red for the terminal and blue
 /// for the VGA. Doing it twice changes nothing.
@@ -55,29 +57,40 @@ const Device = struct {
     pub const cols = COLS;
     pub const rows = ROWS;
 
-    /// Not in each place that calls it, which would cost 4 KB.
-    pub noinline fn put(row: u8, col: u8, cell: u16) void {
-        const i = @as(usize, row) * COLS + col;
-        shadow[i] = swapColours(cell);
-        if (!drawing) video.?[i] = shadow[i];
+    pub fn isOn() bool {
+        return drawing or video != null;
     }
-    pub fn get(row: u8, col: u8) u16 {
-        return swapColours(shadow[@as(usize, row) * COLS + col]);
-    }
-    pub fn roll(up: bool) void {
-        const kept = CELLS - COLS;
-        if (up) {
-            @memmove(shadow[0..kept], shadow[COLS..]);
-        } else {
-            @memmove(shadow[COLS..], shadow[0..kept]);
-        }
+    /// A picture is drawn by `show`.
+    pub fn paint() void {
+        cursor_at = null;
         if (drawing) return;
         // Four characters at a time: each access takes the same time.
-        const from: *const [CELLS / 4]u64 = @ptrCast(&shadow);
+        const from: *const [CELLS / 4]u64 = @ptrCast(&shadow[screens.front]);
         const to: *volatile [CELLS / 4]u64 = @ptrCast(video.?);
         for (from, to) |f, *t| t.* = f;
     }
+    /// Not in each place that calls it, which would cost 4 KB.
+    pub noinline fn put(row: u8, col: u8, cell: u16) void {
+        const i = @as(usize, row) * COLS + col;
+        const c = swapColours(cell);
+        shadow[screens.selected][i] = c;
+        if (!drawing and screens.selected == screens.front) video.?[i] = c;
+    }
+    pub fn get(row: u8, col: u8) u16 {
+        return swapColours(shadow[screens.selected][@as(usize, row) * COLS + col]);
+    }
+    pub fn roll(up: bool) void {
+        const kept = CELLS - COLS;
+        const cells = &shadow[screens.selected];
+        if (up) {
+            @memmove(cells[0..kept], cells[COLS..]);
+        } else {
+            @memmove(cells[COLS..], cells[0..kept]);
+        }
+        if (screens.selected == screens.front) paint();
+    }
     pub fn cursor(row: u8, col: u8, on: bool) void {
+        if (screens.selected != screens.front) return;
         const at = @as(u16, row) * COLS + col;
         if (drawing) {
             cursor_at = at;
@@ -95,7 +108,7 @@ const Device = struct {
         }
     }
     pub fn reply(bytes: []const u8) void {
-        if (replies) |f| f(bytes);
+        if (!screens.replyBehind(bytes)) if (replies) |f| f(bytes);
     }
 };
 
@@ -117,7 +130,7 @@ pub fn init(memory: usize, port_ops: PortOps, on_reply: *const fn (bytes: []cons
     cursor_shown = true;
     cursor_at = null;
     for (video.?[CELLS..]) |*cell| cell.* = 0x0720; // the loader may have written there
-    terminal.reset();
+    screens.clear(screens.front);
 }
 
 /// The same in a picture. What is written is seen after `show`.
@@ -125,25 +138,21 @@ pub fn initPicture(cfg: framebuffer.Config, on_reply: *const fn (bytes: []const 
     replies = on_reply;
     picture.init(cfg) catch return;
     drawing = true;
-    terminal.reset();
-}
-
-/// Never has to wait.
-pub fn write(bytes: []const u8) void {
-    if (drawing or video != null) terminal.write(bytes);
+    screens.clear(screens.front);
 }
 
 /// Draws the picture. Not for each character, because that takes long.
 pub fn show() void {
-    if (drawing) picture.show(&shadow, if (cursor_shown) cursor_at else null);
+    if (drawing) picture.show(&shadow[screens.front], if (cursor_shown) cursor_at else null);
 }
 
 /// In the top right corner until the program writes there.
 pub fn corner(text: []const u8) void {
     for (text, COLS - text.len..) |c, i| {
-        shadow[i] = 0x1F00 | @as(u16, c);
+        const cell = 0x1F00 | @as(u16, c);
+        shadow[screens.front][i] = cell;
         if (!drawing) if (video) |v| {
-            v[i] = shadow[i];
+            v[i] = cell;
         };
     }
 }
@@ -151,6 +160,8 @@ pub fn corner(text: []const u8) void {
 // --- Host unit tests ---
 
 const std = @import("std");
+
+const write = screens.write;
 
 const Fake = struct {
     var memory: [VGA_CELLS]u16 align(8) = undefined;
@@ -191,4 +202,41 @@ test "a program that clears 24 lines as on a VT100, as WordStar does" {
     write("0C}ws\r\n\x1b[24;01H\x1b[24;01H");
     for (0..24) |_| write("\r\n");
     for (Fake.memory) |cell| try std.testing.expectEqual(@as(u16, 0x0700 | ' '), cell);
+}
+
+test "a screen that isn't in front keeps its own text, colours and cursor" {
+    Fake.memory = @splat(0xCDCD);
+    init(@intFromPtr(&Fake.memory), .{ .in8 = Fake.in8, .out8 = Fake.out8 }, Fake.reply);
+    const Behind = struct {
+        var from: u8 = 0;
+        var len: usize = 0;
+        fn reply(n: u8, bytes: []const u8) void {
+            from = n;
+            len = bytes.len;
+        }
+    };
+    screens.backReply = Behind.reply;
+    defer screens.backReply = null;
+    write("front\x1b[3");
+    screens.clear(2);
+    screens.writeTo(2, "\x1b[2J\x1b[5;10H\x1b[31mred\x1b[6n\x1b[?25l");
+    try std.testing.expectEqual(@as(u8, 2), Behind.from);
+    try std.testing.expectEqual(@as(usize, 7), Behind.len); // ESC [5;13R
+    write("3myellow"); // its sequence goes on
+    try std.testing.expectEqual(@as(u16, 0x0600 | 'y'), Fake.memory[5]);
+    try std.testing.expectEqual(@as(u16, 0x0700 | ' '), Fake.memory[4 * 80 + 9]);
+    const before = Fake.memory;
+    screens.bringToFront(2);
+    try std.testing.expectEqual(@as(u16, 0x0700 | ' '), Fake.memory[0]);
+    try std.testing.expectEqual(@as(u16, 0x0400 | 'r'), Fake.memory[4 * 80 + 9]);
+    try std.testing.expect(Fake.crtc_regs[CURSOR_START] & CURSOR_OFF != 0);
+    // It scrolls behind another one.
+    for (0..40) |_| screens.writeTo(0, "\x1b[m\r\n");
+    screens.writeTo(0, "end");
+    try std.testing.expectEqual(@as(u16, 0x0400 | 'r'), Fake.memory[4 * 80 + 9]);
+    screens.bringToFront(0);
+    try std.testing.expectEqual(@as(u16, 0x0700 | 'e'), Fake.memory[23 * 80]);
+    try std.testing.expectEqual(@as(u8, @truncate(23 * 80 + 3)), Fake.crtc_regs[CURSOR_LOW]);
+    try std.testing.expect(Fake.crtc_regs[CURSOR_START] & CURSOR_OFF == 0);
+    try std.testing.expectEqual(before[24 * 80 ..].*, Fake.memory[24 * 80 ..].*);
 }

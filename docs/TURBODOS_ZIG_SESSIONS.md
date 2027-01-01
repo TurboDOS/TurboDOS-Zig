@@ -169,7 +169,7 @@ After the attention character (`ATNCHR`, Ctrl-S) the program is suspended and th
 
 | Key | What it does |
 |---|---|
-| `1` to `4` | Goes to that session. The program that is left runs on; it doesn't stay suspended. The screen shows `[Session n]`, the unfinished line the session was left at (such as the prompt), and the last 511 bytes it has written since. |
+| `1` to `4` | Goes to that session. The program that is left runs on; it doesn't stay suspended. A serial console shows `[Session n]`, the unfinished line the session was left at (such as the prompt), and the last 511 bytes it has written since. |
 | `L` (or `l`) | Lists the sessions: number, user, drive, state, `*` for this one. The program stays suspended, so a digit or Ctrl-Q can follow. After Ctrl-Q the unfinished line is shown again. |
 | the session's own number | The program runs on, as after Ctrl-Q. |
 | the number of a session that doesn't exist | Shows `[No session n]`, and the program runs on. The same with `[Can't go to session n]` when the switch isn't possible now. |
@@ -182,7 +182,8 @@ After the attention character (`ATNCHR`, Ctrl-S) the program is suspended and th
 - **Typed-ahead input** stays with the session it was typed in. If more is typed ahead than the session's buffer holds (255 bytes), a digit doesn't switch.
 - **At a disk error prompt** (`[Retry, Ignore, Abort]`) a digit doesn't switch: answer the prompt first.
 - **Ctrl-S doesn't switch in raw 8-bit mode or after `SETATTN OFF`:** it goes to the program then.
-- **The screen isn't redrawn:** a full-screen program has to redraw it itself.
+- **Each session has its own screen** on a PC and a Pano (`CONVGA`): characters, colours, cursor and terminal modes. What a session writes while another one is in front goes to its own screen, so a full-screen program is back as it was, and nothing but the switch is needed. The screen shows no `[Session n]` then. Sessions 1 to 4 have one; it starts empty.
+- **A serial console isn't redrawn:** the table above holds there, and a full-screen program has to redraw the screen itself. The same on COM1 of a PC with a screen.
 - **`D`** (John, 2026-12-31) disconnects a session that a program holds, such as an SSH or Telnet server. On the machine's own console it rings the bell.
 - **Sessions from 11 on** (`docs/TURBODOS_ZIG_TERMINALS.md`) are in the list, but no digit leads to them, and in them a digit doesn't switch.
 

@@ -70,10 +70,11 @@ def free_ports(n):
         return found
 
 
-def shadow_address(elf):
-    """Where the kernel keeps the text of a drawn screen."""
-    names = subprocess.run(["nm", elf], check=True, capture_output=True, text=True)
-    return int(re.search(r"^f*(\w+) b drivers\.vga_text\.shadow$", names.stdout, re.M)[1], 16) & 0x7FFFFFFF
+def shadow_addresses(elf):
+    """Where the kernel keeps the text of the screens, and which one is in front."""
+    names = subprocess.run(["nm", elf], check=True, capture_output=True, text=True).stdout
+    return [int(re.search(rf"^f*(\w+) b drivers\.{name}$", names, re.M)[1], 16) & 0x7FFFFFFF
+            for name in (r"vga_text\.shadow", r"vt100\.Screens\(.*\)\.front")]
 
 
 class Machine:
@@ -98,10 +99,10 @@ class Machine:
                     f"assign = 0x0120-0x01FE\nnodefile = {work}/nodes\n")
         self.log = open(os.path.join(work, "tdfsd.log"), "wb")
         self.tdfsd = subprocess.Popen([TDFSD, "-v", "-c", os.path.join(work, "conf")], stdout=self.log, stderr=self.log)
-        self.text = 0xB8000
+        self.text, self.front = 0xB8000, None
         if "{work}/vars.fd" in " ".join(MACHINES[name]):
             shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", os.path.join(work, "vars.fd"))
-            self.text = shadow_address(elf)
+            self.text, self.front = shadow_addresses(elf)
         if not any("netdev=n0" in a or "usb-redir" in a for a in MACHINES[name]):
             MACHINES[name] = [*MACHINES[name], "-device", "e1000e,netdev=n0,mac=52:54:00:00:15:02"]
         qmp = os.path.join(work, "qmp")
@@ -135,11 +136,19 @@ class Machine:
     def monitor(self, line):
         return self.command("human-monitor-command", **{"command-line": line})
 
-    def screen(self):
+    def memory(self, at, size):
         path = os.path.join(self.work, "text")
-        self.command("pmemsave", val=self.text, size=3840, filename=path)
+        self.command("pmemsave", val=at, size=size, filename=path)
         with open(path, "rb") as f:
-            cells = f.read()
+            return f.read()
+
+    def cells(self):
+        """Characters and colours."""
+        front = self.memory(self.front, 1)[0] if self.front else 0
+        return self.memory(self.text + front * 3840, 3840)
+
+    def screen(self):
+        cells = self.cells()
         return [cells[r * 160:r * 160 + 160:2].decode("cp437").rstrip(" \0") for r in range(24)]
 
     def type(self, text):
@@ -183,11 +192,53 @@ class Machine:
 
 
 def front(number, last="0A}"):
-    """Session `number` is in front, and `last` is its last line."""
+    """The screen of session 1 or 2 is shown, and `last` is its last line."""
     def seen(lines):
         text = [l for l in lines if l]
-        return text[-1].endswith(last) and [l for l in text if "[Session" in l][-1:] == [f"[Session {number}]"]
+        return bool(text) and text[-1].endswith(last) and ("Session 2 ready" in text) == (number == 2)
     return seen
+
+
+# A screen that a program has drawn: a frame, colours, and the cursor in the middle.
+FULL = ("\x1b[2J\x1b[H\x1b[7mTITLE\x1b[m\x1b[24;1H\x1b[1;33;44mFOOT\x1b[m"
+        "\x1b(0\x1b[3;5Hlqqk\x1b[4;5Hmqqj\x1b(B\x1b[10;20Hmiddle")
+
+
+def own_screens(m):
+    """Each session has its own screen, also for what it writes behind the other one."""
+    with open(os.path.join(m.drive, "FULL.TXT"), "w") as f:
+        f.write(FULL)
+    with open(os.path.join(m.drive, "LONG.TXT"), "w") as f:  # it ends with a question to the terminal
+        f.write("".join(f"LINE {i:05}\r\n" for i in range(3000)) + "\x1b[6n")
+    m.type("type full.txt\n")
+    m.wait(lambda l: l[0] == "TITLE" and l[23] == "FOOT" and l[9].strip().startswith("middle") and any("0A}" in x for x in l), 10)
+    time.sleep(0.5)
+    before = m.cells()
+    m.type("②")
+    m.wait(front(2), 10)
+    m.shot("session2")
+    m.run("ver")
+    m.type("①")
+    m.wait(lambda l: l[0] == "TITLE", 10)
+    time.sleep(0.5)
+    assert m.cells() == before, "the screen of session 1 has changed:\n" + "\n".join(m.screen())
+    m.shot("session1")
+    with open(os.path.join(m.drive, "CLEAR.TXT"), "w") as f:
+        f.write("\x1b[2J\x1b[H")
+    m.type("type clear.txt\n")
+    m.wait(front(1), 10)
+    m.wait(lambda l: "TITLE" not in l and len([x for x in l if x]) == 1, 10)
+    m.type("type long.txt\n②")
+    m.wait(front(2), 10)
+    time.sleep(3)
+    m.run("ver")
+    assert not any("LINE" in l or "[" in l for l in m.screen()), m.screen()
+    m.type("①")
+    lines = m.wait(lambda l: "LINE 02999" in l, 20)
+    at = lines.index("LINE 02999")
+    assert lines[:at + 1] == [f"LINE {i:05}" for i in range(2999 - at, 3000)], lines
+    m.type("\x13\x03")  # what the terminal has answered is on the command line
+    m.wait(front(1), 10)
 
 
 def session_keys(m):
@@ -263,11 +314,12 @@ def check(name, image, tmp):
         m.run("session new")
         for keys, at in (("\x13l2", 2), ("\x13l\x131", 1), ("\x13l\0", 2), ("\x131", 1)):
             m.type(keys)
-            m.wait(lambda l: [x for x in l if x][-1] == "0A}" and [x for x in l if "[Session" in x][-1:] == [f"[Session {at}]"], 10)
+            m.wait(front(at), 10)
         m.type("\x13l7")
         m.wait("[No session 7]", 10)
         m.run("ver")
         session_keys(m)
+        own_screens(m)
         if name == "com1":
             with open(os.path.join(work, "com1"), "rb") as f:
                 out = f.read()
@@ -276,7 +328,7 @@ def check(name, image, tmp):
         m.qemu.wait(timeout=20)
         with open(m.img, "rb") as f:
             assert f.read() == m.before, "the stick has changed"
-        return f"  [{name}] start, keyboard, screen, network, COPY 300 KB ({took:.1f} s), Ctrl-S Ctrl-C, Alt-F1, shutdown PASS"
+        return f"  [{name}] start, keyboard, screen, network, COPY 300 KB ({took:.1f} s), Ctrl-S Ctrl-C, Alt-F1, own screens, shutdown PASS"
     finally:
         m.close()
 
