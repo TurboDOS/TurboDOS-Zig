@@ -22,7 +22,7 @@ import run_services  # noqa: E402
 from run_services import ARCHS, expect, shutdown  # noqa: E402
 from run_sessions import ENV_WITH_SBIN, ROOT, ZIG, QemuSession, make_par  # noqa: E402
 
-run_services.PROGRAMS = ["DRVTST", "SESSION", "SHUTDOWN", "VER", "USER", "TYPE", "DIR", "CD", "DO"]
+run_services.PROGRAMS = ["DRVTST", "SESSION", "SHUTDOWN", "VER", "USER", "TYPE", "DIR", "CD", "DO", "MOUNT"]
 ASK = b"USER? "
 REFUSED = "SET 1, OWN 1, AREAS 1, SEARCH 1, MACHINE 1, START 1"
 GONE = REFUSED.replace("1", "FF")  # no T-41 at all for a program that has logged its user off
@@ -132,6 +132,72 @@ def test_sessions(m: Machine, sess: QemuSession) -> None:
     go(sess, 1)
 
 
+def test_commands(m: Machine, sess: QemuSession) -> None:
+    """MOUNT changes the drives, and DIR says where they are. Both are C sources shared with the Z80 and the 8086."""
+    sess.run_cmd("MOUNT RESTORE")
+    expect(sess.run_cmd("MOUNT DISPLAY"), "A: remote 0101 A:", "B: local", "C: remote 0101 B:", "D: offline", "P: offline")
+    expect(sess.run_cmd("MOUNT D: AS B: ON B1"), "D: remote 0101 B:, TDFSD, ", "K free")
+    expect(sess.run_cmd("TYPE D:WHO.TXT"), "SECOND DIRECTORY")
+    expect(sess.run_cmd("DIR D:SUB"), "Directory of D:/SUB       TDFSD  remote 0101 B:", "WHO     .TXT", "1 FILE 2K, ")
+    expect(sess.run_cmd("DIR B:"), "Directory of B:/          FAT    local", "No file")
+    expect(sess.run_cmd("MOUNT D: OFFLINE"), "D: offline")
+    expect(sess.run_cmd("DIR D:"), "Invalid drive")
+    expect(sess.run_cmd("MOUNT B: AS A: ON 0101"), "That is a local drive")
+    expect(sess.run_cmd("MOUNT D: AS A: ON 01G1"), "Invalid node")
+    expect(sess.run_cmd("MOUNT D: AS A: ON B"), "Invalid node")
+    expect(sess.run_cmd("MOUNT D: AS A:"), "MOUNT DISPLAY")
+    expect(sess.run_cmd("MOUNT D: AS A: ON 0101 ;M"), "D: remote 0101 A:")
+    expect(sess.run_cmd("MOUNT DISPLAY"), "D: offline")
+    expect(sess.run_cmd("MOUNT RESTORE"), "Drives as the machine's")
+    expect(sess.run_cmd("MOUNT DISPLAY"), "D: remote 0101 A:")
+    expect(sess.run_cmd("MOUNT RESTORE ;M"), "Drives as at the start")
+    sess.run_cmd("MOUNT RESTORE")
+
+
+def test_list(m: Machine, sess: QemuSession) -> None:
+    """DIR sorts, adds up, stops at a full screen and goes to a user area."""
+    many = os.path.join(m.tmp, "other", "MANY")
+    os.makedirs(os.path.join(many, "ZDIR"))
+    for i in reversed(range(150)):
+        with open(os.path.join(many, f"F{i:03}.X"), "wb") as f:
+            f.write(b"x" * (3000 if i == 7 else 1))
+    os.utime(os.path.join(many, "F007.X"), (1766000000, 1766000000))
+    more = b"<CR> to Continue "
+    first = sess.run_cmd("DIR C:MANY", more)
+    lines = first.replace("\r", "").split("\n")
+    at = next(i for i, line in enumerate(lines) if line.startswith("ZDIR     <DIR>"))
+    expect(lines[at], "F018    .X      2K  F037    .X      2K  F056    .X      2K")
+    expect(lines[at + 8], "F007    .X      4K")
+    assert len(lines) == at + 20, first
+    sess.proc.stdin.write(b"\r")
+    sess.proc.stdin.flush()
+    rest = sess.wait_for(b"0A}").decode("latin1")
+    expect(rest, "F149    .X  ", "1 SUBDIRECTORY, 150 FILES 302K, ", "K free")
+    sess.run_cmd("DIR C:MANY", more)
+    sess.proc.stdin.write(b"\x03")
+    sess.proc.stdin.flush()
+    out = sess.wait_for(b"0A}").decode("latin1")
+    assert "F149" not in out and " FILES " not in out, out
+    line = time.strftime("%Y-%m-%d %H:%M", time.localtime(1766000000))
+    expect(sess.run_cmd("DIR C:MANY/F007.X ;D"), f"        3,000       {line}  F007.X", "1 FILE 4K, ")
+    expect(sess.run_cmd("DIR 3A:"), "Directory of A: user 3 ", "WHO     .TXT    2K")
+    expect(sess.run_cmd("DIR A:3"), "No file")
+    expect(sess.run_cmd("DIR 40A:"), "Invalid user number")
+    # 3 is a user area and not listed; the others only look like one. A file of 1,000K or more keeps its blank
+    other = os.path.join(m.tmp, "other")
+    names = ("3", "3.TXT", "10.D", "01")
+    for name in names:
+        os.mkdir(os.path.join(other, name))
+    with open(os.path.join(other, "BIG.DAT"), "wb") as f:
+        f.truncate(1200 * 1024)
+    out = sess.run_cmd("DIR C:")
+    expect(out, "01       <DIR>", "10.D     <DIR>", "3.TXT    <DIR>", "BIG     .DAT      1,200K")
+    assert " 3        <DIR>" not in out and "\n3        <DIR>" not in out, out
+    for name in names:
+        os.rmdir(os.path.join(other, name))
+    os.remove(os.path.join(other, "BIG.DAT"))
+
+
 def test_do_file(m: Machine, sess: QemuSession) -> None:
     """The drive of a running do-file stays, other drives can change."""
     expect(sess.run_cmd("DRVTST SET D 81 0101"), "SET 0")
@@ -162,6 +228,8 @@ def test_user(m: Machine, sess: QemuSession) -> None:
     expect(log_on(sess, b"N", five), "SET 0, AREAS 0, SEARCH 0, LOGON true", REFUSED)
     expect(sess.run_cmd("DRVTST TRY", five), REFUSED)
     expect(sess.run_cmd("DRVTST SHOW", five), "C=FF:0000 D=FF:", "AREAS 3 5 SEARCH 1")
+    expect(sess.run_cmd("MOUNT RESTORE", five), "Only a privileged user can change drives")
+    expect(sess.run_cmd("DIR 7A:", five), "Non-privileged user")
     out = sess.run_cmd("TYPE C:WHO.TXT", five)
     assert "SECOND" not in out, out
     for number in (0, 7, 31):
@@ -184,7 +252,7 @@ def test_buffers(m: Machine, sess: QemuSession) -> None:
     assert data == b"W" * 1024, data
 
 
-TESTS = (test_sessions, test_do_file, test_search, test_user, test_buffers)
+TESTS = (test_sessions, test_commands, test_list, test_do_file, test_search, test_user, test_buffers)
 
 
 def run_arch(arch: str, tmp: str) -> int:
