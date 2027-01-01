@@ -1,8 +1,8 @@
 # Files and directories by path, with long names
 
 Functions 256 to 261 open files and directories by their path, such as
-`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are step 3 of the
-plan for long file names. **So far they read, on FAT drives** (`VFS_FAT32`). Writing, `tdfsd`
+`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3 and 4
+of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`). `tdfsd`
 drives, user areas in the path and the commands (`DIR`, `COPY`, ...) come in later steps; until
 then the commands show and take short names, as before.
 
@@ -19,6 +19,11 @@ var entry: files.Entry = .{};
 const dir = try files.Directory.open("B:/Letters", null);
 while (try dir.next(&entry)) show(entry.longName(), entry.shortName(), entry.size);
 try dir.close();
+
+const new = try files.File.openToWrite("B:/Letters/Reply.txt", null, 0, .new); // an error if there is one
+try new.write("Dear bank\r\n");
+try new.close();
+try files.rename("B:/Letters/Reply.txt", "B:/Letters/Reply to the bank.txt", null);
 ```
 
 ## Paths
@@ -31,6 +36,8 @@ try dir.close();
   of a name don't count, as on Windows.
 - `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` and control characters in a name are an error (-22).
 - A name is never shortened. What doesn't exist isn't found.
+- A new name keeps its capitals. Periods and spaces at its end are left out, and `.` and `..`
+  are an error (-22).
 
 ## The calls
 
@@ -38,28 +45,58 @@ An answer below 0 is an error, the negative number of `errno.h`.
 
 | Function | Arguments | Answer |
 |---|---|---|
-| 256 open | address of a *path*; sharing vector, + 0x100 for a directory | the handle |
+| 256 open | address of a *path*; sharing vector and flags, see below | the handle |
 | 257 read | handle; address; length | bytes read, 0 at the end |
-| 258 write | | -95, so far |
+| 258 write | handle; address; length | bytes written; fewer if the disk is full or an error came after them |
 | 259 seek | handle; address of a 64-bit offset; 0 from the start, 1 from here, 2 from the end | 0, and the new position is in place of the offset |
 | 260 close | handle | 0 |
 | 261 control | operation, and two more | see below |
 
 | Operation of 261 | Arguments | Answer |
 |---|---|---|
-| 0 test a drive | drive, 0 is A | bits: 1 long names, 2 directories, 4 DOS attributes; -95: no such calls on this drive |
+| 0 test a drive | drive, 0 is A | bits: 1 long names, 2 directories, 4 DOS attributes, 8 writing; -95: no such calls on this drive |
 | 1 describe a path | address of a *path*; address of an *entry* | 0 |
 | 2 describe a handle | handle; address of an *entry* | 0 |
 | 3 next entry of a directory | handle; address of an *entry* | 1, or 0 when there are no more |
+| 4 delete a file | address of a *path* | 0 |
+| 5 rename or move a file or directory | address of the old *path*; address of the new *path* | 0 |
+| 6 make a directory | address of a *path* | 0 |
+| 7 remove an empty directory | address of a *path* | 0 |
+| 8 set the length of a file | handle; address of the length, 64 bits | 0 |
+| 9 change attributes, dates and times | address of a *path*; address of a *change* | 0 |
+| 10 write what is in memory to the disk | handle | 0 |
 
 A program should test the drive first, and use the calls with an FCB where it gets -95.
 
 The sharing vector is that of T-function 44 (8086 Programmer's Guide, chapter 2, "File
-Sharing"): 0x40 doesn't let others write, 0x80 doesn't let them read. Write access (0x04) is
-refused so far.
+Sharing"), in the low byte: 0x04 is write access, 0x40 doesn't let others write, 0x80 doesn't
+let them read. The flags are added to it:
+
+| Flag of 256 | |
+|---|---|
+| 0x100 | open a directory, to read its entries |
+| 0x200 | make the file if there is none |
+| 0x400 | with 0x200: an error (-17) if there is one |
+| 0x800 | with write access: throw away what is in the file |
 
 A directory gives its entries in the order of the disk, without `.`, `..` and the volume
 label. Function 259 with offset 0 from the start begins again; other positions are an error.
+
+### Writing
+
+- **Delete** is refused (-16) for a file that is open, also in the program's own session.
+- **Rename** never replaces a file (-17). It moves within a drive; to another drive it is -18,
+  and the program copies. Changing capitals only is fine. A file that only this session has
+  open can be renamed, and stays open.
+- **The length** of a file is at most 4 GB, less one byte. What lies between the old end and a
+  position behind it, or a greater length, is filled with zeros. A long gap takes time, and
+  Ctrl-C ends it.
+- **The disk is right** after a close, a flush and each operation that changes a name. If the
+  machine stops in the middle of a rename that needs a new place in the directory, the file can
+  have both names, but not none.
+- **The rights** are those of an FCB, and a little stricter than `FATDIR`: only a user who has
+  the rights of user area 0 may make, delete, rename or change anything.
+- A read-only file can't be written or deleted (-13). It can be renamed.
 
 ### A path, 16 bytes
 
@@ -91,22 +128,39 @@ gets the rights of it, as `COPY` does with `0B:`.
 A file without a long name has the short one in both places. Lower case that Windows keeps in
 two bits of the entry (`readme.txt`) is in the long name only.
 
+### A change, 16 bytes
+
+| Offset | Size | |
+|---|---|---|
+| 0 | 1 | which of the others count: 1 attributes, 2 last change, 4 creation, 8 last access |
+| 1 | 1 | attributes: 1 read-only, 2 hidden, 4 system (Global), 0x20 archive |
+| 2 | 2, 2 | date and time of the last change, as FAT has them |
+| 6 | 2, 2 | date and time of creation |
+| 10 | 2 | date of the last access |
+| 12 | 4 | 0 |
+
 ### Errors
 
 | | |
 |---|---|
 | -2 | no such file or directory |
 | -5 | disk error, or another medium is in the drive |
-| -9 | no such handle, or not in this session |
-| -13 | nobody is logged on any more |
+| -9 | no such handle, not in this session, or not opened for this |
+| -13 | a read-only file, a user who may not change this, or nobody is logged on any more |
 | -14 | a bad address |
-| -16 | another session has the file, or has locked the drive |
+| -16 | another session has the file, or has locked the drive or a record; to delete: it is open |
+| -17 | there is one with this name |
+| -18 | the new name is on another drive |
 | -19 | no such drive |
 | -20, -21 | not a directory; a directory |
 | -22 | a bad name, option or position |
 | -23 | too many open files |
+| -27 | over 4 GB |
+| -28 | the disk or the root directory of a FAT12 or FAT16 disk is full |
+| -30 | the disk or the drive is read-only |
 | -36 | the path or a name is too long |
-| -95 | not on this drive, or not yet |
+| -39 | the directory isn't empty |
+| -95 | not on this drive |
 
 ## Together with the older calls
 
@@ -114,6 +168,9 @@ two bits of the entry (`readme.txt`) is in the long name only.
   another session has opened for itself can't be read, `DELETE` and `RENAME` are refused for a
   file that is open, and a user other than 0 gets Global files only.
 - Programs with FCBs still see every file, by its short name.
+- **When an old program saves,** it deletes the file or renames it to `.BAK`, and gives a new one
+  its short name. If a name that has just gone comes back in the same directory within 15
+  seconds, the file gets its long name back, as on Windows. The last four names are kept.
 - A directory that somebody reads can't be removed, and its drive can't be locked.
 - Handles belong to the session, aren't reused quickly, and are closed when the program ends.
 - There are 64 open files on all FAT drives together, FCBs and handles (before: 32).
@@ -124,6 +181,20 @@ As in Microsoft's FAT specification, version 1.03: up to 20 entries of 13 charac
 the short one, with its checksum. A long name whose parts are missing, out of order or don't
 fit the checksum is ignored, and the file has its short name. Such names are left by systems
 that don't know them. Short names are read in code page 437.
+
+A new file gets its short name as on Windows:
+
+- A name that fits 8.3 in capitals has no long name. If all letters of the name, or of the
+  extension, are small (`readme.txt`), two bits of the entry say so. `ReadMe.txt` has a long
+  name as well, and the short name `README.TXT`.
+- Others get the first six characters, `~` and the first free number: `LETTER~1.TXT`. With
+  higher numbers fewer characters stay: `LETTE~10.TXT`. What a short name can't have becomes
+  `_`, spaces and all periods but the last are left out.
+- Letters such as `Ä` become `_` too. Windows writes them in its code page, but an FCB has only
+  7 bits for a character, so old programs couldn't open such a file.
+
+Not there yet: a current directory with a long name (`CHDIR` takes short names), locks by
+handle, and a rename that replaces the old file.
 
 `src/kernel/fs/fat_names.zig` has the names, `src/kernel/fs/fat_fs.zig` the files,
 `src/kernel/filecall.zig` the calls. The tables for capitals are those of Zig's standard
@@ -136,4 +207,4 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py            # needs mtools an
 ```
 
 It makes FAT32, FAT16 and FAT12 disks with long names, damages some, and runs `FILETST` on
-them.
+them. Then it writes on all three, and mtools and `fsck.fat` check the disks.

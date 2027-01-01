@@ -67,6 +67,7 @@ pub const DosDateTime = struct {
 };
 
 pub const ClockFn = *const fn () DosDateTime;
+pub const UptimeFn = *const fn () u64;
 
 pub const BlockOps = struct {
     readSectors: *const fn (dev_idx: usize, lba: u64, count: usize, buf: []u8) blkdev.Error!void,
@@ -1033,6 +1034,7 @@ const DriveLock = struct {
 
 var block_ops: BlockOps = default_block_ops;
 var clock_fn: ?ClockFn = null;
+var uptime_fn: ?UptimeFn = null;
 var drives: [MAX_DRIVES]DriveState = @splat(.{});
 var drive_locks: [MAX_DRIVES]DriveLock = @splat(.{});
 var shared_files: [MAX_OPEN_FILES]SharedFile = @splat(.{});
@@ -1099,6 +1101,11 @@ fn resetAllSessionsFs() void {
 
 pub fn setClockFn(f: ?ClockFn) void {
     clock_fn = f;
+}
+
+/// Seconds since the start, for what may only last a while.
+pub fn setUptimeFn(f: ?UptimeFn) void {
+    uptime_fn = f;
 }
 
 fn getDosDateTime() DosDateTime {
@@ -1341,6 +1348,9 @@ fn unmountDriveSlot(drv: u8) void {
     drives[drv].mount = .unprobed;
     last_mutating_session[drv] = 0;
     resetDriveCwdAllSessions(drv);
+    for (&old_names) |*o| {
+        if (o.drv == drv) o.used = false;
+    }
     for (&dir_ids) |*e| {
         if (e.used and e.drv == drv) {
             e.* = .{};
@@ -1589,6 +1599,7 @@ pub fn unmountAll() void {
     resetAllSessionsFs();
     dir_ids = @splat(.{});
     dir_id_rr = 0;
+    for (&old_names) |*o| o.used = false;
     invalidateCache();
 }
 
@@ -2301,13 +2312,7 @@ const DirCursor = struct {
 
 // --- 8.3 Name Helpers ---
 
-fn isValidFatNameChar(c: u8) bool {
-    if (c <= ' ' or c >= 0x7F) return false;
-    return switch (c) {
-        '"', '*', '+', ',', '.', '/', ':', ';', '<', '=', '>', '?', '[', '\\', ']', '|' => false,
-        else => true,
-    };
-}
+const isValidFatNameChar = names.isShortChar;
 
 fn parseComponent83(comp: []const u8) ?[11]u8 {
     if (comp.len == 0) return null;
@@ -3069,19 +3074,7 @@ pub fn fatdirMkdir(drv: u8, raw_path: []const u8) Error!u8 {
         return 5;
     }
 
-    const new_cl = (try allocCluster(vol, null)) orelse return 5;
-    try zeroCluster(vol, new_cl);
-
-    const dt = getDosDateTime();
-    const is_fat32 = (vol.fat_type == .fat32);
-    const dir_slot = try getSectorMut(vol.drv_idx, vol.dev_idx, clusterToLba(vol, new_cl));
-    const dot_name: [11]u8 = ".          ".*;
-    const dotdot_name: [11]u8 = "..         ".*;
-    writeDirEntryBytes(dir_slot.data[0..32], &dot_name, ATTR_DIRECTORY, new_cl, 0, dt, is_fat32);
-    const parent_dotdot_clus: u32 = if (resolved.parent_cl == 0) 0 else resolved.parent_cl;
-    writeDirEntryBytes(dir_slot.data[32..64], &dotdot_name, ATTR_DIRECTORY, parent_dotdot_clus, 0, dt, is_fat32);
-    markDirty(dir_slot, .data);
-
+    const new_cl = (try newDirectoryCluster(vol, resolved.parent_cl)) orelse return 5;
     const created = try createDirEntry(vol, resolved.parent_cl, &resolved.leaf11, ATTR_DIRECTORY, new_cl, 0);
     if (created == null) {
         try freeClusterChain(vol, new_cl);
@@ -3090,6 +3083,22 @@ pub fn fatdirMkdir(drv: u8, raw_path: []const u8) Error!u8 {
 
     try flushDevice(drv, vol.dev_idx);
     return 0;
+}
+
+/// A cluster with `.` and `..`, or null if the disk is full.
+fn newDirectoryCluster(vol: *FatVolume, parent_cl: u32) Error!?u32 {
+    const new_cl = (try allocCluster(vol, null)) orelse return null;
+    try zeroCluster(vol, new_cl);
+
+    const dt = getDosDateTime();
+    const is_fat32 = (vol.fat_type == .fat32);
+    const dir_slot = try getSectorMut(vol.drv_idx, vol.dev_idx, clusterToLba(vol, new_cl));
+    const dot_name: [11]u8 = ".          ".*;
+    const dotdot_name: [11]u8 = "..         ".*;
+    writeDirEntryBytes(dir_slot.data[0..32], &dot_name, ATTR_DIRECTORY, new_cl, 0, dt, is_fat32);
+    writeDirEntryBytes(dir_slot.data[32..64], &dotdot_name, ATTR_DIRECTORY, parent_cl, 0, dt, is_fat32);
+    markDirty(dir_slot, .data);
+    return new_cl;
 }
 
 const RmdirCwdCtx = struct {
@@ -3157,36 +3166,50 @@ pub fn fatdirRmdir(drv: u8, raw_path: []const u8) Error!u8 {
     if ((found.entry.attr & ATTR_DIRECTORY) == 0) return 3;
     if ((found.entry.attr & ATTR_READ_ONLY) != 0) return 5;
 
-    const target_cl = normalizeDirCluster(vol, entryFirstCluster(vol, &found.entry));
-    if (target_cl < 2) return 5;
+    return if (try removeDirectory(vol, resolved.parent_cl, found.idx, &found.entry) == .removed) 0 else 5;
+}
+
+fn removeDirectory(vol: *FatVolume, parent: u32, idx: u32, ent: *const DirEntry) Error!enum { removed, in_use, not_empty } {
+    const drv = vol.drv_idx;
+    const target_cl = normalizeDirCluster(vol, entryFirstCluster(vol, ent));
+    if (target_cl < 2) return error.CorruptFat;
 
     var rmdir_ctx: RmdirCwdCtx = .{ .vol = vol, .drv = drv, .target_cl = target_cl };
     visitAllFs(&rmdir_ctx, checkRmdirCwdVisitor);
     if (rmdir_ctx.err) |e| return e;
-    if (rmdir_ctx.blocked) return 5;
-    for (shared_files) |sf| {
-        if (sf.ref_count > 0 and sf.drv == drv and sf.dir_cluster == target_cl) return 5;
+    if (rmdir_ctx.blocked) return .in_use;
+    for (&shared_files) |*sf| {
+        if (sf.ref_count > 0 and sf.drv == drv and sf.dir_cluster == target_cl) return .in_use;
     }
 
-    var cur = (try DirCursor.initAt(vol, target_cl, 0)) orelse return 5;
+    var cur = (try DirCursor.initAt(vol, target_cl, 0)) orelse return error.CorruptFat;
     while (try cur.next()) |item| {
         const e = item.entry;
         if (e.name[0] == 0x00) break;
         if (e.name[0] == 0xE5 or e.attr == ATTR_LONG_NAME) continue;
         if (std.mem.eql(u8, &e.name, ".          ") or std.mem.eql(u8, &e.name, "..         ")) continue;
-        return 5;
+        return .not_empty;
     }
 
     try validateClusterChain(vol, target_cl);
-    try clearPrecedingLfnEntries(vol, resolved.parent_cl, found.idx, &found.entry.name);
-    const loc = (try getDirEntryMut(vol, resolved.parent_cl, found.idx)) orelse return error.CorruptFat;
-    loc.slot.data[loc.off] = 0xE5;
-    markDirty(loc.slot, .dir);
+    try removeEntry(vol, parent, idx, &ent.name);
     try flushDevice(drv, vol.dev_idx);
 
     try freeClusterChain(vol, target_cl);
     try flushDevice(drv, vol.dev_idx);
-    return 0;
+    // Its cluster can be that of another directory soon.
+    for (&old_names) |*o| {
+        if (o.drv == drv and o.dir_cluster == target_cl) o.used = false;
+    }
+    return .removed;
+}
+
+/// Marks an entry and its long name as free.
+fn removeEntry(vol: *const FatVolume, dir_cluster: u32, idx: u32, name11: *const [11]u8) Error!void {
+    try clearPrecedingLfnEntries(vol, dir_cluster, idx, name11);
+    const loc = (try getDirEntryMut(vol, dir_cluster, idx)) orelse return error.CorruptFat;
+    loc.slot.data[loc.off] = 0xE5;
+    markDirty(loc.slot, .dir);
 }
 
 pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u8 {
@@ -3216,19 +3239,28 @@ pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u
     if (is_dir and moved_dir_cl < 2) return 5;
     if (!is_dir and isOpenByOtherSession(drv, src.parent_cl, src_found.idx)) return 5;
     if (is_dir and isDirOpenByOtherSession(drv, moved_dir_cl)) return 5;
+    if (src.parent_cl != dst.parent_cl) {
+        if (is_dir) {
+            if (try isClusterInAncestry(vol, moved_dir_cl, dst.parent_cl)) return 5;
+        }
+    }
+    if (!is_dir) {
+        try rememberName(vol, src.parent_cl, src_found.idx, &src_found.entry);
+        if (try recallName(vol, dst.parent_cl, &dst.leaf11)) |new| {
+            const found: Found = .{ .idx = src_found.idx, .entry = src_found.entry };
+            if (try renameEntry(vol, src.parent_cl, &found, dst.parent_cl, &new)) return 0;
+        }
+    }
     if (src.parent_cl == dst.parent_cl) {
         try clearPrecedingLfnEntries(vol, src.parent_cl, src_found.idx, &src_found.entry.name);
         const loc = (try getDirEntryMut(vol, src.parent_cl, src_found.idx)) orelse return error.CorruptFat;
         @memcpy(loc.slot.data[loc.off .. loc.off + 11], &dst.leaf11);
+        loc.slot.data[loc.off + 12] &= ~LOWER_CASE;
         markDirty(loc.slot, .dir);
         if (is_dir) {
             try resetMovedCwdAllSessions(vol, drv, moved_dir_cl);
         }
     } else {
-        if (is_dir) {
-            if (try isClusterInAncestry(vol, moved_dir_cl, dst.parent_cl)) return 5;
-        }
-
         const dst_idx = (try createDirEntry(
             vol,
             dst.parent_cl,
@@ -3242,6 +3274,7 @@ pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u
         const dst_loc = (try getDirEntryMut(vol, dst.parent_cl, dst_idx)) orelse return error.CorruptFat;
         const src_bytes = std.mem.asBytes(&src_found.entry);
         @memcpy(dst_loc.slot.data[dst_loc.off + 11 .. dst_loc.off + 32], src_bytes[11..32]);
+        dst_loc.slot.data[dst_loc.off + 12] &= ~LOWER_CASE;
         markDirty(dst_loc.slot, .dir);
 
         try clearPrecedingLfnEntries(vol, src.parent_cl, src_found.idx, &src_found.entry.name);
@@ -3251,23 +3284,23 @@ pub fn fatdirRename(drv: u8, old_path: []const u8, new_path: []const u8) Error!u
         invalidateOwnSessionOpenFilesForEntry(drv, src.parent_cl, src_found.idx);
 
         if (is_dir) {
-            var dotdot: [11]u8 = @splat(' ');
-            dotdot[0] = '.';
-            dotdot[1] = '.';
-            if (try findExactWithIdxInDir(vol, moved_dir_cl, &dotdot, true)) |dd| {
-                const dd_loc = (try getDirEntryMut(vol, moved_dir_cl, dd.idx)) orelse return error.CorruptFat;
-                const new_parent = if (dst.parent_cl == 0) 0 else dst.parent_cl;
-                const hi: u16 = if (vol.fat_type == .fat32) @truncate(new_parent >> 16) else 0;
-                std.mem.writeInt(u16, dd_loc.slot.data[dd_loc.off + 20 ..][0..2], hi, .little);
-                std.mem.writeInt(u16, dd_loc.slot.data[dd_loc.off + 26 ..][0..2], @truncate(new_parent), .little);
-                markDirty(dd_loc.slot, .dir);
-            }
+            try setParent(vol, moved_dir_cl, dst.parent_cl);
             try resetMovedCwdAllSessions(vol, drv, moved_dir_cl);
         }
     }
 
     try flushDevice(drv, vol.dev_idx);
     return 0;
+}
+
+/// After a move: `..` of the directory.
+fn setParent(vol: *const FatVolume, dir_cluster: u32, parent: u32) Error!void {
+    const dd = (try findExactWithIdxInDir(vol, dir_cluster, "..         ", true)) orelse return;
+    const loc = (try getDirEntryMut(vol, dir_cluster, dd.idx)) orelse return error.CorruptFat;
+    const hi: u16 = if (vol.fat_type == .fat32) @truncate(parent >> 16) else 0;
+    std.mem.writeInt(u16, loc.slot.data[loc.off + 20 ..][0..2], hi, .little);
+    std.mem.writeInt(u16, loc.slot.data[loc.off + 26 ..][0..2], @truncate(parent), .little);
+    markDirty(loc.slot, .dir);
 }
 
 // --- FCB & Extended Operations ---
@@ -3399,7 +3432,9 @@ fn fMakeCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     if ((try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, true)) != null) return 0xFF;
     if (!hasFreeOpenSlot()) return 0xFF;
 
-    const dir_idx = (try createDirEntry(vol, dir_cluster, &parsed.name11, ATTR_ARCHIVE, 0, 0)) orelse return 0xFF;
+    const with_old_name = if (try recallName(vol, dir_cluster, &parsed.name11)) |new| try createNamed(vol, dir_cluster, &new, ATTR_ARCHIVE, 0) else null;
+    const dir_idx = with_old_name orelse
+        (try createDirEntry(vol, dir_cluster, &parsed.name11, ATTR_ARCHIVE, 0, 0)) orelse return 0xFF;
     var ent: DirEntry = std.mem.zeroes(DirEntry);
     ent.name = parsed.name11;
     ent.attr = ATTR_ARCHIVE;
@@ -3794,7 +3829,8 @@ fn extendClusterChain(
     return .{ .first = first_out, .last = prev.? };
 }
 
-fn writeBlocked(handle: *const OpenHandle, rec: u32) u8 {
+/// Whether another session has locked one of the records from `first` to `last`.
+fn writeBlocked(handle: *const OpenHandle, first: u32, last: u32) u8 {
     for (&open_handles) |*o| {
         if (!o.used or o.shared_idx != handle.shared_idx or o.owner_session == handle.owner_session) continue;
         if ((handle.mode & MODE_PERM) != 0 and ((o.deny & ACC_W) != 0 or o.wlock)) {
@@ -3805,20 +3841,25 @@ fn writeBlocked(handle: *const OpenHandle, rec: u32) u8 {
         if (!l.used or l.bytes or l.shared_idx != handle.shared_idx or l.owner_session == handle.owner_session) continue;
         const ls: u64 = l.start;
         const le: u64 = if (l.len == 0xFFFF_FFFF) 0x1_0000_0000 else ls + l.len;
-        if (rec >= ls and rec < le) return 8;
+        if (last >= ls and first < le) return 8;
     }
     return 0;
 }
 
 fn writeRecordAt(vol: *FatVolume, handle: *OpenHandle, rec: u32, dma_in: *const [128]u8) Error!u8 {
+    return writeBytesAt(vol, handle, @as(u64, rec) * 128, dma_in);
+}
+
+/// Writes within one sector.
+fn writeBytesAt(vol: *FatVolume, handle: *OpenHandle, byte_off: u64, data: []const u8) Error!u8 {
     const shared = &shared_files[handle.shared_idx];
     if (handle.damaged) return 0xFF;
     if (!handle.writable or vol.read_only or ((handle.acc & ACC_W) == 0 and (handle.mode & MODE_PERM) == 0)) return 0x02;
-    const blk = writeBlocked(handle, rec);
+    const end = byte_off + data.len;
+    const blk = writeBlocked(handle, @intCast(byte_off / 128), @intCast((end - 1) / 128));
     if (blk != 0) return blk;
     if ((handle.mode & MODE_PERM) != 0) handle.wlock = true;
 
-    const byte_off: u64 = @as(u64, rec) * 128;
     const bytes_per_clus: u64 = @as(u64, vol.sec_per_clus) * 512;
     const target_clus_idx: u32 = @intCast(byte_off / bytes_per_clus);
     const off_in_clus: usize = @intCast(byte_off % bytes_per_clus);
@@ -3870,10 +3911,10 @@ fn writeRecordAt(vol: *FatVolume, handle: *OpenHandle, rec: u32, dma_in: *const 
 
     const lba = clusterToLba(vol, handle.cur_cluster) + sec_in_clus;
     const sec_slot = try getSectorMut(vol.drv_idx, vol.dev_idx, lba);
-    @memcpy(sec_slot.data[off_in_sec .. off_in_sec + 128], dma_in);
+    @memcpy(sec_slot.data[off_in_sec..][0..data.len], data);
     markDirty(sec_slot, .data);
 
-    const new_end: u32 = @intCast(@min(byte_off + 128, std.math.maxInt(u32)));
+    const new_end: u32 = @intCast(@min(end, std.math.maxInt(u32)));
     shared.file_size = @max(shared.file_size, new_end);
     shared.dirty_meta = true;
     shared.last_writer_session = handle.owner_session;
@@ -3936,13 +3977,17 @@ pub fn setLen(drv: u8, fcb: *[36]u8) Error!u8 {
     const vol = try ensureMountedMut(drv);
     prepareSessionMutate(drv, vol.dev_idx);
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
+    return setLength(vol, handle, std.mem.readInt(u32, fcb[32..36], .little));
+}
+
+fn setLength(vol: *FatVolume, handle: *OpenHandle, new_len: u32) Error!u8 {
+    const drv = vol.drv_idx;
     if (handle.damaged) return 0xFF;
     if (!handle.writable or vol.read_only or ((handle.acc & ACC_W) == 0 and (handle.mode & MODE_PERM) == 0)) return 0xFF;
-    if (writeBlocked(handle, 0) != 0) return 8;
+    if (writeBlocked(handle, 0, 0) != 0) return 8;
     if ((handle.mode & MODE_PERM) != 0) handle.wlock = true;
     const shared = &shared_files[handle.shared_idx];
 
-    const new_len = std.mem.readInt(u32, fcb[32..36], .little);
     const bytes_per_clus: u64 = @as(u64, vol.sec_per_clus) * 512;
     const needed_clusters: u32 = if (new_len == 0)
         0
@@ -4037,25 +4082,28 @@ pub fn fDelete(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
         if (!matchName83(&ent.name, &parsed.name11)) continue;
         if (isOpenByOtherSession(drv, dir_cluster, item.idx)) continue;
 
-        const fst = entryFirstCluster(vol, &ent);
-        if (fst >= 2) try validateClusterChain(vol, fst);
-
-        invalidateOwnSessionOpenFilesForEntry(drv, dir_cluster, item.idx);
-        try clearPrecedingLfnEntries(vol, dir_cluster, item.idx, &ent.name);
-        const loc = (try getDirEntryMut(vol, dir_cluster, item.idx)) orelse return error.CorruptFat;
-        loc.slot.data[loc.off] = 0xE5;
-        markDirty(loc.slot, .dir);
-        try flushDevice(drv, vol.dev_idx);
-
-        if (fst >= 2) {
-            try freeClusterChain(vol, fst);
-            try flushDevice(drv, vol.dev_idx);
-        }
+        try rememberName(vol, dir_cluster, item.idx, &ent);
+        try removeFile(vol, dir_cluster, item.idx, &ent);
         deleted_count += 1;
     }
 
     if (deleted_count == 0) return 0xFF;
     return 0;
+}
+
+/// Closes it where this session has it open.
+fn removeFile(vol: *FatVolume, dir_cluster: u32, idx: u32, ent: *const DirEntry) Error!void {
+    const first = entryFirstCluster(vol, ent);
+    if (first >= 2) try validateClusterChain(vol, first);
+
+    invalidateOwnSessionOpenFilesForEntry(vol.drv_idx, dir_cluster, idx);
+    try removeEntry(vol, dir_cluster, idx, &ent.name);
+    try flushDevice(vol.drv_idx, vol.dev_idx);
+
+    if (first >= 2) {
+        try freeClusterChain(vol, first);
+        try flushDevice(vol.drv_idx, vol.dev_idx);
+    }
 }
 
 pub fn fRename(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
@@ -4081,9 +4129,16 @@ pub fn fRename(drv: u8, current_user: u8, fcb: *const [36]u8) Error!u8 {
     if (isOpenByOtherSession(drv, dir_cluster, old_found.idx)) return 0xFF;
     if ((try findExactWithIdxInDir(vol, dir_cluster, &new_name11, true)) != null) return 0xFF;
 
+    try rememberName(vol, dir_cluster, old_found.idx, &old_found.entry);
+    if (try recallName(vol, dir_cluster, &new_name11)) |new| {
+        const found: Found = .{ .idx = old_found.idx, .entry = old_found.entry };
+        if (try renameEntry(vol, dir_cluster, &found, dir_cluster, &new)) return 0;
+    }
+
     try clearPrecedingLfnEntries(vol, dir_cluster, old_found.idx, &old_found.entry.name);
     const loc = (try getDirEntryMut(vol, dir_cluster, old_found.idx)) orelse return error.CorruptFat;
     @memcpy(loc.slot.data[loc.off .. loc.off + 11], &new_name11);
+    loc.slot.data[loc.off + 12] &= ~LOWER_CASE;
     markDirty(loc.slot, .dir);
 
     try flushDevice(drv, vol.dev_idx);
@@ -4258,6 +4313,14 @@ pub const PathError = error{
     InUse,
     TooManyOpen,
     BadHandle,
+    /// There is a file or directory with this name.
+    Exists,
+    NotEmpty,
+    /// A read-only file, or a user who may only read here.
+    NoAccess,
+    ReadOnlyDisk,
+    DiskFull,
+    TooBig,
 } || names.PathError;
 
 /// A file or a directory, as `stat`, `statHandle` and `readDirectory` give it.
@@ -4397,6 +4460,17 @@ fn describe(drv: u8, dir_cluster: u32, found: *const Found, long: ?[]const u16, 
     return out;
 }
 
+/// The long name of an entry, if it has one.
+fn longNameOf(vol: *const FatVolume, dir_cluster: u32, idx: u32, name11: *const [11]u8) Error!?[]const u16 {
+    var cur = try NameCursor.init(vol, dir_cluster, idx -| @as(u32, names.MAX_ENTRIES));
+    while (try cur.next()) |found| {
+        if (found.idx == idx) return long_name.of(name11);
+        if (found.idx > idx) break;
+        long_name.reset();
+    }
+    return null;
+}
+
 fn mayRead(current_user: u8, compat: u8, attr: u8) bool {
     return current_user == 0 or (compat & 0x04 == 0 and attr & ATTR_SYSTEM != 0);
 }
@@ -4422,30 +4496,72 @@ pub fn stat(drv: u8, current_user: u8, compat: u8, path: []const u8, buf: NameBu
     return entry;
 }
 
-/// Opens a file, or with `directory` a directory. `sharing` is the sharing vector of T-44.
-/// Returns the number for the program.
-pub fn openPath(drv: u8, current_user: u8, compat: u8, path: []const u8, sharing: u8, directory: bool) (Error || PathError)!u31 {
+pub const OpenOptions = struct {
+    directory: bool = false,
+    /// Make the file if there is none.
+    create: bool = false,
+    /// With `create`: it is an error if there is one.
+    exclusive: bool = false,
+    /// Throw away what is in the file.
+    truncate: bool = false,
+};
+
+/// Opens a file or a directory. `sharing` is the sharing vector of T-44. Returns the number
+/// for the program.
+pub fn openPath(drv: u8, current_user: u8, compat: u8, path: []const u8, sharing: u8, options: OpenOptions) (Error || PathError)!u31 {
     if (isDriveLockedByOther(drv)) return error.InUse;
-    const vol = try ensureMounted(drv);
-    const target = try findPath(vol, drv, path);
-    const handle = if (directory) blk: {
-        const dir = target.dir orelse return error.NotDirectory;
-        // With its own cluster as the directory it counts as in use for RMDIR, as a file in it does.
-        const existing = findSharedFileIdx(drv, dir, DIRECTORY_ITSELF);
-        var ent: DirEntry = std.mem.zeroes(DirEntry);
-        ent.attr = ATTR_DIRECTORY;
-        const h = allocateOpenHandle(drv, vol, &ent, dir, DIRECTORY_ITSELF, existing, false, ACC_R, 0, 0) orelse
-            return error.TooManyOpen;
-        h.is_dir = true;
-        break :blk h;
-    } else blk: {
-        if (target.dir != null) return error.IsDirectory;
-        const found = target.found.?;
-        if (current_user != 0 and compat & 0x04 != 0) return error.NotFound;
-        break :blk try openEntry(drv, vol, &found.entry, target.parent, found.idx, current_user, compat, shareMode(sharing));
-    };
+    const mode = shareMode(sharing);
+    const to_write = mode & ACC_W != 0;
+    const vol = try ensureMountedMut(drv);
+    if (options.directory) return openDirectory(vol, try findPath(vol, drv, path));
+
+    if ((to_write or options.create) and vol.read_only) return error.ReadOnlyDisk;
+    if (to_write or options.create) prepareSessionMutate(drv, vol.dev_idx);
+    const target = if (options.create) blk: {
+        const place = try findPlace(vol, drv, path);
+        if (place.found == null) {
+            if (path[path.len - 1] == '/') return error.IsDirectory;
+            if (current_user != 0) return error.NoAccess;
+            if (!hasFreeOpenSlot()) return error.TooManyOpen;
+            const new = (try newEntryName(vol, place.dir, place.name, null)) orelse return error.DiskFull;
+            const idx = (try createNamed(vol, place.dir, &new, ATTR_ARCHIVE, 0)) orelse return error.DiskFull;
+            try flushDevice(drv, vol.dev_idx);
+            var ent = std.mem.zeroes(DirEntry);
+            ent.attr = ATTR_ARCHIVE;
+            break :blk Target{ .found = .{ .idx = idx, .entry = ent }, .parent = place.dir };
+        }
+        if (options.exclusive) return error.Exists;
+        const there = place.target(vol);
+        if (there.dir == null and path[path.len - 1] == '/') return error.NotDirectory;
+        break :blk there;
+    } else try findPath(vol, drv, path);
+
+    if (target.dir != null) return error.IsDirectory;
+    const found = target.found.?;
+    if (current_user != 0 and compat & 0x04 != 0) return error.NotFound;
+    const handle = try openEntry(drv, vol, &found.entry, target.parent, found.idx, current_user, compat, mode);
+    errdefer releaseHandle(handle);
+    // With an FCB such a file opens for reading. Here the program asked for more.
+    if (to_write and !handle.writable) return error.NoAccess;
+    if (options.truncate) {
+        if (!to_write) return error.NoAccess;
+        if (shared_files[handle.shared_idx].file_size > 0) try writeResult(try setLength(vol, handle, 0));
+    }
     handle.by_path = true;
     return handleNumber(handle);
+}
+
+fn openDirectory(vol: *const FatVolume, target: Target) PathError!u31 {
+    const dir = target.dir orelse return error.NotDirectory;
+    // With its own cluster as the directory it counts as in use for RMDIR, as a file in it does.
+    const existing = findSharedFileIdx(vol.drv_idx, dir, DIRECTORY_ITSELF);
+    var ent: DirEntry = std.mem.zeroes(DirEntry);
+    ent.attr = ATTR_DIRECTORY;
+    const h = allocateOpenHandle(vol.drv_idx, vol, &ent, dir, DIRECTORY_ITSELF, existing, false, ACC_R, 0, 0) orelse
+        return error.TooManyOpen;
+    h.is_dir = true;
+    h.by_path = true;
+    return handleNumber(h);
 }
 
 /// Includes the generation, so that the number of a closed file isn't that of the next one.
@@ -4483,6 +4599,7 @@ fn readyHandle(number: u32, directory: bool) (Error || PathError)!Ready {
 /// Reads on from the position, up to the end of a sector. 0: the end of the file.
 pub fn readHandle(number: u32, out: []u8) (Error || PathError)!usize {
     const r = try readyHandle(number, false);
+    if (r.handle.acc & ACC_R == 0) return error.BadHandle;
     const n = try readBytesAt(r.vol, r.handle, r.handle.pos, out);
     r.handle.pos += n;
     return n;
@@ -4527,19 +4644,415 @@ pub fn readDirectory(number: u32, buf: NameBuffer) (Error || PathError)!?PathEnt
     return null;
 }
 
-/// A file can have been written with an FCB in the meantime. What the last one leaves is
-/// written as `fClose` does.
-pub fn closeHandle(number: u32) (Error || PathError)!void {
+/// Writes what this session has written to the file, and its size, to the disk.
+pub fn flushHandle(number: u32) (Error || PathError)!void {
     const h = try handleOf(number);
     const sf = &shared_files[h.shared_idx];
     const drv = h.drv;
-    defer if (handleOf(number)) |again| releaseHandle(again) else |_| {};
     if (h.damaged) return error.IoError;
-    if (sf.dirty_meta and sf.ref_count == 1) {
+    if (sf.dirty_meta and (sf.last_writer_session == h.owner_session or sf.last_writer_session == 0 or sf.ref_count == 1)) {
         const vol = try ensureMounted(drv);
         try flushSharedFile(sf);
         try flushDevice(drv, vol.dev_idx);
     }
+}
+
+/// Another file, with an FCB, may have written what is flushed here, as with `fClose`.
+pub fn closeHandle(number: u32) (Error || PathError)!void {
+    _ = try handleOf(number);
+    defer if (handleOf(number)) |h| releaseHandle(h) else |_| {};
+    try flushHandle(number);
+}
+
+// --- Writing by path and handle ---
+
+/// What the record calls answer.
+fn writeResult(rc: u8) (Error || PathError)!void {
+    return switch (rc) {
+        0 => {},
+        2 => error.DiskFull,
+        8 => error.InUse,
+        else => error.IoError,
+    };
+}
+
+/// A handle, to change the file.
+fn handleToWrite(number: u32) (Error || PathError)!struct { vol: *FatVolume, handle: *OpenHandle } {
+    const r = try readyHandle(number, false);
+    const vol = try ensureMountedMut(r.handle.drv);
+    if (r.handle.acc & ACC_W == 0) return error.BadHandle;
+    // Somebody has made the file or the disk read-only since.
+    if (vol.read_only) return error.ReadOnlyDisk;
+    if (!r.handle.writable) return error.NoAccess;
+    prepareSessionMutate(vol.drv_idx, vol.dev_idx);
+    return .{ .vol = vol, .handle = r.handle };
+}
+
+const MAX_FILE: u64 = std.math.maxInt(u32);
+
+/// Writes zeros from the end of the file towards `to`, up to the end of a sector.
+fn writeZeros(vol: *FatVolume, handle: *OpenHandle, to: u64) (Error || PathError)!void {
+    const zeros: [512]u8 = @splat(0);
+    const from: u64 = shared_files[handle.shared_idx].file_size;
+    const n: usize = @intCast(@min(to - from, 512 - from % 512));
+    try writeResult(try writeBytesAt(vol, handle, from, zeros[0..n]));
+}
+
+/// Writes from the position up to the end of a sector, and returns how much. If the file ends
+/// before the position, a part of the gap is filled first: 0, and the caller goes on.
+pub fn writeHandle(number: u32, data: []const u8) (Error || PathError)!usize {
+    const w = try handleToWrite(number);
+    if (data.len == 0) return 0;
+    const pos = w.handle.pos;
+    if (pos >= MAX_FILE) return error.TooBig;
+    if (pos > shared_files[w.handle.shared_idx].file_size) {
+        try writeZeros(w.vol, w.handle, pos);
+        return 0;
+    }
+    const n: usize = @intCast(@min(data.len, 512 - pos % 512, MAX_FILE - pos));
+    try writeResult(try writeBytesAt(w.vol, w.handle, pos, data[0..n]));
+    w.handle.pos += n;
+    return n;
+}
+
+/// False: the file grows, and isn't long enough yet. The caller goes on.
+pub fn setHandleLength(number: u32, length: u64) (Error || PathError)!bool {
+    const w = try handleToWrite(number);
+    if (length > MAX_FILE) return error.TooBig;
+    const size = shared_files[w.handle.shared_idx].file_size;
+    if (length < size) {
+        // Not 2 for a full disk, because it only gets shorter.
+        try writeResult(try setLength(w.vol, w.handle, @intCast(length)));
+    } else if (length > size) {
+        try writeZeros(w.vol, w.handle, length);
+    }
+    return shared_files[w.handle.shared_idx].file_size == length;
+}
+
+/// The last name of a path, and the directory where it is or will be.
+const Place = struct {
+    dir: u32,
+    /// In `component_units`.
+    name: []const u16,
+    found: ?Found,
+
+    fn target(self: *const Place, vol: *const FatVolume) Target {
+        const found = self.found.?;
+        const is_dir = found.entry.attr & ATTR_DIRECTORY != 0;
+        return .{ .found = found, .parent = self.dir, .dir = if (is_dir) normalizeDirCluster(vol, entryFirstCluster(vol, &found.entry)) else null };
+    }
+};
+
+fn findPlace(vol: *const FatVolume, drv: u8, path: []const u8) (Error || PathError)!Place {
+    const rest = std.mem.trimEnd(u8, path, "/");
+    const start = if (std.mem.lastIndexOfScalar(u8, rest, '/')) |i| i + 1 else 0;
+    const name = rest[start..];
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.BadName;
+    const dir = (try findPath(vol, drv, rest[0..start])).dir orelse return error.NotDirectory;
+    const units = names.trimmed(try names.fromPath(name, &component_units));
+    return .{ .dir = dir, .name = units, .found = try findName(vol, dir, units) };
+}
+
+/// How a name is going to be on the disk.
+const EntryName = struct {
+    long: ?[]const u16,
+    name11: [11]u8,
+    flags: u8,
+};
+
+const LOWER_CASE: u8 = names.LOWER_NAME | names.LOWER_EXT;
+
+/// Finds the short name. `own` is the entry that is renamed: its short name is free.
+/// Null: all numbers are in use.
+fn newEntryName(vol: *const FatVolume, dir_cluster: u32, name: []const u16, own: ?u32) Error!?EntryName {
+    const new = names.newName(name);
+    if (!new.numbered) {
+        const taken = try findExactWithIdxInDir(vol, dir_cluster, &new.name11, true);
+        if (taken == null or taken.?.idx == own) return .{ .long = if (new.long) name else null, .name11 = new.name11, .flags = new.flags };
+        // Only where another system has given this short name to another long one.
+    }
+    const Used = std.bit_set.StaticBitSet(1024);
+    var first: u32 = 1;
+    while (first <= names.MAX_NUMBER) : (first += Used.bit_length) {
+        var used: Used = .empty;
+        var cur = (try DirCursor.initAt(vol, dir_cluster, 0)) orelse return null;
+        while (try cur.next()) |item| {
+            const ent = &item.entry;
+            if (ent.name[0] == 0x00) break;
+            if (ent.name[0] == 0xE5 or names.isLongEntry(ent.attr) or ent.attr & ATTR_VOLUME_ID != 0 or item.idx == own) continue;
+            const n = names.numberOf(&new.name11, &ent.name) orelse continue;
+            if (n >= first and n - first < Used.bit_length) used.set(n - first);
+        }
+        const free = used.complement().findFirstSet() orelse continue;
+        const number = first + @as(u32, @intCast(free));
+        if (number > names.MAX_NUMBER) return null;
+        return .{ .long = name, .name11 = names.numberedName(&new.name11, number), .flags = 0 };
+    }
+    return null;
+}
+
+/// A directory has at most 65,536 entries.
+const MAX_DIR_ENTRIES: u32 = 65_536;
+
+/// Finds `need` free entries in a row, and makes the directory longer if there are none.
+/// Returns the index of the first, or null if there is no room.
+fn findFreeEntries(vol: *FatVolume, dir_cluster: u32, need: u32) Error!?u32 {
+    var cur = (try DirCursor.initAt(vol, dir_cluster, 0)) orelse return null;
+    var run: u32 = 0;
+    var ended = false;
+    while (try cur.next()) |item| {
+        if (run == need) {
+            // The entry that ended the directory gets used, so the next one has to end it.
+            if (ended and item.entry.name[0] != 0) {
+                const loc = (try getDirEntryMut(vol, dir_cluster, item.idx)) orelse return error.CorruptFat;
+                loc.slot.data[loc.off] = 0;
+                markDirty(loc.slot, .dir);
+            }
+            return item.idx - need;
+        }
+        if (item.entry.name[0] == 0x00) ended = true;
+        run = if (ended or item.entry.name[0] == 0xE5) run + 1 else 0;
+        if (run == need and !ended) return item.idx + 1 - need;
+    }
+    const start = cur.idx - run;
+    if (run < need and cur.is_fixed_root) return null;
+    const per_cluster = @as(u32, vol.sec_per_clus) * 16;
+    while (run < need) : (run += per_cluster) {
+        if (start + run + per_cluster > MAX_DIR_ENTRIES) return null;
+        const new = (try allocCluster(vol, cur.cur_cluster)) orelse return null;
+        try zeroCluster(vol, new);
+        cur.cur_cluster = new;
+    }
+    return start;
+}
+
+/// Writes a long name and the entry `raw` from `first` on. Returns the index of `raw`.
+fn putEntries(vol: *const FatVolume, dir_cluster: u32, first: u32, long: ?[]const u16, raw: *const [32]u8) Error!u32 {
+    const count: u32 = if (long) |l| @intCast(names.entryCount(l)) else 0;
+    const sum = names.shortChecksum(raw[0..11]);
+    for (0..count + 1) |i| {
+        const loc = (try getDirEntryMut(vol, dir_cluster, first + @as(u32, @intCast(i)))) orelse return error.CorruptFat;
+        const to = loc.slot.data[loc.off..][0..32];
+        if (i < count) names.longEntry(long.?, count - i, sum, to) else to.* = raw.*;
+        markDirty(loc.slot, .dir);
+    }
+    return first + count;
+}
+
+/// Returns the index of the entry, or null if there is no room.
+fn createNamed(vol: *FatVolume, dir_cluster: u32, new: *const EntryName, attr: u8, first_cluster: u32) Error!?u32 {
+    const need: u32 = 1 + if (new.long) |l| @as(u32, @intCast(names.entryCount(l))) else 0;
+    const first = (try findFreeEntries(vol, dir_cluster, need)) orelse return null;
+    var raw: [32]u8 = undefined;
+    writeDirEntryBytes(&raw, &new.name11, attr, first_cluster, 0, getDosDateTime(), vol.fat_type == .fat32);
+    raw[12] = new.flags;
+    return try putEntries(vol, dir_cluster, first, new.long, &raw);
+}
+
+/// How many entries before this one its long name can have: those of the present one and
+/// free ones before them.
+fn roomBefore(vol: *const FatVolume, dir_cluster: u32, idx: u32, name11: *const [11]u8) Error!u32 {
+    const sum = names.shortChecksum(name11);
+    var own = true;
+    var n: u32 = 0;
+    while (n < @min(idx, names.MAX_ENTRIES)) : (n += 1) {
+        const loc = (try getDirEntryMut(vol, dir_cluster, idx - n - 1)) orelse break;
+        const raw = loc.slot.data[loc.off..][0..32];
+        if (raw[0] == 0xE5) {
+            own = false;
+        } else if (own and raw[11] == ATTR_LONG_NAME and raw[13] == sum and raw[0] != 0) {
+            if (raw[0] & 0x40 != 0) own = false;
+        } else break;
+    }
+    return n;
+}
+
+/// Gives a file or directory another name, also in another directory. False: no room.
+fn renameEntry(vol: *FatVolume, src_dir: u32, src: *const Found, dst_dir: u32, new: *const EntryName) Error!bool {
+    var raw: [32]u8 = std.mem.asBytes(&src.entry).*;
+    raw[0..11].* = new.name11;
+    raw[12] = raw[12] & ~LOWER_CASE | new.flags;
+    const moved_dir: ?u32 = if (src.entry.attr & ATTR_DIRECTORY != 0) normalizeDirCluster(vol, entryFirstCluster(vol, &src.entry)) else null;
+    const need: u32 = if (new.long) |l| @intCast(names.entryCount(l)) else 0;
+
+    if (src_dir == dst_dir and try roomBefore(vol, src_dir, src.idx, &src.entry.name) >= need) {
+        try clearPrecedingLfnEntries(vol, src_dir, src.idx, &src.entry.name);
+        _ = try putEntries(vol, src_dir, src.idx - need, new.long, &raw);
+    } else {
+        const first = (try findFreeEntries(vol, dst_dir, need + 1)) orelse return false;
+        const idx = try putEntries(vol, dst_dir, first, new.long, &raw);
+        // The new entry is on the disk before the old one goes: if the machine stops in
+        // between, the file has two names instead of none.
+        try flushDevice(vol.drv_idx, vol.dev_idx);
+        try removeEntry(vol, src_dir, src.idx, &src.entry.name);
+        for (&shared_files) |*sf| {
+            if (sf.ref_count > 0 and sf.drv == vol.drv_idx and sf.dir_cluster == src_dir and sf.dir_idx == src.idx) {
+                sf.dir_cluster = dst_dir;
+                sf.dir_idx = idx;
+            }
+        }
+        if (moved_dir) |dir| if (src_dir != dst_dir) try setParent(vol, dir, dst_dir);
+    }
+    if (moved_dir) |dir| try resetMovedCwdAllSessions(vol, vol.drv_idx, dir);
+    try flushDevice(vol.drv_idx, vol.dev_idx);
+    return true;
+}
+
+/// The drive, to change names on it.
+fn volumeToChange(drv: u8, current_user: u8) (Error || PathError)!*FatVolume {
+    if (isDriveLockedByOther(drv)) return error.InUse;
+    const vol = try ensureMountedMut(drv);
+    if (vol.read_only) return error.ReadOnlyDisk;
+    if (current_user != 0) return error.NoAccess;
+    prepareSessionMutate(drv, vol.dev_idx);
+    try flushAllOpenFilesOnDrive(drv);
+    return vol;
+}
+
+pub fn deletePath(drv: u8, current_user: u8, path: []const u8) (Error || PathError)!void {
+    const vol = try volumeToChange(drv, current_user);
+    const target = try findPath(vol, drv, path);
+    if (target.dir != null) return error.IsDirectory;
+    const found = &target.found.?;
+    if (found.entry.attr & ATTR_READ_ONLY != 0) return error.NoAccess;
+    if (findSharedFileIdx(drv, target.parent, found.idx) != null) return error.InUse;
+    try removeFile(vol, target.parent, found.idx, &found.entry);
+}
+
+pub fn renamePath(drv: u8, current_user: u8, old: []const u8, new: []const u8) (Error || PathError)!void {
+    const vol = try volumeToChange(drv, current_user);
+    const source = try findPath(vol, drv, old);
+    const found = source.found orelse return error.BadName;
+    if (source.dir) |dir| {
+        if (isDirOpenByOtherSession(drv, dir)) return error.InUse;
+    } else if (isOpenByOtherSession(drv, source.parent, found.idx)) return error.InUse;
+
+    const place = try findPlace(vol, drv, new);
+    const same_dir = place.dir == source.parent;
+    if (place.found) |there| {
+        if (!same_dir or there.idx != found.idx) return error.Exists;
+    }
+    if (source.dir) |dir| {
+        if (try isClusterInAncestry(vol, dir, place.dir)) return error.BadName;
+    } else if (new[new.len - 1] == '/') return error.NotDirectory;
+    const name = (try newEntryName(vol, place.dir, place.name, if (same_dir) found.idx else null)) orelse return error.DiskFull;
+    if (!try renameEntry(vol, source.parent, &found, place.dir, &name)) return error.DiskFull;
+}
+
+pub fn makeDirectory(drv: u8, current_user: u8, path: []const u8) (Error || PathError)!void {
+    const vol = try volumeToChange(drv, current_user);
+    const place = try findPlace(vol, drv, path);
+    if (place.found != null) return error.Exists;
+    const name = (try newEntryName(vol, place.dir, place.name, null)) orelse return error.DiskFull;
+    const cluster = (try newDirectoryCluster(vol, place.dir)) orelse return error.DiskFull;
+    if (try createNamed(vol, place.dir, &name, ATTR_DIRECTORY, cluster) == null) {
+        try freeClusterChain(vol, cluster);
+        return error.DiskFull;
+    }
+    try flushDevice(drv, vol.dev_idx);
+}
+
+pub fn deleteDirectory(drv: u8, current_user: u8, path: []const u8) (Error || PathError)!void {
+    const vol = try volumeToChange(drv, current_user);
+    const target = try findPath(vol, drv, path);
+    if (target.dir == null) return error.NotDirectory;
+    const found = &(target.found orelse return error.BadName);
+    if (found.entry.attr & ATTR_READ_ONLY != 0) return error.NoAccess;
+    return switch (try removeDirectory(vol, target.parent, found.idx, &found.entry)) {
+        .removed => {},
+        .in_use => error.InUse,
+        .not_empty => error.NotEmpty,
+    };
+}
+
+/// What `changePath` sets. Null: stays as it is.
+pub const Change = struct {
+    /// Read-only, hidden, system and archive.
+    attr: ?u8 = null,
+    written: ?DosDateTime = null,
+    created: ?DosDateTime = null,
+    accessed: ?u16 = null,
+};
+
+pub fn changePath(drv: u8, current_user: u8, path: []const u8, change: Change) (Error || PathError)!void {
+    const vol = try volumeToChange(drv, current_user);
+    const target = try findPath(vol, drv, path);
+    const found = target.found orelse return error.BadName;
+    if (isOpenByOtherSession(drv, target.parent, found.idx)) return error.InUse;
+    const loc = (try getDirEntryMut(vol, target.parent, found.idx)) orelse return error.CorruptFat;
+    const raw = loc.slot.data[loc.off..][0..32];
+    if (change.attr) |attr| {
+        raw[11] = raw[11] & ATTR_DIRECTORY | attr;
+        updateOpenFilesAttr(drv, target.parent, found.idx, raw[11]);
+    }
+    if (change.created) |c| {
+        raw[13] = 0; // tenths of a second
+        std.mem.writeInt(u16, raw[14..16], c.time, .little);
+        std.mem.writeInt(u16, raw[16..18], c.date, .little);
+    }
+    if (change.accessed) |date| std.mem.writeInt(u16, raw[18..20], date, .little);
+    if (change.written) |w| {
+        std.mem.writeInt(u16, raw[22..24], w.time, .little);
+        std.mem.writeInt(u16, raw[24..26], w.date, .little);
+    }
+    markDirty(loc.slot, .dir);
+    try flushDevice(drv, vol.dev_idx);
+}
+
+// --- Long names when an old program saves ---
+//
+// An editor with FCBs writes a new file, renames the old one to .BAK or deletes it, and gives
+// the new file its name: the short one. As on Windows, a name that comes back in the same
+// directory within 15 seconds gets its long name back.
+
+const OldName = struct {
+    used: bool = false,
+    drv: u8 = 0,
+    dir_cluster: u32 = 0,
+    name11: [11]u8 = @splat(0),
+    at: u64 = 0,
+    len: u8 = 0,
+    units: [names.MAX_NAME]u16 = undefined,
+
+    fn isOf(self: *const OldName, drv: u8, dir_cluster: u32, name11: *const [11]u8) bool {
+        return self.used and self.drv == drv and self.dir_cluster == dir_cluster and std.mem.eql(u8, &self.name11, name11);
+    }
+};
+
+const OLD_NAME_SECONDS = 15;
+var old_names: [4]OldName = @splat(.{});
+
+/// An old program deletes or renames the entry.
+fn rememberName(vol: *const FatVolume, dir_cluster: u32, idx: u32, ent: *const DirEntry) Error!void {
+    var buf: [12]u16 = undefined;
+    const name = (try longNameOf(vol, dir_cluster, idx, &ent.name)) orelse
+        if (ent.nt_res & LOWER_CASE != 0) names.shortName(&ent.name, ent.nt_res, &buf) else return;
+    const now = if (uptime_fn) |f| f() else return;
+    var slot = &old_names[0];
+    for (&old_names) |*o| {
+        if (o.isOf(vol.drv_idx, dir_cluster, &ent.name)) {
+            slot = o;
+            break;
+        }
+        if (slot.used and (!o.used or o.at < slot.at)) slot = o;
+    }
+    slot.* = .{ .used = true, .drv = vol.drv_idx, .dir_cluster = dir_cluster, .name11 = ent.name, .at = now, .len = @intCast(name.len) };
+    @memcpy(slot.units[0..name.len], name);
+}
+
+/// An old program makes a file with this short name, or renames one to it. Returns the name
+/// that it had until now, unless that has been given to another file.
+fn recallName(vol: *const FatVolume, dir_cluster: u32, name11: *const [11]u8) Error!?EntryName {
+    for (&old_names) |*o| {
+        if (!o.isOf(vol.drv_idx, dir_cluster, name11)) continue;
+        const now = if (uptime_fn) |f| f() else return null;
+        o.used = false;
+        const name = o.units[0..o.len];
+        if (now - o.at > OLD_NAME_SECONDS or try findName(vol, dir_cluster, name) != null) return null;
+        const new = names.newName(name);
+        return .{ .long = if (new.long) name else null, .name11 = name11.*, .flags = new.flags };
+    }
+    return null;
 }
 
 pub fn fcbCall(
@@ -7617,6 +8130,316 @@ test "another medium: open files are damaged, nothing of the old one is written 
     try std.testing.expectEqual(@as(u8, 0xFF), try fClose(1, &fcb2));
 }
 
+/// Two sessions and a FAT12 disk of 300 KB with clusters of one sector, for the tests by path.
+const PathTest = struct {
+    const SECTORS = 600;
+    const ROOT_ENTRIES = 64;
+    var s1: SessionFsState = undefined;
+    var s2: SessionFsState = undefined;
+    var cur: *SessionFsState = undefined;
+    var seconds: u64 = 0;
+    var short: [MAX_SHORT_UTF8]u8 = undefined;
+    var name: [MAX_NAME_UTF8]u8 = undefined;
+    const buf: NameBuffer = .{ .short = &short, .name = &name };
+
+    fn provide() ?*SessionFsState {
+        return cur;
+    }
+    fn iter(ctx: *anyopaque, visit: SessionFsVisitor) void {
+        if (!visit(ctx, &s1)) _ = visit(ctx, &s2);
+    }
+    fn uptime() u64 {
+        return seconds;
+    }
+
+    fn format(img: []u8) void {
+        @memset(img, 0);
+        writeBpb(img[0..512], 1, 1, 2, ROOT_ENTRIES, SECTORS, 2, 0, 0, 0);
+        setFat12(img, 1, 0, 0xFF8);
+        setFat12(img, 1, 1, 0xFFF);
+        @memcpy(img[3 * 512 ..][0 .. 2 * 512], img[1 * 512 ..][0 .. 2 * 512]);
+    }
+
+    fn start(disk: *TestDisk) void {
+        s1 = .{ .session_id = 1 };
+        s2 = .{ .session_id = 2 };
+        cur = &s1;
+        test_disks = @splat(null);
+        test_disks[0] = disk;
+        reset();
+        setBlockOps(test_block_ops);
+        setSessionFsProvider(provide);
+        setSessionFsIter(iter);
+        setUptimeFn(uptime);
+        configureDrive(1, 0, 0);
+    }
+    fn stop() void {
+        test_disks = @splat(null);
+        reset();
+        setSessionFsProvider(null);
+        setSessionFsIter(null);
+        setUptimeFn(null);
+        resetBlockOps();
+    }
+
+    fn make(path: []const u8) !void {
+        const h = try openPath(1, 0, 0, path, 0x04, .{ .create = true, .exclusive = true });
+        _ = try writeHandle(h, path);
+        try closeHandle(h);
+    }
+    fn expectNames(path: []const u8, short_name: []const u8, long: []const u8) !void {
+        const e = try stat(1, 0, 0, path, buf);
+        try std.testing.expectEqualStrings(short_name, short[0..e.short_len]);
+        try std.testing.expectEqualStrings(long, name[0..e.name_len]);
+    }
+};
+
+test "by path: new names, their numbers, a full root directory, a directory that grows" {
+    const t = std.testing;
+    const P = PathTest;
+    const img = try t.allocator.alloc(u8, P.SECTORS * 512);
+    defer t.allocator.free(img);
+    P.format(img);
+    var disk: TestDisk = .{ .data = img };
+    P.start(&disk);
+    defer P.stop();
+
+    // The root has 64 entries. One with a name of 255 characters takes 21.
+    const longest: [256]u8 = "/".* ++ @as([255]u8, @splat('n'));
+    var path: [300]u8 = undefined;
+    for (0..3) |i| {
+        @memcpy(path[0..256], &longest);
+        path[1] = '0' + @as(u8, @intCast(i));
+        try P.make(path[0..256]);
+    }
+    try t.expectError(error.DiskFull, P.make("/No room here.txt"));
+    try t.expectError(error.DiskFull, makeDirectory(1, 0, "/No room here"));
+    const free = drives[1].mount.mounted.free_clusters;
+    try makeDirectory(1, 0, "/d");
+    try t.expectEqual(free - 1, drives[1].mount.mounted.free_clusters);
+    // In the old place, because there is no other.
+    path[1] = '1';
+    var new: [256]u8 = longest;
+    new[255] = 'N';
+    try renamePath(1, 0, path[0..256], &new);
+    try t.expectError(error.DiskFull, renamePath(1, 0, "/d", "/With a long name"));
+    try deletePath(1, 0, &new);
+    try renamePath(1, 0, "/d", "/With a long name");
+    try P.expectNames("/with A long name", "WITHAL~1", "With a long name");
+
+    // A directory with clusters of 16 entries: a long name can need two new ones at once.
+    try makeDirectory(1, 0, "/d");
+    @memcpy(path[0..2], "/d");
+    @memcpy(path[2..258], &longest);
+    try P.make(path[0..258]);
+    for (1..40) |i| try P.make(try std.fmt.bufPrint(&path, "/d/Number {d} of many.txt", .{i}));
+    try P.expectNames("/d/number 9 of many.txt", "NUMBER~9.TXT", "Number 9 of many.txt");
+    try P.expectNames("/d/NUMBE~10.TXT", "NUMBE~10.TXT", "Number 10 of many.txt");
+    // A free number is used again, and a name that looks like a number isn't given twice.
+    try deletePath(1, 0, "/d/Number 5 of many.txt");
+    try P.make("/d/Number X of many.txt");
+    try P.expectNames("/d/Number X of many.txt", "NUMBER~5.TXT", "Number X of many.txt");
+    try P.make("/d/NUMBE~40.TXT");
+    try P.make("/d/Number Y of many.txt");
+    try P.expectNames("/d/Number Y of many.txt", "NUMBE~41.TXT", "Number Y of many.txt");
+    try t.expectError(error.Exists, P.make("/d/number~1.txt"));
+
+    // Periods and spaces at the end don't count, and "a" isn't "A" with a long name.
+    try P.make("/d/trailing. .");
+    try P.expectNames("/d/trailing", "TRAILING", "trailing");
+    try renamePath(1, 0, "/d/trailing", "/d/Trailing");
+    try P.expectNames("/d/trailing", "TRAILING", "Trailing");
+    try renamePath(1, 0, "/d/Trailing", "/d/Trailing off");
+    try P.expectNames("/d/trailing off", "TRAILI~1", "Trailing off");
+    try renamePath(1, 0, "/d/Trailing off", "/d/trailing Off");
+    try P.expectNames("/d/trailing off", "TRAILI~1", "trailing Off");
+
+    for ([_][]const u8{ "/", "/d/..", "/d/.", "/d/a:b", "/d/a*", "/d/..." }) |bad| {
+        try t.expectError(error.BadName, P.make(bad));
+        try t.expectError(error.BadName, renamePath(1, 0, "/d/trailing off", bad));
+    }
+    try t.expectError(error.BadName, renamePath(1, 0, "/", "/x"));
+    try t.expectError(error.BadName, deleteDirectory(1, 0, "/"));
+    try t.expectError(error.IsDirectory, P.make("/d/x/"));
+    try t.expectError(error.NotDirectory, P.make("/d/trailing off/x"));
+    try t.expectError(error.NotFound, P.make("/nothing/x"));
+
+    // Nothing is lost: with all files gone, all clusters are free again.
+    const d = try openPath(1, 0, 0, "/d", 0, .{ .directory = true });
+    while (try readDirectory(d, P.buf)) |e| try deletePath(1, 0, try std.fmt.bufPrint(&path, "/d/{s}", .{P.name[0..e.name_len]}));
+    try t.expectError(error.InUse, deleteDirectory(1, 0, "/d"));
+    try closeHandle(d);
+    try deleteDirectory(1, 0, "/d");
+    try deleteDirectory(1, 0, "/With a long name");
+    path[0..256].* = longest;
+    for ([_]u8{ '0', '2' }) |c| {
+        path[1] = c;
+        try deletePath(1, 0, path[0..256]);
+    }
+    const vol = &drives[1].mount.mounted;
+    try t.expectEqual(vol.cluster_count, vol.free_clusters);
+    for (2..vol.cluster_count + 2) |c| try t.expectEqual(0, readFat12Raw(img, 1, @intCast(c)));
+    try t.expectEqualSlices(u8, img[1 * 512 ..][0 .. 2 * 512], img[3 * 512 ..][0 .. 2 * 512]);
+}
+
+test "by path: writing with two sessions, a user who may only read, a disk that is full" {
+    const t = std.testing;
+    const P = PathTest;
+    const img = try t.allocator.alloc(u8, P.SECTORS * 512);
+    defer t.allocator.free(img);
+    P.format(img);
+    var disk: TestDisk = .{ .data = img };
+    P.start(&disk);
+    defer P.stop();
+    var out: [512]u8 = undefined;
+
+    try P.make("/Shared file.txt");
+    try makeDirectory(1, 0, "/Some directory");
+    const shared = try openPath(1, 0, 0, "/Shared file.txt", 0x05, .{});
+    P.cur = &P.s2;
+    const other = try openPath(1, 0, 0, "/shared FILE.txt", 0x05, .{});
+    try t.expectEqual(5, try writeHandle(other, "other"));
+    P.cur = &P.s1;
+    // What one has written the other reads, before it is closed.
+    try t.expectEqual(16, try readHandle(shared, &out));
+    try t.expectEqualStrings("othered file.txt", out[0..16]);
+    try t.expectError(error.InUse, deletePath(1, 0, "/Shared file.txt"));
+    try t.expectError(error.InUse, renamePath(1, 0, "/Shared file.txt", "/x"));
+    try t.expectError(error.InUse, changePath(1, 0, "/Shared file.txt", .{ .attr = 1 }));
+    try t.expectError(error.InUse, openPath(1, 0, 0, "/Shared file.txt", 0x41, .{}));
+    // A record that the other has locked with an FCB.
+    P.cur = &P.s2;
+    var fcb = makeFcb(2, "SHARED~1TXT");
+    fcb[5] |= 0x80;
+    try t.expectEqual(0, try fOpen(1, 0, 0, &fcb));
+    fcb[33] = 1;
+    try t.expectEqual(0, fLock(1, 0, &fcb, 0, false));
+    P.cur = &P.s1;
+    _ = try seekHandle(shared, 100, .start);
+    try t.expectEqual(0, try writeHandle(shared, "gap"));
+    try t.expectEqual(28, try writeHandle(shared, &@as([28]u8, @splat('1'))));
+    try t.expectError(error.InUse, writeHandle(shared, "2"));
+    P.cur = &P.s2;
+    closeProgramOpenFiles();
+    P.cur = &P.s1;
+    try t.expectEqual(1, try writeHandle(shared, "2"));
+    try closeHandle(shared);
+    try t.expectEqual(129, (try stat(1, 0, 0, "/Shared file.txt", P.buf)).size);
+
+    // User 3 may read what is Global, and change nothing.
+    try changePath(1, 0, "/Shared file.txt", .{ .attr = ATTR_SYSTEM });
+    try t.expectError(error.NoAccess, openPath(1, 3, 0, "/Shared file.txt", 0x05, .{}));
+    try t.expectError(error.NoAccess, openPath(1, 3, 0, "/New file", 0x05, .{ .create = true }));
+    try t.expectError(error.NoAccess, deletePath(1, 3, "/Shared file.txt"));
+    try t.expectError(error.NoAccess, renamePath(1, 3, "/Shared file.txt", "/x"));
+    try t.expectError(error.NoAccess, makeDirectory(1, 3, "/x"));
+    try t.expectError(error.NoAccess, deleteDirectory(1, 3, "/Some directory"));
+    try t.expectError(error.NoAccess, changePath(1, 3, "/Shared file.txt", .{ .attr = 0 }));
+    try t.expectEqual(0, openFileCount());
+
+    // Full, and everything that fitted is there.
+    const big = try openPath(1, 0, 0, "/The rest of the disk", 0x05, .{ .create = true });
+    @memset(&out, 'f');
+    var size: u64 = 0;
+    while (writeHandle(big, &out)) |n| size += n else |err| try t.expectEqual(error.DiskFull, err);
+    try t.expectEqual(size, (try statHandle(big, P.buf)).size);
+    try t.expectEqual(0, drives[1].mount.mounted.free_clusters);
+    try t.expectError(error.DiskFull, makeDirectory(1, 0, "/Another one"));
+    try t.expectError(error.DiskFull, setHandleLength(big, size + 1));
+    try t.expect(try setHandleLength(big, 1));
+    try makeDirectory(1, 0, "/Another one");
+    // A directory that is moved knows where it is, and who was in it is in the root.
+    try t.expectEqual(0, try chdir(1, "ANOTHE~1"));
+    try renamePath(1, 0, "/Another one", "/Some directory/Moved here");
+    try t.expectEqual(0, P.s1.cwds[1].cluster);
+    _ = try stat(1, 0, 0, "/Some directory/moved HERE/../../the rest of the disk", P.buf);
+    try t.expectError(error.BadName, renamePath(1, 0, "/Some directory", "/Some directory/Moved here/x"));
+    // The file is open, and goes along.
+    try renamePath(1, 0, "/The rest of the disk", "/Some directory/Moved here/Moved too.bin");
+    _ = try seekHandle(big, 0, .start);
+    try t.expectEqual(512, try writeHandle(big, &@as([512]u8, @splat('m'))));
+    try closeHandle(big);
+    try t.expectEqual(512, (try stat(1, 0, 0, "/Some directory/Moved here/Moved too.bin", P.buf)).size);
+
+    disk.read_only = true;
+    _ = invalidateDevice(0);
+    try t.expectError(error.ReadOnlyDisk, openPath(1, 0, 0, "/x", 0, .{ .create = true }));
+    try t.expectError(error.ReadOnlyDisk, openPath(1, 0, 0, "/Shared file.txt", 0x05, .{}));
+    try t.expectError(error.ReadOnlyDisk, deletePath(1, 0, "/Shared file.txt"));
+    try closeHandle(try openPath(1, 0, 0, "/Shared file.txt", 0, .{}));
+}
+
+test "long names come back when an old program saves, for 15 seconds" {
+    const t = std.testing;
+    const P = PathTest;
+    const img = try t.allocator.alloc(u8, P.SECTORS * 512);
+    defer t.allocator.free(img);
+    P.format(img);
+    var disk: TestDisk = .{ .data = img };
+    P.start(&disk);
+    defer P.stop();
+    const Old = struct {
+        fn make(name11: *const [11]u8) !void {
+            var fcb = makeFcb(2, name11);
+            try t.expectEqual(0, try fMake(1, 0, 0x80, &fcb));
+            try t.expectEqual(0, try fClose(1, &fcb));
+        }
+        fn rename(from: *const [11]u8, to: *const [11]u8) !void {
+            var fcb = makeFcb(2, from);
+            fcb[17..28].* = to.*;
+            try t.expectEqual(0, try fRename(1, 0, &fcb));
+        }
+        fn delete(name11: *const [11]u8) !void {
+            try t.expectEqual(0, try fDelete(1, 0, &makeFcb(2, name11)));
+        }
+    };
+
+    // To .BAK, and the new file gets the name.
+    try P.make("/My letter to you.txt");
+    try Old.make("MYLETT~1$$$");
+    try Old.rename("MYLETT~1TXT", "MYLETT~1BAK");
+    P.seconds += 15;
+    try Old.rename("MYLETT~1$$$", "MYLETT~1TXT");
+    try P.expectNames("/MYLETT~1.TXT", "MYLETT~1.TXT", "My letter to you.txt");
+    try P.expectNames("/MYLETT~1.BAK", "MYLETT~1.BAK", "MYLETT~1.BAK");
+    // Deleted and made again, once.
+    try Old.delete("MYLETT~1TXT");
+    try Old.make("MYLETT~1TXT");
+    try P.expectNames("/MYLETT~1.TXT", "MYLETT~1.TXT", "My letter to you.txt");
+    // FATDIR does the same.
+    try t.expectEqual(0, try fatdirRename(1, "/MYLETT~1.TXT", "/X.TXT"));
+    try P.expectNames("/X.TXT", "X.TXT", "X.TXT");
+    try t.expectEqual(0, try fatdirRename(1, "/X.TXT", "/MYLETT~1.TXT"));
+    try P.expectNames("/MYLETT~1.TXT", "MYLETT~1.TXT", "My letter to you.txt");
+    // Small letters without a long name too.
+    try P.make("/small.txt");
+    try Old.rename("SMALL   TXT", "SMALL   BAK");
+    try P.expectNames("/SMALL.BAK", "SMALL.BAK", "SMALL.BAK");
+    try Old.make("SMALL   TXT");
+    try P.expectNames("/SMALL.TXT", "SMALL.TXT", "small.txt");
+
+    // Too late, in another directory, or when the long name is in use again.
+    try Old.delete("MYLETT~1TXT");
+    P.seconds += 16;
+    try Old.make("MYLETT~1TXT");
+    try P.expectNames("/MYLETT~1.TXT", "MYLETT~1.TXT", "MYLETT~1.TXT");
+    try deletePath(1, 0, "/MYLETT~1.TXT");
+    try P.make("/My letter to you.txt");
+    try t.expectEqual(0, try fatdirMkdir(1, "SUB"));
+    try Old.delete("MYLETT~1TXT");
+    try t.expectEqual(0, try chdir(1, "SUB"));
+    try Old.make("MYLETT~1TXT");
+    try P.expectNames("MYLETT~1.TXT", "MYLETT~1.TXT", "MYLETT~1.TXT");
+    try t.expectEqual(0, try chdir(1, "/"));
+    try deletePath(1, 0, "/SUB/MYLETT~1.TXT");
+    try P.make("/MYLETT~1.TXT");
+    try P.make("/My letter to you.txt");
+    try deletePath(1, 0, "/MYLETT~1.TXT");
+    try Old.make("MYLETT~1TXT");
+    try P.expectNames("/MYLETT~1.TXT", "MYLETT~1.TXT", "MYLETT~1.TXT");
+    try P.expectNames("/My letter to you.txt", "MYLETT~2.TXT", "My letter to you.txt");
+}
+
 test "by path: two sessions, sharing, RMDIR of a directory that is read, program end, another medium" {
     const t = std.testing;
     const total_secs: usize = 600;
@@ -7671,12 +8494,12 @@ test "by path: two sessions, sharing, RMDIR of a directory that is read, program
     try t.expectEqual(0, try fMake(1, 0, 0, &fcb));
     try t.expectEqual(0, try fWriteSeq(1, &fcb, &dma));
     Env.cur = &Env.s1;
-    try t.expectError(error.InUse, openPath(1, 0, 0, "/h.dat", 0, false));
+    try t.expectError(error.InUse, openPath(1, 0, 0, "/h.dat", 0, .{}));
     try t.expectEqual(128, (try stat(1, 0, 0, "/h.dat", buf)).size);
     Env.cur = &Env.s2;
     try t.expectEqual(0, try fClose(1, &fcb));
     Env.cur = &Env.s1;
-    const h = try openPath(1, 0, 0, "/h.dat", 0x40, false); // nobody else writes
+    const h = try openPath(1, 0, 0, "/h.dat", 0x40, .{}); // nobody else writes
     Env.cur = &Env.s2;
     fcb = makeFcb(2, "H       DAT");
     try t.expectEqual(0xFF, try fOpen(1, 0, 0, &fcb)); // exclusive
@@ -7692,18 +8515,18 @@ test "by path: two sessions, sharing, RMDIR of a directory that is read, program
     try t.expectEqual(0, try readHandle(h, &out));
 
     // User 3 has the Global files only.
-    try t.expectError(error.NotFound, openPath(1, 3, 0, "/h.dat", 0, false));
+    try t.expectError(error.NotFound, openPath(1, 3, 0, "/h.dat", 0, .{}));
     try t.expectError(error.NotFound, stat(1, 3, 0, "/h.dat", buf));
     var record: [128]u8 = @splat(0);
     @memcpy(record[0..11], "H       DAT");
     record[11] = ATTR_SYSTEM;
     try t.expectEqual(0, try fatdirAttr(1, 1, &record));
-    try closeHandle(try openPath(1, 3, 0, "/h.dat", 0, false));
-    try t.expectError(error.NotFound, openPath(1, 3, 0x04, "/h.dat", 0, false)); // global-inhibit
+    try closeHandle(try openPath(1, 3, 0, "/h.dat", 0, .{}));
+    try t.expectError(error.NotFound, openPath(1, 3, 0x04, "/h.dat", 0, .{})); // global-inhibit
     try t.expectError(error.NotFound, stat(1, 3, 0x04, "/h.dat", buf));
 
     // A directory that is read stays, and its drive can't be locked.
-    const d = try openPath(1, 0, 0, "/sub", 0, true);
+    const d = try openPath(1, 0, 0, "/sub", 0, .{ .directory = true });
     try t.expectEqual(null, try readDirectory(d, buf));
     try t.expectError(error.IsDirectory, readHandle(d, &out));
     try t.expectError(error.NotDirectory, readDirectory(h, buf));
@@ -7721,15 +8544,15 @@ test "by path: two sessions, sharing, RMDIR of a directory that is read, program
     Env.cur = &Env.s2;
     try t.expectEqual(0, lockDrive(1, true));
     Env.cur = &Env.s1;
-    try t.expectError(error.InUse, openPath(1, 0, 0, "/h.dat", 0, false));
+    try t.expectError(error.InUse, openPath(1, 0, 0, "/h.dat", 0, .{}));
     try t.expectError(error.InUse, stat(1, 0, 0, "/h.dat", buf));
     Env.cur = &Env.s2;
     try t.expectEqual(0, lockDrive(1, false));
     Env.cur = &Env.s1;
 
     // With another disk in the drive, neither goes on there.
-    const f = try openPath(1, 0, 0, "/h.dat", 0, false);
-    const root = try openPath(1, 0, 0, "/", 0, true);
+    const f = try openPath(1, 0, 0, "/h.dat", 0, .{});
+    const root = try openPath(1, 0, 0, "/", 0, .{ .directory = true });
     try t.expectEqual(0, try fatdirRmdir(1, "SUB"));
     test_disks[0] = &other_disk;
     mediaChanged(0);
@@ -7740,7 +8563,7 @@ test "by path: two sessions, sharing, RMDIR of a directory that is read, program
     try t.expectError(error.IoError, closeHandle(f));
     try t.expectError(error.IoError, closeHandle(root));
     try t.expectEqual(0, openFileCount());
-    const again = try openPath(1, 0, 0, "", 0, true);
+    const again = try openPath(1, 0, 0, "", 0, .{ .directory = true });
     try t.expectEqual(null, try readDirectory(again, buf));
     try closeHandle(again);
 }

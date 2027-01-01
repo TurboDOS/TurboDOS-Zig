@@ -173,6 +173,12 @@ pub fn setClockFn(f: ?ClockFn) void {
     }
 }
 
+pub fn setUptimeFn(f: ?*const fn () u64) void {
+    if (comptime has_vfs_fat32) {
+        fat_fs.setUptimeFn(f);
+    }
+}
+
 var drive_table: [16]DriveKind = @splat(.unassigned);
 var ro_vector: u16 = 0;
 
@@ -228,11 +234,59 @@ pub fn testHandles(drv_idx: u8) Error!void {
     _ = try fat_fs.fatdirTest(drv, 0, null);
 }
 
-pub fn openPath(asker: Asker, path: []const u8, sharing: u8, directory: bool) PathError!u31 {
+pub fn openPath(asker: Asker, path: []const u8, sharing: u8, options: fat_fs.OpenOptions) PathError!u31 {
     const p = try localPath(path);
+    if (isDriveRo(p.drv) and (options.create or sharing & SHARING_WRITE != 0)) return error.ReadOnlyDisk;
     lockFatFs();
     defer unlockFatFs();
-    return fat_fs.openPath(p.drv, asker.user, asker.compat, p.rel_path, sharing, directory);
+    return fat_fs.openPath(p.drv, asker.user, asker.compat, p.rel_path, sharing, options);
+}
+
+/// In a sharing vector: the program wants to write.
+const SHARING_WRITE = 0x04;
+
+/// A path of something that is going to change.
+fn pathToChange(path: []const u8) PathError!LocalPath {
+    const p = try localPath(path);
+    return if (isDriveRo(p.drv)) error.ReadOnlyDisk else p;
+}
+
+pub fn deletePath(asker: Asker, path: []const u8) PathError!void {
+    const p = try pathToChange(path);
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.deletePath(p.drv, asker.user, p.rel_path);
+}
+
+/// Both users need the right to change names, but on FAT drives there is only user 0.
+pub fn renamePath(asker: Asker, old: []const u8, new: []const u8) (PathError || error{OtherDrive})!void {
+    const from = try pathToChange(old);
+    const to = try pathToChange(new);
+    if (from.drv != to.drv) return error.OtherDrive;
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.renamePath(from.drv, asker.user, from.rel_path, to.rel_path);
+}
+
+pub fn makeDirectoryPath(asker: Asker, path: []const u8) PathError!void {
+    const p = try pathToChange(path);
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.makeDirectory(p.drv, asker.user, p.rel_path);
+}
+
+pub fn deleteDirectoryPath(asker: Asker, path: []const u8) PathError!void {
+    const p = try pathToChange(path);
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.deleteDirectory(p.drv, asker.user, p.rel_path);
+}
+
+pub fn changePath(asker: Asker, path: []const u8, change: fat_fs.Change) PathError!void {
+    const p = try pathToChange(path);
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.changePath(p.drv, asker.user, p.rel_path, change);
 }
 
 pub fn stat(asker: Asker, path: []const u8, buf: fat_fs.NameBuffer) PathError!fat_fs.PathEntry {
@@ -247,6 +301,33 @@ pub fn readHandle(number: u32, out: []u8) PathError!usize {
     defer unlockFatFs();
     try checkHandleDrive(number);
     return fat_fs.readHandle(number, out);
+}
+
+fn checkHandleToWrite(number: u32) PathError!void {
+    try checkHandleDrive(number);
+    if (isDriveRo(try fat_fs.handleDrive(number))) return error.ReadOnlyDisk;
+}
+
+/// 0: a gap before the position is being filled, and the caller goes on.
+pub fn writeHandle(number: u32, data: []const u8) PathError!usize {
+    lockFatFs();
+    defer unlockFatFs();
+    try checkHandleToWrite(number);
+    return fat_fs.writeHandle(number, data);
+}
+
+/// False: the file isn't long enough yet, and the caller goes on.
+pub fn setHandleLength(number: u32, length: u64) PathError!bool {
+    lockFatFs();
+    defer unlockFatFs();
+    try checkHandleToWrite(number);
+    return fat_fs.setHandleLength(number, length);
+}
+
+pub fn flushHandle(number: u32) PathError!void {
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.flushHandle(number);
 }
 
 pub fn seekHandle(number: u32, offset: i64, from: fat_fs.SeekFrom) PathError!?u63 {
@@ -1070,8 +1151,8 @@ test "vfs drive table population from DSKAST" {
     try std.testing.expect(!isLocalDrive(0));
     try std.testing.expectError(error.InvalidDrive, resolveDriveIndex(2));
     try std.testing.expectError(error.NotSupported, testHandles(0));
-    try std.testing.expectError(error.NotSupported, openPath(.{ .user = 0, .compat = 0 }, "A:/LONG NAME.TXT", 0, false));
-    try std.testing.expectError(error.InvalidDrive, openPath(.{ .user = 0, .compat = 0 }, "C:/X", 0, false));
+    try std.testing.expectError(error.NotSupported, openPath(.{ .user = 0, .compat = 0 }, "A:/LONG NAME.TXT", 0, .{}));
+    try std.testing.expectError(error.InvalidDrive, openPath(.{ .user = 0, .compat = 0 }, "C:/X", 0, .{}));
 
     const long_path: [128]u8 = @splat('A');
     try std.testing.expectError(error.PathTooLong, tdfsd_fs.fatdirPathOp(0, 0, &long_path));

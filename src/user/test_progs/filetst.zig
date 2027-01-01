@@ -1,7 +1,10 @@
 //! For `tests/run_files.py`: files and directories by path (functions 256 to 261).
 //!
 //! `FILETST L path` lists a directory, `S path` shows an entry, `C path` reads a file and
-//! shows its length and CRC-32, and `X d:` tries the rest on a drive that can be written.
+//! shows its length and CRC-32. `N path` makes a file with its own path in it, `U path`
+//! deletes one, `R old|new` renames, `M path` and `K path` make and remove a directory, and
+//! `F path` writes a file until the disk is full. `X d:` and `W d:` try the rest, with `W`
+//! for what changes the disk.
 //! In a path `%41` is the character with that code, and names are shown the same way.
 
 const std = @import("std");
@@ -25,6 +28,13 @@ export fn main() callconv(.c) usize {
         'C' => checksum(path),
         'D' => drive(path),
         'X' => tryOut(path[0]),
+        'W' => tryWriting(path[0]),
+        'N' => make(path),
+        'U' => files.delete(path, null),
+        'R' => if (std.mem.indexOfScalar(u8, path, '|')) |i| files.rename(path[0..i], path[i + 1 ..], null) else error.Usage,
+        'M' => files.makeDirectory(path, null),
+        'K' => files.removeDirectory(path, null),
+        'F' => fillDisk(path),
         else => error.Usage,
     };
     result catch |err| io.writeFmt("ERROR {s}\r\n", .{@errorName(err)});
@@ -140,7 +150,6 @@ fn tryOut(letter: u8) !void {
     // What isn't allowed.
     const p = try std.fmt.bufPrint(big[100..], "{s}no such file", .{root});
     try expectError(error.NotFound, File.open(p, null, 0), "no such file");
-    try expectError(error.NotSupported, File.open(long, null, 0x04), "open for writing");
     try expectError(error.Invalid, File.open(long, 1, 0), "user 1 on a FAT drive");
     try (try File.open(long, 0, 0)).close();
     try expectError(error.IsDirectory, File.open(root, null, 0), "the root as a file");
@@ -214,5 +223,174 @@ fn tryOut(letter: u8) !void {
     // Left open on purpose: the end of the program closes them.
     for (0..3) |_| _ = try File.open(long, null, 0);
     _ = try files.Directory.open(root, null);
+    io.writeStr("ALL RIGHT\r\n");
+}
+
+fn make(path: []const u8) !void {
+    const f = try files.File.openToWrite(path, null, 0, .new);
+    try f.write(path);
+    try f.close();
+}
+
+fn fillDisk(path: []const u8) !void {
+    const f = try files.File.openToWrite(path, null, 0, .new);
+    @memset(&big, 'f');
+    var full = false;
+    while (!full) f.write(big[0..8192]) catch |err| {
+        if (err != error.DiskFull) return err;
+        full = true;
+    };
+    try f.stat(&entry);
+    try f.close();
+    io.writeFmt("FILLED {d}\r\n", .{entry.size});
+}
+
+/// The bytes 0 to 250 over and over, so that a wrong place shows.
+fn pattern(out: []u8, from: usize) void {
+    for (out, from..) |*b, i| b.* = @intCast(i % 251);
+}
+
+fn expectContent(path: []const u8, wanted: []const u8, what: []const u8) !void {
+    const f = try files.File.open(path, null, 0);
+    try expect(try f.read(&big) == wanted.len and std.mem.eql(u8, big[0..wanted.len], wanted), what);
+    try f.close();
+}
+
+var data: [20_000]u8 = undefined;
+
+fn tryWriting(letter: u8) !void {
+    const File = files.File;
+    const names = [_][]const u8{ "/Written by handle.txt", "/Another name for it.text", "/Made for the test", "/Made for the test/Inside it.txt", "/short.txt", "/Made for the test/SHORT.TXT", "/Made for the test/itself" };
+    var bufs: [names.len][64]u8 = undefined;
+    var paths: [names.len][]const u8 = undefined;
+    for (names, &bufs, &paths) |n, *b, *p| p.* = try std.fmt.bufPrint(b, "{c}:{s}", .{ letter, n });
+    const file, const other, const dir, const inside, const short, const upper, const itself = paths;
+
+    // What the last run has left.
+    files.delete(other, null) catch |err| if (err != error.NotFound) return err;
+
+    // Written in pieces that don't fit sectors.
+    pattern(&data, 0);
+    try expectError(error.NotFound, File.openToWrite(file, null, 0, .no), "no file yet");
+    var f = try File.openToWrite(file, null, 0, .new);
+    var at: usize = 0;
+    while (at < data.len) : (at += 777) try f.write(data[at..@min(at + 777, data.len)]);
+    try f.close();
+    try expectContent(file, &data, "what was written");
+    try expectError(error.Exists, File.openToWrite(file, null, 0, .new), "it is there");
+
+    // In the middle, and behind the end: the gap is zeros, also where the file was longer.
+    f = try File.openToWrite(file, null, 0, .if_missing);
+    _ = try f.seek(510, .start);
+    try f.write("middle");
+    data[510..516].* = "middle".*;
+    _ = try f.seek(510, .start);
+    try expect(try f.read(big[0..6]) == 6 and std.mem.eql(u8, big[0..6], "middle"), "read back");
+    try f.setLength(1000);
+    _ = try f.seek(9000, .start);
+    try f.write("end");
+    @memset(data[1000..9000], 0);
+    data[9000..9003].* = "end".*;
+    try f.flush();
+    try f.close();
+    try expectContent(file, data[0..9003], "the gap");
+    f = try File.openToWrite(file, null, 0, .no);
+    try f.setLength(5);
+    try f.setLength(7000);
+    @memset(data[5..7000], 0);
+    _ = try f.seek((1 << 32) - 1, .start);
+    try expectError(error.TooBig, f.write("x"), "4 GB");
+    try expectError(error.TooBig, f.setLength(1 << 32), "a length of 4 GB");
+    try expectError(error.BadAddress, f.write(@as([*]const u8, @ptrFromInt(0x10))[0..4]), "a bad address");
+    try f.close();
+    try expectContent(file, data[0..7000], "longer again");
+    f = try File.open(file, null, 0);
+    try expectError(error.BadHandle, f.write("x"), "opened for reading");
+    try expectError(error.InUse, files.delete(file, null), "delete an open file");
+    try f.close();
+    f = try File.openToWrite(file, null, 0, .empty);
+    try f.stat(&entry);
+    try expect(entry.size == 0, "emptied");
+    try f.write("new");
+    // A new name while it is open.
+    try files.rename(file, other, null);
+    try f.write(" text");
+    try f.close();
+    try expectContent(other, "new text", "renamed while open");
+    try expectError(error.NotFound, files.stat(file, null, &entry), "the old name");
+
+    // Directories.
+    try files.makeDirectory(dir, null);
+    try expectError(error.Exists, files.makeDirectory(dir, null), "the directory is there");
+    try expectError(error.IsDirectory, File.openToWrite(dir, null, 0, .if_missing), "a directory as a file");
+    try files.rename(other, inside, null);
+    try expectContent(inside, "new text", "moved");
+    try expectError(error.NotEmpty, files.removeDirectory(dir, null), "a directory with a file");
+    try expectError(error.NotDirectory, files.removeDirectory(inside, null), "a file");
+    try expectError(error.IsDirectory, files.delete(dir, null), "delete a directory");
+    const d = try files.Directory.open(dir, null);
+    try expect(try d.next(&entry) and std.mem.eql(u8, entry.longName(), "Inside it.txt"), "the long name");
+    try expect(std.mem.eql(u8, entry.shortName(), "INSIDE~1.TXT"), "the short name");
+    try expect(!try d.next(&entry), "one file");
+    try d.close();
+    try expectError(error.Invalid, files.rename(dir, itself, null), "a directory into itself");
+    try expectError(error.OtherDrive, files.rename(inside, if (letter == 'B') "C:/X" else "B:/X", null), "another drive");
+
+    // Only the capitals change, and a name in small letters needs no long one.
+    try files.rename(inside, upper, null);
+    try files.rename(upper, short, null);
+    try files.stat(short, null, &entry);
+    try expect(std.mem.eql(u8, entry.longName(), "short.txt") and std.mem.eql(u8, entry.shortName(), "SHORT.TXT"), "small letters");
+
+    // Attributes and dates.
+    try files.changeEntry(short, null, .{ .what = 15, .attr = 0x21, .write_date = 0x3C21, .write_time = 0x6000, .create_date = 0x3C22, .create_time = 0x6001, .access_date = 0x3C23 });
+    try files.stat(short, null, &entry);
+    try expect(entry.attr == 0x21 and entry.write_date == 0x3C21 and entry.write_time == 0x6000 and
+        entry.create_date == 0x3C22 and entry.create_time == 0x6001 and entry.access_date == 0x3C23, "attributes and dates");
+    try expectError(error.NoAccess, File.openToWrite(short, null, 0, .no), "write a read-only file");
+    try expectError(error.NoAccess, files.delete(short, null), "delete a read-only file");
+    try expectError(error.Invalid, files.changeEntry(short, null, .{ .what = 1, .attr = 0x10 }), "make a directory of it");
+    try expectError(error.Invalid, files.changeEntry(short, null, .{ .what = 2, .write_date = 0x3C20 }), "day 0");
+    try files.changeEntry(short, null, .{ .what = 1, .attr = 0 });
+    try files.stat(short, null, &entry);
+    try expect(entry.attr == 0 and entry.write_date == 0x3C21, "only the attributes");
+
+    try files.delete(short, null);
+    try files.removeDirectory(dir, null);
+
+    // An editor with FCBs saves a file: the long name comes back.
+    f = try File.openToWrite(file, null, 0, .new);
+    try f.close();
+    var fcb: [36]u8 = @splat(0);
+    fcb[0] = letter - 'A' + 1;
+    fcb[1..12].* = "WRITTE~1$$$".*;
+    var dma: [128]u8 = @splat('e');
+    _ = sys.fDmaOff(&dma);
+    try expect(sys.fMake(&fcb) == 0 and sys.fWriteSeq(&fcb) == 0 and sys.fClose(&fcb) == 0, "the new file");
+    fcb[12..].* = @splat(0);
+    fcb[1..12].* = "WRITTE~1TXT".*;
+    fcb[17..28].* = "WRITTE~1BAK".*;
+    try expect(sys.fRename(&fcb) == 0, "to .BAK");
+    fcb[1..12].* = "WRITTE~1$$$".*;
+    fcb[17..28].* = "WRITTE~1TXT".*;
+    try expect(sys.fRename(&fcb) == 0, "to .TXT");
+    try expectContent(file, &dma, "saved with the long name");
+    try files.stat(file, null, &entry);
+    try expect(std.mem.eql(u8, entry.longName(), "Written by handle.txt"), "its long name");
+    // The same with a delete and a new file.
+    fcb[12..].* = @splat(0);
+    fcb[1..12].* = "WRITTE~1TXT".*;
+    try expect(sys.fDelete(&fcb) == 0, "delete");
+    fcb[12..].* = @splat(0);
+    try expect(sys.fMake(&fcb) == 0 and sys.fClose(&fcb) == 0, "and new");
+    try files.stat(file, null, &entry);
+    try expect(std.mem.eql(u8, entry.longName(), "Written by handle.txt"), "the long name again");
+    try files.delete(file, null);
+    fcb[1..12].* = "WRITTE~1BAK".*;
+    try expect(sys.fDelete(&fcb) == 0, "the .BAK file");
+
+    // Left open with text in it: the end of the program writes it.
+    f = try File.openToWrite(other, null, 0, .empty);
+    try f.write("left open");
     io.writeStr("ALL RIGHT\r\n");
 }
