@@ -104,6 +104,7 @@ pub const host: usb.Host = .{
     .closeBulk = closeBulk,
     .startBulk = startBulk,
     .readBulk = readBulk,
+    .tick = tick,
 };
 
 const Token = enum(u2) { out = 0, in = 1, setup = 2 };
@@ -130,6 +131,15 @@ var int_skip: u32 = 0xFFFF_FFFF;
 const BulkSlot = struct { open: bool = false, transfer: ?*usb.Bulk = null };
 var bulks: [BULK_SLOTS]BulkSlot = @splat(.{});
 var atl_skip: u32 = 0xFFFF_FFFF;
+
+/// Between `start` and `stop`.
+var running = false;
+/// Descriptors that the chip was done with at the last tick, without an interrupt
+/// until then: a bit for each, as in the skip maps.
+var atl_waits: u32 = 0;
+var int_waits: u32 = 0;
+/// To see over JTAG: how many interrupts were missing.
+var missing: u32 = 0;
 
 inline fn reg(offset: usize) *volatile u32 {
     return @ptrFromInt(base + offset);
@@ -217,7 +227,7 @@ pub fn init(base_addr: usize, platform_ops: Ops) void {
 
 /// From the reset pins to the port that leads to the chip's own hub.
 fn start(delay: DelayFn) Error!void {
-    ops.enableInterrupt(false);
+    stop();
     ops.reset(true);
     delay(2);
     ops.reset(false);
@@ -278,10 +288,12 @@ fn start(delay: DelayFn) Error!void {
     reg(REG_IRQ).* = reg(REG_IRQ).*;
     reg(REG_IRQ_ENABLE).* = IRQ_INT | IRQ_ATL;
     reg(REG_HW_MODE).* = MODE;
+    running = true;
     ops.enableInterrupt(true);
 }
 
 fn stop() void {
+    running = false;
     ops.enableInterrupt(false);
 }
 
@@ -301,6 +313,7 @@ fn startStage(next: Stage) void {
 /// Whether the chip looks at this descriptor. Interrupts are off.
 fn atlRun(slot: u5, on: bool) void {
     const bit = @as(u32, 1) << slot;
+    atl_waits &= ~bit;
     if (on) atl_skip &= ~bit else atl_skip |= bit;
     reg(REG_ATL_SKIP).* = atl_skip;
 }
@@ -455,6 +468,7 @@ fn openInterrupt(t: Target, endpoint: u4, _: u8, on_data: usb.DataFn, _: DelayFn
 }
 
 fn armReport(i: usize, toggle: bool) void {
+    int_waits &= ~(@as(u32, 1) << @intCast(i));
     const r = &reports[i];
     writePtd(INT_PTDS + i * PTD_BYTES, makePtd(r.target, r.endpoint, 3, .in, r.len, REPORT_BUFS + i * REPORT_STRIDE, toggle));
 }
@@ -498,6 +512,34 @@ pub fn handleInterrupt() void {
             if (done >> @intCast(i) & 1 != 0) reportDone(i);
         }
     }
+}
+
+/// 50 times a second, with interrupts off. The chip sometimes ends a transfer without
+/// an interrupt. It may just be writing a descriptor, so one has to be found twice.
+fn tick() void {
+    if (!running) return;
+    const atl = findDone(ATL_PTDS, ~atl_skip, &atl_waits);
+    if (atl >> ATL_CONTROL & 1 != 0) controlDone();
+    for (0..BULK_SLOTS) |i| if (atl >> @intCast(ATL_BULK + i) & 1 != 0) bulkDone(i);
+    const int = findDone(INT_PTDS, ~int_skip, &int_waits);
+    for (0..REPORT_SLOTS) |i| if (int >> @intCast(i) & 1 != 0) reportDone(i);
+}
+
+/// The descriptors in use that the chip was done with now and at the last tick.
+fn findDone(table: usize, used: u32, waits: *u32) u32 {
+    var now: u32 = 0;
+    var rest = used;
+    while (rest != 0) : (rest &= rest - 1) {
+        const i: u5 = @intCast(@ctz(rest));
+        var first: [1]u32 = undefined;
+        readMem(table + i * PTD_BYTES, &first);
+        if (first[0] & DW0_VALID == 0) now |= @as(u32, 1) << i;
+    }
+    const found = now & waits.*;
+    waits.* = now & ~found;
+    const count: *volatile u32 = &missing;
+    if (found != 0) count.* += @popCount(found);
+    return found;
 }
 
 test "transfer descriptors match the application note" {

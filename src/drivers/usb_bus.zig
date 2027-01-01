@@ -34,6 +34,9 @@ const MAX_DRIVERS = 8;
 const MAX_TRIES = 3;
 const LOOK_EVERY = 5; // ticks
 const SCAN_EVERY = 5; // looks
+/// Failed looks at the hub at the root, one after the other, before everything starts
+/// again: then sticks are taken out, and files on them are lost.
+const MAX_ROOT_FAILURES = 3;
 /// A device that is there at the start may need this many looks at the hubs: it can be
 /// slow to appear, or need another attempt.
 const FIRST_SCANS = MAX_TRIES;
@@ -133,6 +136,8 @@ pub const Host = struct {
     resetEndpoint: ?*const fn (slot: u8, b: *const Bulk, delay: DelayFn) Error!void = null,
     /// Ten times a second in the process of the bus.
     look: ?*const fn (delay: DelayFn) void = null,
+    /// 50 times a second, with interrupts off.
+    tick: ?*const fn () void = null,
 };
 
 /// A class driver.
@@ -179,6 +184,13 @@ var buf: [MAX_CONTROL]u8 = undefined;
 /// To see over JTAG why a device is missing: how often the chip was started,
 /// the last port (hub place * 16 + port) that failed, and the last error.
 var trace: extern struct { starts: u32 = 0, port: u32 = 0, err: u32 = 0 } = .{};
+
+fn note(port: u32, err: Error) void {
+    // Nothing here reads it.
+    const t: *volatile @TypeOf(trace) = &trace;
+    t.port = port;
+    t.err = @intFromError(err);
+}
 
 /// A control transfer. Only in the process of the bus.
 pub fn request(t: Target, kind: u8, req: u8, value: u16, index: u16, data: []u8) Error!usize {
@@ -407,8 +419,7 @@ fn scanHub(place: usize) Error!void {
                 // The hub can switch it off again after an error on the wire.
                 hub.tries[port] = 0;
             } else |err| {
-                trace.port = @as(u32, @intCast(place)) << 4 | port;
-                trace.err = @intFromError(err);
+                note(@as(u32, @intCast(place)) << 4 | port, err);
                 // Or it would keep the address that the next device gets.
                 clearPort(hub, port, FEATURE_ENABLE) catch {};
             }
@@ -424,11 +435,19 @@ fn session() Error!void {
     try host.start(delay);
     try addDevice(.{}, 0, 0);
     if (devices[0].kind != .hub) return error.Failed;
+    var failures: usize = 0;
     var count: usize = 0;
     while (true) : (count += 1) {
         if (count % SCAN_EVERY == 0) {
             for (0..MAX_DEVICES) |i| {
-                if (devices[i].kind == .hub) scanHub(i) catch |err| if (i == 0) return err;
+                if (devices[i].kind != .hub) continue;
+                if (scanHub(i)) {
+                    if (i == 0) failures = 0;
+                } else |err| if (i == 0) {
+                    note(0, err);
+                    failures += 1;
+                    if (failures == MAX_ROOT_FAILURES) return err;
+                }
             }
             if (count / SCAN_EVERY + 1 == FIRST_SCANS) search_left = 0;
         }
@@ -457,8 +476,7 @@ pub fn run() void {
     while (true) {
         trace.starts += 1;
         session() catch |err| {
-            trace.port = 0;
-            trace.err = @intFromError(err);
+            note(0, err);
         };
         host.stop();
         removeDevice(0);
@@ -469,6 +487,7 @@ pub fn run() void {
 /// From the timer interrupt, also before `init`.
 pub fn tick() void {
     search_left -|= 1;
+    if (drivers.len > 0) if (host.tick) |f| f();
     for (drivers) |d| if (d.tick) |f| f();
 }
 
@@ -680,6 +699,24 @@ test "the search at the start ends, also with a device that comes late" {
     TestBus.reset(script);
     try std.testing.expect(isSearching());
     try TestBus.go(&.{&TestDriver('k', 3, null).driver});
+    try std.testing.expectEqualStrings("k+1 k-1 ", Log.text[0..Log.len]);
+}
+
+test "a hub at the root that doesn't answer for a moment" {
+    const script = struct {
+        fn f(step: u64) void {
+            if (step == 1) TestBus.plug(2, true);
+            TestBus.lost = switch (step) {
+                // Less than three looks at it
+                100...100 + 2 * SCAN_EVERY => true,
+                400...1000 => true,
+                else => false,
+            };
+        }
+    }.f;
+    TestBus.reset(script);
+    try TestBus.go(&.{&TestDriver('k', 3, null).driver});
+    try std.testing.expect(TestBus.step > 400);
     try std.testing.expectEqualStrings("k+1 k-1 ", Log.text[0..Log.len]);
 }
 
