@@ -788,8 +788,13 @@ pub fn localUserFunc(
     buf: ?*[128]u8,
 ) Error!netreq.Regs {
     const drv = try resolveDriveIndex(drv_idx);
-    if (driveOf(drv) != .local) return error.InvalidDrive;
+    const loc = switch (driveOf(drv)) {
+        .local => |l| l,
+        else => return error.InvalidDrive,
+    };
     if (comptime !has_vfs_fat32) return error.LocalDriveNotImplemented;
+    // Who asks for a path's directory begins here, maybe before USB has found the stick.
+    if (comptime has_disk) if (func_bl == 0) blkdev.waitForStart(loc.unit);
 
     lockFatFs();
     defer unlockFatFs();

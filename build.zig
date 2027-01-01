@@ -31,6 +31,7 @@ const GenConfig = struct {
     has_comuart: bool = false,
     has_cktvio: bool = false,
     has_cktpan: bool = false,
+    has_flspan: bool = false,
     has_ckte1k: bool = false,
     has_loddrv: bool = false,
     has_cktusb: bool = false,
@@ -179,6 +180,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTPAN")) {
                 cfg.has_cktpan = true;
                 cfg.bindings.cktdra = .cktpan;
+            } else if (std.ascii.eqlIgnoreCase(tok, "FLSPAN")) {
+                cfg.has_flspan = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTE1K")) {
                 cfg.has_ckte1k = true;
                 cfg.bindings.cktdra = .ckte1k;
@@ -239,6 +242,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     } else {
         if (cfg.has_usbisp) std.process.fatal("{s}: USBISP needs PLAT_PANO_G1", .{gen_path});
         if (cfg.has_cktpan) std.process.fatal("{s}: CKTPAN needs PLAT_PANO_G1", .{gen_path});
+        if (cfg.has_flspan) std.process.fatal("{s}: FLSPAN needs PLAT_PANO_G1", .{gen_path});
         if (cfg.platform.? != .pc) {
             if (cfg.has_convga) std.process.fatal("{s}: CONVGA needs PLAT_PC or PLAT_PANO_G1", .{gen_path});
             if (cfg.has_ckte1k) std.process.fatal("{s}: CKTE1K needs PLAT_PC", .{gen_path});
@@ -467,6 +471,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_kbdps2", gen_cfg.has_kbdps2);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
     opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k or gen_cfg.has_cktusb or gen_cfg.has_loddrv);
+    opts.addOption(bool, "has_flspan", gen_cfg.has_flspan);
     opts.addOption(bool, "has_cktusb", gen_cfg.has_cktusb);
     opts.addOption(bool, "has_ckte1k", gen_cfg.has_ckte1k);
     opts.addOption(bool, "has_loddrv", gen_cfg.has_loddrv);
@@ -729,6 +734,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
             .{ .name = "AUTOLOAD", .src = "src/user/cmd/autoload.zig" },
             .{ .name = "UPDATE", .src = "src/user/cmd/update.zig" },
+            .{ .name = "FPGAUPD", .src = "src/user/cmd/fpgaupd.zig" },
             .{ .name = "VIEW", .src = "src/user/cmd/view.zig" },
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
@@ -1332,6 +1338,13 @@ pub fn build(b: *std.Build) void {
     });
     update_test_mod.addImport("libtdos", libtdos_host_mod);
     const update_tests = b.addTest(.{ .root_module = update_test_mod });
+    const fpgaupd_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/fpgaupd.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    fpgaupd_test_mod.addImport("libtdos", libtdos_host_mod);
+    const fpgaupd_tests = b.addTest(.{ .root_module = fpgaupd_test_mod });
     const view_test_mod = b.createModule(.{
         .root_source_file = b.path("src/user/cmd/view.zig"),
         .target = b.graph.host,
@@ -1476,5 +1489,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_do_tests.step);
     test_step.dependOn(&run_format_tests.step);
     test_step.dependOn(&b.addRunArtifact(update_tests).step);
+    test_step.dependOn(&b.addRunArtifact(fpgaupd_tests).step);
     test_step.dependOn(&b.addRunArtifact(view_tests).step);
 }

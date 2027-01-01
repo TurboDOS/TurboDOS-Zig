@@ -28,6 +28,11 @@ const vfs = @import("vfs.zig");
 const filecall = @import("filecall.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 const drvtbl = @import("drvtbl.zig");
+const flsmgr = if (@import("builtin").is_test) struct {
+    const enabled = false;
+    const NAME = "FLASHIO ";
+    const MODULE_BASE: u8 = 80;
+} else @import("flsmgr.zig");
 const vterm = @import("vterm.zig");
 const conmgr = if (builtin.is_test) struct {
     const Self = @This();
@@ -1083,6 +1088,10 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                     req.ax_out = drvtbl.MODULE_BASE;
                     return drvtbl.MODULE_BASE;
                 }
+                if (flsmgr.enabled and std.mem.eql(u8, b[0..8], flsmgr.NAME)) {
+                    req.ax_out = flsmgr.MODULE_BASE;
+                    return flsmgr.MODULE_BASE;
+                }
                 if (svcmgr.enabled and std.mem.eql(u8, b[0..8], "SVCCTL  ")) {
                     req.ax_out = svcmgr.MODULE_BASE;
                     return svcmgr.MODULE_BASE;
@@ -1096,6 +1105,13 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 req.ax_out = if (buf) |b| try drvtbl.call(bl - drvtbl.MODULE_BASE, req.arg_bh, b) else 0xFF;
                 return req.ax_out;
             },
+            flsmgr.MODULE_BASE...flsmgr.MODULE_BASE + 2 => |bl| {
+                req.ax_out = 0xFF;
+                if (comptime flsmgr.enabled) {
+                    if (buf != null and user_mem != null) req.ax_out = try flsmgr.call(bl - flsmgr.MODULE_BASE, buf.?, user_mem.?);
+                }
+                return req.ax_out;
+            },
             1 => {
                 req.ax_out = 0;
                 return 0;
@@ -1107,6 +1123,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
                 if (svcmgr.enabled) svcmgr.stopAll();
                 session.shutdownAll();
+                if (comptime flsmgr.enabled) flsmgr.stop();
                 hal.shutdown();
             },
             16 => {

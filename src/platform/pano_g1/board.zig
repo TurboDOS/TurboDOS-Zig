@@ -20,6 +20,7 @@ const vga = @import("../../drivers/pano_vga.zig");
 const isp1760 = @import("../../drivers/isp1760.zig");
 const usb = @import("../usb_system.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
+pub const flash = @import("../../drivers/pano_flash.zig");
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
 const mmu = @import("../../arch/riscv/mmu_sv32.zig");
@@ -60,6 +61,7 @@ const TIMER_CMP_HI: usize = IO_BASE + 0x10C;
 const UART_BASE: usize = IO_BASE + 0x1000;
 const ETH_BASE: usize = IO_BASE + 0x2000;
 const VGA_BASE: usize = IO_BASE + 0x7000;
+const FLASH_BASE: usize = IO_BASE + 0xE000;
 const USB_BASE: usize = IO_BASE + 0x40000;
 
 const SYS_ID_VALUE: u32 = 0x3147_4E50; // "PNG1"
@@ -171,6 +173,8 @@ pub fn init(_: usize, _: usize) void {
             .restoreInterrupts = irqRestore,
         });
     }
+
+    if (build_options.has_flspan) _ = flash.init(FLASH_BASE);
 
     // Direct trap vector mode (lower 2 bits = 0), with sscratch == 0 in S-mode.
     csr.writeSscratch(0);
