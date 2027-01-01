@@ -199,17 +199,21 @@ def own(name, work):
 
 
 def loader(name, work):
-    def case(label, message, prepare):
+    """Also: a file of 16 MB, the most it takes, comes to its place in memory."""
+    def case(label, message, prepare, machine="disk"):
         folder = os.path.join(work, label)
         os.makedirs(folder)
         stick = os.path.join(folder, "s.img")
         prepare(stick)
         add_loader(stick)
         key = f"{name}-{label}"
-        run_pc.MACHINES[key] = run_pc.MACHINES["disk"]
+        run_pc.MACHINES[key] = machine if isinstance(machine, list) else run_pc.MACHINES[machine]
         m = run_pc.Machine(key, folder, stick)
         try:
-            m.wait(message, 20)
+            if callable(message):
+                message(m, folder)
+            else:
+                m.wait(message, 20)
         finally:
             m.close()
 
@@ -230,11 +234,42 @@ def loader(name, work):
         with open(stick, "r+b") as f:
             f.seek(2048 * SECTOR)
             f.write(bytes(SECTOR))
+    # Not a system, but a file as mkstick.zig makes it, whose program stands still.
+    memory = bytearray(b"".join(i.to_bytes(4, "little") for i in range(((16 << 20) - SECTOR) // 4)))
+    entry = 0x1234
+    memory[entry:entry + 2] = b"\xEB\xFE"
+    more = 1 << 20  # zeros behind it
+
+    def large(stick):
+        name = stick + ".sys"
+        with open(name, "wb") as f:
+            sizes = (len(memory), len(memory) + more, 0x100000 + entry)
+            f.write((b"TDZB" + b"".join(n.to_bytes(4, "little") for n in sizes)).ljust(SECTOR, b"\0") + memory)
+        part = make_stick(stick, 64, 2048, "6")
+        # In two parts, with an odd number of sectors in front of it.
+        sh("mcopy", "-i", part, run_pc.__file__, "::FIRST")
+        sh("mcopy", "-i", part, SYSTEM, "::SECOND")
+        sh("mdel", "-i", part, "::FIRST")
+        sh("mcopy", "-i", part, name, "::OSMASTER.SYS")
+
+    def in_place(m, folder):
+        end = time.monotonic() + 30
+        while not re.search(rf"[ER]IP=0*{0x100000 + entry:x}\b", m.monitor("info registers")):
+            assert time.monotonic() < end, m.screen()
+            time.sleep(0.2)
+        got = os.path.join(folder, "memory")
+        m.command("pmemsave", val=0x100000, size=len(memory) + more, filename=got)
+        with open(got, "rb") as f:
+            assert f.read() == memory + bytes(more), "the memory differs from the file"
+        assert re.search(r"[ER]BX=0*1000\b", m.monitor("info registers")), "no start info"
+
+    case("large", in_place, large)
+    case("room", "Not enough memory from 1 MB on", large, ["-machine", "pc", "-m", "16", *run_pc.MACHINES["disk"][4:]])
     case("nofile", "No OSMASTER.SYS in the root", no_file)
     case("short", "is not a system for this loader, or not complete", short)
     case("other", "is not a system for this loader, or not complete", other)
     case("nofat", "No partition with FAT16 or FAT32", no_fat)
-    return "no file, a file cut short, another file, no file system"
+    return "16 MB in their place, too little memory, no file, a file cut short, another file, no file system"
 
 
 def sysdsk(name, work):
