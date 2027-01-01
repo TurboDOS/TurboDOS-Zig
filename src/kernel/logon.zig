@@ -13,6 +13,7 @@ const domgr = @import("domgr.zig");
 const netreq = @import("netreq.zig");
 const session = @import("session.zig");
 const sysgen_par = @import("sysgen_par.zig");
+const vfs = @import("vfs.zig");
 
 /// `LOGUSR`: the library for the log-on.
 pub const USER: u8 = 31;
@@ -34,6 +35,9 @@ pub fn call(dx: u16, name: *const [8]u8) netreq.Error!bool {
         // The rest of the command line was for the user who has left.
         domgr.cancelAll();
         cmdint.clearSavedLines();
+        // The do-files needed the drives until now.
+        vfs.setSessionDrives(log, sysgen_par.readConfig().dskast);
+        log.resetTables();
     } else {
         const drive: u8 = @truncate(dx >> 8);
         if (log.logged_on or log.logged_off or (drive > 15 and drive != NO_DRIVE)) return false;
@@ -50,6 +54,7 @@ fn set(log: *netreq.Session, user: session.StartUser) void {
     log.user = user.number;
     log.privileged = user.privileged;
     log.logged_on = true;
+    log.areas |= @as(u32, 1) << @intCast(user.number & 31); // the way back
 }
 
 /// The program that has logged the user off still runs, or has just ended.
@@ -95,6 +100,7 @@ fn automatic(s: *const session.SessionCtx) ?session.StartUser {
 pub fn begin(s: *session.SessionCtx, log: *netreq.Session) void {
     log.logged_on = false;
     log.logged_off = false;
+    log.resetTables();
     s.warm = .on;
     if (automatic(s)) |u| set(log, u) else nobody(log);
 }

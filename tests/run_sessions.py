@@ -233,7 +233,7 @@ class QemuSession:
         return out.decode("latin1", "replace")
 
 
-def start_tdfsd(tmp: str, drive_a: str, tag: str) -> tuple[subprocess.Popen, int, int]:
+def start_tdfsd(tmp: str, drive_a: str, tag: str, extra: str = "") -> tuple[subprocess.Popen, int, int]:
     tcp_port = free_port(socket.SOCK_STREAM)
     tdfsd_udp = free_port(socket.SOCK_DGRAM)
     qemu_udp = free_port(socket.SOCK_DGRAM)
@@ -250,6 +250,7 @@ def start_tdfsd(tmp: str, drive_a: str, tag: str) -> tuple[subprocess.Popen, int
             "mac = 02:00:54:44:46:53\n"
             "assign = 0x0120-0x01FE\n"
             f"nodefile = {nodes_path}\n"
+            + extra
         )
     proc = subprocess.Popen([TDFSD_BIN, "-c", conf_path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     time.sleep(0.25)

@@ -27,6 +27,11 @@ pub const DoFrame = struct {
     drive: u8 = 0,
     user: u8 = 0,
     opened: bool = false,
+
+    fn isOn(self: *const DoFrame, drv: u8) bool {
+        const d = self.fcb[0] & 0x1F;
+        return self.opened and (if (d == 0) self.drive else d - 1) == drv;
+    }
 };
 
 pub const Ops = struct {
@@ -54,6 +59,13 @@ pub const DoManager = struct {
 
     pub fn isActive(self: *const DoManager) bool {
         return self.has_active;
+    }
+
+    /// If a do-file that is still open is on this drive.
+    pub fn usesDrive(self: *const DoManager, drv: u8) bool {
+        if (self.has_active and self.active.isOn(drv)) return true;
+        for (self.stack[0..self.stack_len]) |*frame| if (frame.isOn(drv)) return true;
+        return false;
     }
 
     fn withFrameUser(self: *const DoManager, frame: *const DoFrame) u8 {
@@ -284,6 +296,10 @@ fn activeMgr() *DoManager {
 
 pub fn isActive() bool {
     return activeMgr().isActive();
+}
+
+pub fn usesDrive(drv: u8) bool {
+    return activeMgr().usesDrive(drv);
 }
 
 pub fn cancelAll() void {

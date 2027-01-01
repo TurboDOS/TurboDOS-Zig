@@ -250,20 +250,58 @@ pub fn initFromConfig(cfg: sysgen_par.SysConfig) void {
             }
         }
     }
+    // At the start no session has a copy yet; in a test there may be one.
+    if (builtin.is_test) if (netreq.currentSession()) |session| {
+        session.drives = cfg.dskast;
+    } else |_| {};
     tdfsd_fs.resetCache();
+}
+
+/// A changed drive table of the machine (`drvtbl`), where the local drives stay as they are.
+pub fn assignDrives(table: [16]sysgen_par.DevAstEntry) void {
+    for (table, 0..) |entry, i| {
+        drive_table[i] = switch (entry.flag) {
+            0xFF => .unassigned,
+            0x80...0xFE => .{ .remote = .{ .unit = entry.flag & 0x7F, .did = entry.target } },
+            else => .{ .local = .{ .unit = entry.flag, .partition = entry.target } },
+        };
+    }
 }
 
 pub fn init() void {
     initFromConfig(sysgen_par.readConfig());
 }
 
+/// A drive as the current session sees it. The disks (buffers, raw access) go by `drive_table`.
+/// A session can only take a local drive offline, so for the rest that is the machine's.
+fn driveOf(drv_idx: usize) DriveKind {
+    const session = netreq.currentSession() catch return drive_table[drv_idx];
+    const entry = session.drives[drv_idx];
+    return switch (entry.flag) {
+        0xFF => .unassigned,
+        0x80...0xFE => .{ .remote = .{ .unit = entry.flag & 0x7F, .did = entry.target } },
+        else => drive_table[drv_idx],
+    };
+}
+
 pub fn getDriveKind(drv_idx: u8) DriveKind {
     if (drv_idx >= 16) return .unassigned;
-    return drive_table[drv_idx];
+    return driveOf(drv_idx);
 }
 
 pub fn isLocalDrive(drv_idx: u8) bool {
-    return drv_idx < 16 and drive_table[drv_idx] == .local;
+    return drv_idx < 16 and driveOf(drv_idx) == .local;
+}
+
+/// Gives the current session other drives. A drive that goes elsewhere is left in the root
+/// directory: the server keeps the directory, also for the next user of that drive.
+pub fn setSessionDrives(session: *netreq.Session, drives: [16]sysgen_par.DevAstEntry) void {
+    for (session.drives, drives, 0..) |old, new, i| {
+        const drv: u8 = @intCast(i);
+        if (old.flag & 0x80 == 0 or std.meta.eql(old, new) or !tdfsd_fs.hasOwnDirectory(drv)) continue;
+        _ = tdfsd_fs.fatdirPathOp(drv, 0, "/") catch {};
+    }
+    session.drives = drives;
 }
 
 /// Takes this session back to the root directory of all drives. An older tdfsd has
@@ -283,7 +321,7 @@ pub fn resetDirectories() void {
 pub fn loggedDriveMask() u16 {
     var mask: u16 = 0;
     for (0..16) |i| {
-        if (drive_table[i] != .unassigned) {
+        if (driveOf(i) != .unassigned) {
             mask |= @as(u16, 1) << @intCast(i);
         }
     }
@@ -293,7 +331,7 @@ pub fn loggedDriveMask() u16 {
 /// `T-21` without a change: `bl` = ready, `bh` = write-protected.
 pub fn driveStatus(drv_idx: u8) Error!netreq.Regs {
     const drv = try resolveDriveIndex(drv_idx);
-    var regs = if (drive_table[drv] != .local) try tdfsd_fs.driveStatus(drv) else blk: {
+    var regs = if (driveOf(drv) != .local) try tdfsd_fs.driveStatus(drv) else blk: {
         if (comptime !has_vfs_fat32) return error.LocalDriveNotImplemented;
         lockFatFs();
         defer unlockFatFs();
@@ -306,7 +344,7 @@ pub fn driveStatus(drv_idx: u8) Error!netreq.Regs {
 pub fn roDriveMask() Error!u16 {
     var mask: u16 = ro_vector;
     for (0..16) |i| {
-        switch (drive_table[i]) {
+        switch (driveOf(i)) {
             .remote => {
                 const regs = tdfsd_fs.driveStatus(@intCast(i)) catch |err| {
                     if (err == error.ServerAbort) return err;
@@ -334,7 +372,7 @@ pub fn roDriveMask() Error!u16 {
 
 pub fn resolveDriveIndex(drv_idx: u8) Error!u8 {
     if (drv_idx >= 16) return error.InvalidDrive;
-    return switch (drive_table[drv_idx]) {
+    return switch (driveOf(drv_idx)) {
         .unassigned => error.InvalidDrive,
         .local => if (comptime has_vfs_fat32) drv_idx else error.LocalDriveNotImplemented,
         .remote => drv_idx,
@@ -388,7 +426,7 @@ pub fn fcbOp(
             else => {},
         }
     }
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -402,7 +440,7 @@ pub fn fcbOp(
 
 pub fn openLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -416,7 +454,7 @@ pub fn openLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Er
 pub fn makeLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (isDriveRo(drv)) return 0xFF;
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -430,7 +468,7 @@ pub fn makeLen(current_drive: u8, current_user: u8, compat: u8, fcb: *[36]u8) Er
 pub fn setLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
     if (isDriveRo(drv)) return 0xFF;
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -444,7 +482,7 @@ pub fn setLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
 /// `T-46` and `T-47`: locks or unlocks a range of bytes in an open file.
 pub fn lockRange(current_drive: u8, fcb: *[36]u8, start: u32, len: u32, unlock: bool) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -457,7 +495,7 @@ pub fn lockRange(current_drive: u8, fcb: *[36]u8, start: u32, len: u32, unlock: 
 
 pub fn getLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
     const drv = try resolveFcbDrive(fcb[0], current_drive);
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -470,7 +508,7 @@ pub fn getLen(current_drive: u8, fcb: *[36]u8) Error!u8 {
 
 pub fn allocInfo(drv_idx: u8) Error!AllocInfo {
     const drv = try resolveDriveIndex(drv_idx);
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -483,7 +521,7 @@ pub fn allocInfo(drv_idx: u8) Error!AllocInfo {
 
 pub fn lockDrive(drv_idx: u8, lock: bool) Error!u8 {
     const drv = try resolveDriveIndex(drv_idx);
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -496,7 +534,7 @@ pub fn lockDrive(drv_idx: u8, lock: bool) Error!u8 {
 
 pub fn chdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
-    if (drive_table[resolved.drv] == .local) {
+    if (driveOf(resolved.drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -517,7 +555,7 @@ pub fn getcwdInfo(drv_one_based: u8, current_drive: u8, out_drv_one_based: *u8, 
 
     const drv = try resolveDriveIndex(drv_idx);
     out_drv_one_based.* = drv + 1;
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -534,7 +572,7 @@ pub fn getcwd(drv_one_based: u8, current_drive: u8, out_drv_one_based: *u8, out_
 
 pub fn fatdirFind(drv_idx: u8, rec: *[128]u8) Error!u8 {
     const drv = try resolveDriveIndex(drv_idx);
-    if (drive_table[drv] == .local) {
+    if (driveOf(drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -548,7 +586,7 @@ pub fn fatdirFind(drv_idx: u8, rec: *[128]u8) Error!u8 {
 pub fn mkdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
     if (isDriveRo(resolved.drv)) return 5;
-    if (drive_table[resolved.drv] == .local) {
+    if (driveOf(resolved.drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -562,7 +600,7 @@ pub fn mkdir(current_drive: u8, path: []const u8) Error!u8 {
 pub fn rmdir(current_drive: u8, path: []const u8) Error!u8 {
     const resolved = try checkPathDrive(path, current_drive);
     if (isDriveRo(resolved.drv)) return 5;
-    if (drive_table[resolved.drv] == .local) {
+    if (driveOf(resolved.drv) == .local) {
         if (comptime has_vfs_fat32) {
             lockFatFs();
             defer unlockFatFs();
@@ -582,7 +620,7 @@ pub fn localUserFunc(
     buf: ?*[128]u8,
 ) Error!netreq.Regs {
     const drv = try resolveDriveIndex(drv_idx);
-    if (drive_table[drv] != .local) return error.InvalidDrive;
+    if (driveOf(drv) != .local) return error.InvalidDrive;
     if (comptime !has_vfs_fat32) return error.LocalDriveNotImplemented;
 
     lockFatFs();
@@ -733,7 +771,7 @@ pub fn driveHasOpenFiles(drv_idx: u8) bool {
 
 pub fn localDriveGeom(drv_idx: u8) ?LocalDriveGeom {
     if (drv_idx >= 16) return null;
-    return switch (drive_table[drv_idx]) {
+    return switch (driveOf(drv_idx)) {
         .local => |loc| blk: {
             if (comptime has_vfs_fat32) {
                 lockFatFs();
