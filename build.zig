@@ -18,6 +18,7 @@ const GenConfig = struct {
     arch: ?Arch = null,
     platform: ?Platform = null,
     has_stdslave: bool = false,
+    has_stdsingl: bool = false,
     has_conuart: bool = false,
     has_convga: bool = false,
     has_conpic: bool = false,
@@ -51,7 +52,6 @@ const GenConfig = struct {
 const planned_unbuilt_modules = [_][]const u8{
     "NETSVC",
     "VFS_EXFAT",
-    "STDSINGL",
     "STDMASTR",
     "STDSPOOL",
     "STDSLAVX",
@@ -150,6 +150,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.platform = .pc;
             } else if (std.ascii.eqlIgnoreCase(tok, "STDSLAVE")) {
                 cfg.has_stdslave = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "STDSINGL")) {
+                cfg.has_stdsingl = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONUART")) {
                 cfg.has_conuart = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONVGA")) {
@@ -231,11 +233,16 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.has_comuart and cfg.platform.? == .pano_g1) std.process.fatal("{s}: COMUART needs PLAT_PC or PLAT_QEMU_VIRT", .{gen_path});
     if (cfg.has_dskusb and !cfg.has_usbmgr) std.process.fatal("{s}: DSKUSB needs USBMGR", .{gen_path});
     if (cfg.has_kbdusb and !cfg.has_usbmgr) std.process.fatal("{s}: KBDUSB needs USBMGR", .{gen_path});
-    if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
+    if (cfg.has_stdslave == cfg.has_stdsingl) std.process.fatal("{s}: needs STDSLAVE or STDSINGL", .{gen_path});
+    const has_circuit = cfg.has_cktvio or cfg.has_cktpan or cfg.has_ckte1k or cfg.has_cktusb or cfg.has_loddrv;
+    if (cfg.has_stdsingl) {
+        if (has_circuit or cfg.has_netfrm or cfg.has_usrsup) std.process.fatal("{s}: STDSINGL has no network: no circuit driver, LODDRV, NETFRM or USRSUP", .{gen_path});
+        if (!cfg.has_vfs_fat32 or !(cfg.has_dskusb or cfg.has_disk_virtio)) std.process.fatal("{s}: STDSINGL needs a local disk: VFS_FAT32 and DSKUSB or DISK_VIRTIO", .{gen_path});
+    }
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
     if (cfg.platform.? == .pano_g1) {
         if (cfg.arch.? != .rv32) std.process.fatal("{s}: PLAT_PANO_G1 needs ARCH_RV32", .{gen_path});
-        if (!cfg.has_cktpan) std.process.fatal("{s}: missing CKTPAN", .{gen_path});
+        if (cfg.has_stdslave and !cfg.has_cktpan) std.process.fatal("{s}: missing CKTPAN", .{gen_path});
         if (cfg.has_cktvio or cfg.has_disk_virtio) std.process.fatal("{s}: PLAT_PANO_G1 has no virtio devices", .{gen_path});
         if (cfg.has_netfrm) std.process.fatal("{s}: PLAT_PANO_G1 doesn't support NETFRM yet", .{gen_path});
         if (cfg.has_rndmgr) std.process.fatal("{s}: PLAT_PANO_G1 has no source for RNDMGR yet", .{gen_path});
@@ -249,7 +256,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         }
         // CKTE1K and CKTUSB are two cards for one circuit: the one that the PC has.
         // LODDRV is for a third one, whose driver is a file.
-        if (cfg.has_cktvio == (cfg.has_ckte1k or cfg.has_cktusb or cfg.has_loddrv)) std.process.fatal("{s}: needs a circuit driver, CKTVIO or, on a PC, CKTE1K, CKTUSB or LODDRV or several of these", .{gen_path});
+        if (cfg.has_stdslave and cfg.has_cktvio == (cfg.has_ckte1k or cfg.has_cktusb or cfg.has_loddrv)) std.process.fatal("{s}: needs a circuit driver, CKTVIO or, on a PC, CKTE1K, CKTUSB or LODDRV or several of these", .{gen_path});
     }
     if (cfg.has_loddrv) {
         if (cfg.platform.? != .pc) std.process.fatal("{s}: LODDRV needs PLAT_PC", .{gen_path});
@@ -447,6 +454,10 @@ pub fn build(b: *std.Build) void {
             diag.token,
         });
     };
+    if ((par_cfg.nmbckt == 0) != gen_cfg.has_stdsingl) std.process.fatal("{s}: NMBCKT = 0 and STDSINGL go together", .{par_path});
+    if (gen_cfg.has_stdsingl) for (par_cfg.dskast ++ par_cfg.ptrast ++ par_cfg.queast) |entry| {
+        if (entry.flag & 0x80 != 0 and entry.flag != 0xFF) std.process.fatal("{s}: a remote drive, printer or queue, but STDSINGL has no network", .{par_path});
+    };
 
     const arch = gen_cfg.arch.?;
     const target_query: std.Target.Query = switch (arch) {
@@ -488,7 +499,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(Arch, "arch", arch);
     opts.addOption(Platform, "platform", gen_cfg.platform.?);
     opts.addOption([@sizeOf(sysgen_par.SysConfig)]u8, "sys_config_bytes", std.mem.asBytes(&par_cfg).*);
-    opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
+    opts.addOption(bool, "has_network", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_convga", gen_cfg.has_convga);
     opts.addOption(bool, "has_conpic", gen_cfg.has_conpic);

@@ -1,0 +1,15 @@
+; PANOSGL.GEN - TurboDOS-Zig Pano Logic G1, single-user system on a USB stick
+ARCH_RV32
+PLAT_PANO_G1
+STDSINGL	; no network, all drives are local
+CONUART		; console over JTAG, through registers like those of a 16550
+CONVGA		; the same console on the screen, a VT100 with 80 x 30 characters
+USBISP		; USB host controller, an ISP1760
+USBMGR		; USB bus: hubs, and a driver for each device
+KBDUSB		; USB keyboard (US keys), types on the same console
+DSKUSB		; USB sticks: local disks 0 and 1
+COMUSB		; USB serial adapters: comm channels 0 and 1
+VFS_FAT32	; FAT drives on them
+FLSPAN		; flash with the FPGA's design, for FPGAUPD
+EMU86		; runs .CMD programs through EMU86.R32
+SVCMGR		; starts the services named in the file of SVCFN

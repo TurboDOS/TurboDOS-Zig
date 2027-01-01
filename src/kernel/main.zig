@@ -188,16 +188,18 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         const blk_test = @import("blk_test.zig");
         _ = dspchr.createProcess("blk_test", blk_test.runnerProc, 0) catch
             @panic("failed to create blk_test process");
-    } else if (build_options.has_circuit and hal.linkAvailable()) {
-        link_v3.init(.{
-            .par_node = cfg.cktast[0].addr,
-            .default_peer_node = cfg.defdid,
-        });
-        if (netfrm.enabled) link_v3.other_frame_hook = netfrm.onFrame;
-        link_v3.start();
-        netmgr.init();
-        if (usrsup.enabled) netmgr.request_hook = usrsup.onRequest;
-        netmgr.start();
+    } else if (!build_options.has_network or (build_options.has_circuit and hal.linkAvailable())) {
+        if (build_options.has_network) {
+            link_v3.init(.{
+                .par_node = cfg.cktast[0].addr,
+                .default_peer_node = cfg.defdid,
+            });
+            if (netfrm.enabled) link_v3.other_frame_hook = netfrm.onFrame;
+            link_v3.start();
+            netmgr.init();
+            if (usrsup.enabled) netmgr.request_hook = usrsup.onRequest;
+            netmgr.start();
+        }
         netreq.init();
         vfs.init();
         osntry.initSystem();

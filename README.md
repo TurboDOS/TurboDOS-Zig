@@ -125,6 +125,14 @@ Don't switch off: writing ............
 
 `zig build pano-setup` makes `pano-setup.bin` (`src/pano_setup.zig`), which lies in the same flash: the setup screen that chooses whether the Pano starts from the network or from a USB stick (`OSMASTER.SYS`), once or as the default. A touch of the Pano's button during the start opens it. It uses the USB drivers of the kernel, and runs before there is one.
 
+`sys/PANOSGL.GEN` is the system for that stick: `STDSINGL` in place of `STDSLAVE`, a single-user system without a network. Drive A is the first stick and B the second, and the commands come from drive A. There is no clock chip and no server to ask, so the time starts at 1 January 1980 until `DATE` sets it.
+
+```sh
+.tools/zig build -Dgen=sys/PANOSGL.GEN -p zig-out/single
+```
+
+`STDSINGL` needs `VFS_FAT32` with `DSKUSB` or `DISK_VIRTIO`, and in the `.PAR` file `NMBCKT = 0` and local drives only. What needs a server, such as the queues or the channels with 0x80 added, gives the error for a device that isn't there. Unlike the original it has the dispatcher `DSPCHR`, which the drivers and sessions use, and not `DSPSGL`. Any platform can have it: `python3 tests/run_single.py` starts it in QEMU without a tdfsd.
+
 An update counts from the next time that the Pano is switched off and on. If the power fails while it writes, the Pano may not start any more, and only JTAG helps. `src/kernel/flsmgr.zig` writes the whole image in one call (T-41 `"FLASHIO "`, base 80), which neither ^C nor the attention key nor `SHUTDOWN` interrupts. The FPGA itself refuses to change the block with the MAC address. A Pano with an older design in its FPGA has no flash port; everything else runs there as before.
 
 ## Program memory (`TPAMB`)

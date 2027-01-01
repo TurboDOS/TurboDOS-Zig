@@ -247,6 +247,17 @@ const LocalClock = struct {
     anchor_days: u16 = 0, // CP/M 1978 epoch (1 = 1978-01-01)
     anchor_sec_of_day: u32 = 0,
     anchor_ticks: u64 = 0,
+
+    fn at(self: *const LocalClock, ticks: u64) TdosTime {
+        const seconds = self.anchor_sec_of_day + (ticks -% self.anchor_ticks) / 50;
+        const of_day: u32 = @intCast(seconds % 86400);
+        return .{
+            .days = self.anchor_days +% @as(u16, @truncate(seconds / 86400)),
+            .hour = @intCast(of_day / 3600),
+            .min = @intCast(of_day % 3600 / 60),
+            .sec = @intCast(of_day % 60),
+        };
+    }
 };
 
 var local_clock: LocalClock = .{};
@@ -286,6 +297,8 @@ fn uptimeSeconds() u64 {
 
 pub fn initSystem() void {
     local_clock = .{};
+    // Without a server and a clock chip the time begins here, until somebody sets it.
+    if (comptime !netreq.has_network) setLocalClockAnchor(.{ .days = 731 }, hal.ticks50Hz()); // 1 January 1980
     vfs.setClockFn(localDosDateTime);
     vfs.setUptimeFn(uptimeSeconds);
     vfs.resetRoVector();
@@ -569,6 +582,11 @@ pub fn drvSpace(drv: u8) Error!u16 {
 
 pub fn tSet(time: *const TdosTime) Error!u16 {
     try checkAbort();
+    if (comptime !netreq.has_network) {
+        if (time.hour >= 24 or time.min >= 60 or time.sec >= 60) return 0xFF;
+        setLocalClockAnchor(time.*, hal.ticks50Hz());
+        return 0;
+    }
     const tdos_days = time.days +% TDOS_TO_CPM_DAYS;
     var regs: netreq.Regs = .{
         .cl = 9,
@@ -587,6 +605,10 @@ pub fn tSet(time: *const TdosTime) Error!u16 {
 
 pub fn tGet(out: *TdosTime) Error!u16 {
     try checkAbort();
+    if (comptime !netreq.has_network) {
+        out.* = local_clock.at(hal.ticks50Hz());
+        return 0;
+    }
     var regs: netreq.Regs = .{ .cl = 10 };
     try netreq.callTFunction(&regs, null, null, null);
     const tdos_days: u16 = @as(u16, regs.bl) | (@as(u16, regs.bh) << 8);
@@ -829,7 +851,7 @@ pub fn tdosNodeInfo(out: *TdosNodeInfo) Error!u16 {
     const sess = try netreq.currentSession();
     out.* = .{
         .origin = 2,
-        .unit = link_v3.myNode(),
+        .unit = if (netreq.has_network) link_v3.myNode() else 0,
         .version = 0x14,
         .priv = if (sess.privileged) 0x80 else 0x00,
         .logged_on = @intFromBool(sess.logged_on),
