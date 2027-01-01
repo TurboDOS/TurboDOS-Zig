@@ -95,6 +95,8 @@ pub const SendError = error{
     PeerCrashed,
     PeerRestarted,
     TxFailed,
+    /// Not sent: the link has been lost since the epoch the caller meant.
+    EpochOver,
 };
 
 pub const DataMsg = struct {
@@ -752,6 +754,12 @@ pub fn crashEpoch() u64 {
 }
 
 pub fn sendData(payload: []const u8) SendError!void {
+    return sendDataIn(payload, null);
+}
+
+/// Sends only while `crashEpoch()` is still `epoch`. The server forgets a process with
+/// the link, and a request that waited for its turn meanwhile may not be for it any more.
+pub fn sendDataIn(payload: []const u8, epoch: ?u64) SendError!void {
     if (!st.initialized or !st.started) return error.NotInitialized;
     if (payload.len < MIN_TURBODOS_HDR or payload.len > MAX_MSG_LEN) return error.InvalidLength;
 
@@ -763,6 +771,7 @@ pub fn sendData(payload: []const u8) SendError!void {
         defer hal.restoreInterrupts(irq);
 
         if (!st.hello_ok) return error.LinkDown;
+        if (epoch) |e| if (e != st.crash_epoch) return error.EpochOver;
 
         @memcpy(st.tx_buf[0..payload.len], payload);
         st.tx_len = @intCast(payload.len);

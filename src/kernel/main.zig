@@ -95,10 +95,12 @@ const user_hal_mem: osntry.UserMem = .{
 };
 
 fn onUserSyscall(func: usize, a0: usize, a1: usize, a2: usize) hal.SyscallResult {
+    netreq.setInProgramCall(true);
     const outcome = if (lod386.enabled and lod386.isRunning())
         lod386.dispatchSyscall(@truncate(func), @truncate(a0))
     else
         osntry.dispatchSyscall(func, a0, a1, a2, user_hal_mem);
+    netreq.setInProgramCall(false);
     switch (outcome) {
         .ok => |val| {
             conmgr.checkAttention() catch return .aborted;
