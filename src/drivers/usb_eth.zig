@@ -165,7 +165,7 @@ fn readMac(t: usb.Target, string: u8) usb.Error![6]u8 {
 }
 
 /// Chips that are known to be Ethernet, to say so when they can't be used.
-fn isEthernetMaker(vendor: u16, product: u16) bool {
+pub fn isEthernetMaker(vendor: u16, product: u16) bool {
     return (vendor == 0x0B95) or (vendor == 0x0BDA and product & 0xFFF0 == 0x8150);
 }
 
@@ -305,6 +305,10 @@ fn statusDone(data: []const u8) void {
 
 // What the circuit uses
 
+pub fn isAttached() bool {
+    return place != null;
+}
+
 /// All zeros until an adapter has been found. It stays when that is taken out.
 pub fn macAddress() [6]u8 {
     const irq = ops.irq.disable();
@@ -312,9 +316,9 @@ pub fn macAddress() [6]u8 {
     return mac;
 }
 
-/// Null: the adapter doesn't tell.
+/// Null: there is no adapter, or it doesn't tell.
 pub fn linkUp() ?bool {
-    return if (place == null) false else cable;
+    return if (place == null) null else cable;
 }
 
 /// How many frames `sendFrame` can take now.
@@ -517,7 +521,7 @@ test "the second configuration is used, and frames go out and come in" {
     try std.testing.expectEqual(0, transmitRoom());
     try std.testing.expect(!try attach(5, .{ .addr = 6 }, &test_config)); // one is enough
     detach(2);
-    try std.testing.expectEqual(false, linkUp().?);
+    try std.testing.expectEqual(null, linkUp());
     try std.testing.expect(!sendFrame(&@as([60]u8, @splat(1))));
 }
 

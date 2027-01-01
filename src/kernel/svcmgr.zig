@@ -104,13 +104,22 @@ pub fn start() void {
 }
 
 fn managerProc(_: usize) callconv(.c) void {
-    const file = loadDrivers();
-    while (!link_v3.isUp()) dspchr.delay(1);
+    while (!link_v3.isUp()) {
+        stepDrivers();
+        dspchr.delay(if (drvmgr.enabled) 5 else 1);
+    }
+    _ = skipsDrivers();
     noteSystemDisk();
-    if (!hasServicesFile()) return;
-    if (file != .read) {
+    if (!hasServicesFile()) {
+        while (drvmgr.enabled and !shutting_down) {
+            stepDrivers();
+            sleep(svctab.TICKS_PER_SECOND);
+        }
+        return;
+    }
+    if (!file_read) {
         loadFile();
-        if (file == .too_late and table.drivers.given) say(null, &.{"DRIVERS = in this file comes too late: it is on a drive of the server"});
+        if (looked_for_drivers and (drvmgr.table.drivers.given or drvmgr.table.count > 0)) say(null, &.{"The lines about drivers come too late for the start: this file is on a drive of the server"});
     }
 
     const window_end = hal.ticks50Hz() + conmgr.ESC_WINDOW;
@@ -122,36 +131,48 @@ fn managerProc(_: usize) callconv(.c) void {
     }
 
     while (true) {
+        if (!shutting_down) stepDrivers();
         const pause = if (shutting_down) stepShutdown() else step();
-        manager_sleeps = true;
-        dspchr.delay(pause);
-        manager_sleeps = false;
+        sleep(if (drvmgr.enabled) @min(pause, svctab.TICKS_PER_SECOND) else pause);
     }
 }
 
-/// The network card may be one of the devices that need a driver from a file, so this
-/// comes first. The services file can say where they are. Tells if it has been read,
-/// or can only be read with the network.
-fn loadDrivers() enum { not_needed, read, too_late } {
-    if (!drvmgr.enabled) return .not_needed;
-    const needed = drvmgr.isNeeded();
-    var has_file = false;
-    if (needed and hasServicesFile()) {
+fn sleep(ticks: u64) void {
+    manager_sleeps = true;
+    dspchr.delay(ticks);
+    manager_sleeps = false;
+}
+
+var file_read = false;
+var looked_for_drivers = false;
+/// Null: Esc can still be pressed.
+var drivers_skipped: ?bool = null;
+
+/// Loads drivers for devices that need one: at the start, and for an adapter that is
+/// plugged in later. The network card may be one of them, so this comes before the
+/// network. The services file can say something about drivers. When it is on a drive of
+/// the server, that counts only for devices that come later.
+fn stepDrivers() void {
+    if (!drvmgr.enabled or !drvmgr.isNeeded()) return;
+    if (!looked_for_drivers and !file_read and hasServicesFile()) {
         const drive = sysgen_par.readConfig().svcfn[0];
-        has_file = drvmgr.waitForDrive(if (drive == 0) sysdsk.drive() else drive - 1);
-        if (has_file) loadFile();
+        if (drvmgr.waitForDrive(if (drive == 0) sysdsk.drive() else drive - 1)) loadFile();
     }
+    looked_for_drivers = true;
     // The stick needs longer than a key does, so nobody has to wait for that.
-    if (needed) _ = sysdsk.drive();
-    const skip = conmgr.endWatchEsc();
-    if (!needed) return .not_needed;
-    drvmgr.load(&table.drivers, skip);
+    _ = sysdsk.drive();
+    drvmgr.load(skipsDrivers());
     netreq.resetSession() catch {};
-    return if (has_file) .read else .too_late;
+}
+
+fn skipsDrivers() bool {
+    if (!drvmgr.enabled) return false;
+    if (drivers_skipped == null) drivers_skipped = conmgr.endWatchEsc();
+    return drivers_skipped.?;
 }
 
 /// Lets the manager look at the table now.
-fn wake() void {
+pub fn wake() void {
     if (manager_sleeps) if (manager) |p| dspchr.wakeDelayed(p);
 }
 
@@ -168,11 +189,13 @@ fn noteSystemDisk() void {
 // --- The services file ---
 
 fn loadFile() void {
+    file_read = true;
     var fcb_name = sysgen_par.readConfig().svcfn;
     if (fcb_name[0] == 0) fcb_name[0] = sysdsk.drive() + 1;
     var tries: usize = 0;
     while (true) : (tries += 1) {
         table = .{};
+        if (drvmgr.enabled) drvmgr.table = .{};
         readFile(&fcb_name) catch |err| {
             if (tries < 3) {
                 dspchr.delay(svctab.TICKS_PER_SECOND);
@@ -218,12 +241,18 @@ fn readFile(fcb_name: *const [12]u8) !void {
 
 fn addLine(line: svctab.LineReader.Line, line_no: *usize) void {
     line_no.* += 1;
-    const res = if (line.too_long) error.LineTooLong else table.addLine(line.text);
+    const res = if (line.too_long) error.LineTooLong else addText(line.text);
     _ = res catch |err| {
         var buf: [20]u8 = undefined;
         const number = std.fmt.bufPrint(&buf, "{d}", .{line_no.*}) catch "?";
         problem(null, &.{ "line ", number, " skipped: ", svctab.describe(err) });
     };
+}
+
+fn addText(text: []const u8) svctab.LineError!bool {
+    // Without the module LODDRV the lines about drivers say nothing.
+    if (!drvmgr.enabled) return svctab.DriverTable.split(text) == null and try table.addLine(text);
+    return try drvmgr.table.addLine(text) or try table.addLine(text);
 }
 
 // --- Messages ---
@@ -442,6 +471,8 @@ pub const RC_OK: u16 = 0;
 pub const RC_NOT_PRIVILEGED: u16 = 1;
 pub const RC_TIMEOUT: u16 = 2;
 pub const RC_ALREADY: u16 = 3;
+/// A driver, and there is no device that needs one.
+pub const RC_NO_DEVICE: u16 = 4;
 pub const RC_NONE: u16 = 0xFF;
 
 pub const SvcEntry = extern struct {

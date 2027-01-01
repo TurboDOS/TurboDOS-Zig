@@ -7,8 +7,9 @@ The system is sys/PCSLV.GEN without CKTE1K. So the network card has no driver un
 CKTE1K.DRV is loaded from the stick, and there is a prompt only if that works.
 
 bios uefi   CKTE1K.DRV in DRIVERS: network, a large file, shutdown.
-first       the same with the driver as it was when interface 1.0 was fixed. It is built
-            from that commit, so this needs the history of the repository.
+first       the same with the drivers as they were when the interfaces 1.0 and 1.1 were
+            fixed. They are built from those commits, so this needs the history of the
+            repository.
 beside      files that can't be used beside one that can: each is reported. And a
             driver for the card's class doesn't go before the one for this card.
 services    DRIVERS = in the services file.
@@ -16,6 +17,12 @@ pardir      DRVDIR in the .PAR file, and DRIVERS = with a drive of the server.
 none        without the directory, without a driver for the card, with DRIVERS = OFF,
             and after Esc.
 crash       a driver with a fault is named before the system stops.
+usb         CKTASX.DRV for a simulated ASIX adapter (tests/ax88179.py), the older chip on
+            USB 3 and the newer one on USB 2 with a UEFI: network, a large file, errors on the bus.
+replug      the adapter is plugged in late, pulled out, and plugged in again when the
+            stick is gone. A driver is found for nothing else.
+lines       DRIVER name = in the services file: another directory, a fixed device, OFF and
+            SERVICE START.
 Needs mtools. Environment: TDFSD_BIN.
 """
 import os
@@ -29,11 +36,13 @@ import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
+import ax88179
 import run_pc
 
-# The commit that fixed the interface for network cards. It never changes.
+# The commits that fixed the interface for network cards. They never change.
 NETWORK_1_0 = "0203884e74244c3e17bb23d42c98ab7ada072530"
-BIOS = ["-machine", "pc", "-m", "512", "-device", "qemu-xhci", *run_pc.STICK, "-device", "usb-storage,drive=s", *run_pc.NO_COM1]
+NETWORK_1_1 = "6f7600f70f5b08ebcbe7761b1e73d5407c206b29"  # and adapters on USB
+BIOS = ["-machine", "pc", "-m", "512", "-device", "qemu-xhci", *run_pc.STICK, "-device", "usb-storage,drive=s,id=stick", *run_pc.NO_COM1]
 UEFI = run_pc.MACHINES["uefi"]
 os.environ["MTOOLS_SKIP_CHECK"] = "1"
 
@@ -151,17 +160,27 @@ class Checks:
         self.works(name, {"DRIVERS/CKTE1K.DRV": self.driver}, ("service", r"^CKTE1K +1\.0 +running"), machine=UEFI)
         return "the same, started by a UEFI"
 
-    def first(self, name):
-        source = os.path.join(self.tmp, "source")
+    def old_driver(self, commit, file):
+        source = os.path.join(self.tmp, f"source-{commit[:7]}")
         os.makedirs(source)
         # A clone without the history doesn't have it: git fetch --unshallow.
-        tar = subprocess.run(["git", "archive", NETWORK_1_0], cwd=run_pc.ROOT, check=True, capture_output=True).stdout
+        tar = subprocess.run(["git", "archive", commit], cwd=run_pc.ROOT, check=True, capture_output=True).stdout
         subprocess.run(["tar", "-x", "-C", source], input=tar, check=True)
-        out = os.path.join(self.tmp, "first-out")
+        out = os.path.join(source, "out")
         subprocess.run([run_pc.ZIG, "build", "drivers", "-Dgen=sys/PCSLV.GEN", "-p", out], cwd=source, check=True)
-        with open(os.path.join(out, "bin", "CKTE1K.DRV"), "rb") as f:
-            self.works(name, {"DRIVERS/CKTE1K.DRV": f.read()})
-        return "a driver from the time when interface 1.0 was fixed"
+        with open(os.path.join(out, "bin", file), "rb") as f:
+            return f.read()
+
+    def first(self, name):
+        self.works(name, {"DRIVERS/CKTE1K.DRV": self.old_driver(NETWORK_1_0, "CKTE1K.DRV")})
+        chip, m = self.asix(f"{name}-usb", {}, self.old_driver(NETWORK_1_1, "CKTASX.DRV"))
+        try:
+            m.wait("0A}", 60)
+            m.run("ver")
+            assert any("CKTASX 1.0: ASIX AX88179" in l for l in m.screen()) and not chip.faults, (m.screen(), chip.faults)
+        finally:
+            m.close()
+        return "drivers from the time when the interfaces 1.0 and 1.1 were fixed"
 
     def beside(self, name):
         d = self.driver
@@ -173,7 +192,7 @@ class Checks:
             "DRIVERS/ACLASS.DRV": other_class,
             "DRIVERS/BCUT.DRV": cut,
             "DRIVERS/BDAMAGED.DRV": bytes(damaged),
-            "DRIVERS/BNEWER.DRV": change(d, "BNEWER", minor=d[13] + 1),
+            "DRIVERS/BNEWER.DRV": change(d, "BNEWER", minor=99),
             "DRIVERS/BOTHER.DRV": change(d, "BOTHER", cpu=243),
             "DRIVERS/BTEXT.DRV": b"This is a text.\r\n",
             "DRIVERS/BEMPTY.DRV": b"",
@@ -208,6 +227,118 @@ class Checks:
         self.fails(f"{name}-esc", {"DRIVERS/CKTE1K.DRV": self.driver}, "Esc was pressed: no drivers", key="esc")
         return "no directory, no driver that fits, OFF, Esc"
 
+    def asix(self, label, files, driver=None, machine=BIOS, **options):
+        """A PC without a network card, but with the adapter."""
+        folder = os.path.join(self.tmp, f"{label}-chip")
+        os.makedirs(folder)
+        chip, args = ax88179.add(folder, **options)
+        chip.target = ax88179.target_from(os.path.join(self.tmp, label, "conf"))
+        with open(os.path.join(self.bin, "CKTASX.DRV"), "rb") as f:
+            files = {**files, "DRIVERS/CKTASX.DRV": driver or f.read()}
+        return chip, self.start(label, files, [*machine, *args])
+
+    def retry(self, m, command, wanted, prompt="0A}"):
+        """Until the network is there again."""
+        for _ in range(20):
+            m.type(command + "\n")
+            time.sleep(1)
+            lines = [l for l in m.screen() if l]
+            at = max((i for i, l in enumerate(lines) if l == prompt + command), default=len(lines))
+            if any(re.search(wanted, l) for l in lines[at + 1:]):
+                return lines
+        raise AssertionError(lines)
+
+    def usb(self, name):
+        for label, model, options in ((name, "AX88179", {}), (f"{name}-new", "AX88179A", {"newer": True, "speed": ax88179.HIGH, "machine": UEFI})):
+            chip, m = self.asix(label, {}, **options)
+            try:
+                m.wait("0A}", 60)
+                text = f"CKTASX 1.0: ASIX {model}, address 00:0e:c6:a8:17:90, on USB, link up"
+                assert text in m.screen(), m.screen()
+                data = bytes(i * 7 & 0xFF for i in range(300_000))
+                with open(os.path.join(m.drive, "BIG.DAT"), "wb") as f:
+                    f.write(data)
+                for _ in range(2):
+                    m.run("copy big.dat new.dat;n", 60)
+                    with open(os.path.join(m.drive, "NEW.DAT"), "rb") as f:
+                        assert f.read(len(data)) == data, "the copy differs"
+                    # The second time with an error on each pipe.
+                    chip.stall_in = chip.stall_out = 1
+                assert not chip.stall_in and not chip.stall_out or m.run("dir s*.*")
+                lines = m.run("service")
+                assert any(re.search(r"^CKTASX +1\.0 +running +0b95:1790 ASIX AX88179", l) for l in lines), lines
+                m.type("shutdown\n")
+                m.qemu.wait(timeout=20)
+                assert not chip.faults, chip.faults
+            finally:
+                m.close()
+        return "AX88179 on USB 3, AX88179A on USB 2 with a UEFI, COPY 300 KB, errors on the bus, shutdown"
+
+    def replug(self, name):
+        chip, m = self.asix(name, {}, plugged=False)
+        try:
+            # Nothing about a cable while there is no card, for longer than the 5 seconds.
+            m.wait(".tdos_par")
+            time.sleep(7)
+            chip.plug()
+            m.wait("link up", 60)
+            assert not any("cable" in l for l in m.screen()), m.screen()
+            m.wait("0A}", 60)
+            chip.unplug()
+            time.sleep(1)
+            m.command("device_del", id="stick")
+            time.sleep(1)
+            chip.plug()
+            self.retry(m, "ver", "TurboDOS")
+            lines = m.run("service log")
+            assert any("driver CKTASX: its device has been pulled out" in l for l in lines), lines
+            assert sum("CKTASX 1.0: ASIX AX88179" in l for l in lines[lines.index("0A}service log"):]) == 2, lines
+            assert not chip.faults, chip.faults
+        finally:
+            m.close()
+        # Not in the directory, and a device that is no network card.
+        m = self.start(f"{name}-none", {"DRIVERS/CKTE1K.DRV": self.driver},
+                       [*BIOS, "-device", "usb-tablet", *ax88179.add(self.tmp)[1]])
+        try:
+            m.wait("No driver for the USB Ethernet adapter 0b95:1790")
+            time.sleep(1)
+            assert not any("USB device" in l for l in m.screen()), m.screen()
+        finally:
+            m.close()
+        return "plugged in late, pulled out, and in again without the stick; no driver for it"
+
+    def lines(self, name):
+        services = (b"DRIVER CKTE1K = K:/TEST 8086:10D3\r\nDRIVER AOTHER = 8086:1502\r\nDRIVER BBAD = NOTHING=\r\n"
+                    b"DRIVER AGONE = K:/TEST\r\n")
+        self.works(name, {"SERVICES.SYS": services, "TEST/CKTE1K.DRV": change(self.driver, version="1.3"),
+                          "DRIVERS/CKTE1K.DRV": self.driver, "DRIVERS/AOTHER.DRV": change(self.driver, "AOTHER")},
+                   ("service", r"^AOTHER +1\.0 +not needed"), ("service", r"^AGONE +failed +the file is not there"),
+                   ("service log", "line 3 skipped: DRIVER name = needs"), driver="CKTE1K 1.3")
+        # Forced on a card that its file doesn't name.
+        self.works(f"{name}-force", {"SERVICES.SYS": b"DRIVER CKTE1K = 8086:10D3\r\n",
+                                     "DRIVERS/CKTE1K.DRV": change(self.driver, ids=(1, 0x8086, 0x9999))})
+        self.fails(f"{name}-off", {"SERVICES.SYS": b"DRIVER CKTE1K = OFF\r\n", "DRIVERS/CKTE1K.DRV": self.driver},
+                   "No driver for the Ethernet card 8086:10d3")
+        # The adapter that the kernel knows is pulled out, and the other one plugged in.
+        with open(os.path.join(self.bin, "SERVICE.X64"), "rb") as f:
+            files = {"SERVICES.SYS": b"DRIVER CKTASX = OFF\r\n", "SERVICE.X64": f.read()}
+        chip, m = self.asix(f"{name}-start", files, machine=[*BIOS, *run_pc.USB_NET[:1], run_pc.USB_NET[1] + ",id=net"], plugged=False)
+        try:
+            m.wait("0A}", 60)
+            m.type("k:\n")
+            m.wait(lambda l: [x for x in l if x][-1] == "K}")
+            m.command("device_del", id="net")
+            chip.plug()
+            self.retry(m, "service", "^CKTASX +1.0 +off|^CKTASX +off", "K}")
+            m.type("service start cktasx\n")
+            m.wait("CKTASX: ASIX AX88179")
+            m.type("a:\n")
+            self.retry(m, "ver", "TurboDOS")
+            assert not chip.faults, chip.faults
+        finally:
+            m.close()
+        return "a directory and a device for one driver, OFF, SERVICE START"
+
     def crash(self, name):
         undefined = b"\x0f\x0b"
         # What a driver does when a check in it fails: packet->kernel->fatal(text, 4).
@@ -222,7 +353,7 @@ class Checks:
         return "a fault or a failed check in a driver stops the system and names the driver"
 
 
-NAMES = ["bios", "uefi", "first", "beside", "services", "pardir", "none", "crash"]
+NAMES = ["bios", "uefi", "first", "beside", "services", "pardir", "none", "crash", "usb", "replug", "lines"]
 
 
 def main():

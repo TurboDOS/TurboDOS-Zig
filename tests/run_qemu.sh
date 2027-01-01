@@ -929,7 +929,8 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         assert f"TurboDOS-Zig 0.1 ({name}," in out, f"{name} restored external VER failed:\n{out}"
 
         # 2. External DIR
-        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 12.0, name)
+        # The drive has more files than one screen, and DIR stops after each.
+        out = "".join(run_cmd(qemu_proc, buf, f"DIR {x}", "0A}", 12.0, name) for x in ("*.TXT", "V*.*"))
         assert "HELLO   .TXT" in out and "BIG     .TXT" in out and f"VER     .{ext}" in out, f"{name} DIR output missing files:\n{out}"
 
         # 3. External TYPE HELLO.TXT
@@ -998,10 +999,10 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         assert "Invalid directory." in out, f"{name} CD NOPE error mismatch:\n{out}"
         run_cmd(qemu_proc, buf, "CD /", "0A}", 12.0, name)
 
-        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "DIR S*.*", "0A}", 12.0, name)
         assert "<DIR>" in out, f"{name} DIR missing <DIR> for SUB:\n{out}"
         os.makedirs(os.path.join(drv_a, "SUB.OLD"), exist_ok=True)
-        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 12.0, name)
+        out = run_cmd(qemu_proc, buf, "DIR S*.*", "0A}", 12.0, name)
         assert "SUB.OLD  <DIR>" in out, f"{name} wide DIR truncated SUB.OLD:\n{out}"
         out = run_cmd(qemu_proc, buf, "DIR SUB.* ;D", "0A}", 12.0, name)
         assert re.search(r"<DIR> +20\d\d-\d\d-\d\d \d\d:\d\d  SUB\.OLD\r", out), f"{name} detailed DIR ;D truncated SUB.OLD:\n{out}"
@@ -1818,7 +1819,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         spin_out = wait_for_since(qemu_proc, buf, spin_start, "0A}", 8.0, name)
         assert "^C" in spin_out, f"{name} SPIN missing ^C:\n{spin_out}"
         # Verify tdfsd link is immediately responsive after spin
-        out = run_cmd(qemu_proc, buf, "DIR", "0A}", 8.0, name)
+        out = run_cmd(qemu_proc, buf, f"DIR H*.{ext}", "0A}", 8.0, name)
         assert f"HELLO   .{ext}" in out, f"{name} DIR after SPIN failed:\n{out}"
         print(f"  [{name}] SPIN.{ext} ({spin_s}s + abort + link alive) PASS")
 

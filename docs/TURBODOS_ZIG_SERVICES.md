@@ -50,8 +50,8 @@ sessions on serial ports see `TURBODOS_ZIG_SERIAL.md`.)
 - **Options:** any of these with spaces between them, or nothing.
 - **Command:** the rest of the line, up to 96 characters, as at the prompt. It
   can be a do-file (`DO`) and can hold several commands with `\` between them.
-- The line `DRIVERS = K:/TEST` is not a service: it says where the drivers in files are
-  (`TURBODOS_ZIG_DRIVERS.md`).
+- The lines `DRIVERS = K:/TEST` and `DRIVER name = OFF` are not services: they are about
+  the drivers in files (`TURBODOS_ZIG_DRIVERS.md`).
 - An empty line, or one that starts with `;`, does nothing. A line with a mistake
   is skipped, and `SERVICE LOG` says why.
 

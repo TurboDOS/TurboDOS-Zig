@@ -131,19 +131,23 @@ pub fn checksum(file: []const u8) u32 {
 
 pub const Match = enum(u2) { none, class, device };
 
-/// How well a driver's `id` fits a PCI device.
-pub fn match(wanted: abi.Id, vendor: u16, device: u16, class: u32) Match {
+pub const Bus = enum { pci, usb };
+
+/// How well a driver's `id` fits a device.
+pub fn match(wanted: abi.Id, bus: Bus, vendor: u16, device: u16, class: u32) Match {
+    const same = wanted.first == vendor and wanted.second == device;
     return switch (wanted.kind) {
-        abi.Id.PCI_DEVICE => if (wanted.first == vendor and wanted.second == device) .device else .none,
-        abi.Id.PCI_CLASS => if (wanted.first == class >> 8) .class else .none,
+        abi.Id.PCI_DEVICE => if (bus == .pci and same) .device else .none,
+        abi.Id.PCI_CLASS => if (bus == .pci and wanted.first == class >> 8) .class else .none,
+        abi.Id.USB_DEVICE => if (bus == .usb and same) .device else .none,
         else => .none, // of a later version
     };
 }
 
-pub fn bestMatch(file: []const u8, h: *const Header, vendor: u16, device: u16, class: u32) Match {
+pub fn bestMatch(file: []const u8, h: *const Header, bus: Bus, vendor: u16, device: u16, class: u32) Match {
     var best: Match = .none;
     for (0..h.id_count) |i| {
-        const m = match(id(file, i) orelse break, vendor, device, class);
+        const m = match(id(file, i) orelse break, bus, vendor, device, class);
         if (@backingInt(m) > @backingInt(best)) best = m;
     }
     return best;
@@ -268,7 +272,11 @@ test "the interface: older drivers run, newer ones and other kinds don't" {
 test "a device's own numbers are a better match than its class" {
     const f = TestFile.make(null);
     const h = try check(&f.bytes);
-    try std.testing.expectEqual(Match.device, bestMatch(&f.bytes, &h, 0x8086, 0x1502, 0x020000));
-    try std.testing.expectEqual(Match.class, bestMatch(&f.bytes, &h, 0x10EC, 0x8168, 0x020000));
-    try std.testing.expectEqual(Match.none, bestMatch(&f.bytes, &h, 0x10EC, 0x8168, 0x028000));
+    try std.testing.expectEqual(Match.device, bestMatch(&f.bytes, &h, .pci, 0x8086, 0x1502, 0x020000));
+    try std.testing.expectEqual(Match.class, bestMatch(&f.bytes, &h, .pci, 0x10EC, 0x8168, 0x020000));
+    try std.testing.expectEqual(Match.none, bestMatch(&f.bytes, &h, .pci, 0x10EC, 0x8168, 0x028000));
+    // Numbers on USB are others.
+    try std.testing.expectEqual(Match.none, bestMatch(&f.bytes, &h, .usb, 0x8086, 0x1502, 0x020000));
+    try std.testing.expectEqual(Match.device, match(abi.Id.usb(0x0B95, 0x1790), .usb, 0x0B95, 0x1790, 0));
+    try std.testing.expectEqual(Match.none, match(abi.Id.usb(0x0B95, 0x1790), .pci, 0x0B95, 0x1790, 0));
 }

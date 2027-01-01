@@ -87,7 +87,7 @@ class Machine:
         self.drive = os.path.join(work, "A")
         os.makedirs(self.drive)
         os.makedirs(os.path.join(work, "sys"))
-        bindir = os.path.join(ROOT, "zig-out", "bin")
+        bindir = os.path.dirname(elf)  # the commands of the same build
         for f in os.listdir(bindir):
             if f.endswith(".X64"):
                 shutil.copy2(os.path.join(bindir, f), self.drive)
@@ -101,7 +101,7 @@ class Machine:
         if "{work}/vars.fd" in " ".join(MACHINES[name]):
             shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", os.path.join(work, "vars.fd"))
             self.text = shadow_address(elf)
-        if not any("netdev=n0" in a for a in MACHINES[name]):
+        if not any("netdev=n0" in a or "usb-redir" in a for a in MACHINES[name]):
             MACHINES[name] = [*MACHINES[name], "-device", "e1000e,netdev=n0,mac=52:54:00:00:15:02"]
         qmp = os.path.join(work, "qmp")
         args = [a.format(img=img, work=work) for a in MACHINES[name]]
@@ -208,7 +208,7 @@ def check(name, image, tmp):
         took = time.monotonic() - t
         with open(os.path.join(m.drive, "NEW.DAT"), "rb") as f:
             assert f.read(len(data)) == data, "the copy differs"
-        m.run("dir")
+        m.run("dir s*.*")  # less than a screen
         m.shot("dir")
         # Ctrl-S, Ctrl-C end a program.
         m.type("spin\n")

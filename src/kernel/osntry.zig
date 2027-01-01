@@ -1452,6 +1452,7 @@ fn waitCall(a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
 /// - +3: for a service itself: report ready (`bh` = 1), or only ask (0).
 ///   `bx` = 1 when it should stop
 /// - +4: driver `dx` that came from a file (`drvmgr.Entry`) in the buffer
+/// - +5: start driver `dx`
 fn serviceFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
     switch (req.func_bl -% svcmgr.MODULE_BASE) {
         0 => {
@@ -1475,6 +1476,7 @@ fn serviceFunc(req: *TdosUserFunc, buf: ?*[128]u8) Error!u16 {
             if (!drvmgr.enabled or !drvmgr.entry(req.dx, &entry)) return 0xFF;
             b.* = std.mem.asBytes(&entry).*;
         },
+        5 => return if (drvmgr.enabled) try drvmgr.startByName(req.dx) else 0xFF,
         else => return 0xFF,
     }
     return 0;
