@@ -25,6 +25,7 @@ const link_v3 = @import("link_v3.zig");
 const netreq = @import("netreq.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const vfs = @import("vfs.zig");
+const filecall = @import("filecall.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 const drvtbl = @import("drvtbl.zig");
 const vterm = @import("vterm.zig");
@@ -1435,6 +1436,12 @@ fn socketCall(func: usize, a0: usize, mem: UserMem) DispatchOutcome {
     return .{ .ok = res };
 }
 
+/// Functions 256 to 261: files by path and handle (`filecall`).
+noinline fn pathCall(func: usize, a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
+    const res = filecall.call(func, a0, a1, a2, mem) catch return abortWithCleanup();
+    return .{ .ok = res };
+}
+
 /// Function 265: waits for several things (`waitmgr`).
 fn waitCall(a0: usize, a1: usize, a2: usize, mem: UserMem) DispatchOutcome {
     const res = waitmgr.call(a0, a1, a2, mem) catch |err|
@@ -1741,7 +1748,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
                 return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFF };
             break :blk .{ .ok = al };
         },
-        256...261 => .{ .ok = vfs.vfsNotSupported() },
+        256...261 => pathCall(func, a0, a1, a2, mem),
         263, 264 => if (socmgr.enabled) socketCall(func, a0, mem) else .{ .ok = -1 },
         266 => blk: {
             var name: [8]u8 = @splat(' ');

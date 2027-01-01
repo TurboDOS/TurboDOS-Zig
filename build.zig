@@ -614,6 +614,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "COMTST", .src = "src/user/test_progs/comtst.zig" },
             .{ .name = "PTYTST", .src = "src/user/test_progs/ptytst.zig" },
             .{ .name = "DRVTST", .src = "src/user/test_progs/drvtst.zig" },
+            .{ .name = "FILETST", .src = "src/user/test_progs/filetst.zig" },
         };
 
         for (test_progs) |tp| {
