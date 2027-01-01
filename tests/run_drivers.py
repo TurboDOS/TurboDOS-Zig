@@ -18,7 +18,7 @@ none        without the directory, without a driver for the card, with DRIVERS =
             and after Esc.
 crash       a driver with a fault is named before the system stops.
 usb         CKTASX.DRV for a simulated ASIX adapter (tests/ax88179.py), the older chip on
-            USB 3 and the newer one on USB 2: network, a large file, errors on the bus.
+            USB 3 and the newer one on USB 2 with a UEFI: network, a large file, errors on the bus.
 replug      the adapter is plugged in late, pulled out, and plugged in again when the
             stick is gone. A driver is found for nothing else.
 lines       DRIVER name = in the services file: another directory, a fixed device, OFF and
@@ -249,7 +249,7 @@ class Checks:
         raise AssertionError(lines)
 
     def usb(self, name):
-        for label, model, options in ((name, "AX88179", {}), (f"{name}-new", "AX88179A", {"newer": True, "speed": ax88179.HIGH})):
+        for label, model, options in ((name, "AX88179", {}), (f"{name}-new", "AX88179A", {"newer": True, "speed": ax88179.HIGH, "machine": UEFI})):
             chip, m = self.asix(label, {}, **options)
             try:
                 m.wait("0A}", 60)
@@ -272,7 +272,7 @@ class Checks:
                 assert not chip.faults, chip.faults
             finally:
                 m.close()
-        return "AX88179 on USB 3, AX88179A on USB 2, COPY 300 KB, errors on the bus, shutdown"
+        return "AX88179 on USB 3, AX88179A on USB 2 with a UEFI, COPY 300 KB, errors on the bus, shutdown"
 
     def replug(self, name):
         chip, m = self.asix(name, {})
