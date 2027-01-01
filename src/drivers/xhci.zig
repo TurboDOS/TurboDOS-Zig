@@ -9,7 +9,8 @@
 //! be told about every device, hub and endpoint before they are used.
 //!
 //! The root ports look like a hub to the bus (`rootHub`). USB 3 plugs have two
-//! ports here: one for USB 2 devices and one for super speed.
+//! ports here: one for USB 2 devices and one for super speed. A PC can have more
+//! than one controller (`Unit`): the bus sees one hub with the ports of all.
 
 const std = @import("std");
 const usb = @import("usb_bus.zig");
@@ -124,8 +125,9 @@ const EP_INTERRUPT_IN = 7;
 const SLOTS = usb.MAX_DEVICES;
 const CONTEXTS = 32;
 const MAX_SCRATCH = 128;
+pub const MAX_UNITS = 2;
 const PAGE = 4096;
-const BULK_SLOTS = 6;
+const BULK_SLOTS = 8;
 const PIPES = 8;
 const ROOT_ADDR = 1;
 /// In ticks of 1/50 s.
@@ -135,13 +137,13 @@ const COMMAND_TIMEOUT = 100;
 pub const Ops = struct {
     irq: usb.IrqOps,
     virtToPhys: *const fn (virt: usize) u64,
-    /// After the BIOS has let go: Intel's chipsets of 2012 to 2014 have the USB
+    /// Before a controller is reset, after the BIOS has let go of it: Intel's chipsets of 2012 to 2014 have the USB
     /// 2 side of these ports on another controller until they are told.
-    takePorts: *const fn (delay: DelayFn) void,
+    takePorts: *const fn (unit: usize, delay: DelayFn) void,
     /// Told before each step, to find out where a PC stops.
     step: *const fn (what: []const u8) void,
     /// Lets the interrupt of the controller through.
-    enableInterrupt: *const fn (on: bool) void,
+    enableInterrupt: *const fn (unit: usize, on: bool) void,
 };
 
 pub const host: usb.Host = .{
@@ -211,6 +213,8 @@ const EndpointRing = Ring(16);
 const EVENTS = 128;
 
 const Device = struct {
+    /// The controller that it is on.
+    unit: u8 = 0,
     /// 0: none.
     slot: u8 = 0,
     /// The endpoints that the controller knows, by their number there.
@@ -232,6 +236,10 @@ const Endpoint = struct {
     fn slot(e: *const Endpoint) u8 {
         return devices[e.addr].slot;
     }
+
+    fn unit(e: *const Endpoint) *Unit {
+        return &units[devices[e.addr].unit];
+    }
 };
 
 const BulkSlot = struct {
@@ -250,19 +258,38 @@ const Pipe = struct {
     failures: u8 = 0,
 };
 
-// The memory that the controller uses. All of it is below 4 GiB, and no piece
-// goes across a boundary of 64 KB.
-var device_table: [256]u64 align(PAGE) = undefined;
-var contexts: [SLOTS + 1][CONTEXTS * 16]u32 align(PAGE) = undefined;
+/// A controller, and the memory that only it uses. All of it is below 4 GiB, and
+/// no piece goes across a boundary of 64 KB.
+const Unit = struct {
+    device_table: [256]u64 align(PAGE),
+    command_ring: Ring(32),
+    events: [EVENTS]Trb align(PAGE),
+    event_segment: [2]u64 align(64),
+    scratch_list: [MAX_SCRATCH]u64 align(PAGE),
+    scratch: [MAX_SCRATCH][PAGE]u8 align(PAGE),
+
+    base: usize,
+    op: usize,
+    runtime: usize,
+    doorbells: usize,
+    /// 0: it isn't in use, because it didn't start.
+    ports: u8,
+    /// A context has 8 words, or 16.
+    context_words: usize,
+    event_next: usize,
+    event_cycle: u1,
+};
+var units: [MAX_UNITS]Unit = undefined;
+var unit_count: usize = 0;
+
+// By the address of a device on the bus.
+var contexts: [usb.MAX_DEVICES + 1][CONTEXTS * 16]u32 align(PAGE) = undefined;
+var control_rings: [usb.MAX_DEVICES + 1]EndpointRing = undefined;
+var devices: [usb.MAX_DEVICES + 1]Device = @splat(.{});
+
 var input: [(CONTEXTS + 1) * 16]u32 align(PAGE) = undefined;
-var command_ring: Ring(32) = undefined;
-var control_rings: [SLOTS + 1]EndpointRing = undefined;
 var bulk_rings: [BULK_SLOTS][2]EndpointRing = undefined;
 var pipe_rings: [PIPES]EndpointRing = undefined;
-var events: [EVENTS]Trb align(PAGE) = undefined;
-var event_segment: [2]u64 align(64) = undefined;
-var scratch_list: [MAX_SCRATCH]u64 align(PAGE) = undefined;
-var scratch: [MAX_SCRATCH][PAGE]u8 align(PAGE) = undefined;
 var control_buf: [usb.MAX_CONTROL]u8 align(1024) = undefined;
 var bulk_bufs: [BULK_SLOTS][usb.MAX_BULK]u8 align(usb.MAX_BULK) = undefined;
 var pipe_bufs: [PIPES][usb.MAX_INTERRUPT]u8 align(1024) = undefined;
@@ -273,31 +300,20 @@ comptime {
 }
 
 var ops: Ops = undefined;
-var base: usize = 0;
-var op: usize = 0;
-var runtime: usize = 0;
-var doorbells: usize = 0;
-var ports: u8 = 0;
-/// A context has 8 words, or 16.
-var context_words: usize = 8;
-/// The controller works. Without, everything fails until the next `start`.
+/// The controllers work. Without, everything fails until the next `start`.
 var running = false;
 
-var event_next: usize = 0;
-var event_cycle: u1 = 1;
-
-/// By their address on the bus.
-var devices: [usb.MAX_DEVICES + 1]Device = @splat(.{});
 var bulks: [BULK_SLOTS]BulkSlot = @splat(.{});
 var pipes: [PIPES]Pipe = @splat(.{});
 
+// One command and one control transfer at a time, whatever controller it is on.
 var command_trb: u64 = 0;
 var command_code: ?u8 = null;
 var command_slot: u8 = 0;
 
 const Stage = enum { idle, busy, done, stalled, failed };
 var control_stage: Stage = .idle;
-var control_slot: u8 = 0;
+var control_addr: u7 = 0;
 var control_data_trb: u64 = 0;
 var control_left: u32 = 0;
 
@@ -316,13 +332,29 @@ inline fn barrier() void {
     asm volatile ("" ::: .{ .memory = true });
 }
 
-fn portReg(port: usize) *volatile u32 {
-    return reg(op + OP_PORTS + (port - 1) * PORT_STRIDE);
+/// The controller and its own number of a port of the hub that the bus sees.
+fn unitPort(port: usize) ?struct { *Unit, usize } {
+    var left = port;
+    if (left == 0) return null;
+    for (units[0..unit_count]) |*u| {
+        if (left <= u.ports) return .{ u, left };
+        left -= u.ports;
+    }
+    return null;
 }
 
-/// Before the bus runs.
-pub fn init(base_addr: usize, platform_ops: Ops) void {
-    base = base_addr;
+fn portReg(u: *const Unit, port: usize) *volatile u32 {
+    return reg(u.op + OP_PORTS + (port - 1) * PORT_STRIDE);
+}
+
+/// Before the bus runs: where the registers of each controller are.
+pub fn init(bases: []const usize, platform_ops: Ops) void {
+    unit_count = @min(bases.len, MAX_UNITS);
+    for (units[0..unit_count], bases[0..unit_count]) |*u, at| {
+        u.base = at;
+        u.op = 0;
+        u.ports = 0;
+    }
     ops = platform_ops;
 }
 
@@ -336,7 +368,7 @@ fn waitFor(addr: usize, mask: u32, want: u32, ticks: usize, delay: DelayFn) bool
 
 /// The BIOS may use the controller for a USB keyboard, by interrupts that no
 /// system sees. It is asked to stop [4.22.1].
-fn takeFromBios(delay: DelayFn) void {
+fn takeFromBios(base: usize, delay: DelayFn) void {
     var at: usize = @as(usize, reg(base + CAP_HCC1).* >> 16) * 4;
     for (0..64) |_| {
         if (at == 0) return;
@@ -355,23 +387,45 @@ fn takeFromBios(delay: DelayFn) void {
     }
 }
 
+/// A controller that doesn't start is left out.
 fn start(delay: DelayFn) Error!void {
     running = false;
-    ops.enableInterrupt(false);
     devices = @splat(.{});
     bulks = @splat(.{});
     pipes = @splat(.{});
     control_stage = .idle;
+    var any = false;
+    for (units[0..unit_count], 0..) |*u, i| {
+        ops.enableInterrupt(i, false);
+        u.ports = 0;
+        if (startUnit(u, i, delay)) any = true else |_| {
+            u.ports = 0;
+            if (u.op != 0) reg(u.op + OP_COMMAND).* = 0;
+        }
+    }
+    if (!any) return error.NoChip;
+    running = true;
+    for (units[0..unit_count], 0..) |*u, i| {
+        if (u.ports != 0) ops.enableInterrupt(i, true);
+    }
+    ops.step("look at the plugs");
+    // For the plugs to be seen, and super speed links to come up.
+    delay(10);
+}
 
+fn startUnit(u: *Unit, number: usize, delay: DelayFn) Error!void {
+    const base = u.base;
     const length = reg(base + CAP_LENGTH).*;
     if (length == 0xFFFF_FFFF or length & 0xFF == 0) return error.NoChip;
-    op = base + (length & 0xFF);
-    runtime = base + (reg(base + CAP_RUNTIME).* & ~@as(u32, 31));
-    doorbells = base + (reg(base + CAP_DOORBELLS).* & ~@as(u32, 3));
+    const op = base + (length & 0xFF);
+    u.op = op;
+    const runtime = base + (reg(base + CAP_RUNTIME).* & ~@as(u32, 31));
+    u.runtime = runtime;
+    u.doorbells = base + (reg(base + CAP_DOORBELLS).* & ~@as(u32, 3));
     ops.step("take the controller from the BIOS");
-    takeFromBios(delay);
+    takeFromBios(base, delay);
     ops.step("stop USB 2 and move the plugs");
-    ops.takePorts(delay);
+    ops.takePorts(number, delay);
     ops.step("halt");
     if (!waitFor(op + OP_STATUS, STS_NOT_READY, 0, 250, delay)) return error.NoChip;
     reg(op + OP_COMMAND).* &= ~(CMD_RUN | CMD_INTERRUPTS);
@@ -386,52 +440,49 @@ fn start(delay: DelayFn) Error!void {
     const hcs1 = reg(base + CAP_HCS1).*;
     const hcs2 = reg(base + CAP_HCS2).*;
     const hcc1 = reg(base + CAP_HCC1).*;
-    ports = @truncate(hcs1 >> 24);
-    context_words = if (hcc1 & HCC1_BIG_CONTEXTS != 0) 16 else 8;
+    const ports: u8 = @truncate(hcs1 >> 24);
+    u.context_words = if (hcc1 & HCC1_BIG_CONTEXTS != 0) 16 else 8;
     const pads = (hcs2 >> 21 & 31) << 5 | hcs2 >> 27;
     if (pads > MAX_SCRATCH or reg(op + OP_PAGE_SIZE).* & 1 == 0) return error.NoChip;
 
     ops.step("memory");
     // Its memory.
-    device_table = @splat(0);
-    for (scratch_list[0..pads], scratch[0..pads]) |*entry, *page| {
+    u.device_table = @splat(0);
+    for (u.scratch_list[0..pads], u.scratch[0..pads]) |*entry, *page| {
         @memset(page, 0);
         entry.* = ops.virtToPhys(@intFromPtr(page));
     }
-    if (pads > 0) device_table[0] = ops.virtToPhys(@intFromPtr(&scratch_list));
-    command_ring.reset();
-    events = @splat(.{});
-    event_next = 0;
-    event_cycle = 1;
-    event_segment = .{ ops.virtToPhys(@intFromPtr(&events)), EVENTS };
+    if (pads > 0) u.device_table[0] = ops.virtToPhys(@intFromPtr(&u.scratch_list));
+    u.command_ring.reset();
+    u.events = @splat(.{});
+    u.event_next = 0;
+    u.event_cycle = 1;
+    u.event_segment = .{ ops.virtToPhys(@intFromPtr(&u.events)), EVENTS };
     barrier();
 
     reg(op + OP_CONFIG).* = @min(hcs1 & 0xFF, SLOTS);
-    writeAddress(op + OP_CONTEXTS, ops.virtToPhys(@intFromPtr(&device_table)));
-    writeAddress(op + OP_RING, command_ring.start());
+    writeAddress(op + OP_CONTEXTS, ops.virtToPhys(@intFromPtr(&u.device_table)));
+    writeAddress(op + OP_RING, u.command_ring.start());
     reg(runtime + RT_SEGMENTS).* = 1;
-    writeAddress(runtime + RT_DEQUEUE, ops.virtToPhys(@intFromPtr(&events)));
-    writeAddress(runtime + RT_TABLE, ops.virtToPhys(@intFromPtr(&event_segment)));
+    writeAddress(runtime + RT_DEQUEUE, ops.virtToPhys(@intFromPtr(&u.events)));
+    writeAddress(runtime + RT_TABLE, ops.virtToPhys(@intFromPtr(&u.event_segment)));
     reg(runtime + RT_IMOD).* = 160; // times 250 ns: at most one in 40 us
     reg(runtime + RT_IMAN).* = IMAN_PENDING | IMAN_ENABLE;
     ops.step("run");
     reg(op + OP_COMMAND).* = CMD_RUN | CMD_INTERRUPTS;
     if (!waitFor(op + OP_STATUS, STS_HALTED, 0, 5, delay)) return error.NoChip;
-    running = true;
-    ops.step("interrupt on");
-    ops.enableInterrupt(true);
-    ops.step("look at the plugs");
     if (hcc1 & HCC1_PORT_POWER != 0) {
-        for (1..@as(usize, ports) + 1) |p| portReg(p).* = (portReg(p).* & PORT_KEEP) | PORT_POWER;
+        for (1..@as(usize, ports) + 1) |p| portReg(u, p).* = (portReg(u, p).* & PORT_KEEP) | PORT_POWER;
     }
-    // For the plugs to be seen, and super speed links to come up.
-    delay(10);
+    u.ports = ports;
 }
 
 fn stop() void {
-    ops.enableInterrupt(false);
     running = false;
-    if (op != 0) reg(op + OP_COMMAND).* = 0;
+    for (units[0..unit_count], 0..) |*u, i| {
+        ops.enableInterrupt(i, false);
+        if (u.op != 0) reg(u.op + OP_COMMAND).* = 0;
+    }
 }
 
 // Commands. Only in the process of the bus.
@@ -441,14 +492,14 @@ fn commandDone() bool {
     return p.* != null;
 }
 
-fn command(trb: Trb, delay: DelayFn) Error!void {
+fn command(u: *Unit, trb: Trb, delay: DelayFn) Error!void {
     if (!running) return error.NoChip;
     {
         const irq = ops.irq.disable();
         defer ops.irq.restore(irq);
         command_code = null;
-        command_trb = command_ring.put(trb);
-        reg(doorbells).* = 0;
+        command_trb = u.command_ring.put(trb);
+        reg(u.doorbells).* = 0;
     }
     var ticks: usize = 0;
     while (!commandDone()) : (ticks += 1) {
@@ -462,8 +513,8 @@ fn command(trb: Trb, delay: DelayFn) Error!void {
     if (command_code.? != SUCCESS) return error.Failed;
 }
 
-fn slotCommand(kind: u32, slot: u8, delay: DelayFn) Error!void {
-    return command(.{
+fn slotCommand(u: *Unit, kind: u32, slot: u8, delay: DelayFn) Error!void {
+    return command(u, .{
         .ptr = ops.virtToPhys(@intFromPtr(&input)),
         .control = kind | @as(u32, slot) << 24,
     }, delay);
@@ -471,13 +522,13 @@ fn slotCommand(kind: u32, slot: u8, delay: DelayFn) Error!void {
 
 /// Context `i` of the input: 0 is the control context, 1 the device, 2 its
 /// endpoint 0, and so on [6.2.5].
-fn inputContext(i: usize) []u32 {
-    return input[i * context_words ..][0..8];
+fn inputContext(u: *const Unit, i: usize) []u32 {
+    return input[i * u.context_words ..][0..8];
 }
 
 /// What the controller says: 0 is the device.
-fn outputContext(slot: u8, i: usize) *volatile [8]u32 {
-    return @ptrCast(&contexts[slot][i * context_words]);
+fn outputContext(u: *const Unit, addr: u7, i: usize) *volatile [8]u32 {
+    return @ptrCast(&contexts[addr][i * u.context_words]);
 }
 
 fn speedCode(s: usb.Speed) u32 {
@@ -501,8 +552,8 @@ fn route(t: Target) struct { u8, u20 } {
     return .{ @truncate(path), hubs };
 }
 
-fn fillControlEndpoint(t: Target, ring: u64) void {
-    const c = inputContext(2);
+fn fillControlEndpoint(u: *const Unit, t: Target, ring: u64) void {
+    const c = inputContext(u, 2);
     c[1] = 3 << 1 | EP_CONTROL << 3 | @as(u32, t.max_packet) << 16;
     c[2] = @truncate(ring);
     c[3] = @truncate(ring >> 32);
@@ -512,59 +563,62 @@ fn fillControlEndpoint(t: Target, ring: u64) void {
 /// The bus calls it instead of sending SET_ADDRESS.
 fn openDevice(t: Target, addr: u7, delay: DelayFn) Error!void {
     ops.step("a device: enable slot");
-    try command(.{ .control = ENABLE_SLOT }, delay);
+    const port, const hubs = route(t);
+    const u, const root_port = unitPort(port) orelse return error.NoPort;
+    try command(u, .{ .control = ENABLE_SLOT }, delay);
     const slot = command_slot;
     if (slot == 0 or slot > SLOTS) return error.Failed;
-    devices[addr] = .{ .slot = slot, .known = 1 << 1 };
+    devices[addr] = .{ .unit = @intCast((@intFromPtr(u) - @intFromPtr(&units)) / @sizeOf(Unit)), .slot = slot, .known = 1 << 1 };
     errdefer closeDevice(addr, delay);
-    contexts[slot] = @splat(0);
-    control_rings[slot].reset();
-    device_table[slot] = ops.virtToPhys(@intFromPtr(&contexts[slot]));
+    contexts[addr] = @splat(0);
+    control_rings[addr].reset();
+    u.device_table[slot] = ops.virtToPhys(@intFromPtr(&contexts[addr]));
 
     input = @splat(0);
     input[1] = 3; // the device and endpoint 0
-    const root_port, const hubs = route(t);
-    const d = inputContext(1);
+    const d = inputContext(u, 1);
     d[0] = hubs | speedCode(t.speed) << 20 | 1 << 27;
-    d[1] = @as(u32, root_port) << 16;
+    d[1] = @as(u32, @intCast(root_port)) << 16;
     // A slow device behind a fast hub, which translates for it.
     if ((t.speed == .low or t.speed == .full) and t.tt_hub > ROOT_ADDR) {
         d[2] = devices[t.tt_hub].slot | @as(u32, t.tt_port) << 8;
     }
-    fillControlEndpoint(t, control_rings[slot].start());
+    fillControlEndpoint(u, t, control_rings[addr].start());
     barrier();
     ops.step("a device: address");
-    try slotCommand(ADDRESS_DEVICE, slot, delay);
+    try slotCommand(u, ADDRESS_DEVICE, slot, delay);
     ops.step("a device: answers");
 }
 
 /// The size of the packets of endpoint 0 is known now, or that it is a hub.
 fn updateDevice(t: Target, hub: ?usb.HubInfo, delay: DelayFn) Error!void {
     if (t.addr == ROOT_ADDR) return;
+    const u = &units[devices[t.addr].unit];
     const slot = devices[t.addr].slot;
     input = @splat(0);
     if (hub) |h| {
         input[1] = 1;
-        const d = inputContext(1);
-        for (d[0..3], outputContext(slot, 0)[0..3]) |*to, *from| to.* = from.*;
+        const d = inputContext(u, 1);
+        for (d[0..3], outputContext(u, t.addr, 0)[0..3]) |*to, *from| to.* = from.*;
         d[0] |= 1 << 26;
         d[1] = (d[1] & 0xFF_FFFF) | @as(u32, h.ports) << 24;
         if (t.speed == .high) d[2] = (d[2] & ~@as(u32, 3 << 16)) | @as(u32, h.think_time) << 16;
         barrier();
-        try slotCommand(CONFIGURE_ENDPOINT, slot, delay);
+        try slotCommand(u, CONFIGURE_ENDPOINT, slot, delay);
     } else {
         input[1] = 1 << 1;
-        fillControlEndpoint(t, 0);
+        fillControlEndpoint(u, t, 0);
         barrier();
-        try slotCommand(EVALUATE_CONTEXT, slot, delay);
+        try slotCommand(u, EVALUATE_CONTEXT, slot, delay);
     }
 }
 
 fn closeDevice(addr: u7, delay: DelayFn) void {
+    const u = &units[devices[addr].unit];
     const slot = devices[addr].slot;
     if (slot == 0) return;
-    slotCommand(DISABLE_SLOT, slot, delay) catch {};
-    device_table[slot] = 0;
+    slotCommand(u, DISABLE_SLOT, slot, delay) catch {};
+    u.device_table[slot] = 0;
     devices[addr] = .{};
 }
 
@@ -581,36 +635,37 @@ fn intervalCode(speed: usb.Speed, interval: u8) u8 {
 fn configure(e: *Endpoint, delay: DelayFn) Error!void {
     const dev = &devices[e.addr];
     if (dev.slot == 0) return error.Failed;
+    const u = e.unit();
     const bit = @as(u32, 1) << e.id;
     if (dev.known & bit != 0) {
-        const state = outputContext(dev.slot, e.id)[0] & 7;
+        const state = outputContext(u, e.addr, e.id)[0] & 7;
         const stop_it: u32 = if (state == EP_HALTED) RESET_ENDPOINT else STOP_ENDPOINT;
         if (state == EP_HALTED or state == EP_RUNNING)
-            try command(.{ .control = stop_it | @as(u32, e.id) << 16 | @as(u32, dev.slot) << 24 }, delay);
+            try command(u, .{ .control = stop_it | @as(u32, e.id) << 16 | @as(u32, dev.slot) << 24 }, delay);
     }
     input = @splat(0);
     input[0] = dev.known & bit;
     input[1] = 1 | bit;
-    const d = inputContext(1);
-    for (d[0..3], outputContext(dev.slot, 0)[0..3]) |*to, *from| to.* = from.*;
+    const d = inputContext(u, 1);
+    for (d[0..3], outputContext(u, e.addr, 0)[0..3]) |*to, *from| to.* = from.*;
     const last = 31 - @clz(dev.known | bit);
     d[0] = (d[0] & 0x07FF_FFFF) | @as(u32, last) << 27;
     e.ring.reset();
-    const c = inputContext(@as(usize, e.id) + 1);
+    const c = inputContext(u, @as(usize, e.id) + 1);
     c[0] = @as(u32, e.interval) << 16;
     c[1] = 3 << 1 | @as(u32, e.kind) << 3 | @as(u32, e.max_packet) << 16;
     c[2] = @truncate(e.ring.start());
     c[3] = @truncate(e.ring.start() >> 32);
     c[4] = if (e.kind == EP_INTERRUPT_IN) @as(u32, e.max_packet) << 16 | e.max_packet else 1024;
     barrier();
-    try slotCommand(CONFIGURE_ENDPOINT, dev.slot, delay);
+    try slotCommand(u, CONFIGURE_ENDPOINT, dev.slot, delay);
     dev.known |= bit;
     e.broken = false;
 }
 
 /// Interrupts are off.
 fn knock(e: *const Endpoint) void {
-    reg(doorbells + @as(usize, 4) * e.slot()).* = e.id;
+    reg(e.unit().doorbells + @as(usize, 4) * e.slot()).* = e.id;
 }
 
 // Control transfers
@@ -618,6 +673,7 @@ fn knock(e: *const Endpoint) void {
 fn control(t: Target, setup: [8]u8, data: []u8, delay: DelayFn) Error!usize {
     if (!running) return error.NoChip;
     if (t.path == 0) return rootHub(setup, data);
+    const u = &units[devices[t.addr].unit];
     const slot = devices[t.addr].slot;
     if (slot == 0) return error.Failed;
     const in = setup[0] & 0x80 != 0;
@@ -626,9 +682,9 @@ fn control(t: Target, setup: [8]u8, data: []u8, delay: DelayFn) Error!usize {
     {
         const irq = ops.irq.disable();
         defer ops.irq.restore(irq);
-        const r = &control_rings[slot];
+        const r = &control_rings[t.addr];
         const kind: u32 = if (len == 0) 0 else if (in) 3 << 16 else 2 << 16;
-        control_slot = slot;
+        control_addr = t.addr;
         control_stage = .busy;
         control_left = 0;
         _ = r.put(.{ .ptr = std.mem.readInt(u64, &setup, .little), .status = 8, .control = SETUP | TRB_IMMEDIATE | kind });
@@ -639,7 +695,7 @@ fn control(t: Target, setup: [8]u8, data: []u8, delay: DelayFn) Error!usize {
         });
         // The other way round, with nothing in it.
         _ = r.put(.{ .control = STATUS | TRB_INTERRUPT | if (in and len > 0) 0 else TRB_IN });
-        reg(doorbells + @as(usize, 4) * slot).* = 1;
+        reg(u.doorbells + @as(usize, 4) * slot).* = 1;
     }
     const stage: *const volatile Stage = &control_stage;
     var ticks: usize = 0;
@@ -655,7 +711,7 @@ fn control(t: Target, setup: [8]u8, data: []u8, delay: DelayFn) Error!usize {
         if (in) @memcpy(data[0..got], control_buf[0..got]);
         return got;
     }
-    try restartControl(slot, delay);
+    try restartControl(t.addr, delay);
     return switch (result) {
         .stalled => error.Stalled,
         .failed => error.Failed,
@@ -664,15 +720,17 @@ fn control(t: Target, setup: [8]u8, data: []u8, delay: DelayFn) Error!usize {
 }
 
 /// After an error nothing goes on until the ring starts from new.
-fn restartControl(slot: u8, delay: DelayFn) Error!void {
+fn restartControl(addr: u7, delay: DelayFn) Error!void {
+    const u = &units[devices[addr].unit];
+    const slot = devices[addr].slot;
     const where = @as(u32, 1) << 16 | @as(u32, slot) << 24;
-    switch (outputContext(slot, 1)[0] & 7) {
-        EP_HALTED => try command(.{ .control = RESET_ENDPOINT | where }, delay),
-        EP_RUNNING => try command(.{ .control = STOP_ENDPOINT | where }, delay),
+    switch (outputContext(u, addr, 1)[0] & 7) {
+        EP_HALTED => try command(u, .{ .control = RESET_ENDPOINT | where }, delay),
+        EP_RUNNING => try command(u, .{ .control = STOP_ENDPOINT | where }, delay),
         else => {},
     }
-    control_rings[slot].reset();
-    try command(.{ .ptr = control_rings[slot].start(), .control = SET_DEQUEUE | where }, delay);
+    control_rings[addr].reset();
+    try command(u, .{ .ptr = control_rings[addr].start(), .control = SET_DEQUEUE | where }, delay);
 }
 
 // The hub that the root ports would be [11.24 of the USB 2 specification].
@@ -722,15 +780,16 @@ fn portWrite(p: u32, set: bool, feature: u8) u32 {
 }
 
 fn rootHub(s: [8]u8, data: []u8) Error!usize {
+    var ports: usize = 0;
+    for (units[0..unit_count]) |*u| ports += u.ports;
     switch (@as(u16, s[0]) << 8 | s[1]) {
         0x8006 => return give(data, if (s[3] == 1) &.{ 18, 1, 0, 2, 9, 0, 1, 64 } else &.{ 9, 2, 9, 0, 1, 1, 0, 0xE0, 0 }),
         0x0005, 0x0009 => return 0,
-        0xA006 => return give(data, &.{ 9, 0x29, @min(ports, usb.MAX_PORTS), 0, 0, 10, 0, 0 }),
+        0xA006 => return give(data, &.{ 9, 0x29, @intCast(@min(ports, usb.MAX_PORTS)), 0, 0, 10, 0, 0 }),
         else => {},
     }
-    const port = s[4];
-    if (port == 0 or port > ports) return error.Stalled;
-    const r = portReg(port);
+    const u, const port = unitPort(s[4]) orelse return error.Stalled;
+    const r = portReg(u, port);
     const p = r.*;
     if (p == 0xFFFF_FFFF) return error.NoChip;
     switch (@as(u16, s[0]) << 8 | s[1]) {
@@ -872,7 +931,7 @@ fn look(delay: DelayFn) void {
 
 // Events
 
-fn transferEvent(e: Trb) void {
+fn transferEvent(u: *const Unit, e: Trb) void {
     const slot: u8 = @truncate(e.control >> 24);
     const id: u5 = @truncate(e.control >> 16);
     const code: u8 = @truncate(e.status >> 24);
@@ -880,7 +939,8 @@ fn transferEvent(e: Trb) void {
     if (code >= STOPPED_FIRST and code <= STOPPED_LAST) return;
     const good = code == SUCCESS or code == SHORT_PACKET;
     if (id == 1) {
-        if (control_stage != .busy or slot != control_slot) return;
+        const dev = &devices[control_addr];
+        if (control_stage != .busy or slot != dev.slot or u != &units[dev.unit]) return;
         if (!good) {
             control_stage = if (code == STALL) .stalled else .failed;
         } else if (e.ptr == control_data_trb) {
@@ -891,7 +951,7 @@ fn transferEvent(e: Trb) void {
     for (&bulks) |*s| {
         const b = s.transfer orelse continue;
         const end = &s.ends[@intFromBool(b.in)];
-        if (end.id != id or end.slot() != slot or s.trb != e.ptr) continue;
+        if (end.id != id or end.slot() != slot or end.unit() != u or s.trb != e.ptr) continue;
         b.len -= @min(left, b.len);
         b.state = if (good) .done else if (code == STALL) .stalled else .failed;
         end.broken = !good;
@@ -901,7 +961,7 @@ fn transferEvent(e: Trb) void {
     }
     for (&pipes, 0..) |*p, i| {
         const on_data = p.on_data orelse continue;
-        if (p.end.id != id or p.end.slot() != slot or p.trb != e.ptr) continue;
+        if (p.end.id != id or p.end.slot() != slot or p.end.unit() != u or p.trb != e.ptr) continue;
         if (!good) {
             p.end.broken = true;
             return;
@@ -919,11 +979,20 @@ fn transferEvent(e: Trb) void {
 /// Interrupts are off. Returns true if something has come. The line may belong
 /// to other devices too, and some PCs have none for it: then the timer calls.
 pub fn handleInterrupt() bool {
-    if (!running) return false;
+    var any = false;
+    for (units[0..unit_count], 0..) |*u, i| {
+        if (running and u.ports != 0) any = serve(u, i) or any;
+    }
+    return any;
+}
+
+fn serve(u: *Unit, number: usize) bool {
+    const op = u.op;
+    const runtime = u.runtime;
     const status = reg(op + OP_STATUS).*;
     if (status & (STS_HOST_ERROR | STS_CONTROLLER_ERROR) != 0) {
         running = false; // also when it doesn't exist any more: all bits are 1
-        ops.enableInterrupt(false);
+        ops.enableInterrupt(number, false);
         for (&bulks) |*s| if (s.transfer) |b| {
             s.transfer = null;
             b.state = .failed;
@@ -935,19 +1004,19 @@ pub fn handleInterrupt() bool {
     if (reg(runtime + RT_IMAN).* & IMAN_PENDING != 0) reg(runtime + RT_IMAN).* = IMAN_PENDING | IMAN_ENABLE;
     var any = false;
     for (0..EVENTS) |_| {
-        const p: *const volatile Trb = &events[event_next];
+        const p: *const volatile Trb = &u.events[u.event_next];
         const word = p.control;
-        if (word & TRB_CYCLE != event_cycle) break;
+        if (word & TRB_CYCLE != u.event_cycle) break;
         barrier();
         const e: Trb = .{ .ptr = p.ptr, .status = p.status, .control = word };
-        event_next += 1;
-        if (event_next == EVENTS) {
-            event_next = 0;
-            event_cycle ^= 1;
+        u.event_next += 1;
+        if (u.event_next == EVENTS) {
+            u.event_next = 0;
+            u.event_cycle ^= 1;
         }
         any = true;
         switch (word >> 10 & 63) {
-            EVENT_TRANSFER => transferEvent(e),
+            EVENT_TRANSFER => transferEvent(u, e),
             EVENT_COMMAND => if (e.ptr == command_trb) {
                 command_slot = @truncate(word >> 24);
                 command_code = @truncate(e.status >> 24);
@@ -956,7 +1025,7 @@ pub fn handleInterrupt() bool {
         }
     }
     if (any or status & STS_EVENT != 0)
-        writeAddress(runtime + RT_DEQUEUE, ops.virtToPhys(@intFromPtr(&events[event_next])) | DEQUEUE_BUSY);
+        writeAddress(runtime + RT_DEQUEUE, ops.virtToPhys(@intFromPtr(&u.events[u.event_next])) | DEQUEUE_BUSY);
     return any;
 }
 

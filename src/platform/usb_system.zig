@@ -8,6 +8,9 @@ const usb_bus = @import("../drivers/usb_bus.zig");
 const usb_kbd = @import("../drivers/usb_kbd.zig");
 const usb_msc = @import("../drivers/usb_msc.zig");
 const usb_serial = @import("../drivers/usb_serial.zig");
+const usb_eth = @import("../drivers/usb_eth.zig");
+
+const has_cktusb = build_options.has_cktusb;
 
 pub const Ops = struct {
     irq: usb_bus.IrqOps,
@@ -15,11 +18,20 @@ pub const Ops = struct {
     typed: *const fn (bytes: []const u8) void,
     wakeDisk: *const fn () void,
     wakeComm: *const fn () void,
+    /// A frame has come.
+    wakeLink: *const fn () void = nothing,
+    /// An Ethernet adapter has been plugged in. Without an address: it is of no use.
+    foundEthernet: *const fn (vendor: u16, product: u16, mac: ?[6]u8) void = nothingFound,
 };
+
+fn nothing() void {}
+fn nothingFound(_: u16, _: u16, _: ?[6]u8) void {}
 
 const none = [_]*const usb_bus.Driver{};
 const drivers = (if (build_options.has_kbdusb) [_]*const usb_bus.Driver{&usb_kbd.driver} else none) ++
     (if (build_options.has_dskusb) [_]*const usb_bus.Driver{&usb_msc.driver} else none) ++
+    // Before the serial adapters: the maker's configuration can look like one.
+    (if (has_cktusb) [_]*const usb_bus.Driver{&usb_eth.driver} else none) ++
     (if (build_options.has_comusb) [_]*const usb_bus.Driver{&usb_serial.driver} else none);
 
 /// Never returns. The controller has been initialised.
@@ -27,6 +39,7 @@ pub fn run(host: *const usb_bus.Host, ops: Ops, delay: hal.DelayFn) void {
     if (build_options.has_kbdusb) usb_kbd.init(.{ .irq = ops.irq, .typed = ops.typed });
     if (build_options.has_dskusb) usb_msc.init(.{ .irq = ops.irq, .wake = ops.wakeDisk });
     if (build_options.has_comusb) usb_serial.init(.{ .irq = ops.irq, .wake = ops.wakeComm });
+    if (has_cktusb) usb_eth.init(.{ .irq = ops.irq, .wake = ops.wakeLink, .found = ops.foundEthernet });
     const state = ops.irq.disable();
     usb_bus.init(host, &drivers, delay);
     ops.irq.restore(state);

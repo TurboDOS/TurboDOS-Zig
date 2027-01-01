@@ -5,7 +5,7 @@ SRHDRV = 0xFF		; search system drive for commands
 ATNCHR = 0x13		; attention character (CTRL-S)
 DEFDID = (0x0101)	; default destination ID (master)
 NMBCKT = 1		; 1 network circuit
-CKTAST = (0x0100),(CKTDRA)	; circuit 1, dynamic node assignment via CKTE1K
+CKTAST = (0x0100),(CKTDRA)	; circuit 1, dynamic node assignment via CKTE1K or CKTUSB
 DSKAST = 0x80,(0x0101)	; A: = remote drive 0 on 0x0101
 	 0x81,(0x0101)	; B: = remote drive 1 on 0x0101
 	 0x82,(0x0101)	; C: = remote drive 2 on 0x0101

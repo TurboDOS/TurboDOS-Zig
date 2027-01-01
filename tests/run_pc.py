@@ -2,15 +2,18 @@
 """Starts the kernel for a real PC (sys/PCSLV.GEN) in QEMU as a laptop would.
 
     tests/run_pc.py [--no-build] [MACHINE ...]      MACHINE: xhci ehci disk com1
+                                                        uefi usbnet biosnet
 
-The image of `zig build stick` is a USB stick, which the PC's BIOS starts. There
-is no COM1 (but in `com1`), so commands are typed on the PS/2 keyboard and the
+The image of `zig build stick` is a USB stick, which the PC's BIOS starts, or in
+`uefi` and `usbnet` its UEFI firmware (Debian's package ovmf). There is no COM1 (but in `com1`), so commands are typed on the PS/2 keyboard and the
 answers are read from the text screen. The network card is an e1000e (82574L);
-QEMU has no 82579. Environment: TDFSD_BIN, and SHOTS=DIR keeps the pictures of
+QEMU has no 82579. In `usbnet` and `biosnet` it is an adapter on USB, and
+`usbnet` has two xHCI controllers, as a laptop with an AMD chip. Environment: TDFSD_BIN, and SHOTS=DIR keeps the pictures of
 the screen.
 """
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -26,11 +29,19 @@ TDFSD = os.environ.get("TDFSD_BIN", os.path.join(ROOT, "..", "tdfsd", "tdfsd"))
 
 STICK = ["-drive", "if=none,id=s,format=raw,file={img}"]
 NO_COM1 = ["-serial", "none"]
+UEFI = ["-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+        "-drive", "if=pflash,format=raw,file={work}/vars.fd"]
+USB_NET = ["-device", "usb-net,netdev=n0,mac=52:54:00:00:15:02"]
 MACHINES = {
     "xhci": ["-machine", "q35", "-m", "6144", "-device", "qemu-xhci", *STICK, "-device", "usb-storage,drive=s", *NO_COM1],
     "ehci": ["-machine", "pc", "-m", "512", "-device", "usb-ehci", *STICK, "-device", "usb-storage,drive=s", *NO_COM1],
     "disk": ["-machine", "pc", "-m", "128", "-drive", "format=raw,file={img}", *NO_COM1],
     "com1": ["-machine", "q35", "-m", "256", "-drive", "format=raw,file={img}", "-serial", "file:{work}/com1"],
+    "uefi": ["-machine", "q35", "-m", "6144", *UEFI, "-device", "qemu-xhci", *STICK,
+             "-device", "usb-storage,drive=s,bootindex=1", *NO_COM1],
+    "usbnet": ["-machine", "q35", "-m", "2048", *UEFI, "-device", "qemu-xhci,id=x", "-device", "qemu-xhci,id=y", *STICK,
+               "-device", "usb-storage,drive=s,bus=y.0,bootindex=1", *USB_NET[:1], USB_NET[1] + ",bus=x.0", *NO_COM1],
+    "biosnet": ["-machine", "pc", "-m", "512", "-device", "qemu-xhci", *STICK, "-device", "usb-storage,drive=s", *USB_NET, *NO_COM1],
 }
 
 PORTS = threading.Lock()
@@ -58,6 +69,12 @@ def free_ports(n):
         return found
 
 
+def shadow_address():
+    """Where the kernel keeps the text of a drawn screen."""
+    names = subprocess.run(["nm", os.path.join(ROOT, "zig-out", "bin", "tdos-x64.elf")], check=True, capture_output=True, text=True)
+    return int(re.search(r"^f*(\w+) b drivers\.vga_text\.shadow$", names.stdout, re.M)[1], 16) & 0x7FFFFFFF
+
+
 class Machine:
     def __init__(self, name, work, image):
         self.name, self.work = name, work
@@ -80,14 +97,20 @@ class Machine:
                     f"assign = 0x0120-0x01FE\nnodefile = {work}/nodes\n")
         self.log = open(os.path.join(work, "tdfsd.log"), "wb")
         self.tdfsd = subprocess.Popen([TDFSD, "-v", "-c", os.path.join(work, "conf")], stdout=self.log, stderr=self.log)
+        self.text = 0xB8000
+        if "{work}/vars.fd" in " ".join(MACHINES[name]):
+            shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", os.path.join(work, "vars.fd"))
+            self.text = shadow_address()
+        if not any("netdev=n0" in a for a in MACHINES[name]):
+            MACHINES[name] = [*MACHINES[name], "-device", "e1000e,netdev=n0,mac=52:54:00:00:15:02"]
         qmp = os.path.join(work, "qmp")
         args = [a.format(img=img, work=work) for a in MACHINES[name]]
         self.qemu = subprocess.Popen(
-            ["qemu-system-x86_64", "-no-reboot", "-display", "none", "-vga", "std", *args,
+            ["qemu-system-x86_64", "-no-reboot", "-display", "none", "-vga", "std",
              "-qmp", f"unix:{qmp},server=on,wait=off",
              "-netdev", f"dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port={ports[1]},"
                         f"remote.type=inet,remote.host=127.0.0.1,remote.port={ports[0]}",
-             "-device", "e1000e,netdev=n0,mac=52:54:00:00:15:02"])
+             *args])
         for _ in range(100):
             if os.path.exists(qmp):
                 break
@@ -113,7 +136,7 @@ class Machine:
 
     def screen(self):
         path = os.path.join(self.work, "text")
-        self.command("pmemsave", val=0xB8000, size=4000, filename=path)
+        self.command("pmemsave", val=self.text, size=4000, filename=path)
         with open(path, "rb") as f:
             cells = f.read()
         return [cells[r * 160:r * 160 + 160:2].decode("cp437").rstrip(" \0") for r in range(25)]
@@ -170,7 +193,8 @@ def check(name, image, tmp):
         m.wait("0A}", 60)
         m.shot("start")
         lines = m.screen()
-        assert any("Intel 82574L, address 52:54:00:00:15:02, IRQ" in l for l in lines), lines
+        card = "USB Ethernet: 0525:a4a2, address" if "usb-net" in " ".join(MACHINES[name]) else "Intel 82574L, address 52:54:00:00:15:02"
+        assert any(card in l for l in lines), lines
         # Small and capital letters, digits, and a program that is loaded over the network.
         m.run("ver")
         assert any("TurboDOS" in l for l in m.screen()), m.screen()
@@ -216,7 +240,7 @@ def main():
         subprocess.run([ZIG, "build", "install", "stick", "-Dgen=sys/PCSLV.GEN"], cwd=ROOT, check=True)
     image = os.path.join(ROOT, "zig-out", "bin", "tdos-pc.img")
     failed = False
-    with tempfile.TemporaryDirectory(prefix="tdos-pc-") as tmp, ThreadPoolExecutor(4) as pool:
+    with tempfile.TemporaryDirectory(prefix="tdos-pc-") as tmp, ThreadPoolExecutor(min(4, os.cpu_count())) as pool:
         for name, job in [(n, pool.submit(check, n, image, tmp)) for n in names]:
             try:
                 print(job.result(), flush=True)

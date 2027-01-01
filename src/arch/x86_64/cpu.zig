@@ -6,7 +6,9 @@ pub const VEC_DOUBLE_FAULT: usize = 8;
 pub const VEC_PAGE_FAULT: usize = 14;
 pub const VEC_IRQ0: usize = 32;
 pub const VEC_SYSCALL: usize = 0x30; // INT 0x30, as in .386 programs
-const VECTORS: usize = 49;
+/// All the vectors that nothing here uses, should the firmware have left an
+/// interrupt on its way.
+pub const VEC_STRAY: usize = 49;
 
 const SEL_KCODE: u16 = 0x08;
 const SEL_TSS: u16 = 0x28;
@@ -97,7 +99,7 @@ var gdt: [9]u64 = .{
     0x00C0F240000001FF, // 0x40 .386 data
 };
 var tss: Tss = .{};
-var idt: [VECTORS]Gate = @splat(.{});
+var idt: [256]Gate = @splat(.{});
 var fault_stack: [4096]u8 align(16) = undefined;
 var smap_on: bool = false;
 
@@ -134,7 +136,8 @@ pub fn init() void {
         : .{ .memory = true }
     );
 
-    for (&idt, 0..) |*g, vec| {
+    for (&idt, 0..) |*g, n| {
+        const vec: usize = @min(n, VEC_STRAY);
         const addr = @intFromPtr(&trap_stubs) + vec * 16;
         g.* = .{
             .offset_lo = @truncate(addr),
@@ -196,6 +199,39 @@ fn cpuid1Ecx() u32 {
         : [l] "{eax}" (@as(u32, 1)),
           [s] "{ecx}" (@as(u32, 0)),
         : .{ .eax = true, .ebx = true, .edx = true }
+    );
+}
+
+fn cpuid1Edx() u32 {
+    return asm volatile ("cpuid"
+        : [d] "={edx}" (-> u32),
+        : [l] "{eax}" (@as(u32, 1)),
+          [s] "{ecx}" (@as(u32, 0)),
+        : .{ .eax = true, .ebx = true, .ecx = true }
+    );
+}
+
+pub fn hasApic() bool {
+    return cpuid1Edx() & (1 << 9) != 0;
+}
+
+pub fn readMsr(number: u32) u64 {
+    var hi: u32 = undefined;
+    const lo = asm volatile ("rdmsr"
+        : [lo] "={eax}" (-> u32),
+          [hi] "={edx}" (hi),
+        : [n] "{ecx}" (number),
+    );
+    return (@as(u64, hi) << 32) | lo;
+}
+
+pub fn writeMsr(number: u32, val: u64) void {
+    asm volatile ("wrmsr"
+        :
+        : [n] "{ecx}" (number),
+          [lo] "{eax}" (@as(u32, @truncate(val))),
+          [hi] "{edx}" (@as(u32, @truncate(val >> 32))),
+        : .{ .memory = true }
     );
 }
 

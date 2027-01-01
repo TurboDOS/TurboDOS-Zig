@@ -12,10 +12,18 @@ const PORT_B: u16 = 0x61;
 pub const PIT_HZ: u32 = 1_193_182;
 
 var mask: u16 = 0xFFFF;
+var muted = false;
 
 fn writeMask() void {
-    port.out8(PIC1 + 1, @truncate(mask));
-    port.out8(PIC2 + 1, @truncate(mask >> 8));
+    const now = if (muted) 0xFFFF else mask;
+    port.out8(PIC1 + 1, @truncate(now));
+    port.out8(PIC2 + 1, @truncate(now >> 8));
+}
+
+/// For good: another controller is in use.
+pub fn mute() void {
+    muted = true;
+    writeMask();
 }
 
 /// Moves IRQ 0..15 to vectors `base`..`base + 15`, all masked but the cascade.

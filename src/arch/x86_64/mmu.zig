@@ -16,7 +16,7 @@ pub const PAGE_SIZE: usize = 4096;
 /// Kernel virtual address of physical address 0, for the kernel's image.
 pub const KERNEL_OFFSET: usize = 0xFFFF_FFFF_8000_0000;
 /// What boot.S maps at `KERNEL_OFFSET`.
-const BOOT_RAM: usize = 0x4000_0000;
+pub const BOOT_RAM: usize = 0x4000_0000;
 /// Kernel virtual address of physical address 0, for all RAM (not executable).
 pub const RAM_BASE: usize = 0xFFFF_8000_0000_0000;
 /// One PDPT below PML4 entry 256.
@@ -86,7 +86,10 @@ pub fn mapRam(ranges: []const PhysRange, ram_end: usize, tables: usize) error{No
         }
     }
     kernel_pml4[256] = tables | P | W;
-    // Here, so that it is in every program's tables whenever a device comes.
+}
+
+/// Before the first `mapDevice`, so that they are in every program's tables.
+pub fn initDevices() void {
     device_pdpt[0] = virtToPhys(@intFromPtr(&device_pd)) | P | W;
     kernel_pml4[257] = virtToPhys(@intFromPtr(&device_pdpt)) | P | W;
 }
@@ -95,6 +98,15 @@ var device_pdpt: Table align(PAGE_SIZE) = @splat(0);
 var device_pd: Table align(PAGE_SIZE) = @splat(0);
 var device_pages: usize = 0;
 
+/// The memory of a picture: writes are collected, which is many times faster.
+/// `PWT` alone stands for that from now on; nothing else here uses it.
+pub fn mapPicture(phys: u64, len: u32) ?usize {
+    const MSR_PAT = 0x277;
+    const COLLECT: u64 = 1;
+    cpu.writeMsr(MSR_PAT, cpu.readMsr(MSR_PAT) & ~@as(u64, 0xFF00) | COLLECT << 8);
+    return mapBig(phys, len, PWT);
+}
+
 /// Kernel address of the registers of a device at any physical address: with
 /// much RAM, the firmware puts PCI devices far above 4 GiB, and with little RAM
 /// below 3 GiB. Null if the address is not possible or the window is full.
@@ -102,10 +114,14 @@ pub fn mapDevice(phys: u64, len: u32) ?usize {
     if (phys >= MMIO_PHYS_BASE and phys + len <= 0x1_0000_0000) {
         return MMIO_WINDOW + (@as(usize, @intCast(phys)) - MMIO_PHYS_BASE);
     }
+    return mapBig(phys, len, PWT | PCD);
+}
+
+fn mapBig(phys: u64, len: u32, cache: u64) ?usize {
     if (phys < 0x10_0000 or len == 0 or phys > ADDR_MASK - len) return null;
     const first = phys & ~@as(u64, TWO_MIB - 1);
     const count: usize = @intCast((phys + len - 1 - first) / TWO_MIB + 1);
-    const flags = P | W | PWT | PCD | PS | NX;
+    const flags = P | W | cache | PS | NX;
     // The register blocks of one device are usually in one page.
     const slot = if (device_pages > 0 and count == 1 and device_pd[device_pages - 1] & ~ACCESSED_DIRTY == first | flags)
         device_pages - 1

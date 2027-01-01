@@ -34,34 +34,36 @@ TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # agai
 
 ### A real PC, from a USB stick (`PCSLV.GEN`)
 
-`sys/PCSLV.GEN` is the system for a real PC with a BIOS (or a UEFI in legacy mode). `zig build stick` makes the image of a USB stick:
+`sys/PCSLV.GEN` is the system for a real PC. `zig build stick` makes the image of a USB stick that starts it from a BIOS and from UEFI firmware (64 bits, Secure Boot off):
 
 ```sh
 .tools/zig build stick -Dgen=sys/PCSLV.GEN      # zig-out/bin/tdos-pc.img
 sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=1M conv=fsync    # sdX: the stick. All on it is lost
-python3 tests/run_pc.py                         # starts the image in QEMU, TDFSD_BIN as above
+python3 tests/run_pc.py                         # starts the image in QEMU, TDFSD_BIN as above (needs ovmf)
 python3 tests/run_usb.py                        # USB devices, and other sticks (needs mtools, dosfstools, sfdisk)
 ```
 
-The stick has one FAT16 partition of 63 MB, with the system in the file `OSMASTER.SYS`, the name from the Implementor's Guide. For a new system copy that file (`zig-out/bin/OSMASTER.SYS`) to the stick, on any computer, or in TurboDOS with `COPY OSMASTER.SYS K:`. Keep a second stick: a stick whose copy was interrupted doesn't start.
+The stick has one FAT32 partition of 71 MB, with the system in the file `OSMASTER.SYS`, the name from the Implementor's Guide, and the loader for UEFI in `EFI/BOOT/BOOTX64.EFI`. For a new system copy that file (`zig-out/bin/OSMASTER.SYS`) to the stick, on any computer, or in TurboDOS with `COPY OSMASTER.SYS K:`. Keep a second stick: a stick whose copy was interrupted doesn't start.
 
-A stick that already has a partition with FAT16 or FAT32 keeps its files. It needs a partition table (MBR, not GPT) and a first partition from sector 16 or later, as nearly all have. Copy `OSMASTER.SYS` to its root directory, and write the loader in front of the partition:
+A stick that already has a partition with FAT32 (or FAT16, which most UEFI firmware reads too) keeps its files. For a PC with UEFI, copy `OSMASTER.SYS` to its root directory and `zig-out/bin/BOOTX64.EFI` to `EFI/BOOT/`, and that is all. To start from a BIOS it needs a partition table (MBR, not GPT) and a first partition from sector 16 or later, as nearly all have. Write the loader in front of the partition:
 
 ```sh
 sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=440 count=1 conv=notrunc
 sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=512 skip=1 seek=1 count=15 conv=notrunc,fsync
 ```
 
-- **Loader:** `src/platform/pc/stickboot.S` is in the 16 sectors before the first partition. It reads `OSMASTER.SYS` through the BIOS from the active partition, or from the first one with FAT, and starts it the way QEMU's `-kernel` does. It only reads, and only from the stick. The file can have 512 KB.
-- **Screen (`CONVGA`)** `src/drivers/vga_text.zig`: 80 x 25 characters in VGA text mode, with the terminal of the Pano (`vt100.zig`). It needs a BIOS that sets text mode: started by a UEFI, there is no picture.
+- **BIOS loader:** `src/platform/pc/stickboot.S` is in the 16 sectors before the first partition. It reads `OSMASTER.SYS` through the BIOS from the active partition, or from the first one with FAT, and starts it the way QEMU's `-kernel` does. It only reads, and only from the stick. The file can have 512 KB.
+- **UEFI loader:** `src/platform/pc/uefiboot.zig` reads `OSMASTER.SYS` from the partition that it was started from, and hands over the memory map, the screen's picture memory and the speed of the clock. Such a PC often has none of the old timer and interrupt chips in working order, so the system then uses only the timer of the processor (local APIC) and looks at all devices 1000 times a second. That limits an Ethernet adapter on USB to about that many frames a second.
+- **Screen (`CONVGA`)** `src/drivers/vga_text.zig`: 80 x 25 characters in VGA text mode, with the terminal of the Pano (`vt100.zig`). Started by a UEFI, it draws the characters itself (`src/drivers/framebuffer.zig`), in the middle of the screen and as large as they fit, with the font Spleen (`third_party/spleen`, BSD-2-Clause). The cursor doesn't blink then.
 - **Keyboard (`KBDPS2`)** `src/drivers/i8042.zig`: PS/2 and the built-in keyboards of most laptops, US keys. The mouse is off.
-- **USB (`USBXHC`, `USBMGR`)** `src/drivers/xhci.zig`: the USB 3 controller (xHCI), with keyboards (`KBDUSB`), sticks (`DSKUSB`) and serial adapters (`COMUSB`), also behind hubs. The drivers are the same as on the Pano, see there for sticks. The first FAT volume of the first stick is drive K:, which is the stick that started the PC when it is the only one, and that of a second stick L:. There is no driver for USB 2 controllers (EHCI): on a PC of about 2012, use the blue USB 3 plugs. The PC can start from a stick in another plug, but then it is no drive. If a PC stops while USB starts, `zig build stick -Dgen=sys/PCSLV.GEN -Dtrace_usb=true` makes a system that names each step, and counts ticks and interrupts in the top right corner.
+- **USB (`USBXHC`, `USBMGR`)** `src/drivers/xhci.zig`: the USB 3 controllers (xHCI, two at most, as AMD chips have), with keyboards (`KBDUSB`), sticks (`DSKUSB`) and serial adapters (`COMUSB`), also behind hubs. The drivers are the same as on the Pano, see there for sticks. The first FAT volume of the first stick is drive K:, which is the stick that started the PC when it is the only one, and that of a second stick L:. There is no driver for USB 2 controllers (EHCI): on a PC of about 2012, use the blue USB 3 plugs. The PC can start from a stick in another plug, but then it is no drive. If a PC stops while USB starts, `zig build stick -Dgen=sys/PCSLV.GEN -Dtrace_usb=true` makes a system that names each step, and counts ticks and interrupts in the top right corner.
 - **Network (`CKTE1K`)** `src/drivers/intel_eth.zig`: Intel 82579LM, 82579V and 82574L. The PC names its card at the start, or the Ethernet chips it has when it knows none of them. tdfsd has to be on the same Ethernet segment (`ether = INTERFACE` in its configuration).
+- **Ethernet on USB (`CKTUSB`)** `src/drivers/usb_eth.zig`: for a PC without an Ethernet chip that `CKTE1K` knows. It drives adapters that have the common CDC-ECM protocol, also when that isn't their first configuration. Realtek's RTL8157 (0bda:8157) works. From what others report the RTL8153 and 8156 and ASIX's AX88179A should too, but not the older AX88179. The PC names the adapter when it finds it, and says so when it can't use it. One adapter, which can also be plugged in later.
 - **COM1 (`CONUART`)** has the same console when the PC has a COM1.
 - There is no driver for the internal disk, so nothing on it can change.
 - `SHUTDOWN` stops the system, but doesn't switch a real PC off.
 
-Tried on a ThinkPad T430s (screen, keyboard, 82579LM, the FAT stick and reading it as drive K:) and in QEMU (82574L, two kinds of xHCI). USB keyboards, serial adapters, hubs and writing to a stick haven't been tried on a real PC yet.
+Tried on a ThinkPad T430s (BIOS, screen, keyboard, 82579LM, the FAT stick and reading it as drive K:), on an HP EliteBook 845 G7 (UEFI, AMD chip with two xHCI, screen, keyboard, Ethernet on USB with an RTL8157, a stick formatted by Windows as drive K:) and in QEMU (82574L, two kinds of xHCI). USB keyboards, serial adapters, hubs and writing to a stick haven't been tried on a real PC yet.
 
 ### `.386` programs (`LOD386`)
 
