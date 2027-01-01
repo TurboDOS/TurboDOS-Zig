@@ -144,6 +144,20 @@ def cut_during(m: Machine, sess: QemuSession, command: str, request: tuple, coun
     time.sleep(4)
 
 
+def dir_output(sess: QemuSession, prompt: bytes = b"0A}") -> str:
+    """What DIR shows up to the prompt, with RETURN after each full screen."""
+    more, out, end = b"<CR> to Continue ", b"", time.monotonic() + 30
+    while True:
+        try:
+            return (out + sess.wait_for(prompt, timeout=0.5)).decode()
+        except RuntimeError:
+            if time.monotonic() > end:
+                raise
+        if more in sess.buf:
+            out += sess.wait_for(more)
+            type_keys(sess, b"\r")
+
+
 def check_files(out: str, count: int) -> None:
     found = [i for i in range(100) if f"F{i:03}" in out]
     assert found == list(range(count)), f"{len(found)} of {count} files in:\n{out}"
@@ -154,11 +168,12 @@ def check_files(out: str, count: int) -> None:
 def run_all(m: Machine) -> None:
     sess = m.boot()
     try:
-        check_files(sess.run_cmd("DIR"), 60)
+        type_keys(sess, b"DIR\r")
+        check_files(dir_output(sess), 60)
         for restart in (False, True):
             cut_during(m, sess, "DIR", FAT_FIND, 20, restart)
             type_keys(sess, b"R")
-            check_files(sess.wait_for(b"0A}").decode(), 60)
+            check_files(dir_output(sess), 60)
         print(f"{m.arch}: DIR: PASS", flush=True)
 
         # Abort ends the command, and the next one works.
@@ -166,7 +181,8 @@ def run_all(m: Machine) -> None:
         type_keys(sess, b"A")
         out = sess.wait_for(b"0A}").decode()
         assert "^C" in out and "K free" not in out, out
-        check_files(sess.run_cmd("DIR"), 60)
+        type_keys(sess, b"DIR\r")
+        check_files(dir_output(sess), 60)
         print(f"{m.arch}: Abort: PASS", flush=True)
 
         # User areas: C-17 and C-18, which a server answers with its next match.
@@ -181,7 +197,7 @@ def run_all(m: Machine) -> None:
         sess.run_cmd("CD SUB", inside)
         cut_during(m, sess, "DIR", FAT_FIND, 20, True)
         type_keys(sess, b"R")
-        check_files(sess.wait_for(inside).decode(), 40)
+        check_files(dir_output(sess, inside), 40)
         cut_during(m, sess, "DELETE F00*.TXT ;N", C_DELETE, 4, True)
         type_keys(sess, b"R")
         out = sess.wait_for(inside).decode()
@@ -210,7 +226,8 @@ def run_all(m: Machine) -> None:
         type_keys(sess, b"R")
         out = sess.wait_for(b"0A}").decode()
         assert "^C" in out and len(m.names("")) == 60, out
-        check_files(sess.run_cmd("DIR"), 60)
+        type_keys(sess, b"DIR\r")
+        check_files(dir_output(sess), 60)
         print(f"{m.arch}: directory gone: PASS", flush=True)
     finally:
         m.wire.closed = True

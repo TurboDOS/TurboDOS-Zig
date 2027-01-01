@@ -90,7 +90,9 @@ label. Function 259 with offset 0 from the start begins again; other positions a
 
 ### Writing
 
-- **Delete** is refused (-16) for a file that is open, also in the program's own session.
+- **Delete** is refused (-16) for a file that another session has open, or that has a handle in
+  the program's own session. An FCB of its own session is closed, as with function 19. So a
+  do-file can delete itself.
 - **Rename** never replaces a file (-17). It moves within a drive; to another drive it is -18,
   and the program copies. Changing capitals only is fine. A file that only this session has
   open can be renamed, and stays open.
