@@ -706,6 +706,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         break :blk hal.enterUser386(entry, lod386.INITIAL_SP);
     } else hal.enterUser(entry, elf_load.TPA_BASE + tpa_size);
     dspchr.setCurrentUserMode(false, null);
+    conmgr.closeCode();
     switch (exit) {
         .exited => |code| {
             osntry.setReturnCode(code);

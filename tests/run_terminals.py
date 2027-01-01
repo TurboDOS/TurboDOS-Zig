@@ -49,11 +49,18 @@ class Machine(run_services.Machine):
         with open(text, "wb") as f:
             f.write(b"THIS CAN'T BE READ\r\n" * 20)
         subprocess.run(["mcopy", "-i", img, text, "::BAD.TXT"], check=True)
+        # Its second sector can't be read, in the middle of a picture.
+        with open(text, "wb") as f:
+            start = b"\x1b_Ga=T,i=000;"
+            f.write(start + bytes(65 + i % 26 for i in range(512 - len(start))) + b"PICTURE THAT CAN'T BE READ")
+        subprocess.run(["mcopy", "-i", img, text, "::ERR.PIC"], check=True)
         with open(img, "rb") as f:
-            sector = f.read().index(b"THIS CAN'T") // 512
+            data = f.read()
+            sectors = [data.index(t) // 512 for t in (b"THIS CAN'T", b"PICTURE THAT")]
         conf = os.path.join(self.tmp, "bad.conf")
         with open(conf, "w") as f:
-            f.write(f'[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "{sector}"\n')
+            for sector in sectors:
+                f.write(f'[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "{sector}"\n')
         dev = "virtio-blk-pci" if self.arch == "x64" else "virtio-blk-device"
         return ["-drive", f"if=none,id=d0,format=raw,file=blkdebug:{conf}:{img}", "-device", f"{dev},drive=d0"]
 
@@ -332,7 +339,103 @@ def test_service(m: Machine, sess: QemuSession) -> None:
     assert shutdown(sess) < 10
 
 
-TESTS = (test_calls, test_session, test_output, test_keys, test_ends, test_disk_error, test_service)
+def test_pictures(m: Machine, sess: QemuSession) -> None:
+    """Pictures are long codes (ESC _ ... ESC \\): nothing may come in between, and
+    each one has its end. PTYTST checks every letter of them."""
+    holder(sess)
+    do(sess, "S", "STARTED 11")
+    do(sess, "X 11 0A}")
+
+    def look(seconds: int, *parts: str) -> str:
+        out = do(sess, f"G 11 {seconds}", *parts, timeout=seconds + 30)
+        assert "BAD" not in out and "OPEN" not in out, out
+        return out
+
+    def start(args: str) -> None:
+        """Then Ctrl-S. The program waits in the middle of the first piece for its reader."""
+        do(sess, f"W 11 PTYTST PIC {args}~r")
+        time.sleep(0.5)
+        do(sess, "W 11 ~S")
+
+    def whole(out: str, first: int, last: int) -> None:
+        """All pieces from `first` to `last`, in order, whatever text is between them."""
+        for m in re.finditer(r"\[(\d+)-(\d+)\]", out):
+            assert int(m[1]) == first, out
+            first = int(m[2]) + 1
+        assert first == last + 1 and "PART" not in out, out
+
+    do(sess, "W 11 PTYTST PIC 40 4100~r")
+    whole(look(20, "PICTURE DONE|", "0A}"), 0, 39)
+    # Ctrl-S, the list and Ctrl-Q while it writes: the bell waits for the end of a piece.
+    start("40 4100")
+    out = look(3)
+    assert "]~07>>" in out, out
+    do(sess, "W 11 L~Q")
+    out += look(20, "ID  USR", "PICTURE DONE|")
+    whole(out, 0, 39)
+    # Ctrl-C.
+    start("400 4100")
+    out = look(3)
+    do(sess, "W 11 ~C")
+    out += look(20, "^C|", "0A}")
+    assert "PART" not in out and "DONE" not in out, out
+    # The program ends in the middle of a piece, or crashes: the prompt is text again.
+    for how, text in (("END", "0A}"), ("FAULT", "Program fault")):
+        do(sess, f"W 11 PTYTST PIC 3 4100 {how}~r")
+        look(20, "[0-1][PART 2", text, "0A}")
+    # It computes in the middle of a piece, for ever: Ctrl-S works all the same.
+    start("1 4100 SPIN")
+    look(4, "|[PART 2", "]~07>>")
+    do(sess, "W 11 ~C")
+    look(20, "^C|", "0A}")
+    # It goes on after that: the rest of the piece is not for the terminal.
+    start("1 4100 KEY")
+    look(4, "|[PART 2", "]~07>>")
+    do(sess, "W 11 ~Qk")
+    assert "[" not in look(20, "PICTURE DONE|", "0A}").split("]")[-1]
+    # A disk error asks in the middle of a piece.
+    do(sess, "W 11 TYPE B:ERR.PIC~r")
+    look(3, "[PART 499]", "Read Error, Drive B")
+    do(sess, "W 11 A")
+    look(20, "0A}")
+    # Nobody holds it, then somebody comes: a piece without its start is left out.
+    for size in (4100, 100):
+        do(sess, f"W 11 PTYTST PIC {400000 // size} {size}~r")
+        for _ in range(3):
+            do(sess, "R 11")
+            time.sleep(0.1)
+            do(sess, "C 11")
+            out = look(1)
+            assert not re.search("<<[A-Z]{3}", out) or "DONE" in out, out
+        do(sess, "R 11")
+        time.sleep(3)
+        do(sess, "C 11")
+        out = look(20, "0A}")
+        assert not re.search("[A-Z]{15}", out), out
+    do(sess, "E 11")
+    sess.run_cmd("Q")
+
+    # The machine's own console, and a switch to another session.
+    expect(sess.run_cmd("SESSION NEW"), "Session 2 started")
+    for keys in (b"\x13L\x11", b"\x132"):
+        sess.proc.stdin.write(b"PTYTST PIC 100 4100\r")
+        raw = sess.wait_for(b"i=3;")
+        sess.proc.stdin.write(keys)
+        if keys[1:] == b"2":
+            raw += sess.wait_for(b"0A}")
+            assert b"[Session 2]" in raw
+            time.sleep(1)
+            sess.proc.stdin.write(b"\x131")
+        raw += sess.wait_for(b"PICTURE DONE") + sess.wait_for(b"0A}")
+        pieces = re.findall(rb"\x1b_Ga=T,i=(\d+);([^\x1b]*)\x1b\\", raw)
+        for n, text in pieces:
+            assert text == bytes(65 + (int(n) + i) % 26 for i in range(4100)), (n, text)
+        assert not re.search(rb"[A-Z]{15}", re.sub(rb"\x1b_.*?\x1b\\", b"", raw, flags=re.S)), raw
+        assert b"ID  USR" in raw or len(pieces) < 100
+        assert b"ID  USR" not in raw or [int(n) for n, _ in pieces] == list(range(100))
+
+
+TESTS = (test_calls, test_session, test_output, test_keys, test_ends, test_disk_error, test_service, test_pictures)
 
 
 def run_arch(arch: str, tmp: str, only: str) -> int:

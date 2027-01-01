@@ -98,11 +98,51 @@ pub const VTerm = struct {
             .session_mode = self.session_mode.toFlags(),
             .has_program_override = if (self.program_mode != null) 1 else 0,
             .atn_char = self.atn_char,
-            .transport_kind = @intFromEnum(self.transport_kind),
+            .transport_kind = @backingInt(self.transport_kind),
             .rsvd0 = 0,
             .session_id = self.session_id,
             .cols = self.cols,
             .rows = self.rows,
+        };
+    }
+};
+
+/// Follows a stream of output for the codes that hold a string, such as a picture
+/// (`ESC _ ... ESC \`). Whatever a terminal gets inside one is not text for it: a
+/// bell ends it at some, and then the rest is shown as letters.
+pub const Code = struct {
+    state: enum { ground, esc, string, title, string_esc } = .ground,
+    /// Bytes since it began.
+    len: u32 = 0,
+
+    pub fn open(self: *const Code) bool {
+        return self.state != .ground;
+    }
+
+    pub noinline fn note(self: *Code, ch: u8) void {
+        self.len +|= 1;
+        self.state = switch (self.state) {
+            .ground => if (ch == 0x1B) blk: {
+                self.len = 1;
+                break :blk .esc;
+            } else .ground,
+            .esc => afterEsc(ch),
+            .string, .title => switch (ch) {
+                0x1B => .string_esc,
+                0x18, 0x1A => .ground,
+                0x07 => if (self.state == .title) .ground else .string,
+                else => self.state,
+            },
+            .string_esc => if (ch == '\\') .ground else afterEsc(ch),
+        };
+    }
+
+    fn afterEsc(ch: u8) @FieldType(Code, "state") {
+        return switch (ch) {
+            '_', 'P', '^', 'X' => .string,
+            ']' => .title,
+            0x1B => .esc,
+            else => .ground,
         };
     }
 };
@@ -182,4 +222,24 @@ test "VTerm effective mode, program override, attention char, and fillStatus" {
 
     vt.setAttentionChar(0x1B);
     try std.testing.expectEqual(@as(?u8, 0x1B), vt.effectiveAttentionChar());
+}
+
+test "Code finds the end of each code that holds a string" {
+    const Case = struct { []const u8, bool };
+    for ([_]Case{
+        .{ "text \x1b[1;2H", false },
+        .{ "\x1b_Ga=T;AAAA", true },
+        .{ "\x1b_Ga=T;AA\x07AA", true },
+        .{ "\x1b_Ga=T;AAAA\x1b", true },
+        .{ "\x1b_Ga=T;AAAA\x1b\\", false },
+        .{ "\x1b_Ga=T;AAAA\x1b[1m", false },
+        .{ "\x1b_Ga=T;AAAA\x1b_Gm=0;", true },
+        .{ "\x1b_Ga=T;AAAA\x18", false },
+        .{ "\x1b]0;title\x07", false },
+        .{ "\x1bPq#0", true },
+    }) |case| {
+        var code: Code = .{};
+        for (case[0]) |ch| code.note(ch);
+        try std.testing.expectEqual(case[1], code.open());
+    }
 }
