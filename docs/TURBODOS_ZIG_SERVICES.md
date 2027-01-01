@@ -14,7 +14,7 @@ processes (ch. 4), which are part of the system image.
 
 1. The `.GEN` file needs the module `SVCMGR`. All files in `sys/` have it.
 2. The `.PAR` file names the services file, in the form of `COLDFN`: drive (0 is
-   the drive the system starts on, 1 is A), name and type.
+   the drive the system was started from, `SYSDSK`, and 1 is A), name and type.
 
    ```
    SVCFN = 0,"SERVICES","SYS"
@@ -22,6 +22,11 @@ processes (ch. 4), which are part of the system image.
 
    Without this line the system starts no services. In `sys/` it is a comment.
    Systems that share a drive can each have their own file name.
+   `SYSDSK` is the stick when a PC was started from one, by a BIOS or a UEFI, and
+   drive A otherwise. `SERVICE LOG` says which drive it is. It is also drive A when
+   the stick is in a plug that the system has no driver for (after 10 seconds), and
+   when the stick has an older loader, which doesn't tell. So each PC can have
+   its own services on its own stick, or with `1` share those on drive A.
 3. Put the file in user 0. It is read once, at the start of the system.
 
 The commands run privileged, in user 0. **Anyone who can change the services
@@ -45,6 +50,8 @@ sessions on serial ports see `TURBODOS_ZIG_SERIAL.md`.)
 - **Options:** any of these with spaces between them, or nothing.
 - **Command:** the rest of the line, up to 96 characters, as at the prompt. It
   can be a do-file (`DO`) and can hold several commands with `\` between them.
+- The line `DRIVERS = K:/TEST` is not a service: it says where the drivers in files are
+  (`TURBODOS_ZIG_DRIVERS.md`).
 - An empty line, or one that starts with `;`, does nothing. A line with a mistake
   is skipped, and `SERVICE LOG` says why.
 
@@ -62,14 +69,14 @@ for 5 minutes it has all three tries again. Ends while the file server is away
 don't count, and nothing is started until the server is back.
 
 **Esc** during the start, until about a second after the file was read, starts
-none of the services, and skips `COLDSTRT.AUT` (`TURBODOS_ZIG_AUTOLOAD.md`). Use it when a service keeps the machine from working.
+none of the services, loads no drivers from files, and skips `COLDSTRT.AUT` (`TURBODOS_ZIG_AUTOLOAD.md`). Use it when a service keeps the machine from working.
 `SERVICE START` still starts them one by one.
 
 ## The command `SERVICE`
 
 | Command | What it does |
 |---|---|
-| `SERVICE` | Lists the services |
+| `SERVICE` | Lists the services, and the drivers in files if the system has looked for any |
 | `SERVICE START name` | Starts one |
 | `SERVICE STOP name` | Stops one, and waits until it has ended |
 | `SERVICE RESTART name` | Stops and starts it |

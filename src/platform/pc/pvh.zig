@@ -26,6 +26,10 @@ pub const Module = extern struct {
     reserved: u64,
 };
 
+/// In `Module.reserved`: the module is the boot sector of the volume that the system
+/// was read from. Both of our loaders pass it. Also in stickboot.S.
+pub const BOOT_SECTOR: u64 = 0x4B53_4453_5953; // "SYSDSK"
+
 pub const MemmapEntry = extern struct {
     addr: u64,
     size: u64,
@@ -55,6 +59,20 @@ pub fn ramRanges(comptime PhysRange: type, info_phys: usize, koff: usize, min: u
     }
     if (n == 0) return error.NoRam;
     return out[0..n];
+}
+
+/// The boot sector of the volume that OSMASTER.SYS came from, if the loader has passed
+/// it. `seen` as for `efiInfo`.
+pub fn bootSector(info_phys: usize, koff: usize, seen: usize) ?*const [512]u8 {
+    const info: *const StartInfo = @ptrFromInt(info_phys + koff);
+    if (info.magic != MAGIC or info.nr_modules == 0 or info.nr_modules > 16) return null;
+    if (info.modlist_paddr > seen - 16 * @sizeOf(Module) or info.modlist_paddr % 8 != 0) return null;
+    const modules: [*]const Module = @ptrFromInt(@as(usize, @intCast(info.modlist_paddr)) + koff);
+    for (modules[0..info.nr_modules]) |m| {
+        if (m.reserved != BOOT_SECTOR or m.size != 512 or m.paddr > seen - 512) continue;
+        return @ptrFromInt(@as(usize, @intCast(m.paddr)) + koff);
+    }
+    return null;
 }
 
 /// What `uefiboot.zig` has added, or null: QEMU or a BIOS has started the kernel.

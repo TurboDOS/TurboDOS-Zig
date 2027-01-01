@@ -840,6 +840,35 @@ pub fn flushAll() void {
 
 // --- Volume & Drive State ---
 
+/// What tells two volumes apart, from their boot sectors. A copy of a whole stick has
+/// the same.
+pub const VolumeId = struct {
+    serial: u32,
+    /// In front of the partition.
+    hidden: u32,
+    sectors: u32,
+};
+
+pub fn volumeId(sec: *const [512]u8) ?VolumeId {
+    const bpb: *const BpbCommon = @ptrCast(sec[0..@sizeOf(BpbCommon)]);
+    if (std.mem.readInt(u16, sec[510..512], .little) != 0xAA55) return null;
+    if (std.mem.littleToNative(u16, bpb.bytes_per_sec) != 512) return null;
+    // FAT12 and FAT16 have the serial number where FAT32 has more of its parameters.
+    const at: usize = if (bpb.fat_sz_16 != 0) 39 else @sizeOf(BpbCommon) + @offsetOf(BpbFat32Ext, "vol_id");
+    const small = std.mem.littleToNative(u16, bpb.tot_sec_16);
+    return .{
+        .serial = std.mem.readInt(u32, sec[at..][0..4], .little),
+        .hidden = std.mem.littleToNative(u32, bpb.hidd_sec),
+        .sectors = if (small != 0) small else std.mem.littleToNative(u32, bpb.tot_sec_32),
+    };
+}
+
+/// Without a question when the drive isn't ready: then it has no volume.
+pub fn hasVolume(drv: u8, id: VolumeId) bool {
+    const vol = ensureMountedInternal(drv, false) catch return false;
+    return std.meta.eql(vol.id, @as(?VolumeId, id));
+}
+
 pub const FatVolume = struct {
     drv_idx: u8 = 0,
     dev_idx: u8 = 0,
@@ -856,6 +885,7 @@ pub const FatVolume = struct {
     root_cluster: u32 = 0,
     data_start_lba: u64 = 0,
     total_sectors: u64 = 0,
+    id: ?VolumeId = null,
     cluster_count: u32 = 0,
     free_clusters: u32 = 0,
     fs_info_lba: ?u64 = null,
@@ -1667,6 +1697,7 @@ fn validateFatBpb(
         .root_cluster = root_clus,
         .data_start_lba = data_start_lba,
         .total_sectors = total_sectors,
+        .id = volumeId(sec),
         .cluster_count = cluster_count,
         .free_clusters = 0,
     };
@@ -4692,6 +4723,16 @@ test "MBR-partitioned FAT32 mount, FSInfo, cyclic FAT guard, and corrupt BPB rej
     try std.testing.expectEqual(@as(u32, 65900 / 2), std.mem.readInt(u32, sp_buf[0..4], .little));
     try std.testing.expectEqual(@as(u8, 0), try fatdirTest(3, 1, &sp_buf));
     try std.testing.expectError(error.NotReady, ensureMounted(4));
+
+    // The drives with the volume of a boot sector (`SYSDSK`).
+    var other = pboot.*;
+    const id = volumeId(&other).?;
+    try std.testing.expectEqual(@as(u32, 67000), id.sectors);
+    try std.testing.expect(hasVolume(2, id) and hasVolume(3, id) and !hasVolume(4, id));
+    other[67] ^= 1; // another serial number
+    try std.testing.expect(!hasVolume(3, volumeId(&other).?));
+    other[510] = 0;
+    try std.testing.expectEqual(null, volumeId(&other));
 
     // Cyclic FAT chain is bounded and returns error.CorruptFat without hanging
     var loop_fcb = makeFcb(4, "LOOP    BIN");

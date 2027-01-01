@@ -18,10 +18,13 @@ const dspchr = @import("dspchr.zig");
 const link_v3 = @import("link_v3.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
+const autlod = @import("autlod.zig");
+const drvmgr = @import("drvmgr.zig");
 const conmgr = @import("conmgr.zig");
 const osntry = @import("osntry.zig");
 const session = @import("session.zig");
 const svctab = @import("svctab.zig");
+const sysdsk = @import("sysdsk.zig");
 
 pub const enabled = build_options.has_svcmgr;
 
@@ -84,22 +87,31 @@ fn hasServicesFile() bool {
     return sysgen_par.readConfig().svcfn[1] != 0;
 }
 
-/// From the first key on, Esc skips the services: called before `conmgr.init`.
+/// From the first key on, Esc skips the services, and the drivers in files: called
+/// before `conmgr.init`.
 pub fn watchForSkip() void {
+    if (drvmgr.enabled) conmgr.watchEsc();
     if (hasServicesFile()) conmgr.watchEsc();
 }
 
 /// Creates the manager's process. Without a services file in the `.PAR` file
-/// there is nothing to do.
+/// it only loads drivers and notes the system disk, and not even that when no loader
+/// has named it.
 pub fn start() void {
-    if (!hasServicesFile()) return;
+    if (!hasServicesFile() and !drvmgr.enabled and hal.bootSector() == null) return;
     manager = dspchr.createProcess("svcmgr", managerProc, 0) catch
         @panic("failed to create service manager process");
 }
 
 fn managerProc(_: usize) callconv(.c) void {
+    const file = loadDrivers();
     while (!link_v3.isUp()) dspchr.delay(1);
-    loadFile();
+    noteSystemDisk();
+    if (!hasServicesFile()) return;
+    if (file != .read) {
+        loadFile();
+        if (file == .too_late and table.drivers.given) say(null, &.{"DRIVERS = in this file comes too late: it is on a drive of the server"});
+    }
 
     const window_end = hal.ticks50Hz() + conmgr.ESC_WINDOW;
     while (table.count > 0 and hal.ticks50Hz() < window_end) dspchr.delay(1);
@@ -117,15 +129,47 @@ fn managerProc(_: usize) callconv(.c) void {
     }
 }
 
+/// The network card may be one of the devices that need a driver from a file, so this
+/// comes first. The services file can say where they are. Tells if it has been read,
+/// or can only be read with the network.
+fn loadDrivers() enum { not_needed, read, too_late } {
+    if (!drvmgr.enabled) return .not_needed;
+    const needed = drvmgr.isNeeded();
+    var has_file = false;
+    if (needed and hasServicesFile()) {
+        const drive = sysgen_par.readConfig().svcfn[0];
+        has_file = drvmgr.waitForDrive(if (drive == 0) sysdsk.drive() else drive - 1);
+        if (has_file) loadFile();
+    }
+    // The stick needs longer than a key does, so nobody has to wait for that.
+    if (needed) _ = sysdsk.drive();
+    const skip = conmgr.endWatchEsc();
+    if (!needed) return .not_needed;
+    drvmgr.load(&table.drivers, skip);
+    netreq.resetSession() catch {};
+    return if (has_file) .read else .too_late;
+}
+
 /// Lets the manager look at the table now.
 fn wake() void {
     if (manager_sleeps) if (manager) |p| dspchr.wakeDelayed(p);
 }
 
+fn noteSystemDisk() void {
+    const letter = [_]u8{'A' + sysdsk.drive()};
+    switch (sysdsk.how) {
+        .not_passed => {},
+        .found => say(null, &.{ "system disk ", &letter }),
+        .has_copy => say(null, &.{ "system disk ", &letter, ", and another drive has a copy of it" }),
+        .missing => say(null, &.{ "system disk ", &letter, ": the disk that this started from is on no drive" }),
+    }
+}
+
 // --- The services file ---
 
 fn loadFile() void {
-    const fcb_name = sysgen_par.readConfig().svcfn;
+    var fcb_name = sysgen_par.readConfig().svcfn;
+    if (fcb_name[0] == 0) fcb_name[0] = sysdsk.drive() + 1;
     var tries: usize = 0;
     while (true) : (tries += 1) {
         table = .{};
@@ -141,22 +185,23 @@ fn loadFile() void {
     netreq.resetSession() catch {};
 }
 
-fn readFile(fcb_name: *const [12]u8) !void {
+/// For the manager's own file operations.
+pub fn becomeSystem() netreq.Error!void {
     const sess = try netreq.currentSession();
     sess.user = 0;
     sess.privileged = true;
     sess.logged_on = true;
+}
+
+fn readFile(fcb_name: *const [12]u8) !void {
+    try becomeSystem();
 
     var fcb: [36]u8 = @splat(0);
     fcb[0..12].* = fcb_name.*;
     fcb[6] |= 0x80; // read only
     if (try osntry.fOpen(&fcb) > 3) {
-        problem(null, &.{
-            std.mem.trimEnd(u8, fcb_name[1..9], " "),
-            ".",
-            std.mem.trimEnd(u8, fcb_name[9..12], " "),
-            " not found",
-        });
+        var name: [16]u8 = undefined;
+        problem(null, &.{ autlod.nameOf(fcb_name, &name), " not found" });
         return;
     }
     defer _ = osntry.fClose(&fcb) catch {};
@@ -186,7 +231,7 @@ fn addLine(line: svctab.LineReader.Line, line_no: *usize) void {
 /// Notes a message with the time in the manager's log, and in that of service
 /// `i`. It comes in parts, because one copy of this for each format string
 /// would take several KB.
-noinline fn say(i: ?usize, parts: []const []const u8) void {
+pub noinline fn say(i: ?usize, parts: []const []const u8) void {
     var buf: [160]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     const t = osntry.currentDosDateTimeAt(hal.ticks50Hz()).time;
@@ -209,7 +254,7 @@ noinline fn say(i: ?usize, parts: []const []const u8) void {
 }
 
 /// As `say`, and the user hears of it before the next prompt.
-fn problem(i: ?usize, parts: []const []const u8) void {
+pub fn problem(i: ?usize, parts: []const []const u8) void {
     say(i, parts);
     problems +|= 1;
 }

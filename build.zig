@@ -31,6 +31,7 @@ const GenConfig = struct {
     has_cktvio: bool = false,
     has_cktpan: bool = false,
     has_ckte1k: bool = false,
+    has_loddrv: bool = false,
     has_cktusb: bool = false,
     has_disk_virtio: bool = false,
     has_vfs_fat32: bool = false,
@@ -181,6 +182,9 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTUSB")) {
                 cfg.has_cktusb = true;
                 if (!cfg.has_ckte1k) cfg.bindings.cktdra = .cktusb;
+            } else if (std.ascii.eqlIgnoreCase(tok, "LODDRV")) {
+                cfg.has_loddrv = true;
+                if (cfg.bindings.cktdra == .none) cfg.bindings.cktdra = .loddrv;
             } else if (std.ascii.eqlIgnoreCase(tok, "DISK_VIRTIO")) {
                 cfg.has_disk_virtio = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "VFS_FAT32")) {
@@ -237,12 +241,57 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
             if (cfg.has_ckte1k) std.process.fatal("{s}: CKTE1K needs PLAT_PC", .{gen_path});
         }
         // CKTE1K and CKTUSB are two cards for one circuit: the one that the PC has.
-        if (cfg.has_cktvio == (cfg.has_ckte1k or cfg.has_cktusb)) std.process.fatal("{s}: needs a circuit driver, CKTVIO or, on a PC, CKTE1K or CKTUSB or both", .{gen_path});
+        // LODDRV is for a third one, whose driver is a file.
+        if (cfg.has_cktvio == (cfg.has_ckte1k or cfg.has_cktusb or cfg.has_loddrv)) std.process.fatal("{s}: needs a circuit driver, CKTVIO or, on a PC, CKTE1K, CKTUSB or LODDRV or several of these", .{gen_path});
+    }
+    if (cfg.has_loddrv) {
+        if (cfg.platform.? != .pc) std.process.fatal("{s}: LODDRV needs PLAT_PC", .{gen_path});
+        if (!cfg.has_svcmgr or !cfg.has_dskusb or !cfg.has_vfs_fat32) std.process.fatal("{s}: LODDRV needs SVCMGR, DSKUSB and VFS_FAT32", .{gen_path});
     }
     if (cfg.has_cktusb and !cfg.has_usbxhc) std.process.fatal("{s}: CKTUSB needs USBXHC", .{gen_path});
     if (cfg.has_kbdps2 and cfg.platform.? != .pc) std.process.fatal("{s}: KBDPS2 needs PLAT_PC", .{gen_path});
 
     return cfg;
+}
+
+/// `zig build drivers`: the drivers as files, for a system with LODDRV. They don't
+/// depend on the `.GEN` file, and work with every later kernel.
+fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    const mkdriver = b.addExecutable(.{
+        .name = "mkdriver",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/mkdriver.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    mkdriver.root_module.addAnonymousImport("driver_file", .{ .root_source_file = b.path("src/drivers/driver_file.zig") });
+    const step = b.step("drivers", "Make the drivers that a PC can load from a file (.DRV)");
+    const drivers = [_]struct { []const u8, []const u8 }{
+        .{ "CKTE1K", "src/drivers/intel_eth.zig" },
+    };
+    for (drivers) |d| {
+        const root = b.createModule(.{
+            .root_source_file = b.path("src/drivers/driver_root.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .pic = true,
+            // An interrupt uses the stack right below the stack pointer.
+            .red_zone = false,
+            .strip = true,
+        });
+        root.addAnonymousImport("driver", .{ .root_source_file = b.path(d[1]) });
+        const exe = b.addExecutable(.{ .name = d[0], .root_module = root });
+        exe.pie = true;
+        exe.entry = .{ .symbol_name = "driver_info" };
+        exe.link_z_max_page_size = 4096;
+        const run = b.addRunArtifact(mkdriver);
+        run.addArtifactArg(exe);
+        const name = b.fmt("{s}.DRV", .{d[0]});
+        const install = b.addInstallBinFile(run.addOutputFileArg(name), name);
+        step.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
+    }
 }
 
 /// `zig build stick`: the image of a USB stick that starts this kernel on a PC
@@ -377,9 +426,10 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_kbdusb", gen_cfg.has_kbdusb);
     opts.addOption(bool, "has_kbdps2", gen_cfg.has_kbdps2);
     opts.addOption(bool, "has_cktvio", gen_cfg.has_cktvio);
-    opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k or gen_cfg.has_cktusb);
+    opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k or gen_cfg.has_cktusb or gen_cfg.has_loddrv);
     opts.addOption(bool, "has_cktusb", gen_cfg.has_cktusb);
     opts.addOption(bool, "has_ckte1k", gen_cfg.has_ckte1k);
+    opts.addOption(bool, "has_loddrv", gen_cfg.has_loddrv);
     opts.addOption(bool, "has_comusb", gen_cfg.has_comusb);
     opts.addOption(bool, "has_comuart", gen_cfg.has_comuart);
     opts.addOption(bool, "has_comm", gen_cfg.has_comusb or gen_cfg.has_comuart);
@@ -453,7 +503,10 @@ pub fn build(b: *std.Build) void {
     exe.setLinkerScript(linker_script);
     b.installArtifact(exe);
 
-    if (gen_cfg.platform.? == .pc) addStick(b, exe);
+    if (gen_cfg.platform.? == .pc) {
+        addStick(b, exe);
+        addDrivers(b, target);
+    }
 
     const cmds_step = b.step("cmds", "Build Wave 1 external pure-Zig commands (.R64/.R32/.X64)");
 
@@ -883,6 +936,20 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const driver_file_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/driver_file.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const net_port_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/net_port.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const pci_serial_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/pci_serial.zig"),
@@ -1262,6 +1329,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(usb_serial_tests).step);
     test_step.dependOn(&b.addRunArtifact(uart_comm_tests).step);
     test_step.dependOn(&b.addRunArtifact(pci_serial_tests).step);
+    test_step.dependOn(&b.addRunArtifact(driver_file_tests).step);
+    test_step.dependOn(&b.addRunArtifact(net_port_tests).step);
     test_step.dependOn(&b.addRunArtifact(commgr_tests).step);
     test_step.dependOn(&run_usb_kbd_tests.step);
     test_step.dependOn(&run_osntry_tests.step);

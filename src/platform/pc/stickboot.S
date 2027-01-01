@@ -11,28 +11,32 @@
  * with the BIOS's memory map (see boot.S and pvh.zig).
  *
  *   0x01000  start-info block, memory map       0x02000  a sector of the FAT
- *   0x02200  a sector of a directory            0x07C00  this code
- *   0x10000  the file, until the kernel is copied to 1 MiB (at most 512 KB)
+ *   0x02200  a sector of a directory            0x02400  the partition's boot sector
+ *   0x07C00  this code
+ *   0x10000  32 KB of the file, before they are copied to their place
+ *
+ * The BIOS reads only to memory below 1 MiB, and the kernel goes above it. So
+ * after each 32 KB this goes to protected mode for a moment, and back.
  */
 #define STACK           0x7C00
 #define STAGE2          0x7E00
 #define STAGE2_SECTORS  15
 #define INFO            0x1000
+#define MODULE          0x1040          /* the kernel's SYSDSK: pvh.zig, BOOT_SECTOR */
 #define MEMMAP          0x1100
 #define FATBUF          0x2000
 #define DIRBUF          0x2200
+#define BOOTSEC         0x2400
 #define PARTITIONS      0x7DBE
 #define MAX_REGIONS     64
 #define LOAD_SEG        0x1000
-#define LOAD_END_KB     576             /* 0x90000 */
+#define LOAD_PHYS       (LOAD_SEG << 4)
+#define LOAD_END_KB     96              /* 0x18000 */
 #define KERNEL_PHYS     0x100000
 #define CHUNK           64              /* sectors: 32 KB, never across 64 KB */
-#define MAX_SECTORS     1024
+#define MAX_FILE        (16 << 20)      /* also in uefiboot.zig and tools/mkstick.zig */
 /* In front of the kernel in the file, one sector: also in tools/mkstick.zig. */
-#define HEADER          (LOAD_SEG << 4)
-#define KERNEL_BYTES    (HEADER + 4)    /* in the file */
-#define KERNEL_MEM      (HEADER + 8)    /* in memory: the rest is zero */
-#define KERNEL_ENTRY    (HEADER + 12)
+#define HEADER          512
 
 .section .text, "ax", @progbits
 .code16
@@ -193,10 +197,9 @@ stage2:
     call    find_volume
     call    find_file
     call    read_file
-    call    a20_on
 
     cli
-    lgdtl   gdt_ptr
+    lgdtl   gdt_ptr                 /* the BIOS may have its own */
     movl    %cr0, %eax
     orl     $1, %eax
     movl    %eax, %cr0
@@ -289,6 +292,10 @@ find_volume:
     cmpl    $4085, %eax
     jb      fail
 7:
+    movw    $DIRBUF, %si            /* the kernel finds its drive by this */
+    movw    $BOOTSEC, %di
+    movw    $256, %cx
+    rep movsw
     ret
 
 /* Leaves the file's first cluster in `cluster`, and its size. */
@@ -402,7 +409,7 @@ next_cluster:
 read_file:
     movl    file_size, %eax
     movw    $msg_system, %si
-    cmpl    $MAX_SECTORS * 512, %eax
+    cmpl    $MAX_FILE, %eax
     ja      fail
     addl    $511, %eax
     shrl    $9, %eax
@@ -431,6 +438,7 @@ read_file:
     movl    %ecx, dap_lba
     movw    $0, dap_offset
     movl    sectors_done, %ecx
+    andl    $CHUNK - 1, %ecx
     shll    $5, %ecx
     addw    $LOAD_SEG, %cx
     movw    %cx, dap_segment
@@ -441,25 +449,123 @@ read_file:
     addl    %eax, sectors_done
     subl    %eax, %ebp
     subl    %eax, sectors_left
-    jz      5f
+    jz      move_up
+    testl   $CHUNK - 1, sectors_done
+    jnz     5f
+    call    move_up
+5:
     testl   %ebp, %ebp
     jnz     2b
-    movw    $msg_dot, %si
-    call    puts
     call    next_cluster
     jnc     1b
     jmp     bad_chain
+
+/* Takes the 32 KB at LOAD_PHYS, or the less that the file ends with, to their
+   place above 1 MiB. Keeps %ebp. */
+move_up:
+    cmpl    $CHUNK, sectors_done
+    ja      1f
+    call    check_header
+1:
+    call    a20_on                  /* each time: a BIOS may turn it off */
+    movw    $msg_dot, %si
+    call    puts
+    movl    sectors_done, %eax
+    decl    %eax
+    movl    %eax, %ecx
+    andl    $CHUNK - 1, %ecx
+    subl    %ecx, %eax              /* the first sector of these in the file */
+    incl    %ecx
+    shll    $9, %eax
+    shll    $9, %ecx
+    movl    $LOAD_PHYS, %esi
+    leal    KERNEL_PHYS - HEADER(%eax), %edi
+    testl   %eax, %eax
+    jnz     2f
+    addl    $HEADER, %esi           /* that one doesn't belong to the kernel */
+    addl    $HEADER, %edi
+    subl    $HEADER, %ecx
+2:
+    shrl    $2, %ecx
+    cli
+    lgdtl   gdt_ptr
+    movl    %cr0, %eax
+    orl     $1, %eax
+    movl    %eax, %cr0
+    ljmpl   $0x08, $3f
+.code32
+3:
+    movw    $0x10, %ax
+    movw    %ax, %ds
+    movw    %ax, %es
+    rep movsl
+    movw    $0x20, %ax              /* 64 KB segments, as real mode has them */
+    movw    %ax, %ds
+    movw    %ax, %es
+    movw    %ax, %ss
+    ljmpw   $0x18, $4f
+.code16
+4:
+    movl    %cr0, %eax
+    andl    $0xFFFFFFFE, %eax
+    movl    %eax, %cr0
+    ljmpw   $0, $5f
 5:
-    /* All of a file that mkstick.zig has made? */
+    xorw    %ax, %ax
+    movw    %ax, %ds
+    movw    %ax, %es
+    movw    %ax, %ss
+    sti
+    ret
+
+/* All of a file that mkstick.zig has made, and room for it? Before anything is
+   written above 1 MiB. */
+check_header:
     movw    $LOAD_SEG, %ax
     movw    %ax, %fs
     movw    $msg_system, %si
     cmpl    $0x425A4454, %fs:0      /* "TDZB" */
     jne     fail
     movl    %fs:4, %eax
-    addl    $512, %eax
+    movl    %eax, kernel_bytes
+    testl   %eax, %eax
+    jz      fail
+    movl    %fs:8, %edx
+    movl    %edx, kernel_mem
+    cmpl    %eax, %edx
+    jb      fail
+    addl    $HEADER, %eax
     cmpl    file_size, %eax
     jne     fail
+    movl    %fs:12, %eax
+    movl    %eax, kernel_entry
+
+    /* One region with RAM from 1 MiB to the kernel's end. */
+    movw    $msg_room, %si
+    addl    $KERNEL_PHYS, %edx
+    jc      fail
+    movw    $MEMMAP, %di
+    movl    regions, %ecx
+1:
+    cmpl    $1, 16(%di)
+    jne     2f
+    cmpl    $0, 4(%di)
+    jne     2f
+    movl    (%di), %eax
+    cmpl    $KERNEL_PHYS, %eax
+    ja      2f
+    addl    8(%di), %eax
+    movl    12(%di), %ebx
+    adcl    $0, %ebx
+    jnz     3f                      /* beyond 4 GiB */
+    cmpl    %edx, %eax
+    jae     3f
+2:
+    addw    $24, %di
+    decl    %ecx
+    jnz     1b
+    jmp     fail
+3:
     ret
 
 /* The BIOS's memory map, in the layout of PVH: 24 bytes for each region. */
@@ -527,31 +633,37 @@ protected:
     movw    %ax, %gs
     movl    $STACK, %esp
     cld
-    movl    $(HEADER + 512), %esi
-    movl    $KERNEL_PHYS, %edi
-    movl    KERNEL_BYTES, %ecx
-    rep movsb
-    movl    KERNEL_MEM, %ecx
-    subl    KERNEL_BYTES, %ecx
+    movl    kernel_bytes, %edi      /* the rest of its memory is zero */
+    movl    kernel_mem, %ecx
+    subl    %edi, %ecx
+    addl    $KERNEL_PHYS, %edi
     xorl    %eax, %eax
     rep stosb
 
     movl    $INFO, %edi             /* hvm_start_info, version 1 */
-    movl    $14, %ecx
+    movl    $(MODULE - INFO + 32) / 4, %ecx
     rep stosl
     movl    $0x336EC578, INFO
     movl    $1, INFO + 4
+    movl    $1, INFO + 12           /* one module */
+    movl    $MODULE, INFO + 16
+    movl    $BOOTSEC, MODULE
+    movl    $512, MODULE + 8
+    movl    $0x44535953, MODULE + 24        /* "SYSDSK" */
+    movl    $0x4B53, MODULE + 28
     movl    $MEMMAP, INFO + 40
     movl    regions, %eax
     movl    %eax, INFO + 48
     movl    $INFO, %ebx
-    jmpl    *KERNEL_ENTRY
+    jmpl    *kernel_entry
 
 .balign 8
 gdt:
     .quad   0
     .quad   0x00CF9A000000FFFF
     .quad   0x00CF92000000FFFF
+    .quad   0x00009A000000FFFF      /* 16 bits, for the way back */
+    .quad   0x000092000000FFFF
 gdt_ptr:
     .word   . - gdt - 1
     .long   gdt
@@ -579,6 +691,12 @@ data_start:
     .long   0
 file_size:
     .long   0
+kernel_bytes:
+    .long   0
+kernel_mem:
+    .long   0
+kernel_entry:
+    .long   0
 is_fat32:
     .word   0
 entry:
@@ -605,6 +723,8 @@ msg_nx:
     .asciz  "\r\nPlease turn on Execution Prevention (NX) in the BIOS setup.\r\n"
 msg_low:
     .asciz  "\r\nNot enough memory below 640 KB.\r\n"
+msg_room:
+    .asciz  "\r\nNot enough memory from 1 MB on for OSMASTER.SYS.\r\n"
 msg_map:
     .asciz  "\r\nThe BIOS gives no memory map.\r\n"
 msg_a20:

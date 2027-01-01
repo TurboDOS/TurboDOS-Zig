@@ -39,7 +39,8 @@ const font_big = @embedFile("font_big");
 /// in one, because it all has to be at a low address.
 const Block = extern struct {
     start_info: pvh.StartInfo,
-    module: pvh.Module,
+    modules: [2]pvh.Module,
+    boot_sector: [SECTOR]u8,
     efi: efi_info.EfiInfo,
     regions: [MAX_REGIONS]pvh.MemmapEntry,
     glyphs: [font_big.len]u8,
@@ -271,7 +272,11 @@ fn fontOf(p: *const efi_info.Picture) []const u8 {
 
 const SYSTEM_FILE = std.unicode.utf8ToUtf16LeStringLiteral("\\OSMASTER.SYS");
 
+/// The volume that OSMASTER.SYS comes from.
+var system_volume: uefi.Handle = undefined;
+
 fn openOn(device: uefi.Handle) ?*uefi.protocol.File {
+    system_volume = device;
     const volume = (boot.handleProtocol(uefi.protocol.SimpleFileSystem, device) catch null) orelse return null;
     const root = volume.openVolume() catch |err| {
         print("Can't read the stick: {s}\r\n", .{@errorName(err)});
@@ -295,6 +300,17 @@ fn openSystem() ?*uefi.protocol.File {
     const all = (boot.locateHandleBuffer(.{ .by_protocol = &uefi.protocol.SimpleFileSystem.guid }) catch null) orelse return null;
     for (all) |device| if (openOn(device)) |file| return file;
     return null;
+}
+
+/// By this sector the kernel finds the volume again, as its drive `SYSDSK`.
+fn readBootSector(out: *[SECTOR]u8) bool {
+    const disk = (boot.handleProtocol(uefi.protocol.BlockIo, system_volume) catch null) orelse return false;
+    const size = disk.media.block_size;
+    var block: [PAGE]u8 align(PAGE) = undefined;
+    if (size < SECTOR or size > block.len) return false;
+    disk.readBlocks(disk.media.media_id, 0, block[0..size]) catch return false;
+    out.* = block[0..SECTOR].*;
+    return true;
 }
 
 /// What the firmware keeps of the memory where the kernel goes.
@@ -343,7 +359,11 @@ pub fn main() uefi.Status {
     const before = readTsc();
     boot.stall(50_000) catch {};
     block.efi = .{ .tsc_hz = (readTsc() - before) * 20, .picture = picture };
-    block.module = .{ .paddr = @intFromPtr(&block.efi), .size = @sizeOf(efi_info.EfiInfo), .cmdline_paddr = 0, .reserved = 0 };
+    block.modules = .{
+        .{ .paddr = @intFromPtr(&block.efi), .size = @sizeOf(efi_info.EfiInfo), .cmdline_paddr = 0, .reserved = 0 },
+        .{ .paddr = @intFromPtr(&block.boot_sector), .size = SECTOR, .cmdline_paddr = 0, .reserved = pvh.BOOT_SECTOR },
+    };
+    const has_boot_sector = readBootSector(&block.boot_sector);
 
     print("Clock {d} MHz. Starting the system\r\n", .{block.efi.tsc_hz / 1_000_000});
 
@@ -366,8 +386,8 @@ pub fn main() uefi.Status {
             .magic = pvh.MAGIC,
             .version = 1,
             .flags = 0,
-            .nr_modules = 1,
-            .modlist_paddr = @intFromPtr(&block.module),
+            .nr_modules = if (has_boot_sector) 2 else 1,
+            .modlist_paddr = @intFromPtr(&block.modules),
             .cmdline_paddr = 0,
             .rsdp_paddr = 0,
             .memmap_paddr = @intFromPtr(&block.regions),

@@ -2,6 +2,7 @@
 """USB on a PC (USBXHC) and the FAT stick that starts it, in QEMU.
 
     tests/run_usb.py [--no-build] [CHECK ...]       CHECK: drives hs own loader
+                                                        sysdsk
 
 drives  the image of `zig build stick` starts the PC. Files go to a second stick
         and back, a stick is changed while the system runs, and a keyboard behind
@@ -11,9 +12,13 @@ own     a FAT32 stick that somebody else has formatted gets the loader and
         OSMASTER.SYS, in many pieces. TurboDOS then writes a new OSMASTER.SYS to
         it. A serial adapter sends back what it gets.
 loader  what the loader says when there is nothing it can start.
+sysdsk  two sticks with a system, started from each of them in both plugs, by a BIOS
+        and by a UEFI: services and commands come from the one it was started from.
+        Also two equal sticks, and a stick that the system has no driver for.
 Needs mtools, dosfstools and sfdisk. Environment: TDFSD_BIN.
 """
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -194,17 +199,21 @@ def own(name, work):
 
 
 def loader(name, work):
-    def case(label, message, prepare):
+    """Also: a file of 16 MB, the most it takes, comes to its place in memory."""
+    def case(label, message, prepare, machine="disk"):
         folder = os.path.join(work, label)
         os.makedirs(folder)
         stick = os.path.join(folder, "s.img")
         prepare(stick)
         add_loader(stick)
         key = f"{name}-{label}"
-        run_pc.MACHINES[key] = run_pc.MACHINES["disk"]
+        run_pc.MACHINES[key] = machine if isinstance(machine, list) else run_pc.MACHINES[machine]
         m = run_pc.Machine(key, folder, stick)
         try:
-            m.wait(message, 20)
+            if callable(message):
+                message(m, folder)
+            else:
+                m.wait(message, 20)
         finally:
             m.close()
 
@@ -225,11 +234,118 @@ def loader(name, work):
         with open(stick, "r+b") as f:
             f.seek(2048 * SECTOR)
             f.write(bytes(SECTOR))
+    # Not a system, but a file as mkstick.zig makes it, whose program stands still.
+    memory = bytearray(b"".join(i.to_bytes(4, "little") for i in range(((16 << 20) - SECTOR) // 4)))
+    entry = 0x1234
+    memory[entry:entry + 2] = b"\xEB\xFE"
+    more = 1 << 20  # zeros behind it
+
+    def large(stick):
+        name = stick + ".sys"
+        with open(name, "wb") as f:
+            sizes = (len(memory), len(memory) + more, 0x100000 + entry)
+            f.write((b"TDZB" + b"".join(n.to_bytes(4, "little") for n in sizes)).ljust(SECTOR, b"\0") + memory)
+        part = make_stick(stick, 64, 2048, "6")
+        # In two parts, with an odd number of sectors in front of it.
+        sh("mcopy", "-i", part, run_pc.__file__, "::FIRST")
+        sh("mcopy", "-i", part, SYSTEM, "::SECOND")
+        sh("mdel", "-i", part, "::FIRST")
+        sh("mcopy", "-i", part, name, "::OSMASTER.SYS")
+
+    def in_place(m, folder):
+        end = time.monotonic() + 30
+        while not re.search(rf"[ER]IP=0*{0x100000 + entry:x}\b", m.monitor("info registers")):
+            assert time.monotonic() < end, m.screen()
+            time.sleep(0.2)
+        got = os.path.join(folder, "memory")
+        m.command("pmemsave", val=0x100000, size=len(memory) + more, filename=got)
+        with open(got, "rb") as f:
+            assert f.read() == memory + bytes(more), "the memory differs from the file"
+        assert re.search(r"[ER]BX=0*1000\b", m.monitor("info registers")), "no start info"
+
+    case("large", in_place, large)
+    case("room", "Not enough memory from 1 MB on", large, ["-machine", "pc", "-m", "16", *run_pc.MACHINES["disk"][4:]])
     case("nofile", "No OSMASTER.SYS in the root", no_file)
     case("short", "is not a system for this loader, or not complete", short)
     case("other", "is not a system for this loader, or not complete", other)
     case("nofat", "No partition with FAT16 or FAT32", no_fat)
-    return "no file, a file cut short, another file, no file system"
+    return "16 MB in their place, too little memory, no file, a file cut short, another file, no file system"
+
+
+def sysdsk(name, work):
+    sys_dir = os.path.join(run_pc.ROOT, "sys")
+    with open(os.path.join(sys_dir, "PCSLV.PAR")) as f:
+        par = re.sub(r"(?m)^SRHDRV = 1\b", "SRHDRV = 0xFF", f.read())
+        par = re.sub(r"(?m)^; (SVCFN = 0,)", r"\1", par)
+    assert "\nSRHDRV = 0xFF" in par and "\nSVCFN = 0" in par
+    shutil.copy(os.path.join(sys_dir, "PCSLV.GEN"), os.path.join(work, "SYSDSK.GEN"))
+    with open(os.path.join(work, "SYSDSK.PAR"), "w") as f:
+        f.write(par)
+    out = os.path.join(work, "out")
+    subprocess.run([run_pc.ZIG, "build", "install", "stick", f"-Dgen={work}/SYSDSK.GEN", "-p", out], cwd=run_pc.ROOT, check=True)
+    image = os.path.join(out, "bin", "tdos-pc.img")
+    with open(image, "rb") as f:
+        f.seek(0x1BE + 8)
+        start = int.from_bytes(f.read(4), "little")
+
+    # Each stick has a service and a command that the other one doesn't have.
+    sticks = {}
+    for n, which in enumerate(("ONE", "TWO")):
+        stick = sticks[which] = os.path.join(work, f"{which}.img")
+        shutil.copy(image, stick)
+        with open(stick, "r+b") as f:
+            f.seek(start * SECTOR + 67)
+            f.write(bytes([n + 1, 2, 3, 4]))
+        services = os.path.join(work, f"{which}.SYS")
+        with open(services, "w") as f:
+            f.write(f"{which}, , VER\r\n")
+        part = f"{stick}@@{start * SECTOR}"
+        sh("mcopy", "-i", part, services, "::SERVICES.SYS")
+        sh("mcopy", "-i", part, os.path.join(BIN, "VER.X64"), f"::ONLY{which}.X64")
+
+    def case(label, args, first, second, *expected):
+        folder = os.path.join(work, label)
+        os.makedirs(folder)
+        copy = os.path.join(folder, "second.img")
+        shutil.copy(second, copy)
+        key = f"{name}-{label}"
+        run_pc.MACHINES[key] = [*args, *run_pc.STICK, "-drive", f"if=none,id=f,format=raw,file={copy}", *run_pc.NO_COM1]
+        m = run_pc.Machine(key, folder, first, os.path.join(out, "bin", "tdos-x64.elf"))
+        try:
+            m.wait("0A}", 60)
+            end = time.monotonic() + 30
+            while not any("system disk" in l for l in m.run("service log")):
+                assert time.monotonic() < end, m.screen()
+                time.sleep(0.5)
+            time.sleep(1)
+            for command, text in expected:
+                m.run(command)
+                assert any(text in l for l in m.screen()), (label, command, text, m.screen())
+            shutdown(m)
+        finally:
+            m.close()
+
+    def plugs(boot, other):
+        return ["-m", "512", "-device", "qemu-xhci,id=x", "-device", f"usb-storage,drive=s,bus=x.0,port={boot},bootindex=1",
+                "-device", f"usb-storage,drive=f,bus=x.0,port={other}"]
+    jobs = []
+    for firmware, machine in (("bios", ["-machine", "pc"]), ("uefi", ["-machine", "q35", *run_pc.UEFI])):
+        for which, other in (("ONE", "TWO"), ("TWO", "ONE")):
+            for letter, ports in (("K", (1, 2)), ("L", (2, 1))):
+                jobs.append((f"{firmware}-{which}-{letter}", [*machine, *plugs(*ports)], sticks[which], sticks[other],
+                             ("service log", f"system disk {letter}"), ("service", f"{which} "), (f"only{which}", "TurboDOS"),
+                             (f"only{other}", "Command not found")))
+    jobs.append(("copy", ["-machine", "pc", *plugs(2, 1)], image, image,
+                 ("service log", "system disk K, and another drive has a copy of it")))
+    # The BIOS reads from an IDE disk, which no driver here knows.
+    jobs.append(("nodriver", ["-machine", "pc", "-m", "512", "-device", "qemu-xhci", "-device", "ide-hd,drive=s,bootindex=1",
+                              "-device", "usb-storage,drive=f"], sticks["ONE"], sticks["TWO"],
+                 ("service log", "system disk A: the disk that"), ("service log", "A:SERVICES.SYS not found"),
+                 ("onlytwo", "Command not found")))
+    with ThreadPoolExecutor(3) as pool:
+        for job in [pool.submit(case, *j) for j in jobs]:
+            job.result()
+    return "BIOS and UEFI, each of two sticks in both plugs, two equal sticks, a disk without a driver"
 
 
 CHECKS = {
@@ -237,6 +353,7 @@ CHECKS = {
     "hs": lambda n, w: drives(n, w, "nec-usb-xhci,p3=0"),
     "own": own,
     "loader": loader,
+    "sysdsk": sysdsk,
 }
 
 

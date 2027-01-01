@@ -22,6 +22,8 @@ pub const CircuitDriver = enum(u8) {
     cktpan = 2,
     ckte1k = 3,
     cktusb = 4,
+    /// A driver that is loaded from a file.
+    loddrv = 5,
 };
 
 /// Symbolic circuit driver slot referenced in `.PAR` (`CKTDRA`..`CKTDRD`).
@@ -123,6 +125,9 @@ pub const SysConfig = extern struct {
     /// Where the adapters of `COMUSB` are, one for each of its ports: the ports of
     /// the hubs that lead there, a hexadecimal digit each. 0: in any other place.
     usbcom: [2]u16,
+    /// Where driver files are (`LODDRV`): the drive, 1 is A and 0 the system disk, and
+    /// the path of the directory with zeros after it. No path: no driver is loaded.
+    drvdir: [24]u8,
 
     pub fn defaultConfig() SysConfig {
         return .{
@@ -147,6 +152,7 @@ pub const SysConfig = extern struct {
             .warmfn = "\x00WARMSTRTAUT".*,
             .comast = @splat(0),
             .usbcom = @splat(0),
+            .drvdir = ("\x00DRIVERS" ++ @as([16]u8, @splat(0))).*,
         };
     }
 
@@ -159,7 +165,7 @@ pub const SysConfig = extern struct {
         {
             return false;
         }
-        for ([_]u8{ self.svcfn[0], self.coldfn[0], self.warmfn[0] }) |drive| if (drive > 16) return false;
+        for ([_]u8{ self.svcfn[0], self.coldfn[0], self.warmfn[0], self.drvdir[0] }) |drive| if (drive > 16) return false;
         for (0..self.nmbckt) |i| {
             if (self.cktast[i].driver == .none) return false;
         }
@@ -178,7 +184,7 @@ comptime {
     if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
     if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
 
-    if (@sizeOf(SysConfig) != 284) @compileError("SysConfig size mismatch");
+    if (@sizeOf(SysConfig) != 308) @compileError("SysConfig size mismatch");
     if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
     if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
     if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
@@ -198,6 +204,7 @@ comptime {
     if (@offsetOf(SysConfig, "coldfn") != 240) @compileError("SysConfig.coldfn offset");
     if (@offsetOf(SysConfig, "comast") != 264) @compileError("SysConfig.comast offset");
     if (@offsetOf(SysConfig, "usbcom") != 280) @compileError("SysConfig.usbcom offset");
+    if (@offsetOf(SysConfig, "drvdir") != 284) @compileError("SysConfig.drvdir offset");
 }
 
 /// Live `.tdos_par` configuration embedded in the kernel ELF.
@@ -239,6 +246,7 @@ pub const ParKey = enum {
     COLDFN,
     WARMFN,
     USBCOM,
+    DRVDIR,
 };
 
 pub const ParseError = error{
@@ -587,6 +595,13 @@ pub fn parsePar(
                     };
                     scalar_count += 1;
                 },
+                .DRVDIR => {
+                    setDirectoryPart(&cfg.drvdir, scalar_count, val) catch |err| {
+                        setDiag(diag, line_no, tok, "the directory of the drivers is drive,\"PATH\"");
+                        return err;
+                    };
+                    scalar_count += 1;
+                },
                 .CKTAST => {
                     const idx = ckt_tokens / 2;
                     if (idx >= cfg.cktast.len) {
@@ -690,6 +705,26 @@ fn setFileNamePart(out: *[12]u8, part: usize, val: ParsedValue) ParseError!void 
     if (part == 1) @memset(out[9..12], ' ');
 }
 
+fn setDirectoryPart(out: *[24]u8, part: usize, val: ParsedValue) ParseError!void {
+    switch (part) {
+        0 => {
+            out[0] = try expectU8(val);
+            if (out[0] > 16) return error.ValueOutOfRange;
+        },
+        1 => {
+            const text = switch (val) {
+                .text => |t| std.mem.trim(u8, t, "/"),
+                else => return error.SyntaxError,
+            };
+            if (text.len >= out.len - 1) return error.ValueOutOfRange;
+            for (text) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "_-./", c) == null) return error.SyntaxError;
+            @memset(out[1..], 0);
+            _ = std.ascii.upperString(out[1..], text);
+        },
+        else => return error.TooManyEntries,
+    }
+}
+
 fn parseDevEntry(
     table: *[16]DevAstEntry,
     token_count: *usize,
@@ -773,6 +808,21 @@ test "COMAST, and the channels without it" {
         try std.testing.expectError(bad[1], parsePar(text, both, null));
     }
     try std.testing.expectError(error.UnboundDriver, parsePar(base ++ "COMAST = 0,(COMDRB)", .{ .cktdra = .cktvio, .comdr = .{ .comuart, .none } }, null));
+}
+
+test "DRVDIR names the directory of the drivers" {
+    const binds: GenDriverBindings = .{ .cktdra = .loddrv };
+    const base = "CKTAST = (0x0100),(CKTDRA)\n";
+    const none = try parsePar(base, binds, null);
+    try std.testing.expectEqualStrings("\x00DRIVERS\x00", none.drvdir[0..9]);
+    const other = try parsePar(base ++ "DRVDIR = 11,\"/test/net_1\"\n", binds, null);
+    try std.testing.expectEqualStrings("\x0BTEST/NET_1\x00", other.drvdir[0..12]);
+    const off = try parsePar(base ++ "DRVDIR = 0,\"\"\n", binds, null);
+    try std.testing.expectEqual(@as(u8, 0), off.drvdir[1]);
+    try std.testing.expectError(error.ValueOutOfRange, parsePar("DRVDIR = 17,\"A\"\n", binds, null));
+    try std.testing.expectError(error.ValueOutOfRange, parsePar("DRVDIR = 0,\"ABCDEFGH/ABCDEFGH/ABCDEFGH\"\n", binds, null));
+    try std.testing.expectError(error.SyntaxError, parsePar("DRVDIR = 0,\"K:/A\"\n", binds, null));
+    try std.testing.expectError(error.TooManyEntries, parsePar("DRVDIR = 0,\"A\",\"B\"\n", binds, null));
 }
 
 test "SVCFN names the services file in FCB format" {

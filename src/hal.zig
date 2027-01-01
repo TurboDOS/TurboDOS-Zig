@@ -285,6 +285,38 @@ pub fn linkTryReceive(buf: []u8) ?usize {
     return impl.linkTryReceive(buf);
 }
 
+/// A device whose driver can come from a file (`LODDRV`).
+pub const DriverDevice = struct {
+    /// Where it is, for the board.
+    place: u32,
+    vendor: u16,
+    device: u16,
+    /// Class, subclass and programming interface.
+    class: u32,
+};
+
+pub const DriverLoad = union(enum) {
+    /// What the device is.
+    started: []const u8,
+    /// It is not a device for this driver.
+    refused,
+    /// Why.
+    failed: []const u8,
+};
+
+pub const driver_file = @import("drivers/driver_file.zig");
+
+/// The devices that have no driver yet.
+pub fn driverDevices() []const DriverDevice {
+    return if (build_options.has_loddrv) impl.driverDevices() else &.{};
+}
+
+/// Puts the driver in `file` into memory and starts it for `dev`. Only for a process:
+/// it waits with `delay`.
+pub fn driverLoad(file: []const u8, dev: *const DriverDevice, delay: DelayFn) DriverLoad {
+    return if (build_options.has_loddrv) impl.driverLoad(file, dev, delay) else .refused;
+}
+
 /// Ports for comm channels. `port` is an entry of `COMAST` in the `.PAR` file: the driver
 /// in the upper 4 bits, and which of its ports in the lower. One that isn't there is not
 /// `present`.
@@ -321,6 +353,12 @@ pub fn commSetPlaces(places: [2]u16) void {
 pub fn setDiskWaitHandler(handler: ?DiskWaitHandler) void {
     if (!build_options.has_disk) return;
     impl.setDiskWaitHandler(handler);
+}
+
+/// The first sector of the FAT volume that the boot loader read the system from, or
+/// null: the loader doesn't say. See `sysdsk.zig`.
+pub fn bootSector() ?*const [512]u8 {
+    return if (@hasDecl(impl, "bootSector")) impl.bootSector() else null;
 }
 
 pub fn diskCount() usize {
