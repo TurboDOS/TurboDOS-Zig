@@ -27,7 +27,7 @@
    - Commands never assume a drive is flat 8.3 CP/M. They probe drive capabilities through `libtdos` and adapt cleanly across:
      - **Level 0 — CP/M drives:** flat 8.3 FCBs, user areas `0..31`, no subdirectories, no timestamps.
      - **Level 1 — `FATDIR` drives (`FATMGR` FAT12/16 & `tdfsd` today):** 8.3 names with subdirectories (`T-41 FATDIR BL=0..7`), exact byte lengths (`T-44/45/48/49`), modification timestamps (`C-102` & `FATDIR BL=5`), FAT no-user-area mode (`DH = 0xFA` → `A}` prompt), and `tdfsd` hybrid mode (user areas `0..31` + user-0 subdirectories).
-     - **Level 2 — Native `VFS_*` drives (Phase 2 local FAT32 / exFAT & future `FT_MSG2`):** arbitrary-length UTF-8/LFN paths, 64-bit file sizes/offsets, handle-based bulk I/O (`ECALL 256..261`). Per `PLAN_TURBODOS_ZIG.md`, `VFS_*` returns `-ENOTSUP` (`-95`) on drives without LFN support and **never** silently shortens long filenames.
+     - **Level 2 — Native `VFS_*` drives (Phase 2 local FAT32 / exFAT & future `FT_MSG2`):** arbitrary-length UTF-8/LFN paths, 64-bit file sizes/offsets, handle-based bulk I/O (`ECALL 256..261`; reading on FAT drives works, see `TURBODOS_ZIG_FILES.md`). Per `PLAN_TURBODOS_ZIG.md`, `VFS_*` returns `-ENOTSUP` (`-95`) on drives without LFN support and **never** silently shortens long filenames.
 
 ---
 
@@ -60,7 +60,7 @@ Replace the hardcoded `tdfsd_fs` calls in `vfs.zig` with a per-drive `FsBackend`
   - FCB calls (`C-15..23`, `C-30`, `C-33..36`, `C-40`, `C-42`, `C-43`, `C-102`)
   - Exact byte-length calls (`T-44`, `T-45`, `T-48`, `T-49`) and `T-19` allocation info
   - Full `FATDIR` (`T-41`, `BL = 0..7`) — so `fat_fs` serves local `FATDIR` directly (setting `DH = 0xFA`) while `tdfsd_fs` forwards `T-41` to `tdfsd`
-  - Optional Phase 2 `VFS_*` calls (`256..261`: `VFS_OPEN`, `VFS_READ`, `VFS_WRITE`, `VFS_SEEK`, `VFS_CLOSE`, `VFS_READDIR`/`STAT`) returning `-ENOTSUP` (`-95`) when unsupported.
+  - Optional Phase 2 `VFS_*` calls (`256..261`: open, read, write, seek, close, control, see `TURBODOS_ZIG_FILES.md`) returning `-ENOTSUP` (`-95`) when unsupported.
 
 ### 3.2 Syscalls in `src/kernel/osntry.zig`
 User programs have `ECALL`/`INT 0x30` `0..241`. Complete the remaining calls used by UG5 & TurboDOS 1.45 utilities:
@@ -78,7 +78,7 @@ User programs have `ECALL`/`INT 0x30` `0..241`. Complete the remaining calls use
 | `250` (`TDOS_LOCK_DRIVE` / `T-25` Lock/Unlock Drive) | Locks (`DH = 0xFF`) or unlocks (`DH = 0x00`) a drive across overlapping partition aliases per IPG5 Chapter 5 (auto-unlocked on program exit, fault, abort, or session destroy; forwarded to remote masters for remote drives) | `FORMAT`, `TDFDISK`, `VERIFY`, `CHANGE`, `FIXDIR`, `FIXMAP` |
 | `T-41` local module registry (`PCPOWER `, `CONCTL  `, `SESCTL  `, `DISKIO  `, `SVCCTL  `, `DRVTBL  `, `FATDIR  `) | Routes local `T-41` calls to kernel modules (`PCPOWER ` shutdown, `CONCTL  ` 8-bit passthrough, `SESCTL  ` multi-session, `DISKIO  ` privileged raw block I/O, `SVCCTL  ` service manager, `DRVTBL  ` the drives of a session (`docs/TURBODOS_ZIG_DRIVES.md`), `FATDIR  ` local FAT drives) while forwarding remote `CH = 0x10 + drv` calls over `netreq`. **`DISKIO  ` vs `T-22`:** TurboDOS `T-22` (Physical Disk Access) operates per drive letter (so it cannot reach physical LBA 0 / MBR partition tables) and uses an 8086 16-bit `segment:offset` DMA packet; `TurboDOS-Zig` therefore keeps `T-25` (syscall `250`) per IPG5 for drive locking and exposes privileged whole-disk/partition raw sector read/write/flush through `T-41 "DISKIO  "` (base `48`, compiled out on diskless kernels) using a portable `usize` buffer pointer | `SHUTDOWN`, `SETATTN`, `SESSION`, `TDFDISK`, `FORMAT`, `SERVICE`, `DIR`, `CD`, `MKDIR`, `RMDIR`, `SET`, `RENAME` |
 | `31` (`DRV_DPB`), `262` (`TDOS_TFCN`) *(module `EMU86`)* | Disk parameter block; a T-function with its 8086 registers (`src/kernel/emu86.zig`) | `EMU86`, for `.CMD` programs |
-| `256..261` (`VFS_*`) *(Phase 2)* | Native handle/LFN/bulk I/O syscalls (`VFS_OPEN`, `READ`, `WRITE`, `SEEK`, `CLOSE`, `READDIR`/`STAT`) | Phase 2 LFN & FAT32/exFAT utilities |
+| `256..261` (`VFS_*`) *(Phase 2)* | Files and directories by path and handle, with long names: open, read, write (not yet), seek, close, control (`docs/TURBODOS_ZIG_FILES.md`) | Phase 2 LFN & FAT32/exFAT utilities |
 
 ### 3.3 Full `FATDIR` (`T-41`) Subfunctions (`BL = base + 0..7`)
 Match IPG5 (`FATDIR Module`) verbatim:
