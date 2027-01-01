@@ -41,6 +41,7 @@ TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # agai
 sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=1M conv=fsync    # sdX: the stick. All on it is lost
 python3 tests/run_pc.py                         # starts the image in QEMU, TDFSD_BIN as above (needs ovmf)
 python3 tests/run_usb.py                        # USB devices, and other sticks (needs mtools, dosfstools, sfdisk)
+python3 tests/run_drivers.py                    # drivers in files (needs mtools)
 ```
 
 The stick has one FAT32 partition of 71 MB, with the system in the file `OSMASTER.SYS`, the name from the Implementor's Guide, and the loader for UEFI in `EFI/BOOT/BOOTX64.EFI`. For a new system copy that file (`zig-out/bin/OSMASTER.SYS`) to the stick, on any computer, or in TurboDOS with `COPY OSMASTER.SYS K:`. Keep a second stick: a stick whose copy was interrupted doesn't start.
@@ -59,6 +60,7 @@ Both only write to the USB stick that they lie on, or that is named. They refuse
 - **Keyboard (`KBDPS2`)** `src/drivers/i8042.zig`: PS/2 and the built-in keyboards of most laptops, US keys. The mouse is off.
 - **USB (`USBXHC`, `USBMGR`)** `src/drivers/xhci.zig`: the USB 3 controllers (xHCI, two at most, as AMD chips have), with keyboards (`KBDUSB`), sticks (`DSKUSB`) and serial adapters (`COMUSB`), also behind hubs. The drivers are the same as on the Pano, see there for sticks. The first FAT volume of the first stick is drive K:, which is the stick that started the PC when it is the only one, and that of a second stick L:. There is no driver for USB 2 controllers (EHCI): on a PC of about 2012, use the blue USB 3 plugs. The PC can start from a stick in another plug, but then it is no drive. If a PC stops while USB starts, `zig build stick -Dgen=sys/PCSLV.GEN -Dtrace_usb=true` makes a system that names each step, and counts ticks and interrupts in the top right corner.
 - **Network (`CKTE1K`)** `src/drivers/intel_eth.zig`: Intel 82579LM, 82579V and 82574L. The PC names its card at the start, or the Ethernet chips it has when it knows none of them. tdfsd has to be on the same Ethernet segment (`ether = INTERFACE` in its configuration).
+- **Drivers in files (`LODDRV`)** `src/kernel/drvmgr.zig`: when no driver in the system knows the Ethernet chip, one is loaded from the directory `DRIVERS` on the stick. Such a file works with every later kernel. Now there is only `CKTE1K.DRV` (`zig build drivers`), for a system without `CKTE1K`. See `docs/TURBODOS_ZIG_DRIVERS.md`.
 - **Ethernet on USB (`CKTUSB`)** `src/drivers/usb_eth.zig`: for a PC without an Ethernet chip that `CKTE1K` knows. It drives adapters that have the common CDC-ECM protocol, also when that isn't their first configuration. Realtek's RTL8157 (0bda:8157) works. From what others report the RTL8153 and 8156 and ASIX's AX88179A should too, but not the older AX88179. The PC names the adapter when it finds it, and says so when it can't use it. One adapter, which can also be plugged in later.
 - **COM1 (`CONUART`)** has the same console when the PC has a COM1.
 - There is no driver for the internal disk, so nothing on it can change.

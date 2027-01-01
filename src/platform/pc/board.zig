@@ -1,6 +1,6 @@
 //! PC platform wiring (x86-64): PVH boot, 8259 PIC, 8254 timer, COM1 and an
 //! Ethernet card: virtio-net (`CKTVIO`, QEMU's `-machine pc` or `q35`) or one of
-//! Intel's (`CKTE1K`). A real PC starts from a stick (`stickboot.S`), and has the
+//! Intel's (`CKTE1K`), or one whose driver is in a file (`LODDRV`). A real PC starts from a stick (`stickboot.S`), and has the
 //! console on its screen (`CONVGA`) and keyboard (`KBDPS2`) too. COM1 may be
 //! missing then.
 //!
@@ -21,6 +21,8 @@ const dtb = @import("../../drivers/dtb.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const virtio_net = @import("../../drivers/virtio_net.zig");
 const intel_eth = @import("../../drivers/intel_eth.zig");
+const net_port = @import("../../drivers/net_port.zig");
+const driver_file = @import("../../drivers/driver_file.zig");
 const usb_eth = @import("../../drivers/usb_eth.zig");
 const vga = @import("../../drivers/vga_text.zig");
 const kbd = @import("../../drivers/i8042.zig");
@@ -63,8 +65,13 @@ pub const fault_names = [3][]const u8{ "vector", "rip", "cr2" };
 
 pub const console_size = if (build_options.has_convga) .{ vga.COLS, vga.ROWS } else .{ 80, 24 };
 
-/// The driver behind the network circuit, unless an adapter on USB is.
-const nic = if (build_options.has_ckte1k) intel_eth else virtio_net;
+const abi = net_port.abi;
+/// The circuit's card has a driver with the interface of `driver_abi.zig`.
+const has_net_port = build_options.has_ckte1k or build_options.has_loddrv;
+/// The drivers of this kind that are linked in. Each is asked before those in files.
+const linked_in = if (build_options.has_ckte1k) [_]*const abi.Info{&intel_eth.info} else [0]*const abi.Info{};
+/// What is behind the network circuit, unless an adapter on USB is.
+const nic = if (has_net_port) net_port else virtio_net;
 
 const VGA_TEXT: usize = 0xB_8000;
 const COM1: u16 = 0x3F8;
@@ -180,12 +187,6 @@ fn silencePciDevice(bus: u8, devfn: u8, id: u32) void {
     pciWriteOn(bus, devfn, 0x04, command | 0x0400);
 }
 
-fn reportEthernet(bus: u8, devfn: u8, id: u32) void {
-    if (pciReadOn(bus, devfn, 0x08) >> 16 != 0x0200) return;
-    var buf: [80]u8 = undefined;
-    writePolled(std.fmt.bufPrint(&buf, "  this PC has {x:0>4}:{x:0>4}\r\n", .{ id & 0xFFFF, id >> 16 }) catch return);
-}
-
 fn uartRead(base: usize, offset: usize) u8 {
     return port.in8(@intCast(base + offset));
 }
@@ -278,14 +279,14 @@ pub fn init(_: usize, start_info: usize) void {
         uart.enableRxInterrupt();
     }
 
-    if (build_options.has_ckte1k) eachPciDevice(silencePciDevice);
+    if (has_net_port) eachPciDevice(silencePciDevice);
     if (build_options.has_kbdps2) {
         if (kbd.init(.{ .in8 = readPort, .out8 = writePort, .delayUs = delayUs, .typed = deviceTyped })) {
             pic.enableIrq(KEYBOARD_IRQ);
         } else writePolled("No keyboard controller (8042) in this PC\r\n");
     }
     if (build_options.has_cktvio) initLink();
-    if (build_options.has_ckte1k) initIntelEthernet();
+    if (build_options.has_ckte1k) initLinkedIn();
     if (build_options.has_disk_virtio) initDisks();
     if (build_options.has_rndmgr) initRandom();
     if (build_options.has_comuart) initSerialPorts();
@@ -361,33 +362,178 @@ fn writePort(number: u16, val: u8) void {
     port.out8(number, val);
 }
 
-fn initIntelEthernet() void {
-    const found = intel_eth.init(.{
-        .pciRead = pciRead,
-        .pciWrite = pciWrite,
-        .mapMmio = mmu.mapDevice,
-        .virtToPhys = virtToPhys,
-        .delayUs = delayUs,
-        .disableInterrupts = irqDisable,
-        .restoreInterrupts = irqRestore,
-    }) catch |err| {
+// --- Drivers with the interface of `driver_abi.zig` ---
+
+const driver_kernel: abi.Kernel = .{
+    .message = driverMessage,
+    .fatal = driverFatal,
+    .delayUs = driverDelay,
+    .disableInterrupts = driverIrqDisable,
+    .restoreInterrupts = driverIrqRestore,
+    .pciRead = driverPciRead,
+    .pciWrite = driverPciWrite,
+    .mapDevice = driverMapDevice,
+    .virtToPhys = driverVirtToPhys,
+};
+
+/// The driver that has the card, or that is being started.
+var driver_name: [8]u8 = @splat(' ');
+/// Its memory, when it came from a file.
+var driver_memory: []const u8 = &.{};
+/// Set while a process starts a driver: then long waits leave the CPU to others.
+var driver_sleep: ?hal.DelayFn = null;
+/// Where a driver's message goes while it starts. It is for who has asked for that.
+var driver_told: [120]u8 = undefined;
+var driver_told_len: ?usize = null;
+
+fn driverMessage(text: [*]const u8, len: u32) callconv(.c) void {
+    if (driver_told_len != null) {
+        const n = @min(len, driver_told.len);
+        @memcpy(driver_told[0..n], text[0..n]);
+        driver_told_len = n;
+        return;
+    }
+    writePolled(abi.textOf(&driver_name));
+    writePolled(": ");
+    writePolled(text[0..len]);
+    writePolled("\r\n");
+}
+
+fn driverFatal(text: [*]const u8, len: u32) callconv(.c) noreturn {
+    fail("driver {s}: {s}", .{ abi.textOf(&driver_name), text[0..@min(len, 100)] });
+}
+
+fn driverDelay(us: u32) callconv(.c) void {
+    const us_per_tick = 1_000_000 / TICK_HZ;
+    const sleep = driver_sleep orelse return delayUs(us);
+    if (us < us_per_tick / 4) return delayUs(us);
+    sleep(us / us_per_tick + 2); // the first tick can come at once
+}
+
+fn driverIrqDisable() callconv(.c) usize {
+    return irqDisable();
+}
+
+fn driverIrqRestore(state: usize) callconv(.c) void {
+    irqRestore(state);
+}
+
+fn driverPciRead(place: u32, offset: u32) callconv(.c) u32 {
+    const irqs = irqDisable();
+    defer irqRestore(irqs);
+    return pciReadOn(@truncate(place >> 8), @truncate(place), @truncate(offset));
+}
+
+fn driverPciWrite(place: u32, offset: u32, val: u32) callconv(.c) void {
+    const irqs = irqDisable();
+    defer irqRestore(irqs);
+    pciWriteOn(@truncate(place >> 8), @truncate(place), @truncate(offset), val);
+}
+
+fn driverMapDevice(phys: u64, len: u32) callconv(.c) usize {
+    return mmu.mapDevice(phys, len) orelse 0;
+}
+
+fn driverVirtToPhys(addr: usize) callconv(.c) u64 {
+    return virtToPhys(addr);
+}
+
+var net_devices: [8]hal.DriverDevice = undefined;
+var net_device_count: usize = 0;
+
+fn noteEthernet(bus: u8, devfn: u8, id: u32) void {
+    const class = pciReadOn(bus, devfn, 0x08) >> 8;
+    if (class >> 8 != 0x0200 or net_device_count == net_devices.len) return;
+    net_devices[net_device_count] = .{
+        .place = @as(u32, bus) << 8 | devfn,
+        .vendor = @truncate(id),
+        .device = @truncate(id >> 16),
+        .class = class,
+    };
+    net_device_count += 1;
+}
+
+/// The Ethernet cards on the PCI bus, when none of them has a driver yet.
+pub fn driverDevices() []const hal.DriverDevice {
+    if (!has_net_port or nic.isAvailable()) return &.{};
+    net_device_count = 0;
+    eachPciDevice(noteEthernet);
+    return net_devices[0..net_device_count];
+}
+
+/// Returns the driver's answer, 0 when it has taken the device.
+fn startDriver(name: *const [8]u8, entry: abi.Entry, dev: *const hal.DriverDevice) i32 {
+    driver_name = name.*;
+    var packet: abi.Start = .{
+        .place = dev.place,
+        .vendor = dev.vendor,
+        .device = dev.device,
+        .class = dev.class,
+        .kernel = &driver_kernel,
+    };
+    const answer = net_port.start(entry, &packet);
+    if (answer != 0) return answer;
+    net_model = packet.model;
+    if (net_port.irq() != 0) pic.enableIrq(net_port.irq());
+    net_port.enable();
+    return 0;
+}
+
+var net_model: [28]u8 = @splat(0);
+
+fn describeCard(buf: []u8) []const u8 {
+    const m = net_port.macAddress();
+    return std.fmt.bufPrint(buf, "{s}, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, IRQ {d}, {s}", .{
+        abi.textOf(&net_model), m[0],                                          m[1], m[2], m[3], m[4], m[5],
+        net_port.irq(),         if (net_port.linkUp()) "link up" else "no link yet",
+    }) catch "";
+}
+
+fn initLinkedIn() void {
+    for (driverDevices()) |*dev| for (linked_in) |info| {
+        if (startDriver(&info.name, info.entry, dev) != 0) continue;
+        var buf: [120]u8 = undefined;
+        writePolled("Ethernet: ");
+        writePolled(describeCard(&buf));
+        return writePolled("\r\n");
+    };
+    writePolled("No Ethernet chip that CKTE1K knows\r\n");
+    for (net_devices[0..net_device_count]) |dev| {
         var buf: [80]u8 = undefined;
-        writePolled(std.fmt.bufPrint(&buf, "The Ethernet chip doesn't start: {s}\r\n", .{@errorName(err)}) catch "");
-        return;
-    };
-    const model = found orelse {
-        writePolled("No Ethernet chip that CKTE1K knows\r\n");
-        eachPciDevice(reportEthernet);
-        if (build_options.has_cktusb) writePolled("A USB Ethernet adapter will do\r\n");
-        return;
-    };
-    var buf: [120]u8 = undefined;
-    const m = intel_eth.macAddress();
-    writePolled(std.fmt.bufPrint(&buf, "Ethernet: Intel {s}, address {x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}, IRQ {d}, {s}\r\n", .{
-        model.name,               m[0], m[1], m[2], m[3], m[4], m[5],
-        intel_eth.irq(),          if (intel_eth.linkUp()) "link up" else "no link yet",
-    }) catch "");
-    if (intel_eth.irq() != 0) pic.enableIrq(intel_eth.irq());
+        writePolled(std.fmt.bufPrint(&buf, "  this PC has {x:0>4}:{x:0>4}\r\n", .{ dev.vendor, dev.device }) catch "");
+    }
+    if (build_options.has_cktusb) writePolled("A USB Ethernet adapter will do\r\n");
+}
+
+/// Starts the driver in `file` for a device. What it answers is good until the next call.
+pub fn driverLoad(file: []const u8, dev: *const hal.DriverDevice, sleep: hal.DelayFn) hal.DriverLoad {
+    const h = driver_file.check(file) catch |err| return .{ .failed = driver_file.describe(err) };
+    driver_file.checkInterface(h.kind, h.major, h.minor) catch |err| return .{ .failed = driver_file.describe(err) };
+    if (net_port.isAvailable()) return .{ .failed = "there is a network card already" };
+
+    const pages = std.mem.alignForward(usize, h.memory_size, mmu.PAGE_SIZE) / mmu.PAGE_SIZE;
+    const got = page_alloc.?(pages) orelse return .{ .failed = "not enough memory" };
+    // Only there can the CPU execute it, see mmu.zig.
+    const phys = mmu.virtToPhys(@intFromPtr(got));
+    if (phys + h.memory_size > mmu.BOOT_RAM) {
+        page_free.?(got, pages);
+        return .{ .failed = "no memory below 1 GB" };
+    }
+    const memory = @as([*]align(4096) u8, @ptrFromInt(mmu.KERNEL_OFFSET + phys))[0..h.memory_size];
+    const entry = driver_file.place(file, &h, memory);
+
+    driver_memory = memory;
+    driver_sleep = sleep;
+    driver_told_len = 0;
+    const answer = startDriver(&h.name, @ptrFromInt(entry), dev);
+    const told = driver_told[0..driver_told_len.?];
+    driver_told_len = null;
+    driver_sleep = null;
+    if (answer == 0) return .{ .started = describeCard(&driver_told) };
+    driver_memory = &.{};
+    page_free.?(got, pages);
+    if (answer == abi.ERR_REFUSED) return .refused;
+    return .{ .failed = if (told.len > 0) told else "the device doesn't start" };
 }
 
 fn initSerialPorts() void {
@@ -483,8 +629,8 @@ fn showHeartbeat() void {
     var buf: [40]u8 = undefined;
     const usb_irq = if (usb_count > 0) usb_pci[0].irq else 0;
     const usb_n = irq_total[usb_irq];
-    const net_n = irq_total[intel_eth.irq() & 15];
-    const text = std.fmt.bufPrint(&buf, " {x:0>4} {d}:{x:0>6} {d}:{x:0>6}", .{ @as(u16, @truncate(tick_counter)), usb_irq, usb_n & 0xFFFFFF, intel_eth.irq(), net_n & 0xFFFFFF }) catch return;
+    const net_n = irq_total[nic.irq() & 15];
+    const text = std.fmt.bufPrint(&buf, " {x:0>4} {d}:{x:0>6} {d}:{x:0>6}", .{ @as(u16, @truncate(tick_counter)), usb_irq, usb_n & 0xFFFFFF, nic.irq(), net_n & 0xFFFFFF }) catch return;
     vga.corner(text);
 }
 
@@ -691,7 +837,7 @@ fn tick() void {
     if (build_options.trace_usb and build_options.has_convga) showHeartbeat();
     if (build_options.has_convga) vga.show();
     // Also here, for a PC whose firmware gave the card no interrupt.
-    if (build_options.has_ckte1k and intel_eth.handleInterrupt()) {
+    if (has_net_port and nic.handleInterrupt()) {
         if (link_handler) |h| h();
     }
     if (build_options.has_usbmgr) {
@@ -717,7 +863,7 @@ fn serveLine(irq: usize) bool {
         }
     }
     if (build_options.has_kbdps2 and irq == KEYBOARD_IRQ and kbd.handleInterrupt()) woke = true;
-    if (build_options.has_ckte1k and irq != 0 and irq == intel_eth.irq() and intel_eth.handleInterrupt()) {
+    if (has_net_port and irq != 0 and irq == nic.irq() and nic.handleInterrupt()) {
         if (link_handler) |h| {
             h();
             woke = true;
@@ -760,7 +906,7 @@ fn poll(from_user: bool) usize {
     for (0..16) |irq| woke = serveLine(irq) or woke;
     // These may have no line that the kernel knows.
     if (build_options.has_usbmgr and xhci.handleInterrupt()) woke = true;
-    if (build_options.has_ckte1k and intel_eth.irq() == 0 and intel_eth.handleInterrupt()) {
+    if (has_net_port and nic.irq() == 0 and nic.handleInterrupt()) {
         if (link_handler) |h| {
             h();
             woke = true;
@@ -789,7 +935,7 @@ fn handleIrq(irq: usize, from_user: bool) usize {
 
     irq_total[irq] +%= 1;
     const woke = serveLine(irq);
-    if (!woke and ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and isUsbIrq(irq)))) guardLine(irq);
+    if (!woke and ((has_net_port and irq == nic.irq()) or (build_options.has_usbmgr and isUsbIrq(irq)))) guardLine(irq);
     pic.endOfInterrupt(irq);
     return if (from_user and woke) leaveToUser() else 0;
 }
@@ -853,6 +999,10 @@ export fn trapDispatch(tf: *cpu.TrapFrame) callconv(.c) usize {
     }
 
     var buf: [160]u8 = undefined;
+    const at = @intFromPtr(driver_memory.ptr);
+    if (tf.rip >= at and tf.rip < at + driver_memory.len) {
+        writePolled(std.fmt.bufPrint(&buf, "\r\nIn the driver {s}, at 0x{x}:", .{ abi.textOf(&driver_name), tf.rip - at }) catch "");
+    }
     const msg = std.fmt.bufPrint(
         &buf,
         "\r\n[TRAP] unhandled exception vector={d} err=0x{x} rip=0x{x} cr2=0x{x}\r\n",
@@ -1041,11 +1191,12 @@ pub fn timebaseFrequency() u64 {
 /// The circuit is an adapter on USB: the PC has no card that `nic` drives. It may
 /// be plugged in later.
 fn onUsb() bool {
-    return build_options.has_cktusb and (!build_options.has_ckte1k or !intel_eth.isAvailable());
+    return build_options.has_cktusb and (!has_net_port or !nic.isAvailable());
 }
 
 pub fn linkAvailable() bool {
-    return build_options.has_circuit and (onUsb() or nic.isAvailable());
+    // With LODDRV, the card's driver comes later.
+    return build_options.has_circuit and (build_options.has_loddrv or onUsb() or nic.isAvailable());
 }
 
 pub fn linkMac() [6]u8 {
@@ -1055,7 +1206,7 @@ pub fn linkMac() [6]u8 {
 
 pub fn linkCable() ?bool {
     if (onUsb()) return usb_eth.linkUp();
-    return if (build_options.has_ckte1k) intel_eth.linkUp() else null;
+    return if (has_net_port) nic.linkUp() else null;
 }
 
 pub fn linkSend(frame: []const u8) bool {
@@ -1161,6 +1312,7 @@ pub fn bootEntropy() u32 {
 
 pub fn shutdown() noreturn {
     _ = disableInterrupts();
+    if (has_net_port) nic.stop();
     uart.flushPolled();
     if (!cpu.isVirtual()) writePolled("\r\nThe computer can be switched off now.\r\n");
     powerOff();
@@ -1178,8 +1330,13 @@ pub fn panicHalt(msg: []const u8, ret_addr: ?usize) noreturn {
     powerOff();
 }
 
+var page_alloc: ?hal.PageAllocFn = null;
+var page_free: ?hal.PageFreeFn = null;
+
 pub fn mmuSetPageAllocator(alloc: hal.PageAllocFn, free: hal.PageFreeFn) void {
     mmu.setPageAllocator(alloc, free);
+    page_alloc = alloc;
+    page_free = free;
 }
 
 pub fn mmuCreateUser(tpa_size: usize) !UserMmu {

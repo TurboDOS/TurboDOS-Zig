@@ -86,6 +86,31 @@ pub fn get(index: usize, out: *Entry) bool {
     return call(base, 0, @intCast(index), @ptrCast(out)).al == 0;
 }
 
+pub const DriverState = enum(u8) { not_needed = 0, running = 1, failed = 2, _ };
+
+/// A driver in a file.
+pub const DriverEntry = extern struct {
+    name: [8]u8 = @splat(' '),
+    version: [8]u8 = @splat(0),
+    state: DriverState = .not_needed,
+    reserved: u8 = 0,
+    vendor: u16 = 0,
+    device: u16 = 0,
+    reserved2: [2]u8 = @splat(0),
+    text: [64]u8 = @splat(0),
+    unused: [40]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(DriverEntry) != 128) @compileError("DriverEntry must be 128 bytes");
+}
+
+/// The driver with this place in the list, from 0.
+pub fn getDriver(index: usize, out: *DriverEntry) bool {
+    const base = lookup() orelse return false;
+    return call(base + 4, 0, @intCast(index), @ptrCast(out)).al == 0;
+}
+
 pub fn control(op: Operation, index: usize) Result {
     const base = lookup() orelse return .none;
     return @enumFromInt(call(base + 1, @intFromEnum(op), @intCast(index), null).al);
