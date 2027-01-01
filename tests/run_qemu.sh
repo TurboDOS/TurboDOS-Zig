@@ -1003,13 +1003,13 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         os.makedirs(os.path.join(drv_a, "SUB.OLD"), exist_ok=True)
         out = run_cmd(qemu_proc, buf, "DIR", "0A}", 12.0, name)
         assert "SUB.OLD  <DIR>" in out, f"{name} wide DIR truncated SUB.OLD:\n{out}"
-        out = run_cmd(qemu_proc, buf, "DIR ;D", "0A}", 12.0, name)
-        assert "SUB.OLD       <DIR>" in out, f"{name} detailed DIR ;D truncated SUB.OLD:\n{out}"
+        out = run_cmd(qemu_proc, buf, "DIR SUB.* ;D", "0A}", 12.0, name)
+        assert re.search(r"<DIR> +20\d\d-\d\d-\d\d \d\d:\d\d  SUB\.OLD\r", out), f"{name} detailed DIR ;D truncated SUB.OLD:\n{out}"
         os.rmdir(os.path.join(drv_a, "SUB.OLD"))
         out = run_cmd(qemu_proc, buf, "DIR SUB", "0A}", 12.0, name)
         assert "Directory of A:/SUB" in out and "SUBHI   .TXT" in out, f"{name} DIR SUB output mismatch:\n{out}"
         out = run_cmd(qemu_proc, buf, "DIR A:/SUB/*.TXT ;D", "0A}", 12.0, name)
-        assert "Directory of A:/SUB" in out and "SUBHI   .TXT" in out and re.search(r"20\d\d-\d\d-\d\d\s+\d\d:\d\d", out), f"{name} DIR A:/SUB/*.TXT ;D mismatch:\n{out}"
+        assert "Directory of A:/SUB" in out and re.search(r"20\d\d-\d\d-\d\d \d\d:\d\d  SUBHI\.TXT", out), f"{name} DIR A:/SUB/*.TXT ;D mismatch:\n{out}"
         out = run_cmd(qemu_proc, buf, "TYPE SUB/SUBHI.TXT", "0A}", 12.0, name)
         assert "Hello inside SUB!" in out, f"{name} TYPE SUB/SUBHI.TXT mismatch:\n{out}"
 

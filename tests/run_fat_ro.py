@@ -451,7 +451,7 @@ def run_arch_suite(
         out = sess.run_cmd("SHOW B:PUBLIC.TXT", expect_prompt=b"B}")
         assert "PUBLIC  .TXT" in out and "Global" in out, f"{label}: SHOW B:PUBLIC.TXT failed:\n{out}"
         out = sess.run_cmd("DIR ;D", expect_prompt=b"B}")
-        assert "SUB.OLD" in out and "README  .TXT" in out and "PUBLIC  .TXT" in out and "<DIR>" in out, f"{label}: DIR B: ;D failed:\n{out}"
+        assert all(x in out for x in ("SUB.OLD", "README.TXT", "PUBLIC.TXT", "<DIR>")), f"{label}: DIR B: ;D failed:\n{out}"
         out = sess.run_cmd("DIR SUB/DEEP", expect_prompt=b"B}")
         assert "NESTED  .TXT" in out, f"{label}: DIR SUB/DEEP failed:\n{out}"
 

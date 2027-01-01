@@ -6,7 +6,9 @@ the other sessions. This is what commands like `MOUNT`, and a log-on that limits
 can reach, need. Before, the drives and `SRHDRV` of the `.PAR` file held for the whole machine
 until the next build.
 
-There is no command for it yet. `LOGON` and `LOGOFF` don't use it either.
+The command is `MOUNT` (User's Guide, chapter 5, in TurboDOS86), and `DIR` shows where a drive
+is. Both are C sources that the Z80 and the 8086 share, see `src/user/cmds/README.md`. `LOGON`
+and `LOGOFF` don't use the module yet.
 
 ## How it works
 
