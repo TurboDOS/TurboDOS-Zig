@@ -413,7 +413,7 @@ def run_arch_rw_suite(
             time.strftime("%Y-%m-%d", time.localtime()),
             time.strftime("%Y-%m-%d", time.gmtime()),
         }
-        m_dt = re.search(r"EXACT\s*\.BIN\s+\d+\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})", out)
+        m_dt = re.search(r" 36 +(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})  EXACT\.BIN", out)
         assert m_dt is not None, f"{label}: DIR B:EXACT.BIN ;D missing timestamp:\n{out}"
         assert m_dt.group(1) != "1980-01-01" and m_dt.group(1) in valid_dates, (
             f"{label}: DIR B:EXACT.BIN ;D wrong date {m_dt.group(1)} (expected one of {valid_dates}):\n{out}"

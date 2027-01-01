@@ -110,7 +110,8 @@ src/user/
 │   ├── date.zig                   # CP/M days <-> YYYY-MM-DD (1948..2099 / 2-digit 1978..2077) & DOS FAT dates
 │   ├── libtdos.zig                # Umbrella module re-exporting all submodules
 │   └── c/                         # Minimal C shim ONLY for libc / STRESRV / TCC (Step 1.7)
-└── cmd/                           # Portable Zig utilities compiled to .R64, .R32, .X64 (and later .A64)
+├── cmd/                           # Portable Zig utilities compiled to .R64, .R32, .X64 (and later .A64)
+└── cmds/                          # DIR and MOUNT in C, one source with the Z80 and the 8086 (see its README.md)
 ```
 
 ### Shared UG5 Prompt & Wildcard Engine (`libtdos/prompt.zig`)
@@ -131,9 +132,10 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 
 | Command | UG5 Syntax & Options | CP/M & FAT/`tdfsd` Behavior (Wave 1, `/` paths) | Phase 2 `VFS_*` / LFN Behavior |
 |---|---|---|---|
-| **`DIR`** | `DIR {[d:][path/]filespec} {;D} {;L}` | On CP/M: alphabetized listing, attributes, sizes, free space, `;L` to printer. On FAT/`tdfsd` (user 0): uses `FATDIR BL=5` (+ `C-102` fallback), lists `<DIR>` first, shows directory header & subdir count, accepts `/` paths (`DIR SUB`, `DIR B:/FOO/*.TXT`, `DIR ..`) without changing CWD, `;D` shows 4-digit modification date/time, `;L` prints. UG5 errors (`Directory not found`, `No directories on this drive`). | Uses `VFS_READDIR` for full LFNs, 64-bit sizes, and timestamps |
+| **`DIR`** | `DIR {[d:][path/]filespec} {;D} {;L}` | On CP/M: alphabetized listing, attributes, sizes, free space, `;L` to printer. On FAT/`tdfsd` (user 0): uses `FATDIR BL=5` (+ `C-102` fallback), lists `<DIR>` first, shows directory header & subdir count, accepts `/` paths (`DIR SUB`, `DIR B:/FOO/*.TXT`, `DIR ..`) without changing CWD, `;D` shows 4-digit modification date/time, `;L` prints. UG5 errors (`Directory not found`, `No directories on this drive`). Now in C, one source with the Z80 and the 8086 (`src/user/cmds/`), with the file system and local or remote in the heading | Uses `VFS_READDIR` for full LFNs, 64-bit sizes, and timestamps |
 | **`CD`** | `CD {d:}path` / `CD {d:}` | Changes directory via `FATDIR BL=0` (accepts `/` paths, `.`, `..`) or displays `<D>:<path>` (with `/`) via `FATDIR BL=1`. CP/M drives print `"Not a FAT drive."` (matching UG5). | Long directory names via `VFS_*` |
 | **`MKDIR`** | `MKDIR {d:}path` | Creates directory via `FATDIR BL=3` (`/` paths); distinct UG5/FATDIR errors (`AL=3` path not found, `AL=5` exists/full/R-O, `0xFF` no directories). | LFN directories via `VFS_*` |
+| **`MOUNT`** | `MOUNT O: AS A: ON node {;M}`, `MOUNT O: OFFLINE`, `DISPLAY`, `RESTORE` | Changes the drives of the session through the T-41 module `DRVTBL` (`TURBODOS_ZIG_DRIVES.md`). One C source with the Z80 and the 8086 (`src/user/cmds/`) | Unchanged |
 | **`RMDIR`** | `RMDIR {d:}path` | Removes empty directory via `FATDIR BL=4` (`/` paths); distinct errors (`AL=3` not found, `AL=5` not empty / in use / R-O, `0xFF` no directories). | LFN directories via `VFS_*` |
 | **`TYPE`** | `TYPE [d:][path/]filename {;L}` | Displays file via `C-15`/`C-20` (stops at `^Z` on CP/M; exact byte length via `T-44`/`T-49` on FAT/`tdfsd`), supports `/` paths and `;L` (print to list device via `C-5`). | Opens LFN paths via `VFS_OPEN`/`VFS_READ` |
 | **`DELETE`** | `DELETE {[d:][path/]filespec} {;N\|;Y}` | Uses shared `libtdos/prompt.zig` (`;N`, `;Y`, `"Ambiguous filename..."`, `*` prompt when no name given). Per-file prompt is `"Ok to delete (y/n)? "`. Read-only files print `"<filename> read-only, not deleted"` (never `"File not found"` or silent skip). Supports `/` paths, `FATDIR BL=5` cursor on FAT/`tdfsd`, and >256-file batched scan on CP/M. | LFN paths & wildcards via `VFS_*` |

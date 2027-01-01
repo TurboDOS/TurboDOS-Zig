@@ -612,7 +612,6 @@ pub fn build(b: *std.Build) void {
             .{ .name = "MKDIR", .src = "src/user/cmd/mkdir.zig" },
             .{ .name = "RMDIR", .src = "src/user/cmd/rmdir.zig" },
             .{ .name = "DATE", .src = "src/user/cmd/date.zig" },
-            .{ .name = "DIR", .src = "src/user/cmd/dir.zig" },
             .{ .name = "TYPE", .src = "src/user/cmd/type.zig" },
             .{ .name = "DELETE", .src = "src/user/cmd/delete.zig" },
             .{ .name = "RENAME", .src = "src/user/cmd/rename.zig" },
@@ -635,6 +634,42 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
             .{ .name = "SERIALD", .src = "src/user/cmd/seriald.zig" },
         };
+
+        // The commands that are one C source for the Z80, the 8086 and here (src/user/cmds/README.md).
+        for ([_]TestProg{
+            .{ .name = "DIR", .src = "dir.c" },
+            .{ .name = "MOUNT", .src = "mount.c" },
+        }) |prog| {
+            const mod = b.createModule(.{ .target = user_target, .optimize = .ReleaseSmall, .strip = true });
+            mod.addIncludePath(b.path("src/user/cmds"));
+            mod.addIncludePath(b.path("src/user/libtdos/include"));
+            mod.addCSourceFiles(.{
+                .root = b.path("src/user/cmds"),
+                .files = &.{ "crt.c", prog.src },
+                .flags = &.{
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-std=c11",
+                    "-Oz",
+                    "-Wall",
+                    "-Werror",
+                    "-Wno-unused-function",
+                    "-fno-stack-protector",
+                    "-fno-asynchronous-unwind-tables",
+                    "-ffunction-sections",
+                    "-fdata-sections",
+                },
+            });
+            const c_exe = b.addExecutable(.{
+                .name = std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ prog.name, user_ext }) catch @panic("OOM"),
+                .root_module = mod,
+            });
+            c_exe.link_gc_sections = true;
+            c_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
+            const install = b.addInstallArtifact(c_exe, .{});
+            b.getInstallStep().dependOn(&install.step);
+            cmds_step.dependOn(&install.step);
+        }
 
         // What the servers for sessions over the network share.
         const remote_mod = b.createModule(.{
@@ -1102,13 +1137,6 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = .Debug,
     });
-    const dir_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/user/cmd/dir.zig"),
-        .target = b.graph.host,
-        .optimize = .Debug,
-    });
-    dir_test_mod.addImport("libtdos", libtdos_host_mod);
-    const dir_tests = b.addTest(.{ .root_module = dir_test_mod });
     const delete_test_mod = b.createModule(.{
         .root_source_file = b.path("src/user/cmd/delete.zig"),
         .target = b.graph.host,
@@ -1192,7 +1220,6 @@ pub fn build(b: *std.Build) void {
     const run_virtio_blk_tests = b.addRunArtifact(virtio_blk_tests);
     const run_prompt_tests = b.addRunArtifact(prompt_tests);
     const run_mbr_tests = b.addRunArtifact(mbr_tests);
-    const run_dir_tests = b.addRunArtifact(dir_tests);
     const run_delete_tests = b.addRunArtifact(delete_tests);
     const run_rename_tests = b.addRunArtifact(rename_tests);
     const run_copy_tests = b.addRunArtifact(copy_tests);
@@ -1269,7 +1296,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_virtio_blk_tests.step);
     test_step.dependOn(&run_prompt_tests.step);
     test_step.dependOn(&run_mbr_tests.step);
-    test_step.dependOn(&run_dir_tests.step);
     test_step.dependOn(&run_delete_tests.step);
     test_step.dependOn(&run_rename_tests.step);
     test_step.dependOn(&run_copy_tests.step);
