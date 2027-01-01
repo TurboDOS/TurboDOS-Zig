@@ -112,6 +112,19 @@ What differs from TurboDOS 86:
 
 RV32 on a VexRiscv core in the FPGA of a Pano Logic G1 with 32 MB of RAM. Timer, screen, USB host controller, console registers and Ethernet (`CKTPAN`, `src/drivers/pano_eth.zig`) are at fixed addresses, so there is no device tree, SBI firmware or PLIC. The FPGA design, its register description and a simulator that runs this kernel are in a separate private repository. On a Pano it runs with its screen, USB keyboard and Ethernet. The console is on the screen (`CONVGA`, `src/drivers/pano_vga.zig`): 80 x 30 characters of code page 437, driven by a VT100 with ANSI colours (`src/drivers/vt100.zig`). A USB keyboard (`KBDUSB`, `src/drivers/usb_kbd.zig`, `hid_keys.zig`) types on it, also behind hubs, with US keys and VT100 codes; it can be unplugged and plugged in again. USB has three layers: the host controller (`USBISP`, `src/drivers/isp1760.zig`, on a PC `USBXHC`), the bus that finds the devices (`USBMGR`, `src/drivers/usb_bus.zig`), and a class driver for each kind of device: `KBDUSB` for a keyboard, `DSKUSB` (`src/drivers/usb_msc.zig`) for USB sticks and disks with 512-byte sectors, and `COMUSB` (`src/drivers/usb_serial.zig`) for serial adapters, see "Comm Channels". The first FAT volume of the first stick is drive K:, that of a second one L: (`sys/PANOG1.PAR`). USB finds a stick some seconds after the start; a program that needs it earlier waits, at most 10 seconds after the stick was found or the system started. Take a stick out only when no file on it is open for writing: what isn't written yet is lost, and files that are open return errors until they are closed. The next stick in the same place is read afresh. `FORMAT` and `TDFDISK` stop with a disk error if the stick is changed while they run. The same console is on 16550 registers (`CONUART`), which JTAG reads and types on. The core has no floating point: a program that uses `float` or `double`, such as `STRESRV`, ends with a fault.
 
+The FPGA gets its design from a flash chip at power-on. `FLSPAN` (`src/drivers/pano_flash.zig`) is the driver for it, and the command `FPGAUPD` writes a new design from the server or from a stick:
+
+```text
+0A}FPGAUPD
+Reading the file ...
+In the flash: 1.0
+New:          1.1
+Ok to update the FPGA (y/n)? Y
+Don't switch off: writing ............
+```
+
+It counts from the next time that the Pano is switched off and on. If the power fails while it writes, the Pano may not start any more, and only JTAG helps. `src/kernel/flsmgr.zig` writes the whole image in one call (T-41 `"FLASHIO "`, base 80), which neither ^C nor the attention key nor `SHUTDOWN` interrupts. The FPGA itself refuses to change the block with the MAC address. A Pano with an older design in its FPGA has no flash port; everything else runs there as before.
+
 ## Program memory (`TPAMB`)
 
 `TPAMB` in the `.PAR` file is the most memory in MB that one program may have. It takes nothing by itself: a program gets a page of real memory when it first touches it, and all of it comes back when the program ends. So it can be larger than the memory of the machine, and a small program stays small.

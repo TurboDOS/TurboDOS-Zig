@@ -401,6 +401,13 @@ pub fn bootSector() ?*const [512]u8 {
     return if (@hasDecl(impl, "bootSector")) impl.bootSector() else null;
 }
 
+/// The flash that the hardware starts from: see `drivers/pano_flash.zig`.
+pub const has_flash: bool = @hasDecl(impl, "flash") and build_options.has_flspan;
+pub const flash = if (has_flash) impl.flash else struct {
+    pub const BLOCK = 0x10000;
+    pub const PAGE = 256;
+};
+
 pub fn diskCount() usize {
     if (!build_options.has_disk) return 0;
     return impl.diskCount();
