@@ -65,6 +65,8 @@ const Place = struct {
 
 var drivers: [MAX_DRIVERS]Driver = undefined;
 var count: usize = 0;
+/// The drive with their files.
+var current: u8 = 0;
 var par_config: sysgen_par.SysConfig = undefined;
 
 /// There is a device without a driver.
@@ -108,7 +110,7 @@ pub fn load(from: *const svctab.Drivers, skip: bool) void {
         return noneFor(devices);
     };
     for (devices) |*dev| {
-        for ([_]Rating{ .device, .class }) |rating| for (0..count) |i| {
+        for ([_]driver_file.Match{ .device, .class }) |rating| for (0..count) |i| {
             if (rate(i, dev) != rating) continue;
             // Over an adapter on USB, meanwhile.
             if (link_v3.isUp()) return svcmgr.say(null, &.{"Drivers: none loaded, the network is up already"});
@@ -162,6 +164,7 @@ fn enter(drive: u8, path: []const u8) osntry.Error!bool {
 fn readDirectory(place: Place) osntry.Error!void {
     try svcmgr.becomeSystem();
     count = 0;
+    current = place.drive;
     const letter = [_]u8{'A' + place.drive};
     if (!try enter(place.drive, place.path)) {
         return tell(&.{ "Drivers: there is no directory ", &letter, ":/", place.path });
@@ -178,11 +181,7 @@ fn readDirectory(place: Place) osntry.Error!void {
         drivers[at] = .{ .file = file };
         count += 1;
     }
-    current = place.drive;
 }
-
-/// The drive of `drivers`.
-var current: u8 = 0;
 
 fn fcbFor(drive: u8, name: *const [8]u8) [36]u8 {
     var fcb: [36]u8 = @splat(0);
@@ -206,31 +205,30 @@ fn read(i: usize, out: []u8) osntry.Error![]u8 {
     return out[0..n];
 }
 
-const Rating = enum { none, class, device };
-
 /// How well a driver fits a device, by the numbers in its header.
-fn rate(i: usize, dev: *const hal.DriverDevice) Rating {
+fn rate(i: usize, dev: *const hal.DriverDevice) driver_file.Match {
     const d = &drivers[i];
     if (d.state == .failed) return .none;
     const S = struct {
         var head: [HEAD_RECORDS * RECORD]u8 = undefined;
     };
-    const head = read(i, &S.head) catch return fail(d, "it can't be read");
-    const h = driver_file.header(head) catch |err| return fail(d, driver_file.describe(err));
-    d.version = h.version;
-    return switch (driver_file.bestMatch(head, &h, dev.vendor, dev.device, dev.class)) {
-        .none => .none,
-        .class => .class,
-        .device => .device,
+    const head = read(i, &S.head) catch {
+        fail(d, "it can't be read");
+        return .none;
     };
+    const h = driver_file.header(head) catch |err| {
+        fail(d, driver_file.describe(err));
+        return .none;
+    };
+    d.version = h.version;
+    return driver_file.bestMatch(head, &h, dev.vendor, dev.device, dev.class);
 }
 
-fn fail(d: *Driver, why: []const u8) Rating {
+fn fail(d: *Driver, why: []const u8) void {
     d.state = .failed;
     d.setText(why);
     svcmgr.problem(null, &.{ "driver ", d.name(), ": ", why });
     show(&.{ "Driver ", d.name(), ": ", why });
-    return .none;
 }
 
 /// Returns true if the driver has taken the device.
@@ -238,27 +236,34 @@ fn start(i: usize, dev: *const hal.DriverDevice) bool {
     const d = &drivers[i];
     d.vendor = dev.vendor;
     d.device = dev.device;
-    var head: [RECORD]u8 = undefined;
-    const first = read(i, &head) catch return fail(d, "it can't be read") != .none;
-    const h = driver_file.header(first) catch |err| return fail(d, driver_file.describe(err)) != .none;
-    // One page more: then a file that is longer than it says does no harm.
-    const pages = h.file_size / memmgr.PAGE_SIZE + 1;
-    const buf = memmgr.allocPages(pages) orelse return fail(d, "not enough memory") != .none;
-    defer memmgr.freePages(buf, pages);
-    const file = read(i, buf[0 .. pages * memmgr.PAGE_SIZE]) catch return fail(d, "it can't be read") != .none;
-    switch (hal.driverLoad(file, dev, dspchr.delay)) {
+    const res = loadFile(i, dev) catch |err| {
+        fail(d, switch (err) {
+            error.NoMemory => "not enough memory",
+            else => "it can't be read",
+        });
+        return false;
+    };
+    switch (res) {
         .started => |text| {
             d.state = .running;
             d.setText(text);
             tell(&.{ d.name(), " ", driver_file.abi.textOf(&d.version), ": ", text });
             return true;
         },
-        .refused => {
-            tell(&.{ "Driver ", d.name(), " doesn't take the device" });
-            return false;
-        },
-        .failed => |why| return fail(d, why) != .none,
+        .refused => tell(&.{ "Driver ", d.name(), " doesn't take the device" }),
+        .failed => |why| fail(d, why),
     }
+    return false;
+}
+
+fn loadFile(i: usize, dev: *const hal.DriverDevice) (osntry.Error || driver_file.Error || error{NoMemory})!hal.DriverLoad {
+    var head: [RECORD]u8 = undefined;
+    const h = try driver_file.header(try read(i, &head));
+    // One page more: then a file that is longer than it says does no harm.
+    const pages = h.file_size / memmgr.PAGE_SIZE + 1;
+    const buf = memmgr.allocPages(pages) orelse return error.NoMemory;
+    defer memmgr.freePages(buf, pages);
+    return hal.driverLoad(try read(i, buf[0 .. pages * memmgr.PAGE_SIZE]), dev, dspchr.delay);
 }
 
 /// For `SERVICE`, 128 bytes.

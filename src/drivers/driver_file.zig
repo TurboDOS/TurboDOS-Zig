@@ -129,7 +129,7 @@ pub fn checksum(file: []const u8) u32 {
     return ~crc32(crc32(crc32(0xFFFF_FFFF, file[0..field]), &.{ 0, 0, 0, 0 }), file[field + 4 ..]);
 }
 
-const Match = enum(u2) { none, class, device };
+pub const Match = enum(u2) { none, class, device };
 
 /// How well a driver's `id` fits a PCI device.
 pub fn match(wanted: abi.Id, vendor: u16, device: u16, class: u32) Match {

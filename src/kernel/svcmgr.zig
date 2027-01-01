@@ -104,13 +104,13 @@ pub fn start() void {
 }
 
 fn managerProc(_: usize) callconv(.c) void {
-    const early = loadDrivers();
+    const file = loadDrivers();
     while (!link_v3.isUp()) dspchr.delay(1);
     noteSystemDisk();
     if (!hasServicesFile()) return;
-    if (!early) {
+    if (file != .read) {
         loadFile();
-        if (drvmgr.enabled and table.drivers.given) say(null, &.{"DRIVERS = in this file comes too late: it is on a drive of the server"});
+        if (file == .too_late and table.drivers.given) say(null, &.{"DRIVERS = in this file comes too late: it is on a drive of the server"});
     }
 
     const window_end = hal.ticks50Hz() + conmgr.ESC_WINDOW;
@@ -130,24 +130,24 @@ fn managerProc(_: usize) callconv(.c) void {
 }
 
 /// The network card may be one of the devices that need a driver from a file, so this
-/// comes first. Returns true if the services file has been read for it.
-fn loadDrivers() bool {
-    if (!drvmgr.enabled) return false;
-    var early = false;
+/// comes first. The services file can say where they are. Tells if it has been read,
+/// or can only be read with the network.
+fn loadDrivers() enum { not_needed, read, too_late } {
+    if (!drvmgr.enabled) return .not_needed;
     const needed = drvmgr.isNeeded();
+    var has_file = false;
     if (needed and hasServicesFile()) {
         const drive = sysgen_par.readConfig().svcfn[0];
-        early = drvmgr.waitForDrive(if (drive == 0) sysdsk.drive() else drive - 1);
-        if (early) loadFile();
+        has_file = drvmgr.waitForDrive(if (drive == 0) sysdsk.drive() else drive - 1);
+        if (has_file) loadFile();
     }
     // The stick needs longer than a key does, so nobody has to wait for that.
     if (needed) _ = sysdsk.drive();
     const skip = conmgr.endWatchEsc();
-    if (needed) {
-        drvmgr.load(&table.drivers, skip);
-        netreq.resetSession() catch {};
-    }
-    return early;
+    if (!needed) return .not_needed;
+    drvmgr.load(&table.drivers, skip);
+    netreq.resetSession() catch {};
+    return if (has_file) .read else .too_late;
 }
 
 /// Lets the manager look at the table now.
