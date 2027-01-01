@@ -137,7 +137,9 @@ pub const Ops = struct {
     virtToPhys: *const fn (virt: usize) u64,
     /// After the BIOS has let go: Intel's chipsets of 2012 to 2014 have the USB
     /// 2 side of these ports on another controller until they are told.
-    takePorts: *const fn () void,
+    takePorts: *const fn (delay: DelayFn) void,
+    /// Told before each step, to find out where a PC stops.
+    step: *const fn (what: []const u8) void,
     /// Lets the interrupt of the controller through.
     enableInterrupt: *const fn (on: bool) void,
 };
@@ -366,11 +368,15 @@ fn start(delay: DelayFn) Error!void {
     op = base + (length & 0xFF);
     runtime = base + (reg(base + CAP_RUNTIME).* & ~@as(u32, 31));
     doorbells = base + (reg(base + CAP_DOORBELLS).* & ~@as(u32, 3));
+    ops.step("take the controller from the BIOS");
     takeFromBios(delay);
-    ops.takePorts();
+    ops.step("stop USB 2 and move the plugs");
+    ops.takePorts(delay);
+    ops.step("halt");
     if (!waitFor(op + OP_STATUS, STS_NOT_READY, 0, 250, delay)) return error.NoChip;
     reg(op + OP_COMMAND).* &= ~(CMD_RUN | CMD_INTERRUPTS);
     if (!waitFor(op + OP_STATUS, STS_HALTED, STS_HALTED, 5, delay)) return error.NoChip;
+    ops.step("reset");
     reg(op + OP_COMMAND).* = CMD_RESET;
     // Intel's chips must not be read for a millisecond now.
     delay(2);
@@ -385,6 +391,7 @@ fn start(delay: DelayFn) Error!void {
     const pads = (hcs2 >> 21 & 31) << 5 | hcs2 >> 27;
     if (pads > MAX_SCRATCH or reg(op + OP_PAGE_SIZE).* & 1 == 0) return error.NoChip;
 
+    ops.step("memory");
     // Its memory.
     device_table = @splat(0);
     for (scratch_list[0..pads], scratch[0..pads]) |*entry, *page| {
@@ -407,10 +414,13 @@ fn start(delay: DelayFn) Error!void {
     writeAddress(runtime + RT_TABLE, ops.virtToPhys(@intFromPtr(&event_segment)));
     reg(runtime + RT_IMOD).* = 160; // times 250 ns: at most one in 40 us
     reg(runtime + RT_IMAN).* = IMAN_PENDING | IMAN_ENABLE;
+    ops.step("run");
     reg(op + OP_COMMAND).* = CMD_RUN | CMD_INTERRUPTS;
     if (!waitFor(op + OP_STATUS, STS_HALTED, 0, 5, delay)) return error.NoChip;
     running = true;
+    ops.step("interrupt on");
     ops.enableInterrupt(true);
+    ops.step("look at the plugs");
     if (hcc1 & HCC1_PORT_POWER != 0) {
         for (1..@as(usize, ports) + 1) |p| portReg(p).* = (portReg(p).* & PORT_KEEP) | PORT_POWER;
     }
@@ -501,6 +511,7 @@ fn fillControlEndpoint(t: Target, ring: u64) void {
 
 /// The bus calls it instead of sending SET_ADDRESS.
 fn openDevice(t: Target, addr: u7, delay: DelayFn) Error!void {
+    ops.step("a device: enable slot");
     try command(.{ .control = ENABLE_SLOT }, delay);
     const slot = command_slot;
     if (slot == 0 or slot > SLOTS) return error.Failed;
@@ -522,7 +533,9 @@ fn openDevice(t: Target, addr: u7, delay: DelayFn) Error!void {
     }
     fillControlEndpoint(t, control_rings[slot].start());
     barrier();
+    ops.step("a device: address");
     try slotCommand(ADDRESS_DEVICE, slot, delay);
+    ops.step("a device: answers");
 }
 
 /// The size of the packets of endpoint 0 is known now, or that it is a hub.

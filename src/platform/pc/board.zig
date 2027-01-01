@@ -23,6 +23,7 @@ const virtio_pci = @import("../../drivers/virtio_pci.zig");
 const uart_comm = @import("../../drivers/uart_comm.zig");
 const pci_serial = @import("../../drivers/pci_serial.zig");
 const xhci = @import("../../drivers/xhci.zig");
+const ehci_off = @import("../../drivers/ehci_off.zig");
 const usb = @import("../usb_system.zig");
 const virtio_rng = @import("../../drivers/virtio_rng.zig");
 const hal = @import("../../hal.zig");
@@ -339,7 +340,12 @@ fn initSerialPorts() void {
 /// Where the USB 3 controller is on the PCI bus.
 var usb_pci: ?struct { bus: u8, devfn: u8, id: u32 } = null;
 var usb_irq: u8 = 0;
-var has_intel_ehci = false;
+const PciPlace = struct { bus: u8, devfn: u8 };
+/// Intel's USB 2 controllers.
+var ehci: [2]PciPlace = undefined;
+var ehci_count: usize = 0;
+/// The one that `ehciRead` and `ehciWrite` are for.
+var ehci_now: PciPlace = undefined;
 
 const CLASS_XHCI = 0x0C0330;
 const CLASS_EHCI = 0x0C0320;
@@ -348,16 +354,73 @@ const INTEL = 0x8086;
 fn findUsb(bus: u8, devfn: u8, id: u32) void {
     const class = pciReadOn(bus, devfn, 0x08) >> 8;
     if (class == CLASS_XHCI and usb_pci == null) usb_pci = .{ .bus = bus, .devfn = devfn, .id = id };
-    if (class == CLASS_EHCI and id & 0xFFFF == INTEL) has_intel_ehci = true;
+    if (class == CLASS_EHCI and id & 0xFFFF == INTEL and ehci_count < ehci.len) {
+        ehci[ehci_count] = .{ .bus = bus, .devfn = devfn };
+        ehci_count += 1;
+    }
 }
 
 /// Intel's chipsets with both kinds of controllers have their USB 3 plugs on the
 /// USB 2 one at first. The masks say which ports can be moved (Linux does the same).
-fn takeUsbPorts() void {
+/// The BIOS has to let go of the USB 2 one first: it may still work with a stick
+/// there, unseen, and would wait for it for ever.
+fn takeUsbPorts(delay: hal.DelayFn) void {
     const at = usb_pci.?;
-    if (at.id & 0xFFFF != INTEL or !has_intel_ehci) return;
+    if (at.id & 0xFFFF != INTEL or ehci_count == 0) return;
+    for (ehci[0..ehci_count]) |place| {
+        if (pciReadOn(place.bus, place.devfn, 0x04) & 2 == 0) continue; // off
+        const bar = pciReadOn(place.bus, place.devfn, 0x10) & 0xFFFF_FFF0;
+        const regs = (if (bar == 0) null else mmu.mapDevice(bar, 0x400)) orelse continue;
+        ehci_now = place;
+        ehci_off.stop(regs, .{ .read = ehciRead, .write = ehciWrite, .delay = delay });
+    }
     pciWriteOn(at.bus, at.devfn, 0xD8, pciReadOn(at.bus, at.devfn, 0xDC));
     pciWriteOn(at.bus, at.devfn, 0xD0, pciReadOn(at.bus, at.devfn, 0xD4));
+}
+
+fn ehciRead(offset: u8) u32 {
+    return pciReadOn(ehci_now.bus, ehci_now.devfn, offset);
+}
+
+fn ehciWrite(offset: u8, val: u32) void {
+    pciWriteOn(ehci_now.bus, ehci_now.devfn, offset, val);
+}
+
+/// With -Dtrace_usb=true.
+fn usbStep(what: []const u8) void {
+    if (!build_options.trace_usb) return;
+    writePolled("USB: ");
+    writePolled(what);
+    writePolled("\r\n");
+}
+
+/// Ticks, and the interrupts of the USB and of the network line, in hexadecimal
+/// in the top right corner of the screen: what stands still is what has stopped.
+fn showHeartbeat() void {
+    var buf: [40]u8 = undefined;
+    const usb_n = irq_total[usb_irq];
+    const net_n = irq_total[intel_eth.irq() & 15];
+    const text = std.fmt.bufPrint(&buf, " {x:0>4} {d}:{x:0>6} {d}:{x:0>6}", .{ @as(u16, @truncate(tick_counter)), usb_irq, usb_n & 0xFFFFFF, intel_eth.irq(), net_n & 0xFFFFFF }) catch return;
+    const cells: [*]volatile u16 = @ptrFromInt(mmu.KERNEL_OFFSET + VGA_TEXT);
+    for (text, 80 - text.len..) |c, i| cells[i] = 0x1F00 | @as(u16, c);
+}
+
+/// Interrupts of each line since the last tick, and since the start.
+var irq_count: [16]u16 = @splat(0);
+var irq_total: [16]u32 = @splat(0);
+/// More than this in a tick, 50,000 a second, and nothing else would run.
+const IRQ_LIMIT = 1000;
+
+/// PCI lines are shared. If a device that no driver here serves holds one up, it
+/// is switched off: the timer looks at the network card and at USB as well.
+fn guardLine(irq: usize) void {
+    irq_count[irq] += 1;
+    irq_total[irq] +%= 1;
+    if (irq_count[irq] < IRQ_LIMIT) return;
+    pic.disableIrq(@intCast(irq));
+    irq_count[irq] = 0;
+    var buf: [80]u8 = undefined;
+    writePolled(std.fmt.bufPrint(&buf, "\r\nIRQ {d} never stops, so it is off\r\n", .{irq}) catch "");
 }
 
 fn enableUsbInterrupt(on: bool) void {
@@ -387,13 +450,17 @@ fn usbProcess(delay: hal.DelayFn) void {
     const line: u8 = @truncate(pciReadOn(at.bus, at.devfn, 0x3C));
     usb_irq = if (line >= 3 and line <= 15) line else 0;
 
+    if (build_options.trace_usb) {
+        var buf: [80]u8 = undefined;
+        usbStep(std.fmt.bufPrint(&buf, "controller {x:0>8} at {x}, line {d}, {d} USB 2 controllers", .{ at.id, addr, line, ehci_count }) catch "");
+    }
     const ops: usb.Ops = .{
         .irq = .{ .disable = irqDisable, .restore = irqRestore },
         .typed = deviceTyped,
         .wakeDisk = wakeDisk,
         .wakeComm = wakeComm,
     };
-    xhci.init(regs, .{ .irq = ops.irq, .virtToPhys = virtToPhys, .takePorts = takeUsbPorts, .enableInterrupt = enableUsbInterrupt });
+    xhci.init(regs, .{ .irq = ops.irq, .virtToPhys = virtToPhys, .takePorts = takeUsbPorts, .step = usbStep, .enableInterrupt = enableUsbInterrupt });
     usb.run(&xhci.host, ops, delay);
 }
 
@@ -474,6 +541,8 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         const tc: *volatile u64 = &tick_counter;
         tc.* = tc.* + 1;
         pic.endOfInterrupt(irq);
+        irq_count = @splat(0);
+        if (build_options.trace_usb) showHeartbeat();
         // Also here, for a PC whose firmware gave the card no interrupt.
         if (build_options.has_ckte1k and intel_eth.handleInterrupt()) {
             if (link_handler) |h| h();
@@ -502,6 +571,7 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         return 0;
     }
 
+    if ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and irq == usb_irq)) guardLine(irq);
     var woke = false;
     if (irq == COM1_IRQ) woke = serveConsole();
     if (build_options.has_comuart and uart_comm.handleInterrupt(@intCast(irq))) {

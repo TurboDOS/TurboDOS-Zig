@@ -275,6 +275,8 @@ pub fn build(b: *std.Build) void {
     const test_netreq = b.option(bool, "test_netreq", "Build Step 1.4 network request self-test kernel") orelse false;
     const test_blk = b.option(bool, "test_blk", "Build Phase 2a VirtIO block self-test kernel") orelse false;
 
+    const trace_usb = b.option(bool, "trace_usb", "PC: show each step of the USB start, and a heartbeat in the corner of the screen") orelse false;
+
     const gen_src = readBuildInputFile(b, gen_path);
     const gen_cfg = parseGen(gen_src, gen_path);
     if (test_blk and !gen_cfg.has_disk_virtio) {
@@ -369,6 +371,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_rndmgr", gen_cfg.has_rndmgr);
     opts.addOption(bool, "has_usrsup", gen_cfg.has_usrsup);
     opts.addOption(bool, "test_dspchr", test_dspchr);
+    opts.addOption(bool, "trace_usb", trace_usb);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
     opts.addOption(bool, "test_blk", test_blk);
@@ -1188,6 +1191,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_msc_tests.step);
     test_step.dependOn(&b.addRunArtifact(xhci_tests).step);
+    const ehci_off_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/drivers/ehci_off.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(ehci_off_tests).step);
     test_step.dependOn(&b.addRunArtifact(usb_serial_tests).step);
     test_step.dependOn(&b.addRunArtifact(uart_comm_tests).step);
     test_step.dependOn(&b.addRunArtifact(pci_serial_tests).step);
