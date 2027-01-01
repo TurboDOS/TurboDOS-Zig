@@ -866,9 +866,13 @@ fn waitForLink(tell: bool) void {
     while (!link_v3.isUp() and !session.isCurrentExiting()) {
         dspchr.delay(1);
         ticks += 1;
-        if (!tell or ticks < TELL_AFTER) continue;
-        const cable = hal.linkCable() orelse continue;
-        if (told == cable) continue;
+        if (!tell) continue;
+        // The card may still come: on USB, or with a driver from a file.
+        const cable = hal.linkCable() orelse {
+            ticks = 0;
+            continue;
+        };
+        if (ticks < TELL_AFTER or told == cable) continue;
         told = cable;
         ticks = 0;
         conmgr.writeStr(if (cable)

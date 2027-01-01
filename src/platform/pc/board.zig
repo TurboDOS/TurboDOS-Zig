@@ -1281,7 +1281,7 @@ pub fn linkMac() [6]u8 {
 
 pub fn linkCable() ?bool {
     if (onUsb()) return usb_eth.linkUp();
-    return if (has_net_port) nic.linkUp() else null;
+    return if (has_net_port and nic.isAvailable()) nic.linkUp() else null;
 }
 
 pub fn linkSend(frame: []const u8) bool {

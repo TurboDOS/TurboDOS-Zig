@@ -275,9 +275,14 @@ class Checks:
         return "AX88179 on USB 3, AX88179A on USB 2 with a UEFI, COPY 300 KB, errors on the bus, shutdown"
 
     def replug(self, name):
-        chip, m = self.asix(name, {})
+        chip, m = self.asix(name, {}, plugged=False)
         try:
+            # Nothing about a cable while there is no card, for longer than the 5 seconds.
+            m.wait(".tdos_par")
+            time.sleep(7)
+            chip.plug()
             m.wait("link up", 60)
+            assert not any("cable" in l for l in m.screen()), m.screen()
             m.wait("0A}", 60)
             chip.unplug()
             time.sleep(1)
@@ -300,7 +305,7 @@ class Checks:
             assert not any("USB device" in l for l in m.screen()), m.screen()
         finally:
             m.close()
-        return "pulled out, and in again without the stick; no driver for it"
+        return "plugged in late, pulled out, and in again without the stick; no driver for it"
 
     def lines(self, name):
         services = (b"DRIVER CKTE1K = K:/TEST 8086:10D3\r\nDRIVER AOTHER = 8086:1502\r\nDRIVER BBAD = NOTHING=\r\n"

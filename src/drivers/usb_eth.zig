@@ -316,9 +316,9 @@ pub fn macAddress() [6]u8 {
     return mac;
 }
 
-/// Null: the adapter doesn't tell.
+/// Null: there is no adapter, or it doesn't tell.
 pub fn linkUp() ?bool {
-    return if (place == null) false else cable;
+    return if (place == null) null else cable;
 }
 
 /// How many frames `sendFrame` can take now.
@@ -521,7 +521,7 @@ test "the second configuration is used, and frames go out and come in" {
     try std.testing.expectEqual(0, transmitRoom());
     try std.testing.expect(!try attach(5, .{ .addr = 6 }, &test_config)); // one is enough
     detach(2);
-    try std.testing.expectEqual(false, linkUp().?);
+    try std.testing.expectEqual(null, linkUp());
     try std.testing.expect(!sendFrame(&@as([60]u8, @splat(1))));
 }
 

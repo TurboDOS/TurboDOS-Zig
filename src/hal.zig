@@ -267,7 +267,8 @@ pub fn linkMac() [6]u8 {
     return impl.linkMac();
 }
 
-/// Has the network card a link with the other end of its cable? Null: it can't tell.
+/// Has the network card a link with the other end of its cable? Null: it can't tell, or
+/// there is no card yet.
 pub fn linkCable() ?bool {
     return if (@hasDecl(impl, "linkCable")) impl.linkCable() else null;
 }
