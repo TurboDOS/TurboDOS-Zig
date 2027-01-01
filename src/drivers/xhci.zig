@@ -366,19 +366,20 @@ fn waitFor(addr: usize, mask: u32, want: u32, ticks: usize, delay: DelayFn) bool
     return reg(addr).* & mask == want;
 }
 
-/// The BIOS may use the controller for a USB keyboard, by interrupts that no
-/// system sees. It is asked to stop [4.22.1].
-fn takeFromBios(base: usize, delay: DelayFn) void {
+/// The BIOS may use the controller for a stick or a USB keyboard, by interrupts that
+/// no system sees (SMI). It isn't asked to stop [4.22.1], because asking is such an
+/// interrupt too: a ThinkPad T430s stood still at that point. First its interrupts
+/// go off, then the controller is taken. All it did there ends with the reset.
+fn takeFromBios(base: usize) void {
     var at: usize = @as(usize, reg(base + CAP_HCC1).* >> 16) * 4;
     for (0..64) |_| {
         if (at == 0) return;
         const cap = reg(base + at).*;
         if (cap & 0xFF == EXT_LEGACY) {
-            if (cap & LEGACY_BIOS_OWNS != 0) {
-                reg(base + at).* = cap | LEGACY_OS_OWNS;
-                if (!waitFor(base + at, LEGACY_BIOS_OWNS, 0, 50, delay)) reg(base + at).* = (cap | LEGACY_OS_OWNS) & ~LEGACY_BIOS_OWNS;
-            }
+            ops.step("the BIOS's interrupts off");
             reg(base + at + 4).* = (reg(base + at + 4).* & ~LEGACY_SMI_ENABLES) | LEGACY_SMI_CAUSES;
+            ops.step("the controller is ours");
+            reg(base + at).* = (cap | LEGACY_OS_OWNS) & ~LEGACY_BIOS_OWNS;
             return;
         }
         const next = cap >> 8 & 0xFF;
@@ -423,7 +424,7 @@ fn startUnit(u: *Unit, number: usize, delay: DelayFn) Error!void {
     u.runtime = runtime;
     u.doorbells = base + (reg(base + CAP_DOORBELLS).* & ~@as(u32, 3));
     ops.step("take the controller from the BIOS");
-    takeFromBios(base, delay);
+    takeFromBios(base);
     ops.step("stop USB 2 and move the plugs");
     ops.takePorts(number, delay);
     ops.step("halt");
@@ -1047,6 +1048,21 @@ test "a ring goes round, and its cycle bit changes" {
     try std.testing.expectEqual(first, r.trbs[3].ptr);
     try std.testing.expectEqual(first, r.put(.{ .control = NORMAL }));
     try std.testing.expectEqual(NORMAL, r.trbs[0].control);
+}
+
+test "the controller is taken from the BIOS without its help" {
+    const Quiet = struct {
+        fn step(_: []const u8) void {}
+    };
+    ops.step = Quiet.step;
+    var regs: [64]u32 align(16) = @splat(0);
+    regs[CAP_HCC1 / 4] = 0x20 << 16;
+    regs[0x20] = 0x0402; // another capability, and ours 4 words on
+    regs[0x24] = LEGACY_BIOS_OWNS | EXT_LEGACY;
+    regs[0x25] = 0xE011 | 1 << 20;
+    takeFromBios(@intFromPtr(&regs));
+    try std.testing.expectEqual(LEGACY_OS_OWNS | EXT_LEGACY, regs[0x24]);
+    try std.testing.expectEqual(LEGACY_SMI_CAUSES | 1 << 20, regs[0x25]);
 }
 
 test "the way to a device" {
