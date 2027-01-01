@@ -133,8 +133,14 @@ fn call(t: *TFunc, fcb: *[36]u8, rec: *[128]u8) osntry.Error!bool {
         11, 25, 26, 42 => { // the maintenance commands
             const drv = try vfs.resolveDriveIndex(t.dl & 0x0F);
             if (vfs.isLocalDrive(drv)) {
-                if (func == 26) vfs.flushAll();
-                t.al = if (func == 26) 0 else 0xFF;
+                switch (func) {
+                    25 => t.al = @truncate(try osntry.tdosLockDrive(t.dl & 0x0F, t.dh)),
+                    26 => {
+                        vfs.flushAll();
+                        t.al = 0;
+                    },
+                    else => t.al = 0xFF,
+                }
             } else if (func != 26 and vfs.isDriveRo(drv)) {
                 t.al = 0xFF;
             } else {
