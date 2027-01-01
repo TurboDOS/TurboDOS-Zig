@@ -2,7 +2,7 @@ const std = @import("std");
 const tdos = @import("libtdos");
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
 
     const tok = tdos.args.nextToken(&rest) orelse {

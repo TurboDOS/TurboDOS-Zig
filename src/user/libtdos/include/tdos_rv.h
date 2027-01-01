@@ -7,6 +7,8 @@
 /* Base Page addresses */
 #define TDOS_BASE_PAGE    0x00001000U
 #define TDOS_DEFAULT_DMA  0x00001080U
+/* The whole command line after the command: its length (16 bits), and up to 1,023 characters */
+#define TDOS_LONG_TAIL    0x00001100U
 
 /* Standard CP/M / MP/M / TurboDOS BDOS function numbers (ECALL a7) */
 #define BDOS_EXIT         0
@@ -63,6 +65,29 @@
 #define TDOS_LOCK_RANGE   240
 #define TDOS_USER_FUNC    241
 
+/* Files and directories by path: docs/TURBODOS_ZIG_FILES.md */
+#define TDOS_FILE_OPEN    256
+#define TDOS_FILE_READ    257
+#define TDOS_FILE_WRITE   258
+#define TDOS_FILE_SEEK    259
+#define TDOS_FILE_CLOSE   260
+#define TDOS_FILE_CONTROL 261
+/* Operations of TDOS_FILE_CONTROL */
+#define TDOS_FC_TEST      0
+#define TDOS_FC_DELETE    4
+#define TDOS_FC_RENAME    5
+#define TDOS_FC_MKDIR     6
+#define TDOS_FC_RMDIR     7
+#define TDOS_FC_CHDIR     11
+#define TDOS_FC_GETCWD    12
+/* With the sharing vector of TDOS_FILE_OPEN */
+#define TDOS_FO_READ      0x001
+#define TDOS_FO_WRITE     0x004
+#define TDOS_FO_DENY_WR   0x040
+#define TDOS_FO_CREATE    0x200
+#define TDOS_FO_NEW       0x400
+#define TDOS_FO_EMPTY     0x800
+
 /* T-41 routing byte (tdos_usrfn_t.route_ch) */
 #define TDOS_ROUTE_LOCAL  0x00
 #define TDOS_ROUTE_DRV(d) ((uint8_t)(0x10U | ((d) & 0x0FU)))
@@ -117,6 +142,14 @@ typedef struct {
     uintptr_t buf_ptr;   /* +16: user pointer to 128-byte in/out buffer (0 = none) */
 } tdos_usrfn_t;
 
+typedef struct {
+    uint64_t address;    /* +0: of the text */
+    uint16_t len;        /* +8 */
+    uint8_t  user;       /* +10: 0xFF = the current one */
+    uint8_t  rsvd[5];    /* +11 */
+} tdos_path_t;
+
+_Static_assert(sizeof(tdos_path_t) == 16, "tdos_path_t must be 16 bytes");
 _Static_assert(sizeof(tdos_time_t) == 5, "tdos_time_t must be 5 bytes");
 _Static_assert(sizeof(tdos_node_info_t) == 8, "tdos_node_info_t must be 8 bytes");
 _Static_assert(sizeof(tdos_alloc_info_t) == 8, "tdos_alloc_info_t must be 8 bytes");

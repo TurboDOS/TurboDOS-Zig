@@ -14,7 +14,7 @@
    - **Operational consequence (matching classic TurboDOS):** Once built-ins are gone, a slave whose `A:` lacks the utilities, or whose `tdfsd`/master is down, has no commands available — not even `SHUTDOWN`.
 2. **`/` is the only path separator in `TurboDOS-Zig` (John, 2026-12-30).**
    - Every command — `CD`, `MKDIR`, `RMDIR`, `DIR`, `TYPE`, `DELETE`, `RENAME`, `COPY`, `SET`, `SHOW`, `DUMP` — uses `/` in paths (`CD /SUB`, `DIR A:/JRL/*.TXT ;D`, `COPY SUB/A.TXT B:/OUT`).
-   - `\` **always** separates commands on a command line (`CLSCHR`), so `CMDINT` needs **no `FIXPTH`** special-casing.
+   - `\` **always** separates commands on a command line (`CLSCHR`), so `CMDINT` needs **no `FIXPTH`** special-casing. Only between quotes is it an ordinary character.
    - The prompt and `CD` display `/` (`A/SUB}`, `0A/SUB}`, `A:/SUB`); `FATDIR` function 1 returns paths with `\`, so `CMDINT` and `CD` translate `\` to `/` before displaying.
 3. **Stay close to UG5 first, with FAT path handling built in from day one.**
    - Follow TurboDOS User's Guide Chapter 5 (UG5) syntax, options, prompts, and error messages strictly; leave out non-UG5 options (no `;P`, `;V`, `;O`, or CP/M `RENAME new=old`) in the initial implementation.
@@ -39,10 +39,12 @@ Once the external Zig utilities replace the temporary Step 1.5 built-ins, `src/k
 |---|---|
 | **Prompt (`QRYDRV` + `PRPATH`)** | Queries the current drive via `FATDIR` (`T-41 BL=0` lookup + `BL=1 GETCWD`), converting `\` to `/` before display:<br>- **CP/M drive** (`AL != 0` or no `FATDIR`): `<user><D>}` (e.g. `0A}`, `5B}`)<br>- **FAT drive** (`DH == 0xFA`, no user areas): `<D>}` at root or `<D><path>}` in a subdir (e.g. `A}`, `A/SUB}`)<br>- **`tdfsd` drive** (`DH != 0xFA` with `FATDIR`): `<user><D>}` at root or user > 0, and `0<D><path>}` when user 0 is in a subdir (e.g. `0A/SUB}`) |
 | **Bare drive / user switch** | Empty command name with drive and/or user prefix (`B:`, `3:`, `3B:`, `B3:`) switches current drive (`C-14`) and/or user (`C-32`, clamped to `0` on FAT drives) without loading a program |
-| **Command separator (`CLSCHR`)** | Multi-command lines always split on `\` (`CLSCHR`). Because `/` is the sole path separator, no `FIXPTH` command-table exception is needed |
+| **Command separator (`CLSCHR`)** | Multi-command lines split on `\` (`CLSCHR`), except between quotes: see "Long lines and quotes" below. Because `/` is the sole path separator, no `FIXPTH` command-table exception is needed |
 | **Program lookup & load** | Appends `hal.arch_ext` (`.R64`, `.R32`, `.X64`, `.A64`) if no extension given, and with `LOD386` (x86-64) `.386` and with `EMU86` `.CMD` after it, on each drive in turn; opens read-only (`f6' = 0x80`) on current drive (current user, then user 0 global), falling back to `SRHDRV` (`0xFF` is `SYSDSK`, the drive the system was started from: the stick of a PC, otherwise A:), or the search drive that a program has set for this session (and `SRHDRV` root when invoked from a subdirectory) |
-| **Base Page & tail** | Populates `0x105C` (`FCB1`), `0x106C` (`FCB2`), `0x1080` (`TAIL_LEN`), and `0x1081..0x10FF` (`TAIL`) |
+| **Base Page & tail** | Populates `0x105C` (`FCB1`), `0x106C` (`FCB2`), `0x1080` (`TAIL_LEN`), and `0x1081..0x10FF` (`TAIL`) with the first 125 characters, and `0x1100` with the length (16 bits) and all characters |
 | **Program lifecycle** | Resets loader session (`T-0`) after ELF load so the program's first server request sends `FCD_FIRST`; saves/restores `USRSAV` (`C-32`); preserves drive changes (`C-14`); executes `BDOS 150` (`P_CLI` / `T-18` Send Command Line) pending lines; always runs `T-28` + `T-0` + `mmuDestroyUser()` on exit, fault, or `^C` abort |
+
+**Long lines and quotes.** A line can have 1,023 characters, also from `AUTOLOAD` and from a program (function 150). Between quotes `\`, `;` and spaces are ordinary characters, as in `TYPE "B:My;file"`. A quote without its partner goes on to the end of the line. A program for this CPU finds the whole line at `0x1100` (`args.readTail`, and `argv` in C). `.386` and `.CMD` programs have only the base page: with more than 125 characters after the command they are not started (`Command line too long for this program`), and the rest of the line is cancelled.
 
 > **Note on `SHUTDOWN`:** `SHUTDOWN` is a tiny external utility calling the local `T-41` module `"PCPOWER "` (matching `TurboDOS86` `PWRPC.A` / IPG5).
 
@@ -104,7 +106,8 @@ src/user/
 │   ├── tdos.zig                   # Typed Zig wrappers for C-fns, T-fns, FATDIR (0..7), PCPOWER, VFS_*
 │   ├── fs_cap.zig                 # Drive capability probe (CP/M vs tdfsd vs FAT vs VFS LFN)
 │   ├── path.zig                   # [d:]path/wild parser ('/' separator), 8.3 FCB builder, LFN validation
-│   ├── args.zig                   # Base-page tail reader, TurboDOS ;option parser
+│   ├── wildcard.zig               # * and ? in long names
+│   ├── args.zig                   # Command line reader, quotes, TurboDOS ;option parser
 │   ├── prompt.zig                 # Shared UG5 prompt engine (;N, ;Y, "Ambiguous filename...", '*' prompt)
 │   ├── io.zig                     # Console/printer writer (C-2 / C-5 for ;L), Y/N prompt
 │   ├── date.zig                   # CP/M days <-> YYYY-MM-DD (1948..2099 / 2-digit 1978..2077) & DOS FAT dates
@@ -211,7 +214,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 ### `build.zig` Targets
 - `zig build -Dgen=sys/RV64SLV.GEN`, `sys/RV32SLV.GEN`, and `sys/X64SLV.GEN` build the kernel and all external utilities in `src/user/cmd/` into `zig-out/bin/*.R64`, `*.R32`, and `*.X64`.
 - `zig build cmds -Dgen=...` builds only the external utilities for fast iteration.
-- `zig build test` runs host unit tests for `libtdos` (`args.zig`, `path.zig`, `date.zig`, `prompt.zig`) alongside kernel unit tests.
+- `zig build test` runs host unit tests for `libtdos` (`args.zig`, `path.zig`, `wildcard.zig`, `date.zig`, `prompt.zig`) alongside kernel unit tests.
 
 ### Test Matrix (`tests/run_qemu.sh` + `tests/run_x64.py`)
 - **All three architectures (RV64, RV32, and x86-64):**

@@ -32,11 +32,16 @@ const sysdsk = if (builtin.is_test) struct {} else @import("sysdsk.zig");
 const autlod = if (builtin.is_test) struct {} else @import("autlod.zig");
 
 pub const MAX_SAVED_LINES: usize = 16;
-pub const MAX_LINE_LEN: usize = 160;
+pub const MAX_LINE_LEN: usize = 1023;
+/// For all saved lines of a session together.
+const SAVED_TEXT: usize = 2560;
+/// What fits after a command in the base page, where CP/M has it. A program for this
+/// CPU finds the whole line in `elf_load.TAIL`.
+const MAX_SHORT_TAIL: usize = 125;
 
+/// The text is in `LineState.saved_text`, in the same order.
 pub const SavedLine = struct {
-    text: [MAX_LINE_LEN]u8 = @splat(0),
-    len: u8 = 0,
+    len: u16 = 0,
     quiet: bool = false,
     clbflg: bool = false,
 };
@@ -49,6 +54,8 @@ pub const LineState = struct {
     restore_flag: bool = false,
     saved: [MAX_SAVED_LINES]SavedLine = @splat(.{}),
     saved_len: usize = 0,
+    saved_text: [SAVED_TEXT]u8 = @splat(0),
+    saved_text_len: usize = 0,
 
     pub fn clear(self: *LineState) void {
         self.cur_pos = 0;
@@ -56,33 +63,33 @@ pub const LineState = struct {
         self.cur_quiet = false;
         self.restore_flag = false;
         self.saved_len = 0;
+        self.saved_text_len = 0;
     }
 
     pub fn hasPendingOrSaved(self: *const LineState) bool {
         return self.cur_pos < self.cur_len or self.saved_len > 0 or self.restore_flag;
     }
 
+    /// `line` may be the start of `cur_buf`.
     pub fn setLine(self: *LineState, line: []const u8) void {
         const n = @min(line.len, MAX_LINE_LEN);
-        @memcpy(self.cur_buf[0..n], line[0..n]);
+        if (line.ptr != &self.cur_buf) @memcpy(self.cur_buf[0..n], line[0..n]);
         self.cur_pos = 0;
         self.cur_len = n;
         self.cur_quiet = (n > 0 and self.cur_buf[0] == '\\');
     }
 
     fn pushCurrent(self: *LineState) bool {
-        if (self.saved_len >= MAX_SAVED_LINES) return false;
         const rem = std.mem.trim(u8, self.cur_buf[self.cur_pos..self.cur_len], " \t\r\n");
-        var entry: SavedLine = .{
+        if (self.saved_len >= MAX_SAVED_LINES or rem.len > SAVED_TEXT - self.saved_text_len) return false;
+        self.saved[self.saved_len] = .{
             .len = @intCast(rem.len),
             .quiet = self.cur_quiet,
             .clbflg = self.restore_flag,
         };
-        if (rem.len > 0) {
-            @memcpy(entry.text[0..rem.len], rem);
-        }
-        self.saved[self.saved_len] = entry;
         self.saved_len += 1;
+        @memcpy(self.saved_text[self.saved_text_len..][0..rem.len], rem);
+        self.saved_text_len += rem.len;
         return true;
     }
 
@@ -130,9 +137,8 @@ pub const LineState = struct {
         self.cur_quiet = entry.quiet;
         self.cur_pos = 0;
         self.cur_len = entry.len;
-        if (entry.len > 0) {
-            @memcpy(self.cur_buf[0..entry.len], entry.text[0..entry.len]);
-        }
+        self.saved_text_len -= entry.len;
+        @memcpy(self.cur_buf[0..entry.len], self.saved_text[self.saved_text_len..][0..entry.len]);
         return true;
     }
 
@@ -284,13 +290,28 @@ pub const SplitCmd = struct {
     args: []const u8,
 };
 
+/// Where the first of `stops` is that isn't between quotes, or the end.
+/// A quote without its partner goes on to the end of the line.
+fn endOfToken(text: []const u8, stops: []const u8) usize {
+    var quoted = false;
+    for (text, 0..) |ch, i| {
+        if (ch == '"') quoted = !quoted else if (!quoted and std.mem.indexOfScalar(u8, stops, ch) != null) return i;
+    }
+    return text.len;
+}
+
+/// `"LETTER.TXT"` without its quotes.
+fn unquote(tok: []const u8) []const u8 {
+    if (tok.len < 2 or tok[0] != '"' or std.mem.indexOfScalar(u8, tok[1..], '"') != tok.len - 2) return tok;
+    return tok[1 .. tok.len - 1];
+}
+
 /// Splits a command line into its leading command token and trimmed argument tail.
 pub fn splitCommandLine(line: []const u8) ?SplitCmd {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len == 0) return null;
-    var i: usize = 0;
-    while (i < trimmed.len and trimmed[i] != ' ' and trimmed[i] != '\t') : (i += 1) {}
-    const cmd = trimmed[0..i];
+    const i = endOfToken(trimmed, " \t");
+    const cmd = unquote(trimmed[0..i]);
     const args = std.mem.trim(u8, trimmed[i..], " \t");
     return .{ .cmd = cmd, .args = args };
 }
@@ -301,14 +322,13 @@ pub fn nextToken(rest: *[]const u8) ?[]const u8 {
         rest.* = "";
         return null;
     }
-    var i: usize = 0;
-    while (i < trimmed.len and trimmed[i] != ' ' and trimmed[i] != '\t') : (i += 1) {}
+    const i = endOfToken(trimmed, " \t");
     rest.* = std.mem.trimStart(u8, trimmed[i..], " \t");
     return trimmed[0..i];
 }
 
 /// Splits the next command from a `\`-separated (`CLSCHR`) command line.
-/// `/` is the sole path separator, so `\` always separates commands.
+/// `/` is the sole path separator, so `\` always separates commands, except in quotes.
 pub fn nextChainedCommand(rest: *[]const u8) ?SplitCmd {
     while (true) {
         const trimmed = std.mem.trim(u8, rest.*, " \t\r\n");
@@ -321,7 +341,8 @@ pub fn nextChainedCommand(rest: *[]const u8) ?SplitCmd {
             continue;
         }
 
-        if (std.mem.indexOfScalar(u8, trimmed, '\\')) |sep| {
+        const sep = endOfToken(trimmed, "\\");
+        if (sep < trimmed.len) {
             const seg = std.mem.trim(u8, trimmed[0..sep], " \t");
             rest.* = trimmed[sep + 1 ..];
             if (splitCommandLine(seg)) |s| return s;
@@ -462,18 +483,18 @@ fn populateBasePage(base_addr: usize, args: []const u8) !void {
 
     var rest = args;
     if (nextToken(&rest)) |tok1| {
-        if (parseFcb(tok1)) |p1| {
+        if (parseFcb(unquote(tok1))) |p1| {
             @memcpy(bp[0x5C..0x68], p1.fcb[0..12]);
         } else |_| {}
         if (nextToken(&rest)) |tok2| {
-            if (parseFcb(tok2)) |p2| {
+            if (parseFcb(unquote(tok2))) |p2| {
                 @memcpy(bp[0x6C..0x78], p2.fcb[0..12]);
             } else |_| {}
         }
     }
 
     if (args.len > 0) {
-        const max_copy: usize = @min(args.len, 125);
+        const max_copy: usize = @min(args.len, MAX_SHORT_TAIL);
         bp[0x80] = @intCast(1 + max_copy);
         bp[0x81] = ' ';
         @memcpy(bp[0x82 .. 0x82 + max_copy], args[0..max_copy]);
@@ -611,9 +632,19 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         return;
     }
 
+    const is_386 = lod386.enabled and isType(&parsed.fcb, "386");
+    const is_cmd = emu86.enabled and isType(&parsed.fcb, "CMD");
+    if ((is_386 or is_cmd) and args.len > MAX_SHORT_TAIL) {
+        _ = osntry.fClose(&parsed.fcb) catch {};
+        conmgr.writeStr(cmd);
+        conmgr.writeStr(" <-- Command line too long for this program\r\n");
+        commandFailed(.load_error);
+        return;
+    }
+
     // A `.CMD` file is run by the program EMU86, which opens it again.
     var cmd_name: [12]u8 = @splat(0);
-    if (emu86.enabled and isType(&parsed.fcb, "CMD")) {
+    if (is_cmd) {
         for (&cmd_name, parsed.fcb[0..12]) |*c, f| c.* = f & 0x7F; // without attributes
         if (cmd_name[0] == 0) cmd_name[0] = cur_drv + 1;
         _ = osntry.fClose(&parsed.fcb) catch {};
@@ -639,7 +670,6 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const log_count = log.log_count;
     defer if (log.log_count == log_count) netreq.setUser(saved_user) catch {};
 
-    const is_386 = lod386.enabled and isType(&parsed.fcb, "386");
     const service = if (session.current()) |s| s.service else null;
     const own_mb = if (service) |d| d.options.mem_mb else 0;
     const tpa_mb: usize = if (own_mb != 0) own_mb else cfg.tpamb;
@@ -685,10 +715,13 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
 
     if (is_386) {
         // The base page is at offset 0, and .386 programs expect capitals.
-        var upper: [MAX_LINE_LEN]u8 = undefined;
+        var upper: [MAX_SHORT_TAIL]u8 = undefined;
         try populateBasePage(lod386.TPA_BASE, std.ascii.upperString(&upper, args));
     } else {
         try populateBasePage(elf_load.BASE_PAGE_ADDR, args);
+        const len: u16 = @intCast(args.len);
+        if (!hal.copyToUser(elf_load.TAIL, std.mem.asBytes(&len)) or
+            !hal.copyToUser(elf_load.TAIL + 2, args)) return error.UserCopyFailed;
         if (emu86.enabled and cmd_name[0] != 0 and
             !hal.copyToUser(elf_load.BASE_PAGE_ADDR + emu86.BASE_PAGE_NAME, &cmd_name)) return error.UserCopyFailed;
     }
@@ -774,9 +807,10 @@ fn executeSingleCommand(split: SplitCmd) !void {
 }
 
 /// False: Ctrl-C, or the session ends.
-fn waitForReturn(text: []const u8, buf: *[MAX_LINE_LEN]u8) bool {
+fn waitForReturn(text: []const u8) bool {
     conmgr.writeStr(text);
-    _ = conmgr.readLine(buf) catch return false;
+    var buf: [80]u8 = undefined;
+    _ = conmgr.readLine(&buf) catch return false;
     return !session.isCurrentExiting();
 }
 
@@ -840,11 +874,11 @@ fn runAutoload(found: autlod.Found) bool {
 }
 
 /// The warm start. False: ask the user for a command.
-fn warmStart(s: *session.SessionCtx, privileged: bool, buf: *[MAX_LINE_LEN]u8) bool {
+fn warmStart(s: *session.SessionCtx, privileged: bool) bool {
     if (s.warm == .failed) {
         // Not again and again without anybody there. Only a privileged user gets out.
         const text = if (privileged) "Press RETURN to go on, or Ctrl-C for the prompt: " else "Press RETURN to go on: ";
-        if (waitForReturn(text, buf)) {
+        if (waitForReturn(text)) {
             s.warm = .on;
         } else {
             conmgr.clearAbort();
@@ -854,7 +888,7 @@ fn warmStart(s: *session.SessionCtx, privileged: bool, buf: *[MAX_LINE_LEN]u8) b
     }
     // Commands like `A:` never wait, and the other sessions need the CPU too.
     if (s.warm == .running) dspchr.delay(1);
-    const found = autlod.warm(s, buf) catch return true;
+    const found = autlod.warm(s, &activeLineState().cur_buf) catch return true;
     return runAutoload(found);
 }
 
@@ -910,11 +944,10 @@ pub fn shellProc(_: usize) callconv(.c) void {
         writeFmt("Session {d} ready\r\n", .{sid});
     }
 
-    var line_buf: [MAX_LINE_LEN]u8 = undefined;
     var tried_logon = false;
     if (sid == 1 and !cold_done) {
         cold_done = true;
-        _ = runAutoload(autlod.cold(&line_buf));
+        _ = runAutoload(autlod.cold(&activeLineState().cur_buf));
     }
     while (true) {
         if (session.isCurrentExiting()) break;
@@ -950,7 +983,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
                         cancelDoAndLines();
                     }
                     // Not again and again without anybody there.
-                    if (!tried_logon or waitForReturn("Press RETURN to log on: ", &line_buf)) runLogon(log);
+                    if (!tried_logon or waitForReturn("Press RETURN to log on: ")) runLogon(log);
                     tried_logon = true;
                     continue;
                 },
@@ -958,11 +991,14 @@ pub fn shellProc(_: usize) callconv(.c) void {
         }
         if (session.current()) |s| if (service == null and !domgr.isActive()) {
             const privileged = (netreq.currentSession() catch break).privileged;
-            if (warmStart(s, privileged, &line_buf)) continue;
+            if (warmStart(s, privileged)) continue;
         };
         if (svcmgr.enabled and service == null) if (svcmgr.takeNotice()) |text| conmgr.writeStr(text);
         printPrompt();
-        const len = conmgr.readLine(&line_buf) catch |err| {
+        // Nothing is left of the line before, so the next one can go right into its place:
+        // it is too long for the stack.
+        const line = &activeLineState().cur_buf;
+        const len = conmgr.readLine(line) catch |err| {
             switch (err) {
                 error.Aborted => {
                     if (session.isCurrentExiting()) break;
@@ -974,7 +1010,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
             }
         };
         if (session.isCurrentExiting()) break;
-        activeLineState().setLine(line_buf[0..len]);
+        activeLineState().setLine(line[0..len]);
     }
 
     if (session.current()) |sess| {
@@ -1111,6 +1147,46 @@ test "nextChainedCommand always splits on \\ (no FIXPTH) and keeps / in paths" {
     try std.testing.expectEqualStrings("MKDIR", mk.cmd);
     try std.testing.expectEqualStrings("A:/SUB1/SUB2", mk.args);
     try std.testing.expect(nextChainedCommand(&slash_rest) == null);
+}
+
+test "between quotes a \\ and a space are ordinary characters" {
+    const t = std.testing;
+    var rest: []const u8 = "COPY \"My\\old Letters.txt\" B:\\\"b:type.x64\" B:\"a b\"c  \"d";
+    const copy = nextChainedCommand(&rest).?;
+    try t.expectEqualStrings("COPY", copy.cmd);
+    try t.expectEqualStrings("\"My\\old Letters.txt\" B:", copy.args);
+    const show = nextChainedCommand(&rest).?;
+    try t.expectEqualStrings("b:type.x64", show.cmd);
+    var args = show.args;
+    try t.expectEqualStrings("B:\"a b\"c", nextToken(&args).?);
+    try t.expectEqualStrings("\"d", nextToken(&args).?);
+    try t.expect(nextToken(&args) == null and nextChainedCommand(&rest) == null);
+
+    // A quote without its partner goes on to the end of the line.
+    rest = "TYPE \"a b\\VER";
+    try t.expectEqualStrings("\"a b\\VER", nextChainedCommand(&rest).?.args);
+    try t.expect(nextChainedCommand(&rest) == null);
+    for ([_][]const u8{ "\"", "\"a", "a\"b\"", "\"a\"b\"c\"" }) |odd| try t.expectEqualStrings(odd, unquote(odd));
+    try t.expectEqualStrings("", unquote("\"\""));
+}
+
+test "saved lines of the full length" {
+    const t = std.testing;
+    var ls: LineState = .{};
+    const long: [MAX_LINE_LEN - 2]u8 = @splat('x');
+    // Two fit next to each other, and a third is refused without losing them.
+    for ([_]bool{ true, true, false }, "abc") |fits, c| {
+        ls.setLine(&([_]u8{ c, '\\' } ++ long));
+        try t.expectEqualStrings(&.{c}, ls.nextPendingCommand().?.cmd);
+        try t.expectEqual(fits, ls.saveCommandLine());
+    }
+    ls.setLine("");
+    for (0..2) |_| {
+        ls.setRestoreFlag();
+        try t.expect(ls.popRestoredLine());
+        try t.expectEqualStrings(&long, ls.nextPendingCommand().?.cmd);
+    }
+    try t.expectEqual(0, ls.saved_len + ls.saved_text_len);
 }
 
 test "AUTUSR = 0x83 sets both prompt user (3A}) and netreq session user to 3" {

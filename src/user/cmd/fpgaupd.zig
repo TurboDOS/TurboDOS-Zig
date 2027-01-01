@@ -111,7 +111,7 @@ fn usage() usize {
 }
 
 fn run() usize {
-    var tail: [127]u8 = undefined;
+    var tail: tdos.args.TailBuffer = undefined;
     const args = tdos.prompt.parseArgs(tdos.args.readTail(&tail), 1, .{ .n = true }) catch return usage();
     const source = if (args.count > 0) args.positional[0] else DEFAULT_SOURCE;
     const split = tdos.path.splitDrive(source) catch return usage();

@@ -45,7 +45,7 @@ fn pattern(i: usize) u8 {
 }
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
     const mode = tdos.args.nextToken(&rest) orelse return 99;
     const ch = std.fmt.parseInt(u8, tdos.args.nextToken(&rest) orelse "0", 16) catch return 99;

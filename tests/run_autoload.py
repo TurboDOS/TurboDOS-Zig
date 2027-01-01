@@ -98,7 +98,11 @@ def test_cold(m: Machine) -> None:
         expect(sess.run_cmd("AUTOLOAD SVCTST AUTO 0"), "Auto load file created")  # in place of the old one
         with open(os.path.join(m.drive, "AUTOLOAD.AUT"), "rb") as f:
             assert f.read().rstrip(b"\x1a") == b"SVCTST AUTO 0\r\n"
-        expect(sess.run_cmd("AUTOLOAD " + "X" * 130), "too long")
+        long = "X" * (1023 - len("AUTOLOAD "))  # as long as a line can be
+        expect(sess.run_cmd("AUTOLOAD " + long), "Auto load file created")
+        with open(os.path.join(m.drive, "AUTOLOAD.AUT"), "rb") as f:
+            assert f.read().rstrip(b"\x1a") == long.encode() + b"\r\n"
+        expect(sess.run_cmd("AUTOLOAD SVCTST AUTO 0"), "Auto load file created")
 
         # As WARMSTRT.AUT, a new session runs it. It turns itself off with T-17.
         sess.run_cmd("RENAME AUTOLOAD.AUT WARMSTRT.AUT")
@@ -119,7 +123,7 @@ def test_program(m: Machine) -> None:
         assert "STRT" not in out and out.count("BDOS=") == 1, out
     finally:
         sess.close()
-    sess = m.begin({"COLDSTRT.AUT": b"\x01\x20\x00\x00\x00\x20" + bytes(500), "WARMSTRT.AUT": b"VER\r\n" * 60})
+    sess = m.begin({"COLDSTRT.AUT": b"\x01\x20\x00\x00\x00\x20" + bytes(500), "WARMSTRT.AUT": b"VER\r\n" * 300})
     try:
         out = expect(sess.wait_for(PROMPT).decode(), "WARMSTRT.AUT is too long")
         assert "COLDSTRT" not in out and "BDOS=" not in out, out

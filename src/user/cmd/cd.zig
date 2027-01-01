@@ -2,8 +2,9 @@ const std = @import("std");
 const tdos = @import("libtdos");
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
+    var name_buf: tdos.args.TailBuffer = undefined;
 
     const arg = tdos.args.nextToken(&rest);
     if (arg != null and tdos.args.nextToken(&rest) != null) {
@@ -14,7 +15,7 @@ export fn main() callconv(.c) usize {
     var drv = tdos.sys.drvGet();
     var rel: []const u8 = "";
     if (arg) |a| {
-        const sp = tdos.path.splitDrive(a) catch {
+        const sp = tdos.path.splitDrive(tdos.args.unquote(a, &name_buf) catch a) catch {
             tdos.io.writeLine("Invalid drive.");
             return 1;
         };

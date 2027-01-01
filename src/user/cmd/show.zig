@@ -407,7 +407,7 @@ fn runShow(spec: []const u8, flags: tdos.prompt.OptionFlags) usize {
 }
 
 fn runMain() usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     const tail = tdos.args.readTail(&tail_buf);
 
     const parsed = tdos.prompt.parseArgs(tail, 1, show_allowed) catch |err| {

@@ -34,6 +34,8 @@ pub const REMOVE_DIRECTORY = 7;
 pub const SET_LENGTH = 8;
 pub const CHANGE_ENTRY = 9;
 pub const FLUSH = 10;
+pub const CHANGE_DIRECTORY = 11;
+pub const CURRENT_DIRECTORY = 12;
 
 /// What `TEST_DRIVE` answers. User areas get a bit when they come.
 pub const LONG_NAMES = 0x01;
@@ -275,7 +277,7 @@ noinline fn control(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem)
             try vfs.testHandles(std.math.cast(u8, a1) orelse return error.InvalidDrive);
             return LONG_NAMES | DIRECTORIES | DOS_ATTRIBUTES | WRITING;
         },
-        DELETE, MAKE_DIRECTORY, REMOVE_DIRECTORY, CHANGE_ENTRY => try changeOne(operation, a1, a2, mem),
+        DELETE, MAKE_DIRECTORY, REMOVE_DIRECTORY, CHANGE_ENTRY, CHANGE_DIRECTORY => try changeOne(operation, a1, a2, mem),
         RENAME => try rename(a1, a2, mem),
         SET_LENGTH => {
             const h = handleNumber(a1) orelse return error.BadHandle;
@@ -284,6 +286,7 @@ noinline fn control(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem)
             while (!try vfs.setHandleLength(h, length)) osntry.checkAbort() catch return error.Aborted;
         },
         FLUSH => try vfs.flushHandle(handleNumber(a1) orelse return error.BadHandle),
+        CURRENT_DIRECTORY => return currentDirectory(a1, a2, mem),
         STAT, STAT_HANDLE, READ_DIRECTORY => {
             var entry: Entry = .{};
             if (!try describe(operation, a1, &entry, mem)) return 0;
@@ -295,6 +298,17 @@ noinline fn control(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem)
     return 0;
 }
 
+/// `address`: a *path* that says where the text goes, and how long it may be.
+noinline fn currentDirectory(drive: usize, address: usize, mem: osntry.UserMem) CallError!isize {
+    var p: Path = undefined;
+    if (!mem.copyFromUser(std.mem.asBytes(&p), address)) return error.Fault;
+    const to = std.math.cast(usize, p.address) orelse return error.Fault;
+    var buf: PathBuffer = undefined;
+    const room = buf[0..@min(p.len, buf.len)];
+    const path = try vfs.currentDirectoryPath(std.math.cast(u8, drive) orelse return error.InvalidDrive, room);
+    return if (mem.copyToUser(to, path)) @intCast(path.len) else error.Fault;
+}
+
 noinline fn changeOne(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem) CallError!void {
     var buf: PathBuffer = undefined;
     const asker, const path = try getPath(a1, &buf, mem);
@@ -302,6 +316,7 @@ noinline fn changeOne(operation: usize, a1: usize, a2: usize, mem: osntry.UserMe
         DELETE => try vfs.deletePath(asker, path),
         MAKE_DIRECTORY => try vfs.makeDirectoryPath(asker, path),
         REMOVE_DIRECTORY => try vfs.deleteDirectoryPath(asker, path),
+        CHANGE_DIRECTORY => try vfs.changeDirectoryPath(path),
         else => {
             var c: Change = undefined;
             if (!mem.copyFromUser(std.mem.asBytes(&c), a2)) return error.Fault;
