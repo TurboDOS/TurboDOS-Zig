@@ -18,6 +18,7 @@ const GenConfig = struct {
     arch: ?Arch = null,
     platform: ?Platform = null,
     has_stdslave: bool = false,
+    has_stdsingl: bool = false,
     has_conuart: bool = false,
     has_convga: bool = false,
     has_conpic: bool = false,
@@ -51,7 +52,6 @@ const GenConfig = struct {
 const planned_unbuilt_modules = [_][]const u8{
     "NETSVC",
     "VFS_EXFAT",
-    "STDSINGL",
     "STDMASTR",
     "STDSPOOL",
     "STDSLAVX",
@@ -150,6 +150,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.platform = .pc;
             } else if (std.ascii.eqlIgnoreCase(tok, "STDSLAVE")) {
                 cfg.has_stdslave = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "STDSINGL")) {
+                cfg.has_stdsingl = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONUART")) {
                 cfg.has_conuart = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONVGA")) {
@@ -231,11 +233,16 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.has_comuart and cfg.platform.? == .pano_g1) std.process.fatal("{s}: COMUART needs PLAT_PC or PLAT_QEMU_VIRT", .{gen_path});
     if (cfg.has_dskusb and !cfg.has_usbmgr) std.process.fatal("{s}: DSKUSB needs USBMGR", .{gen_path});
     if (cfg.has_kbdusb and !cfg.has_usbmgr) std.process.fatal("{s}: KBDUSB needs USBMGR", .{gen_path});
-    if (!cfg.has_stdslave) std.process.fatal("{s}: missing STDSLAVE", .{gen_path});
+    if (cfg.has_stdslave == cfg.has_stdsingl) std.process.fatal("{s}: needs STDSLAVE or STDSINGL", .{gen_path});
+    const has_circuit = cfg.has_cktvio or cfg.has_cktpan or cfg.has_ckte1k or cfg.has_cktusb or cfg.has_loddrv;
+    if (cfg.has_stdsingl) {
+        if (has_circuit or cfg.has_netfrm or cfg.has_usrsup) std.process.fatal("{s}: STDSINGL has no network: no circuit driver, LODDRV, NETFRM or USRSUP", .{gen_path});
+        if (!cfg.has_vfs_fat32 or !(cfg.has_dskusb or cfg.has_disk_virtio)) std.process.fatal("{s}: STDSINGL needs a local disk: VFS_FAT32 and DSKUSB or DISK_VIRTIO", .{gen_path});
+    }
     if (!cfg.has_conuart) std.process.fatal("{s}: missing CONUART", .{gen_path});
     if (cfg.platform.? == .pano_g1) {
         if (cfg.arch.? != .rv32) std.process.fatal("{s}: PLAT_PANO_G1 needs ARCH_RV32", .{gen_path});
-        if (!cfg.has_cktpan) std.process.fatal("{s}: missing CKTPAN", .{gen_path});
+        if (cfg.has_stdslave and !cfg.has_cktpan) std.process.fatal("{s}: missing CKTPAN", .{gen_path});
         if (cfg.has_cktvio or cfg.has_disk_virtio) std.process.fatal("{s}: PLAT_PANO_G1 has no virtio devices", .{gen_path});
         if (cfg.has_netfrm) std.process.fatal("{s}: PLAT_PANO_G1 doesn't support NETFRM yet", .{gen_path});
         if (cfg.has_rndmgr) std.process.fatal("{s}: PLAT_PANO_G1 has no source for RNDMGR yet", .{gen_path});
@@ -249,7 +256,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         }
         // CKTE1K and CKTUSB are two cards for one circuit: the one that the PC has.
         // LODDRV is for a third one, whose driver is a file.
-        if (cfg.has_cktvio == (cfg.has_ckte1k or cfg.has_cktusb or cfg.has_loddrv)) std.process.fatal("{s}: needs a circuit driver, CKTVIO or, on a PC, CKTE1K, CKTUSB or LODDRV or several of these", .{gen_path});
+        if (cfg.has_stdslave and cfg.has_cktvio == (cfg.has_ckte1k or cfg.has_cktusb or cfg.has_loddrv)) std.process.fatal("{s}: needs a circuit driver, CKTVIO or, on a PC, CKTE1K, CKTUSB or LODDRV or several of these", .{gen_path});
     }
     if (cfg.has_loddrv) {
         if (cfg.platform.? != .pc) std.process.fatal("{s}: LODDRV needs PLAT_PC", .{gen_path});
@@ -304,6 +311,32 @@ fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget, update: *Update) 
         step.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);
     }
+}
+
+/// `zig build pano-setup`: the program of the Pano G1 that chooses where the system starts
+/// from. It goes into the FPGA's flash, `tools/mkimage.py` of the FPGA project puts it there.
+fn addPanoSetup(b: *std.Build) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/pano_setup.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .riscv32,
+            .os_tag = .freestanding,
+            .abi = .none,
+            .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+            .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c, .zicsr, .zifencei }),
+        }),
+        .optimize = .ReleaseSmall,
+        .strip = true,
+        .single_threaded = true,
+    });
+    mod.addIncludePath(b.path("src/arch/riscv"));
+    mod.addAssemblyFile(b.path("src/arch/riscv/switch.S"));
+    const exe = b.addExecutable(.{ .name = "pano-setup.elf", .root_module = mod });
+    exe.setLinkerScript(b.path("src/platform/pano_g1/setup.ld"));
+    exe.entry = .{ .symbol_name = "setup_entry" };
+    const bin = b.addObjCopy(exe.getEmittedBin(), .{ .format = .binary });
+    b.step("pano-setup", "Make pano-setup.bin, the setup program for the flash of a Pano G1")
+        .dependOn(&b.addInstallBinFile(bin.getOutput(), "pano-setup.bin").step);
 }
 
 /// `zig build stick`: the image of a USB stick that starts this kernel on a PC
@@ -421,6 +454,10 @@ pub fn build(b: *std.Build) void {
             diag.token,
         });
     };
+    if ((par_cfg.nmbckt == 0) != gen_cfg.has_stdsingl) std.process.fatal("{s}: NMBCKT = 0 and STDSINGL go together", .{par_path});
+    if (gen_cfg.has_stdsingl) for (par_cfg.dskast ++ par_cfg.ptrast ++ par_cfg.queast) |entry| {
+        if (entry.flag & 0x80 != 0 and entry.flag != 0xFF) std.process.fatal("{s}: a remote drive, printer or queue, but STDSINGL has no network", .{par_path});
+    };
 
     const arch = gen_cfg.arch.?;
     const target_query: std.Target.Query = switch (arch) {
@@ -462,7 +499,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(Arch, "arch", arch);
     opts.addOption(Platform, "platform", gen_cfg.platform.?);
     opts.addOption([@sizeOf(sysgen_par.SysConfig)]u8, "sys_config_bytes", std.mem.asBytes(&par_cfg).*);
-    opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
+    opts.addOption(bool, "has_network", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_convga", gen_cfg.has_convga);
     opts.addOption(bool, "has_conpic", gen_cfg.has_conpic);
@@ -553,6 +590,8 @@ pub fn build(b: *std.Build) void {
         addStick(b, exe, &update);
         addDrivers(b, target, &update);
     }
+
+    addPanoSetup(b);
 
     const cmds_step = b.step("cmds", "Build Wave 1 external pure-Zig commands (.R64/.R32/.X64)");
 
@@ -1390,6 +1429,12 @@ pub fn build(b: *std.Build) void {
     const run_format_tests = b.addRunArtifact(format_tests);
     const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, domgr, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
     test_step.dependOn(&run_par_tests.step);
+    const fat_read_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/platform/pano_g1/fat_read.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(fat_read_tests).step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
     test_step.dependOn(&run_msgfmt_tests.step);

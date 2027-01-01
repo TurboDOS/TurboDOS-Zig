@@ -1,0 +1,11 @@
+; PANOSGL.PAR - TurboDOS-Zig Pano Logic G1, single-user parameters
+AUTUSR = 0x80		; no logon, user 0, privileged
+COMPAT = 0x80		; permissive file sharing (FIFO mode)
+SRHDRV = 0xFF		; search system drive for commands
+ATNCHR = 0x13		; attention character (CTRL-S)
+NMBCKT = 0		; no network
+DSKAST = 0x00,(0)	; A: = first FAT volume of the first USB stick, with the system and its commands
+	 0x01,(0)	; B: = the same of a second stick
+COMAST = 0,(COMDRA)	; comm channel 0 = first USB serial adapter
+	 1,(COMDRA)	; comm channel 1 = second one
+TPAMB = 64		; a program may use up to 64 MB, and takes only what it touches

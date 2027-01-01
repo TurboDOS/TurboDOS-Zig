@@ -15,7 +15,6 @@ const std = @import("std");
 const build_options = @import("build_options");
 const hal = @import("hal");
 const dspchr = @import("dspchr.zig");
-const link_v3 = @import("link_v3.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
 const autlod = @import("autlod.zig");
@@ -104,7 +103,7 @@ pub fn start() void {
 }
 
 fn managerProc(_: usize) callconv(.c) void {
-    while (!link_v3.isUp()) {
+    while (!netreq.isReady()) {
         stepDrivers();
         dspchr.delay(if (drvmgr.enabled) 5 else 1);
     }
@@ -329,7 +328,7 @@ fn step() u64 {
             s.state = .waiting;
         }
         switch (s.state) {
-            .waiting => if (!link_v3.isUp()) {
+            .waiting => if (!netreq.isReady()) {
                 pause = @min(pause, svctab.TICKS_PER_SECOND);
             } else if (isDependencyReady(i)) {
                 launch(i);
@@ -383,7 +382,7 @@ pub fn serviceEnded(i: usize, reason: svctab.Reason, code: u16) void {
     if (was_stopped) {
         say(i, &.{"stopped"});
         s.state = if (s.start_again and !shutting_down) .waiting else .stopped;
-    } else switch (svctab.afterEnd(table.defs[i].options.restart, &s.retries, ran, reason, code, link_v3.isUp())) {
+    } else switch (svctab.afterEnd(table.defs[i].options.restart, &s.retries, ran, reason, code, netreq.isReady())) {
         .ended => {
             say(i, &.{"ended"});
             s.state = .ended;

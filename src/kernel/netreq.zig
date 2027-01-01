@@ -31,6 +31,15 @@ const link_v3 = if (builtin.is_test) TestLink else @import("link_v3.zig");
 const msgfmt = @import("msgfmt.zig");
 const netmgr = if (builtin.is_test) TestNetMgr else @import("netmgr.zig");
 
+/// False in a single-user system (`STDSINGL`): then there is no server to ask, and
+/// requests for one end with `error.NotRemoteFunction`.
+pub const has_network = builtin.is_test or @import("build_options").has_network;
+
+/// Whether work that may need the server can begin.
+pub fn isReady() bool {
+    return !has_network or link_v3.isUp();
+}
+
 pub const Error = error{
     InvalidDrive,
     InvalidDevice,
@@ -568,6 +577,7 @@ fn exchange(
     dma_out: ?*[128]u8,
     epoch: ?u64,
 ) Error!void {
+    if (comptime !has_network) return error.NotRemoteFunction;
     if (req.len < msgfmt.MSG_HDR_LEN) return error.InvalidLength;
 
     const local_node = readLe16(req[4..6]);
@@ -765,6 +775,7 @@ fn sendCFunction(
     epoch: ?u64,
 ) Error!void {
     const fcd = msgfmt.cFnFmt(regs.cl);
+    if (comptime !has_network) return error.NotRemoteFunction;
     if (fcd == 0) return error.NotRemoteFunction;
 
     const cfg = sysgen_par.readConfig();
@@ -853,6 +864,7 @@ fn sendTFunction(
         15, 29, 30 => return error.NotImplemented,
         else => {},
     }
+    if (comptime !has_network) return error.NotRemoteFunction;
 
     const cfg = sysgen_par.readConfig();
     const session = try currentSession();
@@ -968,6 +980,7 @@ fn sendTFunction(
 /// in `session` (using `session.pid` on the wire) and clears its server list.
 pub fn resetSessionFor(session: *Session) Error!void {
     session.search.active = false;
+    if (comptime !has_network) return;
     const local_node = link_v3.myNode();
 
     var first_err: ?Error = null;

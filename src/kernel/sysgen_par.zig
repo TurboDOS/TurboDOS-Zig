@@ -102,6 +102,7 @@ pub const SysConfig = extern struct {
     srhdrv: u8,
     atnchr: u8,
     defdid: u16,
+    /// 0: a system without a network (`STDSINGL`).
     nmbckt: u8,
     /// What the pictures of one screen may take, in MB (`CONPIC`). 0: no pictures.
     picmb: u8,
@@ -163,7 +164,7 @@ pub const SysConfig = extern struct {
             self.version != VERSION or
             self.struct_size != @sizeOf(SysConfig) or
             self.tpamb < 1 or
-            self.nmbckt < 1 or self.nmbckt > 4)
+            self.nmbckt > 4)
         {
             return false;
         }
@@ -530,8 +531,8 @@ pub fn parsePar(
                         setDiag(diag, line_no, tok, "NMBCKT out of range");
                         return err;
                     };
-                    if (n < 1 or n > 4) {
-                        setDiag(diag, line_no, tok, "NMBCKT must be in 1..4");
+                    if (n > 4) {
+                        setDiag(diag, line_no, tok, "NMBCKT must be in 0..4");
                         return error.InvalidNmbckt;
                     }
                     cfg.nmbckt = n;

@@ -895,6 +895,7 @@ fn warmStart(s: *session.SessionCtx, privileged: bool) bool {
 /// Until a server answers. `tell`: says why it takes long, where the network
 /// card can tell a missing cable from a missing server.
 fn waitForLink(tell: bool) void {
+    if (comptime !netreq.has_network) return;
     const TELL_AFTER = 5 * 50; // ticks: a new link takes up to 3 seconds
     var ticks: usize = 0;
     var told: ?bool = null;
@@ -935,7 +936,7 @@ pub fn shellProc(_: usize) callconv(.c) void {
         activeLineState().setLine(def.command());
         session.noteEnd(.exited, 0); // unless a command of the line fails
     } else if (sid <= 1) {
-        writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
+        if (comptime !netreq.has_network) conmgr.writeStr("Single-user system\r\n") else writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
             link_v3.myNode(),
             link_v3.peerNode(),
         });
