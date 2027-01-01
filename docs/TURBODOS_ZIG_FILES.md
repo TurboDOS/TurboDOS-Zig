@@ -156,7 +156,7 @@ two bits of the entry (`readme.txt`) is in the long name only.
 | -9 | no such handle, not in this session, or not opened for this |
 | -13 | a read-only file, a user who may not change this, or nobody is logged on any more |
 | -14 | a bad address |
-| -16 | another session has the file, or has locked the drive or a record; to delete: it is open |
+| -16 | another session has the file, or has locked the drive or a record; to delete: it has a handle |
 | -17 | there is one with this name |
 | -18 | the new name is on another drive |
 | -19 | no such drive |
