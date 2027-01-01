@@ -479,17 +479,19 @@ fn showHeartbeat() void {
     vga.corner(text);
 }
 
-/// Interrupts of each line since the last tick, and since the start.
+/// Interrupts of each line for which no driver had anything to do, since the last
+/// tick. And all of them, since the start.
 var irq_count: [16]u16 = @splat(0);
 var irq_total: [16]u32 = @splat(0);
 /// More than this in a tick, 50,000 a second, and nothing else would run.
 const IRQ_LIMIT = 1000;
 
 /// PCI lines are shared. If a device that no driver here serves holds one up, it
-/// is switched off: the timer looks at the network card and at USB as well.
+/// is switched off: the timer looks at the network card and at USB as well. Those
+/// that a driver has served don't count: a tick can be late, in QEMU on a busy
+/// computer, and then many of them come between two.
 fn guardLine(irq: usize) void {
     irq_count[irq] += 1;
-    irq_total[irq] +%= 1;
     if (irq_count[irq] < IRQ_LIMIT) return;
     pic.disableIrq(@intCast(irq));
     irq_count[irq] = 0;
@@ -743,8 +745,9 @@ fn handleIrq(irq: usize, from_user: bool) usize {
         return if (from_user) leaveToUser() else 0;
     }
 
-    if ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and isUsbIrq(irq))) guardLine(irq);
+    irq_total[irq] +%= 1;
     const woke = serveLine(irq);
+    if (!woke and ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and isUsbIrq(irq)))) guardLine(irq);
     pic.endOfInterrupt(irq);
     return if (from_user and woke) leaveToUser() else 0;
 }
