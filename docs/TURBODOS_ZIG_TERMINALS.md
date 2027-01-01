@@ -24,6 +24,10 @@ The Telnet server `TELNETD` uses this (`TURBODOS_ZIG_TELNET.md`), and the test p
 - **No output gets lost** while a program holds the terminal: when it doesn't read, the
   program in the session waits. Without a holder it runs on, and the last 511 bytes are
   kept.
+- **Pictures** (`VIEW`, or any program that sends kitty's graphics protocol) go through as
+  they are. Nothing of the kernel comes between the parts of a code, and each code has an
+  end: see "Attention Keys for Sessions" in `TURBODOS_ZIG_SESSIONS.md`. Of a picture that
+  nobody held, only whole codes among the last 511 bytes are kept.
 - **A disk error** is asked in the session. Without an answer within 60 seconds, or
   when nobody holds the terminal any more, the answer is Abort, because the disk is
   blocked for others until then.
@@ -146,4 +150,4 @@ An entry has 8 bytes:
 
 `python3 tests/run_terminals.py` needs `mkfs.fat` and `mcopy`. It runs on all three CPUs:
 lost and held output, keys, users, sessions that end or hang, a holder that crashes, disk
-errors, and a service. `ONLY=keys` runs only the tests with this word in their name.
+errors, a service, and pictures with Ctrl-S, a crash or a switch in the middle. `ONLY=keys` runs only the tests with this word in their name.
