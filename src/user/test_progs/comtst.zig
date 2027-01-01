@@ -12,12 +12,23 @@ fn show(ch: u8) void {
     } else io.writeLine("NO CHANNEL");
 }
 
-/// Sends `count` characters and compares what comes back.
+/// Throws away what has come, sends `count` characters, and compares what comes back.
 fn loop(ch: u8, count: usize) void {
     var sent: usize = 0;
     var got: usize = 0;
     var quiet: usize = 0;
     if (comm.rate(ch) == null) return;
+    // What came before, such as zeros from a line that was open.
+    var old: usize = 0;
+    while (quiet < 5 and old < 10000) : (quiet += 1) {
+        while (old < 10000 and comm.hasInput(ch)) : (old += 1) {
+            _ = comm.read(ch);
+            quiet = 0;
+        }
+        _ = tdos.sys.pDelay(1);
+    }
+    quiet = 0;
+    if (old > 0) io.writeFmt("{d} OLD CHARACTERS\r\n", .{old});
     while (got < count) {
         const before = sent + got;
         if (sent < count and comm.signals(ch) & comm.ROOM != 0) {
