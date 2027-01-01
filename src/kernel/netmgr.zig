@@ -28,6 +28,7 @@ pub const Error = error{
     PeerCrashed,
     PeerRestarted,
     TxFailed,
+    EpochOver,
 };
 
 pub const Stats = struct {
@@ -198,16 +199,22 @@ fn mapSendError(err: link_v3.SendError) Error {
         error.PeerCrashed => error.PeerCrashed,
         error.PeerRestarted => error.PeerRestarted,
         error.TxFailed => error.TxFailed,
+        error.EpochOver => error.EpochOver,
     };
 }
 
 /// Sends a message without registering a reply mailbox (e.g. `NOSVC` or 12-byte `SVERR` answer).
 pub fn sendNoWait(msg: []const u8) Error!void {
+    return sendNoWaitIn(msg, null);
+}
+
+/// The same, but only in the link epoch `epoch` (`link_v3.sendDataIn`).
+pub fn sendNoWaitIn(msg: []const u8, epoch: ?u64) Error!void {
     if (!initialized) return error.NotInitialized;
     if (msg.len < msgfmt.MSG_HDR_LEN or msg.len > msgfmt.MSG_MAX_LEN) {
         return error.InvalidLength;
     }
-    link_v3.sendData(msg) catch |err| return mapSendError(err);
+    link_v3.sendDataIn(msg, epoch) catch |err| return mapSendError(err);
 }
 
 /// Sends a request and waits for its matching reply (or peer crash/restart).
@@ -419,6 +426,7 @@ const TestLink = struct {
         PeerCrashed,
         PeerRestarted,
         TxFailed,
+        EpochOver,
     };
 
     pub const DataMsg = struct {
@@ -468,7 +476,8 @@ const TestLink = struct {
         return cur_peer_node;
     }
 
-    pub fn sendData(payload: []const u8) SendError!void {
+    pub fn sendDataIn(payload: []const u8, epoch: ?u64) SendError!void {
+        if (epoch) |e| if (e != cur_crash_epoch) return error.EpochOver;
         if (tx_count >= tx_capture.len) return error.TxFailed;
         @memcpy(tx_capture[tx_count][0..payload.len], payload);
         tx_lens[tx_count] = payload.len;
