@@ -452,9 +452,11 @@ fn takeUsbPorts(unit: usize, delay: hal.DelayFn) void {
         if (pciReadOn(place.bus, place.devfn, 0x04) & 2 == 0) continue; // off
         const bar = pciReadOn(place.bus, place.devfn, 0x10) & 0xFFFF_FFF0;
         const regs = (if (bar == 0) null else mmu.mapDevice(bar, 0x400)) orelse continue;
+        usbStep("a USB 2 controller");
         ehci_now = place;
         ehci_off.stop(regs, .{ .read = ehciRead, .write = ehciWrite, .delay = delay });
     }
+    usbStep("the plugs");
     pciWriteOn(at.bus, at.devfn, 0xD8, pciReadOn(at.bus, at.devfn, 0xDC));
     pciWriteOn(at.bus, at.devfn, 0xD0, pciReadOn(at.bus, at.devfn, 0xD4));
 }
@@ -521,6 +523,37 @@ fn wakeComm() void {
     if (comm_handler) |h| h();
 }
 
+/// How the BIOS has left the controller, for `trace_usb`: who owns it, if it runs,
+/// Intel's plugs that are moved to it (D0, D8), and the state of each plug.
+fn showUsbState(unit: usize, regs: usize) void {
+    const at = usb_pci[unit];
+    var buf: [200]u8 = undefined;
+    const caps = mmio32(regs + 0x10) >> 16;
+    var ext: usize = @as(usize, caps) * 4;
+    for (0..64) |_| {
+        if (ext == 0) break;
+        const cap = mmio32(regs + ext);
+        if (cap & 0xFF == 1) {
+            usbStep(std.fmt.bufPrint(&buf, "legacy {x:0>8} {x:0>8}", .{ cap, mmio32(regs + ext + 4) }) catch "");
+            break;
+        }
+        if (cap >> 8 & 0xFF == 0) break;
+        ext += (cap >> 8 & 0xFF) * 4;
+    }
+    const op = regs + (mmio32(regs) & 0xFF);
+    usbStep(std.fmt.bufPrint(&buf, "command {x:0>8} status {x:0>8} pci {x:0>8} D0 {x:0>8} D8 {x:0>8}", .{
+        mmio32(op), mmio32(op + 4), pciReadOn(at.bus, at.devfn, 0x04), pciReadOn(at.bus, at.devfn, 0xD0), pciReadOn(at.bus, at.devfn, 0xD8),
+    }) catch "");
+    var w: std.Io.Writer = .fixed(&buf);
+    w.writeAll("plugs") catch {};
+    for (0..@min(mmio32(regs + 4) >> 24, 20)) |p| w.print(" {x}", .{mmio32(op + 0x400 + p * 0x10)}) catch {};
+    usbStep(w.buffered());
+}
+
+fn mmio32(addr: usize) u32 {
+    return @as(*volatile u32, @ptrFromInt(addr)).*;
+}
+
 /// Kernel address of its registers.
 fn usbRegisters(unit: usize) ?usize {
     const at = usb_pci[unit];
@@ -533,7 +566,9 @@ fn usbRegisters(unit: usize) ?usize {
         var buf: [80]u8 = undefined;
         usbStep(std.fmt.bufPrint(&buf, "controller {x:0>8} at {x}, line {d}, {d} USB 2 controllers", .{ at.id, addr, at.irq, ehci_count }) catch "");
     }
-    return if (addr == 0) null else mmu.mapDevice(addr, 0x1_0000);
+    const regs = (if (addr == 0) null else mmu.mapDevice(addr, 0x1_0000)) orelse return null;
+    if (build_options.trace_usb) showUsbState(unit, regs);
+    return regs;
 }
 
 fn wakeLink() void {

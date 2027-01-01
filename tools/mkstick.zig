@@ -6,7 +6,11 @@
 //!   with FAT32 that has this file, and the loader for a UEFI as
 //!   `\EFI\BOOT\BOOTX64.EFI`.
 //!
-//! Usage: mkstick <loader.elf> <loader.efi> <kernel.elf> <out.sys> <out.img>
+//! - `BIOSBOOT.CMD` (Windows) and `biosboot.py` (Linux): they put the loader for a
+//!   BIOS on a stick that has files already. The loader is filled in here.
+//!
+//! Usage: mkstick <loader.elf> <loader.efi> <kernel.elf> <biosboot.cmd> <biosboot.py>
+//!                <out.sys> <out.img> <out.cmd> <out.py>
 
 const std = @import("std");
 const Io = std.Io;
@@ -205,12 +209,22 @@ fn makeImage(gpa: std.mem.Allocator, loader_elf: []const u8, uefi_loader: []cons
     return image;
 }
 
+/// The script with the loader in it. Windows wants CR LF at the end of a line.
+fn fillIn(gpa: std.mem.Allocator, script: []const u8, loader: []const u8, crlf: bool) ![]u8 {
+    const mark = "@LOADER@";
+    const at = std.mem.indexOf(u8, script, mark) orelse return error.NoPlaceForLoader;
+    const encoder = std.base64.standard.Encoder;
+    const text = encoder.encode(try gpa.alloc(u8, encoder.calcSize(loader.len)), loader);
+    const whole = try std.mem.concat(gpa, u8, &.{ script[0..at], text, script[at + mark.len ..] });
+    return if (crlf) std.mem.replaceOwned(u8, gpa, whole, "\n", "\r\n") else whole;
+}
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 6) std.process.fatal("usage: mkstick <loader.elf> <loader.efi> <kernel.elf> <out.sys> <out.img>", .{});
-    var files: [3][]u8 = undefined;
-    for (&files, args[1..4]) |*f, name| {
+    if (args.len != 10) std.process.fatal("usage: see tools/mkstick.zig", .{});
+    var files: [5][]u8 = undefined;
+    for (&files, args[1..6]) |*f, name| {
         f.* = Io.Dir.cwd().readFileAlloc(init.io, name, arena, .limited(32 * 1024 * 1024)) catch |err|
             std.process.fatal("unable to read '{s}': {s}", .{ name, @errorName(err) });
     }
@@ -218,7 +232,13 @@ pub fn main(init: std.process.Init) !void {
         std.process.fatal("no system from '{s}': {s}", .{ args[3], @errorName(err) });
     const image = makeImage(arena, files[0], files[1], system) catch |err|
         std.process.fatal("no stick image with '{s}': {s}", .{ args[1], @errorName(err) });
-    for ([_][]const u8{ system, image }, args[4..6]) |data, name| {
+    // Without the partition table: the scripts keep the stick's own.
+    const start = try arena.dupe(u8, image[0 .. LOADER_SECTORS * SECTOR]);
+    @memset(start[0x1B8..0x1FE], 0);
+    const loader = std.mem.trimEnd(u8, start, "\x00");
+    const cmd = try fillIn(arena, files[3], loader, true);
+    const py = try fillIn(arena, files[4], loader, false);
+    for ([_][]const u8{ system, image, cmd, py }, args[6..10]) |data, name| {
         Io.Dir.cwd().writeFile(init.io, .{ .sub_path = name, .data = data }) catch |err|
             std.process.fatal("unable to write '{s}': {s}", .{ name, @errorName(err) });
     }
