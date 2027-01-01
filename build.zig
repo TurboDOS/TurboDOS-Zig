@@ -256,7 +256,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
 
 /// `zig build drivers`: the drivers as files, for a system with LODDRV. They don't
 /// depend on the `.GEN` file, and work with every later kernel.
-fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget) void {
+fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget, update: *Update) void {
     const mkdriver = b.addExecutable(.{
         .name = "mkdriver",
         .root_module = b.createModule(.{
@@ -290,7 +290,9 @@ fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget) void {
         const run = b.addRunArtifact(mkdriver);
         run.addArtifactArg(exe);
         const name = b.fmt("{s}.DRV", .{d[0]});
-        const install = b.addInstallBinFile(run.addOutputFileArg(name), name);
+        const file = run.addOutputFileArg(name);
+        update.add(b.fmt("DRIVERS/{s}", .{name}), file);
+        const install = b.addInstallBinFile(file, name);
         step.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);
     }
@@ -298,7 +300,7 @@ fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget) void {
 
 /// `zig build stick`: the image of a USB stick that starts this kernel on a PC
 /// with a BIOS or a UEFI.
-fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
+fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile, update: *Update) void {
     const loader_mod = b.createModule(.{
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86, .os_tag = .freestanding, .abi = .none }),
         .optimize = .ReleaseSmall,
@@ -340,7 +342,38 @@ fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
     step.dependOn(&b.addInstallBinFile(on_windows, "BIOSBOOT.CMD").step);
     step.dependOn(&b.addInstallBinFile(on_linux, "biosboot.py").step);
     step.dependOn(&b.addInstallBinFile(uefi_loader.getEmittedBin(), "BOOTX64.EFI").step);
+    update.add("OSMASTER.SYS", system);
+    update.add("EFI/BOOT/BOOTX64.EFI", uefi_loader.getEmittedBin());
 }
+
+/// `zig build update`: the directory `STICK`, from which the command `UPDATE` renews a
+/// stick. It is for the root of the server's drive A. The files take their places on the
+/// stick in the order in which they are added.
+const Update = struct {
+    list: *std.Build.Step.Run,
+    step: *std.Build.Step,
+
+    fn init(b: *std.Build) Update {
+        const list = b.addRunArtifact(b.addExecutable(.{
+            .name = "mkupdate",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/mkupdate.zig"),
+                .target = b.graph.host,
+                .optimize = .ReleaseSafe,
+            }),
+        }));
+        const step = b.step("update", "Make STICK, the directory from which UPDATE renews a stick");
+        step.dependOn(&b.addInstallFile(list.addOutputFileArg("STICK.LST"), "STICK/STICK.LST").step);
+        return .{ .list = list, .step = step };
+    }
+
+    fn add(u: *Update, path: []const u8, file: std.Build.LazyPath) void {
+        const b = u.step.owner;
+        u.list.addArg(path);
+        u.list.addFileArg(file);
+        u.step.dependOn(&b.addInstallFile(file, b.fmt("STICK/{s}", .{path})).step);
+    }
+};
 
 pub fn build(b: *std.Build) void {
     const gen_path = b.option([]const u8, "gen", "Path to TurboDOS .GEN file (default: sys/RV64SLV.GEN)") orelse
@@ -506,8 +539,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     if (gen_cfg.platform.? == .pc) {
-        addStick(b, exe);
-        addDrivers(b, target);
+        var update: Update = .init(b);
+        addStick(b, exe, &update);
+        addDrivers(b, target, &update);
     }
 
     const cmds_step = b.step("cmds", "Build Wave 1 external pure-Zig commands (.R64/.R32/.X64)");
@@ -684,6 +718,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "LOGON", .src = "src/user/cmd/logon.zig" },
             .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
             .{ .name = "AUTOLOAD", .src = "src/user/cmd/autoload.zig" },
+            .{ .name = "UPDATE", .src = "src/user/cmd/update.zig" },
             .{ .name = "ECHOD", .src = "src/user/cmd/echod.zig" },
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
@@ -1262,6 +1297,13 @@ pub fn build(b: *std.Build) void {
     });
     format_test_mod.addImport("libtdos", libtdos_host_mod);
     const format_tests = b.addTest(.{ .root_module = format_test_mod });
+    const update_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/update.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    update_test_mod.addImport("libtdos", libtdos_host_mod);
+    const update_tests = b.addTest(.{ .root_module = update_test_mod });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -1390,4 +1432,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_label_tests.step);
     test_step.dependOn(&run_do_tests.step);
     test_step.dependOn(&run_format_tests.step);
+    test_step.dependOn(&b.addRunArtifact(update_tests).step);
 }
