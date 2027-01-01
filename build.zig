@@ -306,6 +306,32 @@ fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget, update: *Update) 
     }
 }
 
+/// `zig build pano-setup`: the program of the Pano G1 that chooses where the system starts
+/// from. It goes into the FPGA's flash, `tools/mkimage.py` of the FPGA project puts it there.
+fn addPanoSetup(b: *std.Build) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/pano_setup.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .riscv32,
+            .os_tag = .freestanding,
+            .abi = .none,
+            .cpu_model = .{ .explicit = &std.Target.riscv.cpu.generic_rv32 },
+            .cpu_features_add = std.Target.riscv.featureSet(&.{ .m, .a, .c, .zicsr, .zifencei }),
+        }),
+        .optimize = .ReleaseSmall,
+        .strip = true,
+        .single_threaded = true,
+    });
+    mod.addIncludePath(b.path("src/arch/riscv"));
+    mod.addAssemblyFile(b.path("src/arch/riscv/switch.S"));
+    const exe = b.addExecutable(.{ .name = "pano-setup.elf", .root_module = mod });
+    exe.setLinkerScript(b.path("src/platform/pano_g1/setup.ld"));
+    exe.entry = .{ .symbol_name = "setup_entry" };
+    const bin = b.addObjCopy(exe.getEmittedBin(), .{ .format = .binary });
+    b.step("pano-setup", "Make pano-setup.bin, the setup program for the flash of a Pano G1")
+        .dependOn(&b.addInstallBinFile(bin.getOutput(), "pano-setup.bin").step);
+}
+
 /// `zig build stick`: the image of a USB stick that starts this kernel on a PC
 /// with a BIOS or a UEFI.
 fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile, update: *Update) void {
@@ -553,6 +579,8 @@ pub fn build(b: *std.Build) void {
         addStick(b, exe, &update);
         addDrivers(b, target, &update);
     }
+
+    addPanoSetup(b);
 
     const cmds_step = b.step("cmds", "Build Wave 1 external pure-Zig commands (.R64/.R32/.X64)");
 
@@ -1378,6 +1406,12 @@ pub fn build(b: *std.Build) void {
     const run_format_tests = b.addRunArtifact(format_tests);
     const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, domgr, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
     test_step.dependOn(&run_par_tests.step);
+    const fat_read_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/platform/pano_g1/fat_read.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(fat_read_tests).step);
     test_step.dependOn(&run_mem_tests.step);
     test_step.dependOn(&run_link_tests.step);
     test_step.dependOn(&run_msgfmt_tests.step);

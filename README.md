@@ -123,7 +123,9 @@ Ok to update the FPGA (y/n)? Y
 Don't switch off: writing ............
 ```
 
-It counts from the next time that the Pano is switched off and on. If the power fails while it writes, the Pano may not start any more, and only JTAG helps. `src/kernel/flsmgr.zig` writes the whole image in one call (T-41 `"FLASHIO "`, base 80), which neither ^C nor the attention key nor `SHUTDOWN` interrupts. The FPGA itself refuses to change the block with the MAC address. A Pano with an older design in its FPGA has no flash port; everything else runs there as before.
+`zig build pano-setup` makes `pano-setup.bin` (`src/pano_setup.zig`), which lies in the same flash: the setup screen that chooses whether the Pano starts from the network or from a USB stick (`OSMASTER.SYS`), once or as the default. A touch of the Pano's button during the start opens it. It uses the USB drivers of the kernel, and runs before there is one.
+
+An update counts from the next time that the Pano is switched off and on. If the power fails while it writes, the Pano may not start any more, and only JTAG helps. `src/kernel/flsmgr.zig` writes the whole image in one call (T-41 `"FLASHIO "`, base 80), which neither ^C nor the attention key nor `SHUTDOWN` interrupts. The FPGA itself refuses to change the block with the MAC address. A Pano with an older design in its FPGA has no flash port; everything else runs there as before.
 
 ## Program memory (`TPAMB`)
 
