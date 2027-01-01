@@ -182,6 +182,20 @@ def test_list(m: Machine, sess: QemuSession) -> None:
     expect(sess.run_cmd("DIR C:MANY/F007.X ;D"), f"        3,000       {line}  F007.X", "1 FILE 4K, ")
     expect(sess.run_cmd("DIR 3A:"), "Directory of A: user 3 ", "WHO     .TXT    2K")
     expect(sess.run_cmd("DIR A:3"), "No file")
+    expect(sess.run_cmd("DIR 40A:"), "Invalid user number")
+    # 3 is a user area and not listed; the others only look like one. A file of 1,000K or more keeps its blank
+    other = os.path.join(m.tmp, "other")
+    names = ("3", "3.TXT", "10.D", "01")
+    for name in names:
+        os.mkdir(os.path.join(other, name))
+    with open(os.path.join(other, "BIG.DAT"), "wb") as f:
+        f.truncate(1200 * 1024)
+    out = sess.run_cmd("DIR C:")
+    expect(out, "01       <DIR>", "10.D     <DIR>", "3.TXT    <DIR>", "BIG     .DAT      1,200K")
+    assert " 3        <DIR>" not in out and "\n3        <DIR>" not in out, out
+    for name in names:
+        os.rmdir(os.path.join(other, name))
+    os.remove(os.path.join(other, "BIG.DAT"))
 
 
 def test_do_file(m: Machine, sess: QemuSession) -> None:
