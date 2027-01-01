@@ -11,7 +11,8 @@
 //! - Per-drive CWD & `FATDIR` (`T-41`) navigation & directory write ops
 //!   (`CHDIR`, `GETCWD` `DH=0xFA`, `TEST`/`SPACE`, `MKDIR`, `RMDIR`, `DOFIND`,
 //!   `DOATTR`, `RENAME`)
-//! - 32-slot open file table with `0xFA71` FCB handle tokens & cached cluster cursor
+//! - 64-slot open file table with `0xFA71` FCB handle tokens & cached cluster cursor
+//! - Reading by path and handle, with long names (`openPath` and what follows it)
 //! - Full FAT12/16/32 cluster allocation, chain freeing/truncation, and FSInfo sync
 //! - Strict Global (`ATTR_SYSTEM = 0x04`) enforcement when `current_user != 0`
 //! - Hardware & volume read-only enforcement
@@ -20,9 +21,11 @@ const std = @import("std");
 const blkdev = @import("../blkdev.zig");
 const netreq = @import("../netreq.zig");
 const tdfsd_fs = @import("tdfsd_fs.zig");
+const names = @import("fat_names.zig");
 
 pub const MAX_DRIVES: usize = 16;
-pub const MAX_OPEN_FILES: usize = 32;
+/// For all sessions together, with the directories that are being read.
+pub const MAX_OPEN_FILES: usize = 64;
 pub const MAX_RECORD_LOCKS: usize = 32;
 pub const MAX_DIR_IDS: usize = 32;
 pub const CACHE_SLOTS: usize = 8;
@@ -993,6 +996,11 @@ const OpenHandle = struct {
     mode: u8 = 0,
     wlock: bool = false,
     damaged: bool = false,
+    /// Opened with a path: the program has a number instead of an FCB.
+    by_path: bool = false,
+    is_dir: bool = false,
+    /// With a path: the next byte, or the next entry of a directory.
+    pos: u64 = 0,
 };
 
 const RecordLock = struct {
@@ -1132,7 +1140,7 @@ fn releaseHandleLocks(handle_idx: u8) void {
 }
 
 fn releaseHandle(handle: *OpenHandle) void {
-    const handle_idx: u8 = @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
+    const handle_idx: u8 = handleIndex(handle);
     releaseHandleLocks(handle_idx);
     const sf = &shared_files[handle.shared_idx];
     if (sf.ref_count > 0) {
@@ -2423,14 +2431,6 @@ fn getDirEntryMut(
     return .{ .slot = slot, .off = (ent_in_clus % 16) * 32 };
 }
 
-fn shortNameChecksum(name11: *const [11]u8) u8 {
-    var sum: u8 = 0;
-    for (name11) |b| {
-        sum = ((sum & 1) << 7) +% (sum >> 1) +% b;
-    }
-    return sum;
-}
-
 fn clearPrecedingLfnEntries(
     vol: *const FatVolume,
     dir_cluster: u32,
@@ -2438,7 +2438,7 @@ fn clearPrecedingLfnEntries(
     name11: *const [11]u8,
 ) Error!void {
     if (short_idx == 0) return;
-    const chk = shortNameChecksum(name11);
+    const chk = names.shortChecksum(name11);
     var idx = short_idx;
     while (idx > 0) {
         idx -= 1;
@@ -2676,8 +2676,7 @@ fn allocateOpenHandle(
     acc: u8,
     deny: u8,
     mode: u8,
-    fcb: *[36]u8,
-) ?*SharedFile {
+) ?*OpenHandle {
     var free_h_idx: ?usize = null;
     for (&open_handles, 0..) |*h, i| {
         if (!h.used) {
@@ -2738,14 +2737,21 @@ fn allocateOpenHandle(
         .damaged = false,
     };
 
+    return &open_handles[h_idx];
+}
+
+fn handleIndex(handle: *const OpenHandle) u8 {
+    return @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
+}
+
+fn putHandleInFcb(handle: *const OpenHandle, fcb: *[36]u8) void {
     fcb[16] = HANDLE_MAGIC_0;
     fcb[17] = HANDLE_MAGIC_1;
-    fcb[18] = @intCast(h_idx);
-    fcb[19] = drv;
-    std.mem.writeInt(u16, fcb[20..22], gen, .little);
+    fcb[18] = handleIndex(handle);
+    fcb[19] = handle.drv;
+    std.mem.writeInt(u16, fcb[20..22], handle.gen, .little);
     fcb[22] = 0;
     fcb[23] = 0;
-    return sf;
 }
 
 fn flushSharedFile(sf: *SharedFile) Error!void {
@@ -2862,7 +2868,7 @@ fn lookupOpenHandle(drv: u8, fcb: *const [36]u8) ?*OpenHandle {
     if (fcb[19] != drv) return null;
     const gen = std.mem.readInt(u16, fcb[20..22], .little);
     const handle = &open_handles[idx];
-    if (!handle.used or handle.drv != drv or handle.gen != gen or handle.owner_session != currentFs().session_id) return null;
+    if (!handle.used or handle.drv != drv or handle.gen != gen or handle.by_path or handle.owner_session != currentFs().session_id) return null;
     return handle;
 }
 
@@ -3295,29 +3301,25 @@ fn shareMode(v: u8) u8 {
     return m;
 }
 
-fn fOpenCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8, write_len: bool) Error!u8 {
-    if (isDriveLockedByOther(drv)) return 0xFF;
-    const vol = try ensureMounted(drv);
-    if (current_user != 0 and (compat & 0x04) != 0) return 0xFF;
-
-    const parsed = extractFcbName11(fcb);
-    if (parsed.has_wild) return 0xFF;
-
-    try flushAllOpenFilesOnDrive(drv);
-    const dir_cluster = currentFs().cwds[drv].cluster;
-    const found = (try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, false)) orelse return 0xFF;
-    const ent = found.entry;
-    const existing_sf_idx = findSharedFileIdx(drv, dir_cluster, found.idx);
+/// Opens a file that was found in a directory, if this user may and the others that have it
+/// open allow it. The same for an FCB and for a path.
+fn openEntry(
+    drv: u8,
+    vol: *const FatVolume,
+    ent: *const DirEntry,
+    dir_cluster: u32,
+    dir_idx: u32,
+    current_user: u8,
+    compat: u8,
+    raw_mode: u8,
+) error{ NotFound, InUse, TooManyOpen }!*OpenHandle {
+    const existing_sf_idx = findSharedFileIdx(drv, dir_cluster, dir_idx);
     const live_attr = if (existing_sf_idx) |idx| shared_files[idx].attr else ent.attr;
 
     // Strict Global rule: non-zero users can only open files marked ATTR_SYSTEM (0x04).
-    if (current_user != 0 and (live_attr & ATTR_SYSTEM) == 0) return 0xFF;
+    if (current_user != 0 and (live_attr & ATTR_SYSTEM) == 0) return error.NotFound;
 
     const allow_global_write = (compat & 0x20) != 0;
-    const raw_mode = if (write_len)
-        shareMode(if (fcb[32] == 0) 0x05 else fcb[32])
-    else
-        openMode(fcb, compat, false);
     const ro_requested = (raw_mode & (ACC_W | MODE_PERM)) == 0;
     const writable = !vol.read_only and (live_attr & ATTR_READ_ONLY) == 0 and !ro_requested and
         (current_user == 0 or allow_global_write);
@@ -3335,15 +3337,35 @@ fn fOpenCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8, write_len: b
         for (&open_handles) |*o| {
             if (o.used and o.shared_idx == sf_idx and o.owner_session != cur_sid) {
                 if (((acc & o.deny) != 0) or ((o.acc & deny) != 0) or (o.wlock and (deny & ACC_W) != 0)) {
-                    return 0xFF;
+                    return error.InUse;
                 }
             }
         }
     }
 
-    const sf = allocateOpenHandle(drv, vol, &ent, dir_cluster, found.idx, existing_sf_idx, writable, acc, deny, mode, fcb) orelse return 0xFF;
+    return allocateOpenHandle(drv, vol, ent, dir_cluster, dir_idx, existing_sf_idx, writable, acc, deny, mode) orelse error.TooManyOpen;
+}
 
-    const file_size = sf.file_size;
+fn fOpenCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8, write_len: bool) Error!u8 {
+    if (isDriveLockedByOther(drv)) return 0xFF;
+    const vol = try ensureMounted(drv);
+    if (current_user != 0 and (compat & 0x04) != 0) return 0xFF;
+
+    const parsed = extractFcbName11(fcb);
+    if (parsed.has_wild) return 0xFF;
+
+    try flushAllOpenFilesOnDrive(drv);
+    const dir_cluster = currentFs().cwds[drv].cluster;
+    const found = (try findExactWithIdxInDir(vol, dir_cluster, &parsed.name11, false)) orelse return 0xFF;
+    const ent = found.entry;
+    const raw_mode = if (write_len)
+        shareMode(if (fcb[32] == 0) 0x05 else fcb[32])
+    else
+        openMode(fcb, compat, false);
+    const handle = openEntry(drv, vol, &ent, dir_cluster, found.idx, current_user, compat, raw_mode) catch return 0xFF;
+    putHandleInFcb(handle, fcb);
+
+    const file_size = shared_files[handle.shared_idx].file_size;
     const recs: u64 = (@as(u64, file_size) + 127) / 128;
     fcb[12] = 0; // EX
     fcb[13] = 0; // S1
@@ -3386,7 +3408,7 @@ fn fMakeCommon(drv: u8, current_user: u8, compat: u8, fcb: *[36]u8) Error!u8 {
     const acc: u8 = raw_mode & 0x03;
     const deny: u8 = (raw_mode >> 2) & 0x03;
     const mode: u8 = raw_mode & (MODE_PERM | MODE_SHARED);
-    _ = allocateOpenHandle(drv, vol, &ent, dir_cluster, dir_idx, null, true, acc, deny, mode, fcb) orelse return 0xFF;
+    putHandleInFcb(allocateOpenHandle(drv, vol, &ent, dir_cluster, dir_idx, null, true, acc, deny, mode) orelse return 0xFF, fcb);
     @memset(fcb[12..16], 0);
     fcb[32] = 0;
     try flushDevice(drv, vol.dev_idx);
@@ -3541,10 +3563,11 @@ fn fSearchAt(
     return 0xFF;
 }
 
-fn readRecordAt(vol: *const FatVolume, handle: *OpenHandle, rec: u32, dma_out: *[128]u8) Error!u8 {
+/// Reads from a position up to the end of its sector, of the file or of `out`. 0: the end
+/// of the file.
+fn readBytesAt(vol: *const FatVolume, handle: *OpenHandle, byte_off: u64, out: []u8) Error!usize {
     const shared = &shared_files[handle.shared_idx];
-    const byte_off: u64 = @as(u64, rec) * 128;
-    if (byte_off >= shared.file_size) return 1; // EOF
+    if (byte_off >= shared.file_size) return 0;
 
     if (shared.first_cluster < 2) return error.CorruptFat;
 
@@ -3569,11 +3592,15 @@ fn readRecordAt(vol: *const FatVolume, handle: *OpenHandle, rec: u32, dma_out: *
     const lba = clusterToLba(vol, handle.cur_cluster) + sec_in_clus;
     const sec = try getSector(vol.drv_idx, vol.dev_idx, lba);
 
-    const to_read: usize = @intCast(@min(@as(u64, 128), @as(u64, shared.file_size) - byte_off));
-    @memcpy(dma_out[0..to_read], sec[off_in_sec .. off_in_sec + to_read]);
-    if (to_read < 128) {
-        @memset(dma_out[to_read..128], 0x1A);
-    }
+    const n: usize = @intCast(@min(out.len, 512 - off_in_sec, shared.file_size - byte_off));
+    @memcpy(out[0..n], sec[off_in_sec..][0..n]);
+    return n;
+}
+
+fn readRecordAt(vol: *const FatVolume, handle: *OpenHandle, rec: u32, dma_out: *[128]u8) Error!u8 {
+    const n = try readBytesAt(vol, handle, @as(u64, rec) * 128, dma_out);
+    if (n == 0) return 1; // EOF
+    @memset(dma_out[n..], 0x1A);
     return 0;
 }
 
@@ -4102,7 +4129,7 @@ pub fn fLock(drv: u8, compat: u8, fcb: *[36]u8, count_m1: u8, unlock: bool) u8 {
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
     if (handle.damaged) return 0xFF;
     if ((handle.mode & MODE_SHARED) == 0) return 0;
-    const handle_idx: u8 = @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
+    const handle_idx: u8 = handleIndex(handle);
 
     const rec: u32 = @as(u32, fcb[33]) | (@as(u32, fcb[34]) << 8) | (@as(u32, fcb[35]) << 16);
     const all_inclusive = (rec == 0xFF_FFFF);
@@ -4188,7 +4215,7 @@ pub fn lockRange(drv: u8, fcb: *[36]u8, start: u32, len: u32, unlock: bool) u8 {
     if (isDriveLockedByOther(drv)) return 0xFF;
     const handle = lookupOpenHandle(drv, fcb) orelse return 0xFF;
     if (handle.damaged) return 0xFF;
-    const handle_idx: u8 = @intCast((@intFromPtr(handle) - @intFromPtr(&open_handles[0])) / @sizeOf(OpenHandle));
+    const handle_idx: u8 = handleIndex(handle);
     const end = @as(u64, start) + len;
 
     var free: ?*RecordLock = null;
@@ -4216,6 +4243,303 @@ pub fn lockRange(drv: u8, fcb: *[36]u8, start: u32, len: u32, unlock: bool) u8 {
         .len = len,
     };
     return 0;
+}
+
+// --- Files and directories by path and handle ---
+//
+// A file that is open here and with an FCB is one open file: `openEntry`, `shared_files` and
+// the sectors in memory are the same. Names go through `fat_names`.
+
+pub const PathError = error{
+    NotFound,
+    NotDirectory,
+    IsDirectory,
+    /// Another session has the file open, or has locked the drive.
+    InUse,
+    TooManyOpen,
+    BadHandle,
+} || names.PathError;
+
+/// A file or a directory, as `stat`, `statHandle` and `readDirectory` give it.
+pub const PathEntry = struct {
+    size: u64 = 0,
+    attr: u8 = ATTR_DIRECTORY,
+    write_date: u16 = 0,
+    write_time: u16 = 0,
+    create_date: u16 = 0,
+    create_time: u16 = 0,
+    access_date: u16 = 0,
+    /// The lengths of the names, 0 for the root directory and where the path ends with
+    /// `.` or `..`.
+    short_len: usize = 0,
+    name_len: usize = 0,
+};
+
+pub const MAX_SHORT_UTF8 = names.MAX_SHORT_UTF8;
+pub const MAX_NAME_UTF8 = names.MAX_UTF8;
+
+/// Where the names of a `PathEntry` go.
+pub const NameBuffer = struct {
+    short: *[MAX_SHORT_UTF8]u8,
+    name: *[MAX_NAME_UTF8]u8,
+};
+
+/// The index of a directory itself among the open files: its entries are in it, and as an
+/// entry it has no index that `..` or the root could give.
+const DIRECTORY_ITSELF: u32 = 0xFFFF_FFFF;
+
+/// Only used while the file system is locked. Not on the stack, which is small.
+var long_name: names.LongName = .{};
+var component_units: [names.MAX_NAME]u16 = undefined;
+
+const Found = struct { idx: u32, entry: DirEntry };
+
+/// Goes through a directory, with the long name of each entry in `long_name`.
+const NameCursor = struct {
+    cur: ?DirCursor,
+
+    fn init(vol: *const FatVolume, dir_cluster: u32, start_idx: u32) Error!NameCursor {
+        long_name.reset();
+        return .{ .cur = try DirCursor.initAt(vol, dir_cluster, start_idx) };
+    }
+
+    fn next(self: *NameCursor) Error!?Found {
+        const cur = if (self.cur) |*c| c else return null;
+        while (try cur.next()) |item| {
+            const ent = item.entry;
+            if (ent.name[0] == 0x00) return null;
+            if (ent.name[0] != 0xE5 and names.isLongEntry(ent.attr)) {
+                long_name.add(std.mem.asBytes(&ent));
+            } else if (ent.name[0] == 0xE5 or ent.attr & ATTR_VOLUME_ID != 0) {
+                long_name.reset();
+            } else {
+                return .{ .idx = item.idx, .entry = ent };
+            }
+        }
+        return null;
+    }
+};
+
+fn findName(vol: *const FatVolume, dir_cluster: u32, wanted: []const u16) Error!?Found {
+    var best: ?Found = null;
+    var best_match: names.Match = .none;
+    var cur = try NameCursor.init(vol, dir_cluster, 0);
+    while (try cur.next()) |found| {
+        defer long_name.reset();
+        if (found.entry.name[0] == '.') continue;
+        const m = names.match(wanted, long_name.of(&found.entry.name), &found.entry.name, found.entry.nt_res);
+        if (@intFromEnum(m) <= @intFromEnum(best_match)) continue;
+        best = found;
+        best_match = m;
+        if (m == .exact) break;
+    }
+    return best;
+}
+
+const Target = struct {
+    /// The entry and the directory in which it is. Null: a directory without one (the root,
+    /// or the path ends with `.` or `..`).
+    found: ?Found = null,
+    parent: u32 = 0,
+    /// The directory, if it is one.
+    dir: ?u32 = null,
+};
+
+fn findPath(vol: *const FatVolume, drv: u8, path: []const u8) (Error || PathError)!Target {
+    const from_root = path.len > 0 and path[0] == '/';
+    var target: Target = .{ .dir = if (from_root) 0 else currentFs().cwds[drv].cluster };
+    var it = std.mem.tokenizeScalar(u8, path, '/');
+    while (it.next()) |component| {
+        const dir = target.dir orelse return error.NotDirectory;
+        if (std.mem.eql(u8, component, ".")) continue;
+        if (std.mem.eql(u8, component, "..")) {
+            target = .{ .dir = 0 };
+            if (dir != 0) {
+                const up = (try findExactInDir(vol, dir, "..         ", true)) orelse return error.CorruptFat;
+                target.dir = normalizeDirCluster(vol, entryFirstCluster(vol, &up));
+            }
+            continue;
+        }
+        const found = (try findName(vol, dir, try names.fromPath(component, &component_units))) orelse return error.NotFound;
+        target = .{ .found = found, .parent = dir };
+        if (found.entry.attr & ATTR_DIRECTORY != 0) {
+            const cluster = entryFirstCluster(vol, &found.entry);
+            if (cluster < 2) return error.CorruptFat;
+            target.dir = normalizeDirCluster(vol, cluster);
+        }
+    }
+    if (target.dir == null and path[path.len - 1] == '/') return error.NotDirectory;
+    return target;
+}
+
+/// The entry as others see it: also what was written and isn't on the disk yet.
+fn describe(drv: u8, dir_cluster: u32, found: *const Found, long: ?[]const u16, buf: NameBuffer) PathEntry {
+    const ent = &found.entry;
+    const le = std.mem.littleToNative;
+    var units: [12]u16 = undefined;
+    var out: PathEntry = .{
+        .size = le(u32, ent.file_size),
+        .attr = ent.attr,
+        .write_date = le(u16, ent.wrt_date),
+        .write_time = le(u16, ent.wrt_time),
+        .create_date = le(u16, ent.crt_date),
+        .create_time = le(u16, ent.crt_time),
+        .access_date = le(u16, ent.lst_acc_date),
+        .short_len = names.toUtf8(names.shortName(&ent.name, 0, &units), buf.short).len,
+    };
+    out.name_len = names.toUtf8(long orelse names.shortName(&ent.name, ent.nt_res, &units), buf.name).len;
+    if (ent.attr & ATTR_DIRECTORY != 0) {
+        out.size = 0;
+    } else if (findSharedFileIdx(drv, dir_cluster, found.idx)) |i| {
+        out.size = shared_files[i].file_size;
+        out.attr = shared_files[i].attr;
+    }
+    return out;
+}
+
+fn mayRead(current_user: u8, compat: u8, attr: u8) bool {
+    return current_user == 0 or (compat & 0x04 == 0 and attr & ATTR_SYSTEM != 0);
+}
+
+/// The long name of an entry that was found earlier.
+fn describeAgain(vol: *const FatVolume, dir_cluster: u32, idx: u32, buf: NameBuffer) Error!?PathEntry {
+    var cur = try NameCursor.init(vol, dir_cluster, idx -| @as(u32, names.MAX_ENTRIES));
+    while (try cur.next()) |found| {
+        defer long_name.reset();
+        if (found.idx == idx) return describe(vol.drv_idx, dir_cluster, &found, long_name.of(&found.entry.name), buf);
+        if (found.idx > idx) break;
+    }
+    return null;
+}
+
+pub fn stat(drv: u8, current_user: u8, compat: u8, path: []const u8, buf: NameBuffer) (Error || PathError)!PathEntry {
+    if (isDriveLockedByOther(drv)) return error.InUse;
+    const vol = try ensureMounted(drv);
+    const target = try findPath(vol, drv, path);
+    const found = target.found orelse return .{};
+    const entry = (try describeAgain(vol, target.parent, found.idx, buf)) orelse return error.CorruptFat;
+    if (target.dir == null and !mayRead(current_user, compat, entry.attr)) return error.NotFound;
+    return entry;
+}
+
+/// Opens a file, or with `directory` a directory. `sharing` is the sharing vector of T-44.
+/// Returns the number for the program.
+pub fn openPath(drv: u8, current_user: u8, compat: u8, path: []const u8, sharing: u8, directory: bool) (Error || PathError)!u31 {
+    if (isDriveLockedByOther(drv)) return error.InUse;
+    const vol = try ensureMounted(drv);
+    const target = try findPath(vol, drv, path);
+    const handle = if (directory) blk: {
+        const dir = target.dir orelse return error.NotDirectory;
+        // With its own cluster as the directory it counts as in use for RMDIR, as a file in it does.
+        const existing = findSharedFileIdx(drv, dir, DIRECTORY_ITSELF);
+        var ent: DirEntry = std.mem.zeroes(DirEntry);
+        ent.attr = ATTR_DIRECTORY;
+        const h = allocateOpenHandle(drv, vol, &ent, dir, DIRECTORY_ITSELF, existing, false, ACC_R, 0, 0) orelse
+            return error.TooManyOpen;
+        h.is_dir = true;
+        break :blk h;
+    } else blk: {
+        if (target.dir != null) return error.IsDirectory;
+        const found = target.found.?;
+        if (current_user != 0 and compat & 0x04 != 0) return error.NotFound;
+        break :blk try openEntry(drv, vol, &found.entry, target.parent, found.idx, current_user, compat, shareMode(sharing));
+    };
+    handle.by_path = true;
+    return handleNumber(handle);
+}
+
+/// Includes the generation, so that the number of a closed file isn't that of the next one.
+fn handleNumber(handle: *const OpenHandle) u31 {
+    return @as(u31, handle.gen & 0x7FFF) << 8 | handleIndex(handle);
+}
+
+fn handleOf(number: u32) PathError!*OpenHandle {
+    const idx = number & 0xFF;
+    if (idx >= MAX_OPEN_FILES) return error.BadHandle;
+    const h = &open_handles[idx];
+    if (!h.used or !h.by_path or h.owner_session != currentFs().session_id or handleNumber(h) != number) return error.BadHandle;
+    return h;
+}
+
+/// The drive of a handle of this session.
+pub fn handleDrive(number: u32) PathError!u8 {
+    return (try handleOf(number)).drv;
+}
+
+const Ready = struct { vol: *const FatVolume, handle: *OpenHandle };
+
+/// A handle, to read with it.
+fn readyHandle(number: u32, directory: bool) (Error || PathError)!Ready {
+    const drv = (try handleOf(number)).drv;
+    if (isDriveLockedByOther(drv)) return error.InUse;
+    const vol = try ensureMounted(drv);
+    // Mounting can wait for the user, and finds out that the medium is another one.
+    const h = try handleOf(number);
+    if (h.damaged) return error.IoError;
+    if (h.is_dir != directory) return if (directory) error.NotDirectory else error.IsDirectory;
+    return .{ .vol = vol, .handle = h };
+}
+
+/// Reads on from the position, up to the end of a sector. 0: the end of the file.
+pub fn readHandle(number: u32, out: []u8) (Error || PathError)!usize {
+    const r = try readyHandle(number, false);
+    const n = try readBytesAt(r.vol, r.handle, r.handle.pos, out);
+    r.handle.pos += n;
+    return n;
+}
+
+pub const SeekFrom = enum { start, position, end };
+
+/// Moves the position, also past the end. With a directory only back to the start.
+pub fn seekHandle(number: u32, offset: i64, from: SeekFrom) PathError!?u63 {
+    const h = try handleOf(number);
+    if (h.damaged) return null;
+    const base: u64 = switch (from) {
+        .start => 0,
+        .position => h.pos,
+        .end => shared_files[h.shared_idx].file_size,
+    };
+    const pos = std.math.add(i64, @intCast(base), offset) catch return null;
+    if (pos < 0 or (h.is_dir and (from != .start or pos != 0))) return null;
+    h.pos = @intCast(pos);
+    return @intCast(pos);
+}
+
+pub fn statHandle(number: u32, buf: NameBuffer) (Error || PathError)!PathEntry {
+    const is_dir = (try handleOf(number)).is_dir;
+    const r = try readyHandle(number, is_dir);
+    if (is_dir) return .{};
+    const sf = &shared_files[r.handle.shared_idx];
+    return (try describeAgain(r.vol, sf.dir_cluster, sf.dir_idx, buf)) orelse error.NotFound;
+}
+
+/// The next entry of a directory, without `.` and `..`. Null: there are no more.
+pub fn readDirectory(number: u32, buf: NameBuffer) (Error || PathError)!?PathEntry {
+    const r = try readyHandle(number, true);
+    const dir = shared_files[r.handle.shared_idx].dir_cluster;
+    var cur = try NameCursor.init(r.vol, dir, @intCast(r.handle.pos));
+    while (try cur.next()) |found| {
+        defer long_name.reset();
+        r.handle.pos = found.idx + 1;
+        if (found.entry.name[0] == '.') continue;
+        return describe(r.vol.drv_idx, dir, &found, long_name.of(&found.entry.name), buf);
+    }
+    return null;
+}
+
+/// A file can have been written with an FCB in the meantime. What the last one leaves is
+/// written as `fClose` does.
+pub fn closeHandle(number: u32) (Error || PathError)!void {
+    const h = try handleOf(number);
+    const sf = &shared_files[h.shared_idx];
+    const drv = h.drv;
+    defer if (handleOf(number)) |again| releaseHandle(again) else |_| {};
+    if (h.damaged) return error.IoError;
+    if (sf.dirty_meta and sf.ref_count == 1) {
+        const vol = try ensureMounted(drv);
+        try flushSharedFile(sf);
+        try flushDevice(drv, vol.dev_idx);
+    }
 }
 
 pub fn fcbCall(
@@ -5329,7 +5653,7 @@ test "FAT32 MKDIR/RMDIR, cross-dir rename, dir growth, FSInfo sync, LFN orphan c
     const root_off = data_lba * 512;
     writeDirEnt(img[root_off + 0 ..][0..32], "KEEP    TXT", ATTR_ARCHIVE, 0, 0, 0x1000, 0x599E);
     const lfn_target: [11]u8 = "LONGFI~1TXT".*;
-    const chk = shortNameChecksum(&lfn_target);
+    const chk = names.shortChecksum(&lfn_target);
     // LFN slot 1: ord=0x42 (top/last), slot 2: ord=0x01, slot 3: short entry
     @memset(img[root_off + 32 ..][0..32], 0xFF);
     img[root_off + 32 + 0] = 0x42;
@@ -7291,4 +7615,132 @@ test "another medium: open files are damaged, nothing of the old one is written 
     test_disks[0] = null;
     mediaChanged(0);
     try std.testing.expectEqual(@as(u8, 0xFF), try fClose(1, &fcb2));
+}
+
+test "by path: two sessions, sharing, RMDIR of a directory that is read, program end, another medium" {
+    const t = std.testing;
+    const total_secs: usize = 600;
+    const img = try t.allocator.alloc(u8, total_secs * 512);
+    defer t.allocator.free(img);
+    @memset(img, 0);
+    writeBpb(img[0..512], 1, 1, 2, 64, total_secs, 2, 0, 0, 0);
+    setFat12(img, 1, 0, 0xFF8);
+    setFat12(img, 1, 1, 0xFFF);
+    @memcpy(img[3 * 512 ..][0 .. 2 * 512], img[1 * 512 ..][0 .. 2 * 512]);
+    const other = try t.allocator.dupe(u8, img);
+    defer t.allocator.free(other);
+    var disk: TestDisk = .{ .data = img };
+    var other_disk: TestDisk = .{ .data = other };
+    test_disks = @splat(null);
+    test_disks[0] = &disk;
+
+    const Env = struct {
+        var s1: SessionFsState = .{ .session_id = 1 };
+        var s2: SessionFsState = .{ .session_id = 2 };
+        var cur: *SessionFsState = &s1;
+        fn provide() ?*SessionFsState {
+            return cur;
+        }
+        fn iter(ctx: *anyopaque, visit: SessionFsVisitor) void {
+            if (!visit(ctx, &s1)) _ = visit(ctx, &s2);
+        }
+    };
+    reset();
+    setBlockOps(test_block_ops);
+    setSessionFsProvider(Env.provide);
+    setSessionFsIter(Env.iter);
+    defer {
+        test_disks = @splat(null);
+        reset();
+        setSessionFsProvider(null);
+        setSessionFsIter(null);
+        resetBlockOps();
+    }
+    configureDrive(1, 0, 0);
+
+    var short: [MAX_SHORT_UTF8]u8 = undefined;
+    var name: [MAX_NAME_UTF8]u8 = undefined;
+    const buf: NameBuffer = .{ .short = &short, .name = &name };
+    var out: [512]u8 = undefined;
+    var dma: [128]u8 = @splat('s');
+
+    // What the other session opens for itself only can't be read here, and the other way round.
+    Env.cur = &Env.s2;
+    try t.expectEqual(0, try fatdirMkdir(1, "SUB"));
+    var fcb = makeFcb(2, "H       DAT");
+    try t.expectEqual(0, try fMake(1, 0, 0, &fcb));
+    try t.expectEqual(0, try fWriteSeq(1, &fcb, &dma));
+    Env.cur = &Env.s1;
+    try t.expectError(error.InUse, openPath(1, 0, 0, "/h.dat", 0, false));
+    try t.expectEqual(128, (try stat(1, 0, 0, "/h.dat", buf)).size);
+    Env.cur = &Env.s2;
+    try t.expectEqual(0, try fClose(1, &fcb));
+    Env.cur = &Env.s1;
+    const h = try openPath(1, 0, 0, "/h.dat", 0x40, false); // nobody else writes
+    Env.cur = &Env.s2;
+    fcb = makeFcb(2, "H       DAT");
+    try t.expectEqual(0xFF, try fOpen(1, 0, 0, &fcb)); // exclusive
+    try t.expectEqual(0xFF, try fDelete(1, 0, &fcb));
+    try t.expectEqual(5, try fatdirRename(1, "H.DAT", "I.DAT"));
+    // A handle belongs to its session, and isn't an FCB.
+    try t.expectError(error.BadHandle, readHandle(h, &out));
+    try t.expectError(error.BadHandle, closeHandle(h));
+    Env.cur = &Env.s1;
+    putHandleInFcb(&open_handles[h & 0xFF], &fcb);
+    try t.expectEqual(0xFF, try fReadSeq(1, &fcb, &dma));
+    try t.expectEqual(128, try readHandle(h, &out));
+    try t.expectEqual(0, try readHandle(h, &out));
+
+    // User 3 has the Global files only.
+    try t.expectError(error.NotFound, openPath(1, 3, 0, "/h.dat", 0, false));
+    try t.expectError(error.NotFound, stat(1, 3, 0, "/h.dat", buf));
+    var record: [128]u8 = @splat(0);
+    @memcpy(record[0..11], "H       DAT");
+    record[11] = ATTR_SYSTEM;
+    try t.expectEqual(0, try fatdirAttr(1, 1, &record));
+    try closeHandle(try openPath(1, 3, 0, "/h.dat", 0, false));
+    try t.expectError(error.NotFound, openPath(1, 3, 0x04, "/h.dat", 0, false)); // global-inhibit
+    try t.expectError(error.NotFound, stat(1, 3, 0x04, "/h.dat", buf));
+
+    // A directory that is read stays, and its drive can't be locked.
+    const d = try openPath(1, 0, 0, "/sub", 0, true);
+    try t.expectEqual(null, try readDirectory(d, buf));
+    try t.expectError(error.IsDirectory, readHandle(d, &out));
+    try t.expectError(error.NotDirectory, readDirectory(h, buf));
+    try t.expectEqual(5, try fatdirRmdir(1, "SUB"));
+    Env.cur = &Env.s2;
+    try t.expectEqual(5, try fatdirRmdir(1, "SUB"));
+    try t.expectEqual(0xFF, lockDrive(1, true));
+    Env.cur = &Env.s1;
+    // The end of the program closes both.
+    closeProgramOpenFiles();
+    try t.expectEqual(0, openFileCount());
+    try t.expectError(error.BadHandle, readDirectory(d, buf));
+
+    // A locked drive.
+    Env.cur = &Env.s2;
+    try t.expectEqual(0, lockDrive(1, true));
+    Env.cur = &Env.s1;
+    try t.expectError(error.InUse, openPath(1, 0, 0, "/h.dat", 0, false));
+    try t.expectError(error.InUse, stat(1, 0, 0, "/h.dat", buf));
+    Env.cur = &Env.s2;
+    try t.expectEqual(0, lockDrive(1, false));
+    Env.cur = &Env.s1;
+
+    // With another disk in the drive, neither goes on there.
+    const f = try openPath(1, 0, 0, "/h.dat", 0, false);
+    const root = try openPath(1, 0, 0, "/", 0, true);
+    try t.expectEqual(0, try fatdirRmdir(1, "SUB"));
+    test_disks[0] = &other_disk;
+    mediaChanged(0);
+    try t.expectError(error.IoError, readHandle(f, &out));
+    try t.expectError(error.IoError, statHandle(f, buf));
+    try t.expectError(error.IoError, readDirectory(root, buf));
+    try t.expectEqual(null, try seekHandle(f, 0, .start));
+    try t.expectError(error.IoError, closeHandle(f));
+    try t.expectError(error.IoError, closeHandle(root));
+    try t.expectEqual(0, openFileCount());
+    const again = try openPath(1, 0, 0, "", 0, true);
+    try t.expectEqual(null, try readDirectory(again, buf));
+    try closeHandle(again);
 }

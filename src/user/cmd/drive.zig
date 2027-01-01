@@ -45,7 +45,6 @@ export fn main() callconv(.c) usize {
         .cpm => "CP/M",
         .tdfsd => "tdfsd",
         .fat => "FAT",
-        .vfs_lfn => "VFS",
     };
 
     const shift: u5 = @intCast(ai.blksiz & 0x07);

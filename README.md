@@ -149,10 +149,12 @@ Adding `DISK_VIRTIO` (or `DSKUSB` for USB sticks, see above) and `VFS_FAT32` to 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 ```
 
 - Partitioning: `TDFDISK` and `VFS_FAT32` follow Microsoft MBR rules (1 MiB / 2048-sector alignment on disks `>= 4 MiB`, 63-sector track alignment on `< 4 MiB`, 255×63 CHS with `FE FF FF` saturation, at most one active partition, strict non-overlap/32-bit LBA bounds) and unpartitioned superfloppy volumes; GPT protective disks (`0xEE`) are detected and refused without modification.
+- Long names: programs read files and directories by path with functions 256 to 261, see `docs/TURBODOS_ZIG_FILES.md`. The commands still show and take short names.
 - Volume classification follows the Microsoft FAT specification strictly (`< 4085` clusters = FAT12, `< 65525` = FAT16, `>= 65525` = FAT32), so non-standard small images forced to FAT32 with fewer than 65525 clusters are refused.
 
 ## Comm Channels (`COMUART`, `COMUSB`)
