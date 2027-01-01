@@ -768,17 +768,8 @@ pub fn nextAttentionKey(con: *ConsoleState) ?u8 {
         switch (ch) {
             0x11, 0x10, 0x0C => {
                 // Ctrl-Q (resume), Ctrl-P / Ctrl-L (printer toggle stubs)
-                const listed = con.listed;
-                con.listed = false;
                 hal.restoreInterrupts(irq);
-                if (listed) {
-                    writeAttention(con, "\r\n");
-                    writeAttention(con, con.line.text());
-                }
-                const irq2 = hal.disableInterrupts();
-                endAttentionLocked(con);
-                drainHardwareRxLocked(con);
-                hal.restoreInterrupts(irq2);
+                resumeAfterAttention(con);
             },
             0x03 => {
                 // Ctrl-C: clear attention, flush type-ahead, cancel do-files/lines, abort
@@ -807,6 +798,19 @@ pub fn canLeaveUart(con: *ConsoleState) bool {
     defer hal.restoreInterrupts(irq);
     drainHardwareRxLocked(con);
     return isUartConsole(con) and !con.atn_key_held and !con.prompting and hal.consoleInputBeforeAttention() == 0;
+}
+
+/// Ends the attention request: the program runs on, and gets the keys again.
+pub noinline fn resumeAfterAttention(con: *ConsoleState) void {
+    if (con.listed) {
+        con.listed = false;
+        writeAttention(con, "\r\n");
+        writeAttention(con, con.line.text());
+    }
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    endAttentionLocked(con);
+    drainHardwareRxLocked(con);
 }
 
 /// Shows `text` during an attention request. The line at the cursor is shown

@@ -18,7 +18,7 @@ The Telnet server `TELNETD` uses this (`TURBODOS_ZIG_TELNET.md`), and the test p
 - **Ctrl-S `D`** asks for the end of the connection. The program that holds the terminal
   decides what happens; the session itself goes on. On the machine's own console it only
   rings the bell.
-- **Ctrl-S and a digit** only rings the bell in such a session, and no digit on the
+- **Ctrl-S and a digit** doesn't switch in such a session, and no digit on the
   machine's own console leads to one. `SESSION SWITCH` and `SESSION NEW ;S` fail there
   too.
 - **No output gets lost** while a program holds the terminal: when it doesn't read, the

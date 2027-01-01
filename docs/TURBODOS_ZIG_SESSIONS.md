@@ -171,16 +171,19 @@ After the attention character (`ATNCHR`, Ctrl-S) the program is suspended and th
 |---|---|
 | `1` to `4` | Goes to that session. The program that is left runs on; it doesn't stay suspended. The screen shows `[Session n]`, the unfinished line the session was left at (such as the prompt), and the last 511 bytes it has written since. |
 | `L` (or `l`) | Lists the sessions: number, user, drive, state, `*` for this one. The program stays suspended, so a digit or Ctrl-Q can follow. After Ctrl-Q the unfinished line is shown again. |
-| any other key | Rings the bell. The request stays open. This includes the session's own number and one that doesn't exist. |
+| the session's own number | The program runs on, as after Ctrl-Q. |
+| the number of a session that doesn't exist | Shows `[No session n]`, and the program runs on. The same with `[Can't go to session n]` when the switch isn't possible now. |
+| any other key | Rings the bell. The request stays open. |
 
 - **Numbers:** a new session gets the lowest free number, so one digit always reaches it.
+- **Ctrl still down:** a 2 then comes as the code 0 from a PC's keyboard, and counts as the 2. (John, 2027-01-01: the number after the list must work without a Ctrl-C.)
 - **At any time:** a kernel process of its own (`session.attentionProc`) answers the attention keys, not the session's process. So the keys also work while a program computes, loads, or waits for a disk or a server.
-- **Typed-ahead input** stays with the session it was typed in. If more is typed ahead than the session's buffer holds (255 bytes), a digit only rings the bell.
-- **At a disk error prompt** (`[Retry, Ignore, Abort]`) a digit only rings the bell: answer the prompt first.
+- **Typed-ahead input** stays with the session it was typed in. If more is typed ahead than the session's buffer holds (255 bytes), a digit doesn't switch.
+- **At a disk error prompt** (`[Retry, Ignore, Abort]`) a digit doesn't switch: answer the prompt first.
 - **No switch in raw 8-bit mode or after `SETATTN OFF`:** Ctrl-S goes to the program then.
 - **The screen isn't redrawn:** a full-screen program has to redraw it itself.
 - **`D`** (John, 2026-12-31) disconnects a session that a program holds, such as an SSH or Telnet server. On the machine's own console it rings the bell.
-- **Sessions from 11 on** (`docs/TURBODOS_ZIG_TERMINALS.md`) are in the list, but no digit leads to them, and in them a digit rings the bell.
+- **Sessions from 11 on** (`docs/TURBODOS_ZIG_TERMINALS.md`) are in the list, but no digit leads to them, and in them a digit doesn't switch.
 
 ---
 
@@ -209,7 +212,7 @@ Right now (`PLAN_TURBODOS_ZIG.md` §4.1), Phase 1 has **one** user address space
    - Services (`docs/TURBODOS_ZIG_SERVICES.md`) run in sessions of their own without a terminal, numbered from 101. They are not among the sessions 1 to 4, and no key, `SESSION` command or `SESCTL` call reaches them.
 4. **Step S4 — Telnet (`RFC 856 BINARY`) & SSH integration:**
    - Wire PTY sessions into the future TCP/IP stack (and/or `pcsmp` Telnet binary-option support) with VMS-style detach/reconnect and clean 8-bit XMODEM/ZMODEM over both SSH and Telnet.
-   - **Implemented:** the terminals for it (`PTYMGR`, functions 245 to 247 and 265): `docs/TURBODOS_ZIG_TERMINALS.md`. This includes the attention key `D`, and sessions that go on when their holder ends. In such a session the digits ring the bell.
+   - **Implemented:** the terminals for it (`PTYMGR`, functions 245 to 247 and 265): `docs/TURBODOS_ZIG_TERMINALS.md`. This includes the attention key `D`, and sessions that go on when their holder ends. In such a session the digits don't switch.
    - **Implemented:** the Telnet server `TELNETD`, with `BINARY` and with sessions to come back to: `docs/TURBODOS_ZIG_TELNET.md`. The SSH server `SSHD` is in TurboDOS86 (`tools/sshd`).
    - **Implemented:** `ATTACHD`, the same for `tdattach` through tdfsd: `docs/TURBODOS_ZIG_ATTACH.md`.
 

@@ -373,8 +373,9 @@ def test_console(m: Machine) -> None:
             c.wait("0A}")
             type_here(b"\x13D\x11")
             c.send(b"\x132")
-            time.sleep(0.5)
-            c.send(b"\x11\r")
+            c.wait("[Can't go to session 2]")
+            c.wait("0A}")
+            c.send(b"\r")
             c.wait("0A}")
             assert b"Session 2" not in quiet()
             # The machine's screen goes to another session and comes back.

@@ -349,13 +349,12 @@ def run_attention_keys_test(sess: QemuSession, label: str) -> None:
     assert spawn_session(sess, label) == 2, f"{label}: the lowest free session number is 2"
     pty_wait(sess, 2, "0A}", label)
 
-    # Unused keys, a missing session and the session's own number only beep, and
-    # the request stays open. L lists. Ctrl-Q shows the prompt again.
+    # Unused keys only beep, and the request stays open. L lists. Ctrl-Q shows the prompt again.
     send(b"VE")
     expect(b"VE", "echo")
     send(b"\x13")
     expect(b"\x07", "bell")
-    for key in (b"D", b"x", b"9", b"3", b"1"):
+    for key in (b"D", b"x"):
         send(key)
         expect(b"\x07", f"bell for {key!r}")
     expect_quiet("after unused keys")
@@ -365,6 +364,20 @@ def run_attention_keys_test(sess: QemuSession, label: str) -> None:
         assert "*  1    0   A:  CMD" in out, f"{label}: list does not mark session 1:\n{out}"
     send(b"\x11")
     expect(b"\r\n0A}VE", "prompt after Ctrl-Q")
+
+    # A missing session: a message, and the keyboard is the program's again.
+    for keys in (b"9", b"L3", b"L\x133"):
+        send(b"\x13" + keys)
+        expect(b"\r\n[No session %c]\r\n0A}VE" % keys[-1:], f"message after {keys!r}")
+        send(b"X")
+        expect(b"X", f"echo after {keys!r}")
+        send(b"\x08")
+        expect(b"\x08 \x08", "erase")
+    # The session's own number goes back to the program too.
+    send(b"\x13L1")
+    expect(b"   2    0   A:  CMD\r\n\r\n0A}VE", "own number after the list")
+    send(b"X\x08")
+    expect(b"X\x08 \x08", "echo after the own number")
 
     # Switch at the prompt and back: the unfinished line is still there.
     send(b"\x13")
@@ -376,6 +389,19 @@ def run_attention_keys_test(sess: QemuSession, label: str) -> None:
     assert re.search(r"\*\s+2 .*UART", out), f"{label}: session 2 not in front:\n{out}"
     send(b"\x131")
     expect(b"[Session 1]\r\n0A}VE", "back to 1 with its unfinished line")
+    # The number after the list, also with Ctrl-S before it, and as a keyboard
+    # sends it while Ctrl is still down (0 for a 2).
+    for keys in (b"2", b"\x132", b"\0"):
+        send(b"\x13")
+        expect(b"\x07", "bell")
+        send(b"L")
+        expect(b"   2    0   A:  CMD\r\n", "list")
+        time.sleep(0.1)
+        send(keys)
+        expect(b"[Session 2]\r\n0A}", f"switch to 2 with {keys!r} after the list")
+        assert "TurboDOS-Zig" in sess.run_cmd("VER"), f"{label}: session 2 doesn't take commands"
+        send(b"\x13l1")
+        expect(b"[Session 1]\r\n0A}VE", "back to 1 after the list")
     send(b"R\r")
     out = expect(b"0A}", "VER in 1")
     assert "TurboDOS-Zig" in out, f"{label}: the line was not kept:\n{out}"
