@@ -14,6 +14,9 @@ const osntry = if (builtin.is_test) struct {} else @import("osntry.zig");
 
 pub const TPA_BASE: usize = 0x0040_0000;
 pub const BASE_PAGE_ADDR: usize = 0x0000_1000;
+/// After the base page: the length (16 bits) and the text of the whole command line
+/// after the command, up to 1,023 characters.
+pub const TAIL: usize = BASE_PAGE_ADDR + 0x100;
 
 pub const Ehdr = if (@sizeOf(usize) == 8) std.elf.Elf64.Ehdr else std.elf.Elf32.Ehdr;
 pub const Phdr = if (@sizeOf(usize) == 8) std.elf.Elf64.Phdr else std.elf.Elf32.Phdr;

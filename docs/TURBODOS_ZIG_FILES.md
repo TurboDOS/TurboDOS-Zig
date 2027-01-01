@@ -1,10 +1,10 @@
 # Files and directories by path, with long names
 
 Functions 256 to 261 open files and directories by their path, such as
-`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3 and 4
-of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`). `tdfsd`
-drives, user areas in the path and the commands (`DIR`, `COPY`, ...) come in later steps; until
-then the commands show and take short names, as before.
+`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3, 4
+and 6 of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`). `tdfsd`
+drives and the commands (`DIR`, `COPY`, ...) come in later steps; until then the commands show
+and take short names, as before. C programs use them through the C library, see below.
 
 Programs in Zig use `files` in `libtdos` (`src/user/libtdos/files.zig`):
 
@@ -25,6 +25,11 @@ try new.write("Dear bank\r\n");
 try new.close();
 try files.rename("B:/Letters/Reply.txt", "B:/Letters/Reply to the bank.txt", null);
 ```
+
+The `null` is the user area: the current one. Where a user types a path, `path.splitUser` takes
+the user area off: `1C:/X.TXT` is user area 1 of drive C, and `1:X.TXT` that of the current drive.
+`args.unquote` takes the quotes off, and `wildcard` compares a name with `*.txt`: `*` stands for
+any characters, `?` for one, `*.*` means all files, and only the long name counts.
 
 ## Paths
 
@@ -65,6 +70,8 @@ An answer below 0 is an error, the negative number of `errno.h`.
 | 8 set the length of a file | handle; address of the length, 64 bits | 0 |
 | 9 change attributes, dates and times | address of a *path*; address of a *change* | 0 |
 | 10 write what is in memory to the disk | handle | 0 |
+| 11 change the current directory of a drive | address of a *path* | 0 |
+| 12 get the current directory | drive, 0 is A; address of a *path*: where the text goes, and how much room there is | the length of the text, such as `/Letters/Very old ones`; -36: too little room |
 
 A program should test the drive first, and use the calls with an FCB where it gets -95.
 
@@ -193,8 +200,23 @@ A new file gets its short name as on Windows:
 - Letters such as `Ä` become `_` too. Windows writes them in its code page, but an FCB has only
   7 bits for a character, so old programs couldn't open such a file.
 
-Not there yet: a current directory with a long name (`CHDIR` takes short names), locks by
-handle, and a rename that replaces the old file.
+The current directory has a short path and a long one. Programs with `FATDIR` and the prompt get
+the short one, which can have 63 characters. Operation 11 refuses a directory (-36) whose short
+path doesn't fit.
+
+Not there yet: locks by handle, and a rename that replaces the old file.
+
+## The C library
+
+`open`, `fopen`, `rename`, `unlink`, `mkdir`, `rmdir`, `chdir` and `getcwd` take and give long
+names on drives that have these calls. On other drives they use FCBs and short names, as before.
+
+- `0B:/X.TXT` is drive B with the rights of user area 0. 1 to 31 are an error: FAT drives have no
+  user areas, and the FCBs of this library don't take one. In a path `\` counts as `/`.
+- A file opened for writing can't be written by another session at the same time.
+- `rename` never replaces a file, other than in Unix (`EEXIST`).
+- `main` gets the whole command line. Quotes keep spaces in an argument: `"My file"`, `B:"My file"`.
+- There is no `opendir`, `readdir` or `stat` yet.
 
 `src/kernel/fs/fat_names.zig` has the names, `src/kernel/fs/fat_fs.zig` the files,
 `src/kernel/filecall.zig` the calls. The tables for capitals are those of Zig's standard
@@ -207,4 +229,5 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py            # needs mtools an
 ```
 
 It makes FAT32, FAT16 and FAT12 disks with long names, damages some, and runs `FILETST` on
-them. Then it writes on all three, and mtools and `fsck.fat` check the disks.
+them. Then it writes on all three, and mtools and `fsck.fat` check the disks. `CLONG` does the same
+through the C library, also on a `tdfsd` drive.

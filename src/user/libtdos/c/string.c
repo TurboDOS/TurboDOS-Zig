@@ -204,12 +204,19 @@ char *strerror(int errnum) {
     case ENOTDIR:      return (char *)"Not a directory";
     case EISDIR:       return (char *)"Is a directory";
     case EINVAL:       return (char *)"Invalid argument";
+    case EBUSY:        return (char *)"In use";
+    case ENODEV:       return (char *)"No such drive";
+    case ENFILE:
     case EMFILE:       return (char *)"Too many open files";
+    case EFBIG:        return (char *)"File too large";
     case ENOSPC:       return (char *)"No space left on device";
+    case EROFS:        return (char *)"Read-only disk";
     case ESPIPE:       return (char *)"Illegal seek";
     case ERANGE:       return (char *)"Result out of range";
     case ENOSYS:       return (char *)"Function not implemented";
     case ENAMETOOLONG: return (char *)"File name too long";
+    case ENOTEMPTY:    return (char *)"Directory not empty";
+    case ENOTSUP:      return (char *)"Not supported";
     default:           return (char *)"Unknown error";
     }
 }

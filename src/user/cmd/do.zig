@@ -316,7 +316,7 @@ const FcbWriter = struct {
 };
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     const tail = tdos.args.readTail(&tail_buf);
 
     var parsed = parseDoTail(tail) catch |err| {

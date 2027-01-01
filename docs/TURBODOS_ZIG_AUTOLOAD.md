@@ -20,8 +20,8 @@ Auto load file created
 
 `AUTOLOAD` writes the commands to `AUTOLOAD.AUT` on the current drive, with `\` for each
 `|`. That is a text file, so an editor does as well: each line is one command, or several
-with `\` between. It may have only ASCII characters: with any other one, also a byte order mark
-of an editor, the file is ignored. All together can have 160 characters. For more, let it run a do-file
+with `\` between. It must be ASCII or UTF-8: with other bytes, and with the byte order mark of some
+editors, the file is ignored. All together can have 1,023 characters. For more, let it run a do-file
 (`DO START`), but then the programs also read their input from the do-file. After `AUTOLOAD`
 they read the keyboard.
 

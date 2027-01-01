@@ -919,6 +919,26 @@ pub const DriveCwd = struct {
         self.path = initRootPath();
         self.len = 1;
     }
+
+    fn up(self: *DriveCwd, cluster: u32) void {
+        self.cluster = cluster;
+        const slash = std.mem.lastIndexOfScalar(u8, self.path[0..self.len], '\\') orelse 0;
+        self.len = @max(slash, 1);
+        @memset(self.path[self.len..], 0);
+    }
+
+    /// False: the path is too long.
+    fn down(self: *DriveCwd, name11: *const [11]u8, cluster: u32) bool {
+        var buf: [12]u8 = undefined;
+        const name = formatTrimmed83(name11, &buf);
+        const at = if (self.len > 1) self.len + 1 else 1;
+        if (at + name.len >= self.path.len) return false;
+        self.path[at - 1] = '\\';
+        @memcpy(self.path[at..][0..name.len], name);
+        self.len = at + name.len;
+        self.cluster = cluster;
+        return true;
+    }
 };
 
 pub const LastSearch = struct {
@@ -2895,15 +2915,8 @@ pub fn chdir(drv: u8, raw_path: []const u8) Error!u8 {
     if (path.len == 0) return 0;
 
     const cwd = &currentFs().cwds[drv];
-    var work_cl = cwd.cluster;
-    var work_path = cwd.path;
-    var work_len = cwd.len;
-
-    if (path[0] == '/' or path[0] == '\\') {
-        work_cl = 0;
-        work_path = initRootPath();
-        work_len = 1;
-    }
+    var new = cwd.*;
+    if (path[0] == '/' or path[0] == '\\') new.reset();
 
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |comp| {
@@ -2911,47 +2924,20 @@ pub fn chdir(drv: u8, raw_path: []const u8) Error!u8 {
             continue;
         }
         if (std.mem.eql(u8, comp, "..")) {
-            if (work_cl == 0) continue;
-            var dotdot: [11]u8 = @splat(' ');
-            dotdot[0] = '.';
-            dotdot[1] = '.';
-            const ent = (try findExactInDir(vol, work_cl, &dotdot, true)) orelse return 3;
+            if (new.cluster == 0) continue;
+            const ent = (try findExactInDir(vol, new.cluster, "..         ", true)) orelse return 3;
             if ((ent.attr & ATTR_DIRECTORY) == 0) return 5;
-            work_cl = normalizeDirCluster(vol, entryFirstCluster(vol, &ent));
-            if (work_len > 1) {
-                if (std.mem.lastIndexOfScalar(u8, work_path[0..work_len], '\\')) |slash| {
-                    work_len = if (slash == 0) 1 else slash;
-                } else {
-                    work_len = 1;
-                }
-                work_path[work_len] = 0;
-            }
+            new.up(normalizeDirCluster(vol, entryFirstCluster(vol, &ent)));
             continue;
         }
 
         const name11 = parseComponent83(comp) orelse return 5;
-        const ent = (try findExactInDir(vol, work_cl, &name11, true)) orelse return 3;
+        const ent = (try findExactInDir(vol, new.cluster, &name11, true)) orelse return 3;
         if ((ent.attr & ATTR_DIRECTORY) == 0) return 5;
-
-        const next_cl = normalizeDirCluster(vol, entryFirstCluster(vol, &ent));
-        var name_buf: [12]u8 = undefined;
-        const trimmed = formatTrimmed83(&ent.name, &name_buf);
-
-        const need_sep: usize = if (work_len > 1) 1 else 0;
-        if (work_len + need_sep + trimmed.len >= work_path.len) return 5;
-        if (need_sep == 1) {
-            work_path[work_len] = '\\';
-            work_len += 1;
-        }
-        @memcpy(work_path[work_len .. work_len + trimmed.len], trimmed);
-        work_len += trimmed.len;
-        work_path[work_len] = 0;
-        work_cl = next_cl;
+        if (!new.down(&ent.name, normalizeDirCluster(vol, entryFirstCluster(vol, &ent)))) return 5;
     }
 
-    cwd.cluster = work_cl;
-    cwd.path = work_path;
-    cwd.len = work_len;
+    cwd.* = new;
     return 0;
 }
 
@@ -4409,8 +4395,14 @@ const Target = struct {
 };
 
 fn findPath(vol: *const FatVolume, drv: u8, path: []const u8) (Error || PathError)!Target {
+    return followPath(vol, &currentFs().cwds[drv], path, null);
+}
+
+/// `trail`: a copy of `start`, which goes along to the directory where the path ends.
+fn followPath(vol: *const FatVolume, start: *const DriveCwd, path: []const u8, trail: ?*DriveCwd) (Error || PathError)!Target {
     const from_root = path.len > 0 and path[0] == '/';
-    var target: Target = .{ .dir = if (from_root) 0 else currentFs().cwds[drv].cluster };
+    if (trail) |tr| if (from_root) tr.reset();
+    var target: Target = .{ .dir = if (from_root) 0 else start.cluster };
     var it = std.mem.tokenizeScalar(u8, path, '/');
     while (it.next()) |component| {
         const dir = target.dir orelse return error.NotDirectory;
@@ -4420,6 +4412,7 @@ fn findPath(vol: *const FatVolume, drv: u8, path: []const u8) (Error || PathErro
             if (dir != 0) {
                 const up = (try findExactInDir(vol, dir, "..         ", true)) orelse return error.CorruptFat;
                 target.dir = normalizeDirCluster(vol, entryFirstCluster(vol, &up));
+                if (trail) |tr| tr.up(target.dir.?);
             }
             continue;
         }
@@ -4429,6 +4422,7 @@ fn findPath(vol: *const FatVolume, drv: u8, path: []const u8) (Error || PathErro
             const cluster = entryFirstCluster(vol, &found.entry);
             if (cluster < 2) return error.CorruptFat;
             target.dir = normalizeDirCluster(vol, cluster);
+            if (trail) |tr| if (!tr.down(&found.entry.name, target.dir.?)) return error.NameTooLong;
         }
     }
     if (target.dir == null and path[path.len - 1] == '/') return error.NotDirectory;
@@ -4494,6 +4488,50 @@ pub fn stat(drv: u8, current_user: u8, compat: u8, path: []const u8, buf: NameBu
     const entry = (try describeAgain(vol, target.parent, found.idx, buf)) orelse return error.CorruptFat;
     if (target.dir == null and !mayRead(current_user, compat, entry.attr)) return error.NotFound;
     return entry;
+}
+
+/// `chdir` for a path with long names. The directory has a short path too, which is the one
+/// that programs with FCBs and the prompt get, so that has to fit.
+pub fn changeDirectory(drv: u8, path: []const u8) (Error || PathError)!void {
+    if (isDriveLockedByOther(drv)) return error.InUse;
+    const vol = try ensureMounted(drv);
+    const cwd = &currentFs().cwds[drv];
+    var new = cwd.*;
+    const target = try followPath(vol, cwd, path, &new);
+    if (target.dir == null) return error.NotDirectory;
+    cwd.* = new;
+}
+
+/// The current directory with its long names, such as `/Letters/Very old ones`.
+pub fn currentDirectory(drv: u8, out: []u8) (Error || PathError)![]const u8 {
+    if (isDriveLockedByOther(drv)) return error.InUse;
+    const vol = try ensureMounted(drv);
+    const cwd = &currentFs().cwds[drv];
+    if (out.len == 0) return error.NameTooLong;
+    out[0] = '/';
+    var n: usize = 0;
+    var dir: u32 = 0;
+    var it = std.mem.tokenizeScalar(u8, cwd.path[0..cwd.len], '\\');
+    next: while (it.next()) |short| {
+        var cur = try NameCursor.init(vol, dir, 0);
+        while (try cur.next()) |found| {
+            defer long_name.reset();
+            var buf: [12]u8 = undefined;
+            const ent = &found.entry;
+            if (ent.attr & ATTR_DIRECTORY == 0 or !std.mem.eql(u8, formatTrimmed83(&ent.name, &buf), short)) continue;
+            var units: [12]u16 = undefined;
+            var utf8: [MAX_NAME_UTF8]u8 = undefined;
+            const name = names.toUtf8(long_name.of(&ent.name) orelse names.shortName(&ent.name, ent.nt_res, &units), &utf8);
+            if (n + 1 + name.len > out.len) return error.NameTooLong;
+            out[n] = '/';
+            @memcpy(out[n + 1 ..][0..name.len], name);
+            n += 1 + name.len;
+            dir = normalizeDirCluster(vol, entryFirstCluster(vol, ent));
+            continue :next;
+        }
+        return error.NotFound;
+    }
+    return out[0..@max(n, 1)];
 }
 
 pub const OpenOptions = struct {
@@ -8280,6 +8318,58 @@ test "by path: new names, their numbers, a full root directory, a directory that
     try t.expectEqual(vol.cluster_count, vol.free_clusters);
     for (2..vol.cluster_count + 2) |c| try t.expectEqual(0, readFat12Raw(img, 1, @intCast(c)));
     try t.expectEqualSlices(u8, img[1 * 512 ..][0 .. 2 * 512], img[3 * 512 ..][0 .. 2 * 512]);
+}
+
+test "by path: the current directory has a short path and a long one" {
+    const t = std.testing;
+    const P = PathTest;
+    const img = try t.allocator.alloc(u8, P.SECTORS * 512);
+    defer t.allocator.free(img);
+    P.format(img);
+    var disk: TestDisk = .{ .data = img };
+    P.start(&disk);
+    defer P.stop();
+    var out: [1023]u8 = undefined;
+    const cwd = &currentFs().cwds[1];
+
+    try makeDirectory(1, 0, "/My letters");
+    try makeDirectory(1, 0, "/My letters/lower");
+    try P.make("/My letters/file");
+    try t.expectEqualStrings("/", try currentDirectory(1, &out));
+    try changeDirectory(1, "my LETTERS/./lower/../lower");
+    try t.expectEqualStrings("\\MYLETT~1\\LOWER", cwd.path[0..cwd.len]);
+    try t.expectEqualStrings("/My letters/lower", try currentDirectory(1, &out));
+    try t.expectEqualStrings("/My letters/lower", try currentDirectory(1, out[0..17]));
+    for ([_]usize{ 0, 1, 16 }) |room| try t.expectError(error.NameTooLong, currentDirectory(1, out[0..room]));
+
+    // An error changes nothing.
+    const before = cwd.*;
+    try t.expectError(error.NotDirectory, changeDirectory(1, "/My letters/file"));
+    try t.expectError(error.NotFound, changeDirectory(1, "/My letters/nothing"));
+    try t.expectEqual(before, cwd.*);
+    try changeDirectory(1, "");
+    try t.expectEqual(before, cwd.*);
+
+    // Both ways lead to the same place, and above the root there is nothing.
+    try t.expectEqual(0, try chdir(1, "\\MYLETT~1\\lower"));
+    try t.expectEqual(before, cwd.*);
+    try changeDirectory(1, "../../..");
+    try t.expectEqual(DriveCwd{}, cwd.*);
+    try t.expectEqual(0, try chdir(1, "MYLETT~1/LOWER/../../.."));
+    try t.expectEqual(DriveCwd{}, cwd.*);
+
+    // The short path has room for 123 characters.
+    var deepest: usize = 0;
+    while (true) : (deepest += 1) {
+        try makeDirectory(1, 0, "Directory with a name.ext");
+        changeDirectory(1, "directory with a name.EXT") catch |err| {
+            try t.expectEqual(error.NameTooLong, err);
+            break;
+        };
+    }
+    try t.expectEqual(123 / 13, deepest);
+    try t.expectEqual(5, try chdir(1, "DIRECT~1.EXT"));
+    try t.expectEqual(deepest * "/Directory with a name.ext".len, (try currentDirectory(1, &out)).len);
 }
 
 test "by path: writing with two sessions, a user who may only read, a disk that is full" {

@@ -237,7 +237,7 @@ fn say(text: []const u8) usize {
 }
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     const usage = "Usage: VIEW [d:][path/]file";
     const parsed = tdos.prompt.parseArgs(tdos.args.readTail(&tail_buf), 1, .{}) catch return say(usage);
     if (parsed.count != 1) return say(usage);

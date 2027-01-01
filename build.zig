@@ -641,7 +641,7 @@ pub fn build(b: *std.Build) void {
             b.installArtifact(prog_exe);
         }
 
-        // Step 1.7 C user runtime (`libcrv`) + `STRESRV.{R64,R32,X64}` stress test.
+        // The C library, and programs that test it.
         const base_c_flags = [_][]const u8{
             "-ffreestanding",
             "-nostdinc",
@@ -656,42 +656,46 @@ pub fn build(b: *std.Build) void {
             .rv32 => &(.{"-mabi=ilp32d"} ++ base_c_flags),
             .x86_64 => &base_c_flags,
         };
-        const c_mod = b.createModule(.{
-            .target = user_target,
-            .optimize = .ReleaseSafe,
-            .strip = true,
-        });
-        c_mod.addIncludePath(b.path("src/user/libtdos/include"));
-        if (arch == .x86_64) {
-            c_mod.addAssemblyFile(b.path("src/user/x86_64/crt0_c.S"));
-            c_mod.addAssemblyFile(b.path("src/user/libtdos/c/setjmp_x64.S"));
-        } else {
-            c_mod.addIncludePath(b.path("src/arch/riscv"));
-            c_mod.addAssemblyFile(b.path("src/user/crt0_c.S"));
-            c_mod.addAssemblyFile(b.path("src/user/libtdos/c/setjmp.S"));
-        }
-        c_mod.addCSourceFiles(.{
-            .root = b.path("src/user"),
-            .files = &.{
-                "libtdos/c/crt_init.c",
-                "libtdos/c/ctype.c",
-                "libtdos/c/string.c",
-                "libtdos/c/stdlib.c",
-                "libtdos/c/malloc.c",
-                "libtdos/c/io.c",
-                "libtdos/c/stdio.c",
-                "test_progs/stresrv.c",
-            },
-            .flags = c_flags,
-        });
+        for ([_]TestProg{
+            .{ .name = "STRESRV", .src = "test_progs/stresrv.c" },
+            .{ .name = "CLONG", .src = "test_progs/clong.c" },
+        }) |prog| {
+            const c_mod = b.createModule(.{
+                .target = user_target,
+                .optimize = .ReleaseSafe,
+                .strip = true,
+            });
+            c_mod.addIncludePath(b.path("src/user/libtdos/include"));
+            if (arch == .x86_64) {
+                c_mod.addAssemblyFile(b.path("src/user/x86_64/crt0_c.S"));
+                c_mod.addAssemblyFile(b.path("src/user/libtdos/c/setjmp_x64.S"));
+            } else {
+                c_mod.addIncludePath(b.path("src/arch/riscv"));
+                c_mod.addAssemblyFile(b.path("src/user/crt0_c.S"));
+                c_mod.addAssemblyFile(b.path("src/user/libtdos/c/setjmp.S"));
+            }
+            c_mod.addCSourceFiles(.{
+                .root = b.path("src/user"),
+                .files = &.{
+                    "libtdos/c/crt_init.c",
+                    "libtdos/c/ctype.c",
+                    "libtdos/c/string.c",
+                    "libtdos/c/stdlib.c",
+                    "libtdos/c/malloc.c",
+                    "libtdos/c/io.c",
+                    "libtdos/c/stdio.c",
+                    prog.src,
+                },
+                .flags = c_flags,
+            });
 
-        const stresrv_name = std.fmt.allocPrint(b.allocator, "STRESRV.{s}", .{user_ext}) catch @panic("OOM");
-        const stresrv_exe = b.addExecutable(.{
-            .name = stresrv_name,
-            .root_module = c_mod,
-        });
-        stresrv_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
-        b.installArtifact(stresrv_exe);
+            const c_exe = b.addExecutable(.{
+                .name = std.fmt.allocPrint(b.allocator, "{s}.{s}", .{ prog.name, user_ext }) catch @panic("OOM"),
+                .root_module = c_mod,
+            });
+            c_exe.setLinkerScript(b.path(if (arch == .x86_64) "src/user/x86_64/user.ld" else "src/user/user.ld"));
+            b.installArtifact(c_exe);
+        }
 
         const wave1_cmds = [_]TestProg{
             .{ .name = "VER", .src = "src/user/cmd/ver.zig" },
@@ -1208,6 +1212,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const wildcard_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/libtdos/wildcard.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const date_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/user/libtdos/date.zig"),
@@ -1342,6 +1353,7 @@ pub fn build(b: *std.Build) void {
     const run_par_tool_tests = b.addRunArtifact(par_tool_tests);
     const run_path_tests = b.addRunArtifact(path_tests);
     const run_args_tests = b.addRunArtifact(args_tests);
+    const run_wildcard_tests = b.addRunArtifact(wildcard_tests);
     const run_date_tests = b.addRunArtifact(date_tests);
     const run_blkdev_tests = b.addRunArtifact(blkdev_tests);
     const run_virtio_blk_tests = b.addRunArtifact(virtio_blk_tests);
@@ -1436,6 +1448,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_par_tool_tests.step);
     test_step.dependOn(&run_path_tests.step);
     test_step.dependOn(&run_args_tests.step);
+    test_step.dependOn(&run_wildcard_tests.step);
     test_step.dependOn(&run_date_tests.step);
     test_step.dependOn(&run_blkdev_tests.step);
     test_step.dependOn(&run_virtio_blk_tests.step);

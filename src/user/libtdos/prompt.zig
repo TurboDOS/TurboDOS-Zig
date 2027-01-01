@@ -167,7 +167,9 @@ pub fn parseArgs(
         }
         if (split.main.len > 0) {
             if (out.count >= max_positional) return error.TooManyArgs;
-            out.positional[out.count] = split.main;
+            // What stays quoted is an invalid name for the commands that use this.
+            const name = args.unquote(split.main, &.{}) catch split.main;
+            out.positional[out.count] = if (name.len > 0) name else split.main;
             out.count += 1;
         }
     }
@@ -301,6 +303,11 @@ test "parseArgs handles attached and spaced options and rejects invalid/conflict
     const p5 = try parseArgs("A:/SUB;DL", 1, .{ .d = true, .l = true });
     try std.testing.expectEqualStrings("A:/SUB", p5.positional[0]);
     try std.testing.expect(p5.flags.opt_d and p5.flags.opt_l);
+
+    const p6 = try parseArgs("\"OLD.TXT\";N \"\"", 2, .{ .n = true });
+    try std.testing.expectEqualStrings("OLD.TXT", p6.positional[0]);
+    try std.testing.expectEqualStrings("\"\"", p6.positional[1]);
+    try std.testing.expect(p6.flags.opt_n);
 
     try std.testing.expectError(error.InvalidOption, parseConfirmArgs("FOO.TXT;P", 1));
     try std.testing.expectError(error.InvalidOption, parseConfirmArgs("FOO.TXT;", 1));

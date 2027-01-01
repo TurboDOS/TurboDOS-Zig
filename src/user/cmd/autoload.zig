@@ -31,18 +31,13 @@ fn write(text: []const u8) bool {
 }
 
 export fn main() callconv(.c) usize {
-    var buf: [130]u8 = undefined;
-    const tail = std.mem.trim(u8, tdos.args.readTail(buf[0..127]), " \t");
+    var buf: tdos.args.TailBuffer = undefined;
+    const tail = tdos.args.readTail(&buf);
     if (tail.len == 0) {
         tdos.io.writeLine("Usage: AUTOLOAD command {|command}...");
         return 1;
     }
-    // The command interpreter cuts off what is longer.
-    if (tail.len >= 125) {
-        tdos.io.writeLine("Command line too long");
-        return 1;
-    }
-    var text: [130]u8 = undefined;
+    var text: [buf.len + 2]u8 = undefined;
     for (text[0..tail.len], tail) |*to, ch| to.* = if (ch == '|') '\\' else ch;
     text[tail.len..][0..2].* = "\r\n".*;
     if (!write(text[0 .. tail.len + 2])) {

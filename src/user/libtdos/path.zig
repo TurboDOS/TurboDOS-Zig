@@ -259,6 +259,45 @@ pub fn splitUserDriveDirAndLeaf(raw_spec: []const u8) UserPathError!SplitUserDri
     };
 }
 
+pub const SplitUser = struct {
+    /// Null: the current user area.
+    user: ?u8,
+    /// For the calls of `files.zig`.
+    path: []const u8,
+};
+
+/// Takes the user area from the start of `1C:/X.TXT` or `1:X.TXT`.
+pub fn splitUser(spec: []const u8) error{InvalidUser}!SplitUser {
+    const digits = std.mem.indexOfNone(u8, spec, "0123456789") orelse spec.len;
+    const rest = spec[digits..];
+    const no_drive = rest.len > 0 and rest[0] == ':';
+    const with_drive = rest.len > 1 and rest[1] == ':' and std.ascii.isAlphabetic(rest[0]);
+    if (digits == 0 or !no_drive and !with_drive) return .{ .user = null, .path = spec };
+    const user = std.fmt.parseInt(u8, spec[0..digits], 10) catch return error.InvalidUser;
+    if (user > 31) return error.InvalidUser;
+    return .{ .user = user, .path = rest[@intFromBool(no_drive)..] };
+}
+
+test "splitUser" {
+    const t = std.testing;
+    for ([_]struct { []const u8, ?u8, []const u8 }{
+        .{ "1C:/X.TXT", 1, "C:/X.TXT" },
+        .{ "31c:", 31, "c:" },
+        .{ "0:X", 0, "X" },
+        .{ "C:/1C:", null, "C:/1C:" },
+        .{ "12 and more", null, "12 and more" },
+        .{ "1984", null, "1984" },
+        .{ "1ab:", null, "1ab:" },
+        .{ "", null, "" },
+    }) |case| {
+        const got = try splitUser(case[0]);
+        try t.expectEqual(case[1], got.user);
+        try t.expectEqualStrings(case[2], got.path);
+    }
+    try t.expectError(error.InvalidUser, splitUser("32C:X"));
+    try t.expectError(error.InvalidUser, splitUser("999:X"));
+}
+
 /// Joins an optional directory path and leaf with `/` without doubling slashes.
 pub fn joinDirLeaf(dir_path: []const u8, leaf: []const u8, out: *[128]u8) ?[]const u8 {
     if (dir_path.len == 0) {

@@ -1506,6 +1506,14 @@ fn readUserCString(user_addr: usize, out: []u8, mem: UserMem) bool {
     return false;
 }
 
+/// `P_CLI`: 0xFF when too many lines wait already, 0xFFFF when the line is too long.
+noinline fn sendLine(address: usize, mem: UserMem) DispatchOutcome {
+    var buf: [cmdint.MAX_LINE_LEN + 1]u8 = undefined;
+    if (!readUserCString(address, &buf, mem)) return .{ .ok = 0xFFFF };
+    const line = std.mem.sliceTo(&buf, 0);
+    return .{ .ok = if (cmdint.sendCommandLine(line)) 0 else 0xFF };
+}
+
 pub const DispatchOutcome = union(enum) {
     ok: isize,
     terminated,
@@ -1682,16 +1690,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
                 cmdint.clearSavedLines();
                 break :blk .{ .ok = 0 };
             }
-            var buf: [160]u8 = undefined;
-            if (!readUserCString(a0, &buf, mem)) break :blk .{ .ok = 0xFFFF };
-            const len = std.mem.indexOfScalar(u8, &buf, 0) orelse break :blk .{ .ok = 0xFFFF };
-            if (len == 0) {
-                break :blk .{ .ok = 0 };
-            }
-            if (!cmdint.sendCommandLine(buf[0..len])) {
-                break :blk .{ .ok = 0xFF };
-            }
-            break :blk .{ .ok = 0 };
+            break :blk sendLine(a0, mem);
         },
         163 => .{ .ok = @intCast(sOsVer() catch |err| return if (isAbortError(err)) abortWithCleanup() else .{ .ok = 0xFFFF }) },
         230 => blk: {

@@ -289,6 +289,22 @@ pub fn changePath(asker: Asker, path: []const u8, change: fat_fs.Change) PathErr
     return fat_fs.changePath(p.drv, asker.user, p.rel_path, change);
 }
 
+pub fn changeDirectoryPath(path: []const u8) PathError!void {
+    const p = try localPath(path);
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.changeDirectory(p.drv, p.rel_path);
+}
+
+/// Without the drive.
+pub fn currentDirectoryPath(drv_idx: u8, out: []u8) PathError![]const u8 {
+    const drv = try resolveDriveIndex(drv_idx);
+    if (driveOf(drv) != .local) return error.NotSupported;
+    lockFatFs();
+    defer unlockFatFs();
+    return fat_fs.currentDirectory(drv, out);
+}
+
 pub fn stat(asker: Asker, path: []const u8, buf: fat_fs.NameBuffer) PathError!fat_fs.PathEntry {
     const p = try localPath(path);
     lockFatFs();

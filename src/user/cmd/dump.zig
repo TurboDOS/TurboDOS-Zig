@@ -19,7 +19,7 @@ fn dumpRow(to_list: bool, addr: u32, bytes: []const u8) void {
 }
 
 export fn main() callconv(.c) usize {
-    var tail_buf: [127]u8 = undefined;
+    var tail_buf: tdos.args.TailBuffer = undefined;
     const tail = tdos.args.readTail(&tail_buf);
 
     const parsed_args = tdos.prompt.parseArgs(tail, 1, .{ .l = true }) catch |err| {
