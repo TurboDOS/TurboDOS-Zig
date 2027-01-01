@@ -136,10 +136,10 @@ class Machine:
 
     def screen(self):
         path = os.path.join(self.work, "text")
-        self.command("pmemsave", val=self.text, size=4000, filename=path)
+        self.command("pmemsave", val=self.text, size=3840, filename=path)
         with open(path, "rb") as f:
             cells = f.read()
-        return [cells[r * 160:r * 160 + 160:2].decode("cp437").rstrip(" \0") for r in range(25)]
+        return [cells[r * 160:r * 160 + 160:2].decode("cp437").rstrip(" \0") for r in range(24)]
 
     def type(self, text):
         for ch in text:

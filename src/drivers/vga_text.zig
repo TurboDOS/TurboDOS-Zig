@@ -1,14 +1,18 @@
 //! Text screen of a PC (`CONVGA` with `PLAT_PC`): the 80 x 25 characters of VGA
 //! mode 3, which the firmware or the boot loader has set. A PC that a UEFI has
 //! started has no such mode: then `framebuffer.zig` draws them in its picture.
-//! The terminal is `vt100.zig`. Callers hold interrupts disabled.
+//! The terminal is `vt100.zig`. It has 24 lines, as a VT100 has: programs such as
+//! WordStar clear the screen with 24 line feeds. The 25th line stays empty.
+//! Callers hold interrupts disabled.
 
 const framebuffer = @import("framebuffer.zig");
 const vt100 = @import("vt100.zig");
 
 pub const COLS = 80;
-pub const ROWS = 25;
+pub const ROWS = 24;
 const CELLS = ROWS * COLS;
+/// What the VGA shows.
+const VGA_CELLS = 25 * COLS;
 
 pub const PortOps = struct {
     in8: *const fn (port: u16) u8,
@@ -23,7 +27,7 @@ const CURSOR_HIGH: u8 = 0x0E;
 const CURSOR_LOW: u8 = 0x0F;
 const CURSOR_OFF: u8 = 1 << 5;
 
-var video: ?*align(8) volatile [CELLS]u16 = null;
+var video: ?*align(8) volatile [VGA_CELLS]u16 = null;
 var ports: PortOps = undefined;
 /// The screen as it is, because the video memory is slow to read.
 var shadow: [CELLS]u16 align(8) = @splat(0);
@@ -112,6 +116,7 @@ pub fn init(memory: usize, port_ops: PortOps, on_reply: *const fn (bytes: []cons
     crtc(CURSOR_START, cursor_start);
     cursor_shown = true;
     cursor_at = null;
+    for (video.?[CELLS..]) |*cell| cell.* = 0x0720; // the loader may have written there
     terminal.reset();
 }
 
@@ -148,7 +153,7 @@ pub fn corner(text: []const u8) void {
 const std = @import("std");
 
 const Fake = struct {
-    var memory: [CELLS]u16 align(8) = undefined;
+    var memory: [VGA_CELLS]u16 align(8) = undefined;
     var crtc_regs: [32]u8 = @splat(0);
     var index: u8 = 0;
 
@@ -170,11 +175,20 @@ test "characters, colours, scrolling and the cursor reach the video memory" {
     try std.testing.expectEqual(@as(u16, 0x1400 | 'r'), Fake.memory[80]);
     try std.testing.expectEqual(@as(u16, 0x6900 | 'X'), Fake.memory[160]);
     try std.testing.expectEqual(@as(u8, 161), Fake.crtc_regs[CURSOR_LOW]);
-    write("\x1b[25;1Hlast\n");
+    write("\x1b[25;1Hlast\n"); // there is no line 25
     try std.testing.expectEqual(@as(u16, 0x1400 | 'r'), Fake.memory[0]);
-    try std.testing.expectEqual(@as(u16, 'l'), Fake.memory[23 * 80] & 0xFF);
-    try std.testing.expectEqual(@as(u16, 0x0700 | ' '), Fake.memory[24 * 80]);
+    try std.testing.expectEqual(@as(u16, 'l'), Fake.memory[22 * 80] & 0xFF);
+    for (Fake.memory[23 * 80 ..]) |cell| try std.testing.expectEqual(@as(u16, 0x0700 | ' '), cell);
     write("\x1b[H\x1bM\x1b[?25l");
     try std.testing.expectEqual(@as(u16, 0x1400 | 'r'), Fake.memory[80]);
     try std.testing.expect(Fake.crtc_regs[CURSOR_START] & CURSOR_OFF != 0);
+}
+
+test "a program that clears 24 lines as on a VT100, as WordStar does" {
+    Fake.memory = @splat(0xCDCD);
+    init(@intFromPtr(&Fake.memory), .{ .in8 = Fake.in8, .out8 = Fake.out8 }, Fake.reply);
+    for (0..30) |_| write("text\r\n");
+    write("0C}ws\r\n\x1b[24;01H\x1b[24;01H");
+    for (0..24) |_| write("\r\n");
+    for (Fake.memory) |cell| try std.testing.expectEqual(@as(u16, 0x0700 | ' '), cell);
 }
