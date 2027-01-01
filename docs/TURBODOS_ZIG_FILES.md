@@ -1,10 +1,9 @@
 # Files and directories by path, with long names
 
 Functions 256 to 261 open files and directories by their path, such as
-`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3, 4
-and 6 of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`). `tdfsd`
-drives and the commands (`DIR`, `COPY`, ...) come in later steps; until then the commands show
-and take short names, as before. C programs use them through the C library, see below.
+`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3, 4,
+6 and 7 of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`); `tdfsd`
+drives come in a later step. The commands use them, and C programs through the C library: see below.
 
 Programs in Zig use `files` in `libtdos` (`src/user/libtdos/files.zig`):
 
@@ -206,6 +205,51 @@ path doesn't fit.
 
 Not there yet: locks by handle, and a rename that replaces the old file.
 
+## The commands
+
+`DIR`, `COPY`, `DELETE`, `RENAME`, `SET`, `SHOW`, `TYPE`, `DUMP`, `CD`, `MKDIR` and `RMDIR` take and
+show long names on FAT drives, and short ones elsewhere.
+
+- Quotes around a name with spaces: `COPY "B:My Letters/Old one.txt" C:`, `CD B:"My Letters"`.
+- `*` is any number of characters, `?` is one, and `*.*` is every file. Only the long name counts.
+  `RENAME *.txt *.old` changes what is behind the last period.
+- The short name still finds a file or a directory: `TYPE LETTER~1.TXT`.
+- `0B:` asks for the rights of user area 0, and `1B:` to `31B:` are an error ("Invalid user number").
+- A new file gets its name as typed, or as the source has it, with its capitals.
+- No command shortens a name. `COPY` to a drive with short names reports "My long one.txt not copied,
+  drive A has only names of 8 and 3 characters", and goes on with the other files. Give a name then:
+  `COPY "My long one.txt" A:LONGONE.TXT`.
+- `RENAME` never replaces a file. It changes only the capitals, too. A new name without a directory is
+  one in the current directory, so `RENAME B:/Letters/a.txt b.txt` also moves the file.
+- `DIR` has one line per file on drives with directories, also those of `tdfsd`, and an `R` in front
+  of the name of a read-only file. Drives without directories keep the columns:
+
+```
+Directory of B:/Letters   FAT    local
+2027-01-04 14:30
+2027-01-01  12:05    <DIR>          Old ones
+2026-12-28  09:14          18,204   Quarterly Report.txt
+2026-12-20  16:40           1,024 R README.TXT
+1 SUBDIRECTORY, 2 FILES 19K, 2,345K free
+```
+
+The prompt still shows the short names of directories. `DO` takes short names only, and so does a
+program name at the prompt. A line typed at the `*` of `COPY`, `DELETE` and the others has up to 127
+characters. A copy gets the present date, as before.
+
+`Folder` in `libtdos` (`src/user/libtdos/folder.zig`) is what the commands share: the files of a
+directory or a user area on any kind of drive, with these calls where the drive has them and FCBs
+elsewhere.
+
+```zig
+var from: Folder = undefined;
+try from.open("B:/Letters/*.txt", .files);
+const items = try from.list(gpa, .files);
+Folder.goHome(); // the current user area and directories, before waiting for the user
+```
+
+`fake.zig` is a kernel for the unit tests of the commands, with CP/M and `tdfsd` drives in memory.
+
 ## The C library
 
 `open`, `fopen`, `rename`, `unlink`, `mkdir`, `rmdir`, `chdir` and `getcwd` take and give long
@@ -229,5 +273,5 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py            # needs mtools an
 ```
 
 It makes FAT32, FAT16 and FAT12 disks with long names, damages some, and runs `FILETST` on
-them. Then it writes on all three, and mtools and `fsck.fat` check the disks. `CLONG` does the same
+them. Then it writes on all three, the commands work there with long names, and mtools and `fsck.fat` check the disks. `CLONG` does the same
 through the C library, also on a `tdfsd` drive.

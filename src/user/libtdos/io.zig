@@ -17,9 +17,7 @@ pub fn writeLine(s: []const u8) void {
 }
 
 pub fn writeFmt(comptime fmt: []const u8, args: anytype) void {
-    var buf: [256]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, fmt, args) catch "<fmt overflow>";
-    writeStr(s);
+    outFmt(false, fmt, args);
 }
 
 pub fn outByte(to_list: bool, ch: u8) void {
@@ -46,10 +44,27 @@ pub fn outLine(to_list: bool, s: []const u8) void {
 }
 
 pub fn outFmt(to_list: bool, comptime fmt: []const u8, args: anytype) void {
-    var buf: [256]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, fmt, args) catch "<fmt overflow>";
-    outStr(to_list, s);
+    var out: Out = .{ .to_list = to_list };
+    out.writer.print(fmt, args) catch unreachable;
 }
+
+/// Writes text of any length, as it comes.
+const Out = struct {
+    to_list: bool,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Out = @alignCast(@fieldParentPtr("writer", w));
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |text| {
+            outStr(self.to_list, text);
+            n += text.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| outStr(self.to_list, last);
+        return n + splat * last.len;
+    }
+};
 
 /// Extracts a trimmed line from a `C-10` (`cReadStr`) buffer, returning `null` if blank.
 pub fn parseReadStrBuf(buf: *const [130]u8) ?[]const u8 {
@@ -66,6 +81,11 @@ pub fn readPromptLine(prompt_str: []const u8, buf: *[130]u8) ?[]const u8 {
     writeStr(prompt_str);
     _ = sys.cReadStr(buf);
     return parseReadStrBuf(buf);
+}
+
+pub fn askYesNo(comptime fmt: []const u8, args: anytype) bool {
+    writeFmt(fmt, args);
+    return promptYesNo("");
 }
 
 pub fn promptYesNo(prompt: []const u8) bool {

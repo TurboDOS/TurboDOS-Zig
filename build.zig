@@ -782,11 +782,18 @@ pub fn build(b: *std.Build) void {
         };
 
         // The commands that are one C source for the Z80, the 8086 and here (src/user/cmds/README.md).
-        for ([_]TestProg{
-            .{ .name = "DIR", .src = "dir.c" },
+        const CCommand = struct { name: []const u8, src: []const u8, long: ?[]const u8 = null };
+        for ([_]CCommand{
+            .{ .name = "DIR", .src = "dir.c", .long = "src/user/cmds/longdir.zig" },
             .{ .name = "MOUNT", .src = "mount.c" },
         }) |prog| {
-            const mod = b.createModule(.{ .target = user_target, .optimize = .ReleaseSmall, .strip = true });
+            const mod = b.createModule(.{
+                .root_source_file = if (prog.long) |path| b.path(path) else null,
+                .target = user_target,
+                .optimize = .ReleaseSmall,
+                .strip = true,
+            });
+            if (prog.long != null) mod.addImport("libtdos", libtdos_mod);
             mod.addIncludePath(b.path("src/user/cmds"));
             mod.addIncludePath(b.path("src/user/libtdos/include"));
             mod.addCSourceFiles(.{
@@ -804,6 +811,7 @@ pub fn build(b: *std.Build) void {
                     "-fno-asynchronous-unwind-tables",
                     "-ffunction-sections",
                     "-fdata-sections",
+                    if (prog.long != null) "-DLONGDIR" else "-ULONGDIR",
                 },
             });
             const c_exe = b.addExecutable(.{

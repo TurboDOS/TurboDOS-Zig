@@ -931,7 +931,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         # 2. External DIR
         # The drive has more files than one screen, and DIR stops after each.
         out = "".join(run_cmd(qemu_proc, buf, f"DIR {x}", "0A}", 12.0, name) for x in ("*.TXT", "V*.*"))
-        assert "HELLO   .TXT" in out and "BIG     .TXT" in out and f"VER     .{ext}" in out, f"{name} DIR output missing files:\n{out}"
+        assert "  HELLO.TXT" in out and "  BIG.TXT" in out and f"  VER.{ext}" in out, f"{name} DIR output missing files:\n{out}"
 
         # 3. External TYPE HELLO.TXT
         out = run_cmd(qemu_proc, buf, "TYPE HELLO.TXT", "0A}", 12.0, name)
@@ -1003,20 +1003,20 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         assert "<DIR>" in out, f"{name} DIR missing <DIR> for SUB:\n{out}"
         os.makedirs(os.path.join(drv_a, "SUB.OLD"), exist_ok=True)
         out = run_cmd(qemu_proc, buf, "DIR S*.*", "0A}", 12.0, name)
-        assert "SUB.OLD  <DIR>" in out, f"{name} wide DIR truncated SUB.OLD:\n{out}"
+        assert "<DIR>          SUB.OLD\r" in out, f"{name} wide DIR truncated SUB.OLD:\n{out}"
         out = run_cmd(qemu_proc, buf, "DIR SUB.* ;D", "0A}", 12.0, name)
-        assert re.search(r"<DIR> +20\d\d-\d\d-\d\d \d\d:\d\d  SUB\.OLD\r", out), f"{name} detailed DIR ;D truncated SUB.OLD:\n{out}"
+        assert re.search(r"20\d\d-\d\d-\d\d  \d\d:\d\d +<DIR> +SUB\.OLD\r", out), f"{name} detailed DIR ;D truncated SUB.OLD:\n{out}"
         os.rmdir(os.path.join(drv_a, "SUB.OLD"))
         out = run_cmd(qemu_proc, buf, "DIR SUB", "0A}", 12.0, name)
-        assert "Directory of A:/SUB" in out and "SUBHI   .TXT" in out, f"{name} DIR SUB output mismatch:\n{out}"
+        assert "Directory of A:/SUB" in out and "  SUBHI.TXT" in out, f"{name} DIR SUB output mismatch:\n{out}"
         out = run_cmd(qemu_proc, buf, "DIR A:/SUB/*.TXT ;D", "0A}", 12.0, name)
-        assert "Directory of A:/SUB" in out and re.search(r"20\d\d-\d\d-\d\d \d\d:\d\d  SUBHI\.TXT", out), f"{name} DIR A:/SUB/*.TXT ;D mismatch:\n{out}"
+        assert "Directory of A:/SUB" in out and re.search(r"20\d\d-\d\d-\d\d  \d\d:\d\d +19   SUBHI\.TXT", out), f"{name} DIR A:/SUB/*.TXT ;D mismatch:\n{out}"
         out = run_cmd(qemu_proc, buf, "TYPE SUB/SUBHI.TXT", "0A}", 12.0, name)
         assert "Hello inside SUB!" in out, f"{name} TYPE SUB/SUBHI.TXT mismatch:\n{out}"
 
         # \ command chaining without FIXPTH: CD SUB\DIR\CD /
         out = run_cmd(qemu_proc, buf, "CD SUB\\DIR\\CD /", "0A}", 12.0, name)
-        assert "Directory of A:/SUB" in out and "SUBHI   .TXT" in out, f"{name} CD SUB\\DIR\\CD / chaining mismatch:\n{out}"
+        assert "Directory of A:/SUB" in out and "  SUBHI.TXT" in out, f"{name} CD SUB\\DIR\\CD / chaining mismatch:\n{out}"
 
         run_cmd(qemu_proc, buf, "CD SUB", "0A/SUB}", 12.0, name)
         out = run_cmd(qemu_proc, buf, "CD A:", "0A/SUB}", 12.0, name)
@@ -1820,7 +1820,7 @@ for name, qemu_bin, extra_args, elf_path, prog_dir, ext, mac in cases:
         assert "^C" in spin_out, f"{name} SPIN missing ^C:\n{spin_out}"
         # Verify tdfsd link is immediately responsive after spin
         out = run_cmd(qemu_proc, buf, f"DIR H*.{ext}", "0A}", 8.0, name)
-        assert f"HELLO   .{ext}" in out, f"{name} DIR after SPIN failed:\n{out}"
+        assert f"  HELLO.{ext}" in out, f"{name} DIR after SPIN failed:\n{out}"
         print(f"  [{name}] SPIN.{ext} ({spin_s}s + abort + link alive) PASS")
 
         # 5. WAITKEY (blocked in C-1 C_READ, aborted via 0x13 0x03)

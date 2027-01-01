@@ -145,6 +145,9 @@ fn applyOptionStr(opt_str: []const u8, allowed: AllowedOptions, flags: *OptionFl
     if (flags.opt_r and flags.opt_x) return error.ConflictingOptions;
 }
 
+/// Arguments with quotes around a part of them, such as `B:"My file"`, until the next call.
+var unquoted: [2]args.TailBuffer = undefined;
+
 /// Parses up to `max_positional` (0..2) positional arguments and UG5 `;options`
 /// (both attached like `*.TMP;N` and spaced like `*.TMP ;N`, plus follow-up
 /// `+RG`/`-A` tokens after `;` when `allowed.attr_ops` is enabled).
@@ -168,7 +171,7 @@ pub fn parseArgs(
         if (split.main.len > 0) {
             if (out.count >= max_positional) return error.TooManyArgs;
             // What stays quoted is an invalid name for the commands that use this.
-            const name = args.unquote(split.main, &.{}) catch split.main;
+            const name = args.unquote(split.main, &unquoted[out.count]) catch split.main;
             out.positional[out.count] = if (name.len > 0) name else split.main;
             out.count += 1;
         }

@@ -313,7 +313,7 @@ class QemuSession:
                 self.buf.extend(chunk)
 
     def run_cmd(self, cmd: str, expect_prompt: bytes = b"0A}", timeout: float = 20.0) -> str:
-        self.proc.stdin.write(cmd.encode("ascii") + b"\r")
+        self.proc.stdin.write(cmd.encode("latin1") + b"\r")
         self.proc.stdin.flush()
         out = self.wait_for(expect_prompt, timeout=timeout)
         return out.decode("latin1", "replace")
@@ -443,22 +443,22 @@ def run_arch_suite(
 
         # 2) DIR & DIR ;D on B: (FAT32), C: (FAT16), D: (FAT12) — including +s Global files!
         out = sess.run_cmd("DIR", expect_prompt=b"B}")
-        assert "README  .TXT" in out and "SUB      <DIR>" in out and "SUB.OLD  <DIR>" in out, f"{label}: DIR B: failed:\n{out}"
-        assert "PUBLIC  .TXT" in out and f"GLOBRUN .{ext}" in out, f"{label}: DIR B: missing +s Global files:\n{out}"
+        assert "  README.TXT" in out and "<DIR>          SUB\r" in out and "<DIR>          SUB.OLD" in out, f"{label}: DIR B: failed:\n{out}"
+        assert "  PUBLIC.TXT" in out and f"  GLOBRUN.{ext}" in out, f"{label}: DIR B: missing +s Global files:\n{out}"
         assert "K free" in out, f"{label}: DIR B: missing free KB:\n{out}"
         out = sess.run_cmd("DIR B:PUBLIC.TXT", expect_prompt=b"B}")
-        assert "PUBLIC  .TXT" in out and "No file" not in out, f"{label}: DIR B:PUBLIC.TXT failed:\n{out}"
+        assert "  PUBLIC.TXT" in out and "No file" not in out, f"{label}: DIR B:PUBLIC.TXT failed:\n{out}"
         out = sess.run_cmd("SHOW B:PUBLIC.TXT", expect_prompt=b"B}")
-        assert "PUBLIC  .TXT" in out and "Global" in out, f"{label}: SHOW B:PUBLIC.TXT failed:\n{out}"
+        assert "PUBLIC.TXT has" in out and "Global" in out, f"{label}: SHOW B:PUBLIC.TXT failed:\n{out}"
         out = sess.run_cmd("DIR ;D", expect_prompt=b"B}")
         assert all(x in out for x in ("SUB.OLD", "README.TXT", "PUBLIC.TXT", "<DIR>")), f"{label}: DIR B: ;D failed:\n{out}"
         out = sess.run_cmd("DIR SUB/DEEP", expect_prompt=b"B}")
-        assert "NESTED  .TXT" in out, f"{label}: DIR SUB/DEEP failed:\n{out}"
+        assert "  NESTED.TXT" in out, f"{label}: DIR SUB/DEEP failed:\n{out}"
 
         out = sess.run_cmd("DIR C:", expect_prompt=b"B}")
-        assert "FAT16   .TXT" in out and f"HELLO   .{ext}" in out, f"{label}: DIR C: failed:\n{out}"
+        assert "  FAT16.TXT" in out and f"  HELLO.{ext}" in out, f"{label}: DIR C: failed:\n{out}"
         out = sess.run_cmd("DIR D:", expect_prompt=b"B}")
-        assert "FAT12   .TXT" in out and f"HELLO   .{ext}" in out, f"{label}: DIR D: failed:\n{out}"
+        assert "  FAT12.TXT" in out and f"  HELLO.{ext}" in out, f"{label}: DIR D: failed:\n{out}"
 
         # 3) TYPE, DUMP, DRIVE across FAT32/FAT16/FAT12
         out = sess.run_cmd("TYPE B:README.TXT", expect_prompt=b"B}")
@@ -590,7 +590,7 @@ def run_local_drive_a_rv64(tmp: str) -> None:
     try:
         sess.wait_for(b"A}", timeout=25.0)
         out = sess.run_cmd("DIR", expect_prompt=b"A}")
-        assert "SUB      <DIR>" in out and "HELLO   .R64" in out and "VER     .R64" in out, f"Local A: DIR failed:\n{out}"
+        assert "<DIR>          SUB\r" in out and "  HELLO.R64" in out and "  VER.R64" in out, f"Local A: DIR failed:\n{out}"
         sess.run_cmd("CD SUB", expect_prompt=b"A/SUB}")
         out = sess.run_cmd("TYPE NOTE.TXT", expect_prompt=b"A/SUB}")
         assert "Booted straight from local FAT32 drive A!" in out, f"Local A: TYPE NOTE.TXT failed:\n{out}"
