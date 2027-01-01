@@ -13,6 +13,9 @@
 //!   cursor(row, col, on)  shows or hides the cursor
 //!   reply(bytes)          answers to the program, as if they were typed
 //!
+//! `Dev.pictures` is optional, for a screen that can show pictures too. It gets
+//! what is in `ESC _` codes, and hears what happens to the text (`vga_text.zig`).
+//!
 //! Not there: 132 columns, double-size characters, smooth scrolling, the bell,
 //! and blinking, which is ignored. Underlined text is cyan.
 
@@ -24,6 +27,8 @@ pub fn Vt100(comptime Dev: type) type {
         const MAX_PARAMS = 16;
         const DEFAULT_FG = 7;
         const DEFAULT_BG = 0;
+        const pictures = if (@hasDecl(Dev, "pictures")) Dev.pictures else void;
+        const has_pictures = pictures != void;
 
         const Look = struct {
             fg: u4 = DEFAULT_FG,
@@ -79,6 +84,8 @@ pub fn Vt100(comptime Dev: type) type {
         /// '?' or another mark at the start of a control sequence.
         mark: u8 = 0,
         intermediate: bool = false,
+        /// The string is a code for `pictures`.
+        picture: bool = false,
 
         fn defaultTabs() [COLS]bool {
             var t: [COLS]bool = undefined;
@@ -89,6 +96,7 @@ pub fn Vt100(comptime Dev: type) type {
         /// Back to the state after power-on, with an empty screen.
         pub fn reset(self: *Self) void {
             self.* = .{};
+            if (has_pictures) pictures.clear();
             self.eraseRows(0, ROWS);
             self.showCursor();
         }
@@ -112,11 +120,16 @@ pub fn Vt100(comptime Dev: type) type {
                 .string => {
                     if (ch == 0x07 or ch == 0x18 or ch == 0x1A) self.state = .ground;
                     if (ch == 0x1B) self.state = .string_escape;
+                    if (has_pictures and self.picture) {
+                        if (self.state == .string) pictures.byte(ch);
+                        if (self.state == .ground) self.endPicture(false);
+                    }
                     return;
                 },
                 // Anything but the end of the string starts a new sequence.
                 .string_escape => {
                     self.state = .escape;
+                    if (has_pictures and self.picture) self.endPicture(ch == '\\');
                     if (ch == '\\') {
                         self.state = .ground;
                         return;
@@ -137,6 +150,15 @@ pub fn Vt100(comptime Dev: type) type {
                 .csi => self.csi(ch),
                 .string, .string_escape => unreachable,
             }
+        }
+
+        /// The cursor goes to the last row of a new picture, right of it.
+        noinline fn endPicture(self: *Self, whole: bool) void {
+            self.picture = false;
+            if (!whole) return pictures.abort();
+            const move = pictures.end(self.at.row, self.at.col) orelse return;
+            for (0..move.rows) |_| self.lineFeed();
+            if (move.cols != 0) self.setColumn(@as(u16, self.at.col) + move.cols);
         }
 
         fn control(self: *Self, ch: u8) void {
@@ -230,6 +252,7 @@ pub fn Vt100(comptime Dev: type) type {
                     if (up) copyRow(first + i, first + i + n) else copyRow(last - i, last - i - n);
                 }
             }
+            if (has_pictures) pictures.scrolled(first, last, n, up);
             if (up) self.eraseRows(last + 1 - n, last + 1) else self.eraseRows(first, first + n);
         }
 
@@ -257,7 +280,13 @@ pub fn Vt100(comptime Dev: type) type {
                     self.mark = 0;
                     self.intermediate = false;
                 },
-                ']', 'P', 'X', '^', '_' => self.state = .string,
+                ']', 'P', 'X', '^', '_' => {
+                    self.state = .string;
+                    if (has_pictures and ch == '_' and pictures.on()) {
+                        self.picture = true;
+                        pictures.start();
+                    }
+                },
                 '(' => self.state = .charset0,
                 ')' => self.state = .charset1,
                 ' ', '#', '%', '*', '+' => self.state = .skip_one,
@@ -355,7 +384,10 @@ pub fn Vt100(comptime Dev: type) type {
                         self.eraseRows(0, self.at.row);
                         self.eraseCells(self.at.row, 0, self.at.col + 1);
                     },
-                    2, 3 => self.eraseRows(0, ROWS),
+                    2, 3 => {
+                        if (has_pictures) pictures.erase();
+                        self.eraseRows(0, ROWS);
+                    },
                     else => {},
                 },
                 'K' => switch (p) {
@@ -400,8 +432,22 @@ pub fn Vt100(comptime Dev: type) type {
                 },
                 's' => self.saved = self.at,
                 'u' => self.at = self.saved,
+                't' => if (has_pictures and pictures.on()) reportSize(p),
                 else => {},
             }
+        }
+
+        /// In pixels: the screen, and one character. Or the screen in characters.
+        fn reportSize(what: u16) void {
+            const size = pictures.cellSize();
+            const answer: [3]u32 = switch (what) {
+                14 => .{ 4, size[1] * ROWS, size[0] * COLS },
+                16 => .{ 6, size[1], size[0] },
+                18 => .{ 8, ROWS, COLS },
+                else => return,
+            };
+            var buf: [24]u8 = undefined;
+            Dev.reply(std.fmt.bufPrint(&buf, "\x1b[{d};{d};{d}t", .{ answer[0], answer[1], answer[2] }) catch return);
         }
 
         fn privateModes(self: *Self, on: bool) void {

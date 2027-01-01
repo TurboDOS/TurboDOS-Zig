@@ -915,8 +915,9 @@ pub fn diskCount() usize {
 }
 
 pub fn diskInfo(dev_idx: usize) ?blkdev.DeviceInfo {
-    if (comptime has_disk) return blkdev.deviceInfo(dev_idx);
-    return null;
+    if (comptime !has_disk) return null;
+    blkdev.waitForStart(dev_idx);
+    return blkdev.deviceInfo(dev_idx);
 }
 
 pub fn diskHasOpenFiles(dev_idx: u8) bool {
@@ -941,6 +942,7 @@ pub fn localDriveGeom(drv_idx: u8) ?LocalDriveGeom {
     if (drv_idx >= 16) return null;
     return switch (driveOf(drv_idx)) {
         .local => |loc| blk: {
+            if (comptime has_disk) blkdev.waitForStart(loc.unit);
             if (comptime has_vfs_fat32) {
                 lockFatFs();
                 defer unlockFatFs();

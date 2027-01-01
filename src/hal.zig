@@ -140,6 +140,12 @@ pub const driver_process: ?DriverProcess = if (@hasDecl(impl, "driver_process"))
 pub const has_screens: bool = if (@hasDecl(impl, "has_screens")) impl.has_screens else false;
 pub const screens = if (has_screens) impl.screens else struct {};
 
+/// The display can show pictures: where their memory comes from, and how many pages
+/// those of one screen may take.
+pub fn setPictureMemory(alloc: PageAllocFn, free: PageFreeFn, pages: usize) void {
+    if (has_screens and @hasDecl(impl, "setPictureMemory")) impl.setPictureMemory(alloc, free, pages);
+}
+
 /// As `consoleTryWrite`, but only to the serial port: the display has it.
 pub fn consoleTryWriteSerial(ch: u8) bool {
     return if (has_screens) impl.consoleTryWriteSerial(ch) else impl.consoleTryWrite(ch);
@@ -403,6 +409,13 @@ pub fn diskCount() usize {
 pub fn diskInfo(idx: usize) ?DiskInfo {
     if (!build_options.has_disk) return null;
     return impl.diskInfo(idx);
+}
+
+/// It has no medium now, but may get one without anybody putting one in: the
+/// hardware is still looking.
+pub fn diskIsStarting(idx: usize) bool {
+    if (!build_options.has_disk) return false;
+    return if (@hasDecl(impl, "diskIsStarting")) impl.diskIsStarting(idx) else false;
 }
 
 pub fn diskIsComplete(idx: usize) bool {

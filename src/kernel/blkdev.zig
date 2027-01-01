@@ -33,6 +33,8 @@ pub const BlockOps = struct {
     name: *const fn (ctx: usize) []const u8,
     /// Another number: another medium, or none. Null: it can't be changed.
     media: ?*const fn (ctx: usize) u32 = null,
+    /// Without a medium: it may still find one by itself (`waitForStart`).
+    isStarting: ?*const fn (ctx: usize) bool = null,
 };
 
 pub const DeviceInfo = struct {
@@ -118,6 +120,10 @@ fn halMedia(ctx: usize) u32 {
     return if (hal.diskInfo(ctx)) |info| info.media else 0;
 }
 
+fn halIsStarting(ctx: usize) bool {
+    return hal.diskIsStarting(ctx);
+}
+
 const hal_block_ops: BlockOps = .{
     .readSectors = halReadSectors,
     .writeSectors = halWriteSectors,
@@ -127,6 +133,7 @@ const hal_block_ops: BlockOps = .{
     .isReadOnly = halIsReadOnly,
     .name = halName,
     .media = halMedia,
+    .isStarting = halIsStarting,
 };
 
 fn onDiskIrq() void {
@@ -221,6 +228,19 @@ pub fn deviceInfo(dev_idx: usize) ?DeviceInfo {
         .name = name_buf,
         .name_len = @intCast(copy_len),
     };
+}
+
+/// For a disk without a medium: waits while the hardware is still looking for it. USB
+/// finds the sticks only some seconds after the start, and a new one has to get ready.
+/// The driver sets the limit.
+pub fn waitForStart(dev_idx: usize) void {
+    if (dev_idx >= slot_count or !slots[dev_idx].active) return;
+    const s = &slots[dev_idx];
+    while (s.ops.sectorCount(s.ctx) == 0) {
+        const starting = s.ops.isStarting orelse return;
+        if (!starting(s.ctx)) return;
+        dspchr.delay(5);
+    }
 }
 
 /// True once after the medium has changed. The caller has to forget what it knows
@@ -326,6 +346,9 @@ const TestHal = struct {
     pub fn diskIsComplete(_: usize) bool {
         return true;
     }
+    pub fn diskIsStarting(_: usize) bool {
+        return false;
+    }
     pub fn diskReadSectors(_: usize, _: u64, _: usize, _: []u8) DiskError!void {
         return error.InvalidDevice;
     }
@@ -338,6 +361,12 @@ const TestHal = struct {
 };
 
 const TestDspchr = struct {
+    var ticks: u64 = 0;
+    var during_delay: *const fn () void = undefined;
+    pub fn delay(n: u64) void {
+        ticks += n;
+        during_delay();
+    }
     pub const Semaphore = struct {
         count: isize = 0,
         waits: usize = 0,
@@ -421,6 +450,51 @@ const mock_ops: BlockOps = .{
     .isReadOnly = mockIsReadOnly,
     .name = mockName,
 };
+
+test "waiting for a disk that the hardware is still looking for" {
+    const T = struct {
+        var disk: MockDisk = undefined;
+        var starting = true;
+        var comes_at: u64 = 0;
+        var ends_at: u64 = 0;
+
+        fn isStarting(_: usize) bool {
+            return starting;
+        }
+        fn step() void {
+            if (TestDspchr.ticks == comes_at) disk.sector_count = 16;
+            if (TestDspchr.ticks == ends_at) starting = false;
+        }
+        /// The ticks that it took.
+        fn wait(now: u64, comes: u64, ends: u64) u64 {
+            TestDspchr.ticks = now;
+            disk.sector_count = 0;
+            starting = true;
+            comes_at = comes;
+            ends_at = ends;
+            waitForStart(0);
+            return TestDspchr.ticks - now;
+        }
+    };
+    reset();
+    defer reset();
+    TestDspchr.during_delay = T.step;
+    T.disk = .{ .data = &.{}, .sector_count = 0, .read_only = false, .name_str = "late" };
+    var mock = mock_ops;
+    mock.isStarting = T.isStarting;
+    _ = try register(mock, @intFromPtr(&T.disk));
+    try std.testing.expectEqual(100, T.wait(50, 150, 0)); // found
+    try std.testing.expectEqual(50, T.wait(50, 0, 100)); // there is none
+    waitForStart(1);
+
+    // Another kind of disk has no such state.
+    reset();
+    T.disk.sector_count = 0;
+    _ = try register(mock_ops, @intFromPtr(&T.disk));
+    TestDspchr.ticks = 0;
+    waitForStart(0);
+    try std.testing.expectEqual(0, TestDspchr.ticks);
+}
 
 test "blkdev registry, bounds, overflow, read-only, and multi-sector IO" {
     reset();

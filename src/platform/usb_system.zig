@@ -76,6 +76,10 @@ pub fn diskInfo(idx: usize) ?hal.DiskInfo {
     return out;
 }
 
+pub fn diskIsStarting(idx: usize) bool {
+    return usb_bus.isSearching() or usb_msc.isStarting(idx);
+}
+
 pub fn diskIsComplete(idx: usize) bool {
     return usb_msc.isComplete(idx);
 }

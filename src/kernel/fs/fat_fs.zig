@@ -1841,6 +1841,10 @@ noinline fn ensureMountedInternal(drv_idx: u8, interactive: bool) Error!*FatVolu
                 continue;
             }
         }
+        if (interactive and block_ops.sectorCount(d.dev_idx) == 0) {
+            blkdev.waitForStart(d.dev_idx);
+            if (blkdev.takeMediaChange(d.dev_idx)) mediaChanged(d.dev_idx);
+        }
         const disk_sectors = block_ops.sectorCount(d.dev_idx);
         if (disk_sectors == 0) {
             if (try promptNotReady(drv_idx, interactive)) {

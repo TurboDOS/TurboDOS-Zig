@@ -25,6 +25,7 @@ const net_port = @import("../../drivers/net_port.zig");
 const driver_file = @import("../../drivers/driver_file.zig");
 const usb_eth = @import("../../drivers/usb_eth.zig");
 const vga = @import("../../drivers/vga_text.zig");
+const conpic = @import("../../drivers/conpic.zig");
 const kbd = @import("../../drivers/i8042.zig");
 const virtio_blk = if (build_options.has_disk_virtio) @import("../../drivers/virtio_blk.zig") else struct {};
 const virtio_pci = @import("../../drivers/virtio_pci.zig");
@@ -986,6 +987,7 @@ fn poll(from_user: bool) usize {
             woke = true;
         }
     }
+    if (build_options.has_conpic) vga.showPictures();
     const now = cpu.readTsc();
     // After a second without interrupts, time has stood still.
     if (now -% next_tick < 1 << 63 and now -% next_tick > tick_tsc * TICK_HZ) next_tick = now;
@@ -1157,7 +1159,7 @@ pub fn consoleWaitTx() void {
 pub fn consoleTryWrite(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
-    if (!uart.tryWriteByteLocked(ch)) return false;
+    if (!serialTryWrite(ch)) return false;
     if (build_options.has_convga) vga.screens.write(&.{ch});
     return true;
 }
@@ -1169,7 +1171,19 @@ pub const screens = vga.screens;
 pub fn consoleTryWriteSerial(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
+    return serialTryWrite(ch);
+}
+
+/// A picture that the screen shows would keep COM1 busy for minutes.
+var serial_filter: conpic.Filter = .{};
+
+fn serialTryWrite(ch: u8) bool {
+    if (build_options.has_conpic and vga.showsPictures()) return serial_filter.write(ch, uart.tryWriteByteLocked);
     return uart.tryWriteByteLocked(ch);
+}
+
+pub fn setPictureMemory(alloc: hal.PageAllocFn, free: hal.PageFreeFn, pages: usize) void {
+    vga.setPictureMemory(alloc, free, pages);
 }
 
 pub fn consoleTxReady() bool {
@@ -1347,6 +1361,10 @@ pub fn diskInfo(idx: usize) ?hal.DiskInfo {
         .name = d.name,
         .name_len = d.name_len,
     };
+}
+
+pub fn diskIsStarting(idx: usize) bool {
+    return build_options.has_dskusb and usb.diskIsStarting(idx);
 }
 
 pub fn diskIsComplete(idx: usize) bool {

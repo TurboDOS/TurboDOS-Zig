@@ -103,7 +103,8 @@ pub const SysConfig = extern struct {
     atnchr: u8,
     defdid: u16,
     nmbckt: u8,
-    reserved0: u8 = 0,
+    /// What the pictures of one screen may take, in MB (`CONPIC`). 0: no pictures.
+    picmb: u8,
     cktast: [4]CktAstEntry,
     dskast: [16]DevAstEntry,
     ptrast: [16]DevAstEntry,
@@ -140,6 +141,7 @@ pub const SysConfig = extern struct {
             .atnchr = 0x13,
             .defdid = 0x0000,
             .nmbckt = 1,
+            .picmb = 32,
             .tpamb = 16,
             .cktast = @splat(.empty),
             .dskast = @splat(.invalid),
@@ -194,6 +196,7 @@ comptime {
     if (@offsetOf(SysConfig, "atnchr") != 11) @compileError("SysConfig.atnchr offset");
     if (@offsetOf(SysConfig, "defdid") != 12) @compileError("SysConfig.defdid offset");
     if (@offsetOf(SysConfig, "nmbckt") != 14) @compileError("SysConfig.nmbckt offset");
+    if (@offsetOf(SysConfig, "picmb") != 15) @compileError("SysConfig.picmb offset");
     if (@offsetOf(SysConfig, "cktast") != 16) @compileError("SysConfig.cktast offset");
     if (@offsetOf(SysConfig, "dskast") != 32) @compileError("SysConfig.dskast offset");
     if (@offsetOf(SysConfig, "ptrast") != 96) @compileError("SysConfig.ptrast offset");
@@ -247,6 +250,7 @@ pub const ParKey = enum {
     WARMFN,
     USBCOM,
     DRVDIR,
+    PICMB,
 };
 
 pub const ParseError = error{
@@ -554,6 +558,24 @@ pub fn parsePar(
                         return error.InvalidTpamb;
                     }
                     cfg.tpamb = @intCast(mb);
+                    scalar_count += 1;
+                },
+                .PICMB => {
+                    if (scalar_count > 0) {
+                        setDiag(diag, line_no, tok, "PICMB takes a single integer");
+                        return error.TooManyEntries;
+                    }
+                    const mb = switch (val) {
+                        .number => |n| n,
+                        else => {
+                            setDiag(diag, line_no, tok, "PICMB takes a number");
+                            return error.InvalidNumber;
+                        },
+                    };
+                    cfg.picmb = std.math.cast(u8, mb) orelse {
+                        setDiag(diag, line_no, tok, "PICMB is at most 255");
+                        return error.ValueOutOfRange;
+                    };
                     scalar_count += 1;
                 },
                 .LDCOLD, .LDWARM => {
@@ -875,6 +897,16 @@ test "reject unknown .PAR key" {
     const res = parsePar("BOGUSKEY = 1\n", .{ .cktdra = .cktvio }, &diag);
     try std.testing.expectError(error.UnknownParKey, res);
     try std.testing.expectEqualStrings("BOGUSKEY", diag.token);
+}
+
+test "PICMB is a number of MB up to 255" {
+    const ckt = "CKTAST = (0x0100),(CKTDRA)\n";
+    const binds: GenDriverBindings = .{ .cktdra = .cktvio };
+    try std.testing.expectEqual(@as(u8, 32), (try parsePar(ckt, binds, null)).picmb);
+    try std.testing.expectEqual(@as(u8, 255), (try parsePar(ckt ++ "PICMB = 255\n", binds, null)).picmb);
+    try std.testing.expectEqual(@as(u8, 0), (try parsePar(ckt ++ "PICMB = 0\n", binds, null)).picmb);
+    try std.testing.expectError(error.ValueOutOfRange, parsePar(ckt ++ "PICMB = 256\n", binds, null));
+    try std.testing.expectError(error.TooManyEntries, parsePar(ckt ++ "PICMB = 1,2\n", binds, null));
 }
 
 test "TPAMB is limited by the CPU" {

@@ -42,6 +42,8 @@ const ASC_RESET = 0x29;
 const TIMEOUT = 500;
 /// While the bus waits for the stick, it doesn't look at the hubs.
 const TIMEOUT_PROBE = 50;
+/// For a new stick to get ready.
+const LONGEST_START = 500;
 
 pub const Error = error{ InvalidDevice, ReadOnly, IoError, NotReady, Unsupported };
 
@@ -76,6 +78,8 @@ const Unit = struct {
     out: usb.Bulk = undefined,
     tag: u32 = 0,
     ticks_left: u32 = 0,
+    /// Ticks that are left for it to get ready.
+    start_left: u32 = 0,
 };
 
 var ops: Ops = undefined;
@@ -98,6 +102,13 @@ pub fn info(unit: usize) ?Info {
     if (unit >= UNITS) return null;
     const u = &units[unit];
     return .{ .sector_count = if (u.ready) u.sectors else 0, .read_only = u.read_only, .media = u.media };
+}
+
+/// A stick was plugged in just now, and may get ready at any time.
+pub fn isStarting(unit: usize) bool {
+    if (unit >= UNITS) return false;
+    const left: *const volatile u32 = &units[unit].start_left;
+    return left.* > 0;
 }
 
 /// Interrupts are off.
@@ -152,6 +163,7 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
     u.* = .{
         .place = place,
         .media = u.media,
+        .start_left = LONGEST_START,
         .target = t,
         .interface = e.interface,
         .in = .{ .target = in_target, .endpoint = e.in, .in = true, .on_done = onDone },
@@ -171,6 +183,7 @@ fn detach(place: u8) void {
     const irq = ops.irq.disable();
     usb.host.closeBulk(u.slot);
     setReady(u, false);
+    u.start_left = 0;
     u.place = null;
     u.recover = false;
     u.in.state = .failed;
@@ -184,6 +197,7 @@ fn detach(place: u8) void {
 fn setReady(u: *Unit, ready: bool) void {
     if (u.ready == ready) return;
     u.ready = ready;
+    u.start_left = 0;
     u.media +%= 1;
 }
 
@@ -242,6 +256,7 @@ fn onDone() void {
 
 fn tick() void {
     for (&units) |*u| {
+        u.start_left -|= 1;
         if (u.place == null or u.ticks_left == 0) continue;
         u.ticks_left -= 1;
         if (u.ticks_left > 0) continue;
@@ -692,6 +707,21 @@ test "a stick that waits for a reset when it is plugged in" {
     for (0..4) |_| look();
     try std.testing.expectEqual(@as(usize, 1), TestStick.resets);
     try std.testing.expectEqual(@as(u64, 32), info(0).?.sector_count);
+}
+
+test "how long a stick counts as one that gets ready" {
+    try TestStick.setUp();
+    try std.testing.expect(isStarting(0) and !isStarting(1) and !isStarting(UNITS));
+    for (0..LONGEST_START - 1) |_| tick();
+    try std.testing.expect(isStarting(0));
+    tick();
+    try std.testing.expect(!isStarting(0));
+
+    try TestStick.getReady();
+    try std.testing.expect(!isStarting(0));
+    try TestStick.setUp();
+    detach(units[0].place.?);
+    try std.testing.expect(!isStarting(0));
 }
 
 test "a stick that is pulled out during a read" {
