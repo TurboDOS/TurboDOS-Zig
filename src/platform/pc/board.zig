@@ -3,9 +3,14 @@
 //! Intel's (`CKTE1K`). A real PC starts from a stick (`stickboot.S`), and has the
 //! console on its screen (`CONVGA`) and keyboard (`KBDPS2`) too. COM1 may be
 //! missing then.
+//!
+//! When a UEFI has started it (`uefiboot.zig`), the old interrupt chips are left
+//! alone. The CPU's own timer interrupts a thousand times a second, and each time
+//! all devices are looked at.
 
 const std = @import("std");
 const build_options = @import("build_options");
+const apic = @import("../../arch/x86_64/apic.zig");
 const cpu = @import("../../arch/x86_64/cpu.zig");
 const ctx_mod = @import("../../arch/x86_64/context.zig");
 const mmu = @import("../../arch/x86_64/mmu.zig");
@@ -27,6 +32,7 @@ const ehci_off = @import("../../drivers/ehci_off.zig");
 const usb = @import("../usb_system.zig");
 const virtio_rng = @import("../../drivers/virtio_rng.zig");
 const hal = @import("../../hal.zig");
+const efi_info = @import("efi_info.zig");
 const pvh = @import("pvh.zig");
 
 extern fn enter_user_asm(entry: usize, user_sp: usize, rsp0_ptr: usize, cs: usize, ss: usize, data_sel: usize) callconv(.c) void;
@@ -72,6 +78,8 @@ const isa_ports = [_]struct { base: u16, irq: u32 }{
     .{ .base = 0x2E8, .irq = 3 },
 };
 const TICK_HZ: u32 = 50;
+/// How often the devices are looked at, when `polled`.
+const POLL_HZ: u32 = 1000;
 const LOW_RAM_END: usize = 0x10_0000; // memory below 1 MiB is not used
 
 var ram_buf: [32]mmu.PhysRange = undefined;
@@ -82,6 +90,13 @@ var hole_buf: [ram_buf.len]hal.PhysRange = undefined;
 var kernel_end_phys: usize = 0;
 var tick_counter: u64 = 0;
 var initialized: bool = false;
+/// Null: started by a BIOS, or by QEMU.
+var efi: ?efi_info.EfiInfo = null;
+/// The devices don't interrupt, see above.
+var polled = false;
+var tick_tsc: u64 = 0;
+/// When the next tick is due, by the time stamp counter.
+var next_tick: u64 = 0;
 
 var console_rx_handler: ?hal.InterruptHandler = null;
 var console_tx_handler: ?hal.InterruptHandler = null;
@@ -206,8 +221,18 @@ fn hasCom1() bool {
 fn writePolled(bytes: []const u8) void {
     const prev = cpu.disableInterrupts();
     defer cpu.restoreInterrupts(prev);
-    if (build_options.has_convga) vga.write(bytes);
+    if (build_options.has_convga) {
+        vga.write(bytes);
+        vga.show();
+    }
     uart.write(bytes);
+}
+
+fn delayUs(us: u32) void {
+    const e = efi orelse return pic.delayUs(us);
+    const from = cpu.readTsc();
+    const wait = e.tsc_hz / 1_000_000 * us + e.tsc_hz % 1_000_000 * us / 1_000_000;
+    while (cpu.readTsc() -% from < wait) asm volatile ("pause");
 }
 
 /// Input that doesn't come through COM1: keys, and what the terminal answers a
@@ -221,9 +246,13 @@ pub fn init(_: usize, start_info: usize) void {
     cpu.init();
     const has_com1 = hasCom1();
     if (has_com1) uart.init(COM1, .{ .read = uartRead, .write = uartWrite });
-    if (build_options.has_convga) vga.init(mmu.KERNEL_OFFSET + VGA_TEXT, .{ .in8 = readPort, .out8 = writePort }, deviceTyped);
+    mmu.initDevices();
+    efi = pvh.efiInfo(start_info, mmu.KERNEL_OFFSET, mmu.BOOT_RAM);
+    if (build_options.has_convga) {
+        if (efi) |*e| initPicture(&e.picture) else vga.init(mmu.KERNEL_OFFSET + VGA_TEXT, .{ .in8 = readPort, .out8 = writePort }, deviceTyped);
+    }
 
-    ram_ranges = pvh.ramRanges(start_info, mmu.KERNEL_OFFSET, LOW_RAM_END, mmu.MAX_RAM, &ram_buf) catch |err|
+    ram_ranges = pvh.ramRanges(mmu.PhysRange, start_info, mmu.KERNEL_OFFSET, LOW_RAM_END, mmu.MAX_RAM, &ram_buf) catch |err|
         fail("no memory map from the PVH loader: {s}", .{@errorName(err)});
     const ram_end = ram_ranges[ram_ranges.len - 1].end;
     const tables = std.mem.alignForward(usize, mmu.virtToPhys(@intFromPtr(&__kernel_end)), mmu.PAGE_SIZE);
@@ -243,7 +272,7 @@ pub fn init(_: usize, start_info: usize) void {
 
     if (build_options.has_ckte1k) eachPciDevice(silencePciDevice);
     if (build_options.has_kbdps2) {
-        if (kbd.init(.{ .in8 = readPort, .out8 = writePort, .delayUs = pic.delayUs, .typed = deviceTyped })) {
+        if (kbd.init(.{ .in8 = readPort, .out8 = writePort, .delayUs = delayUs, .typed = deviceTyped })) {
             pic.enableIrq(KEYBOARD_IRQ);
         } else writePolled("No keyboard controller (8042) in this PC\r\n");
     }
@@ -253,10 +282,42 @@ pub fn init(_: usize, start_info: usize) void {
     if (build_options.has_rndmgr) initRandom();
     if (build_options.has_comuart) initSerialPorts();
 
-    pic.startTimer(TICK_HZ);
-    pic.enableIrq(TIMER_IRQ);
+    if (efi) |*e| startPolling(e.tsc_hz);
+    if (!polled) {
+        pic.startTimer(TICK_HZ);
+        pic.enableIrq(TIMER_IRQ);
+    }
     initialized = true;
     cpu.enableInterrupts();
+}
+
+fn initPicture(p: *const efi_info.Picture) void {
+    const glyphs_len: usize = 256 * (p.glyph_width / 8) * p.glyph_height;
+    const bytes = @as(u64, p.stride) * p.height * 4;
+    if (p.address == 0 or bytes > 1 << 30 or glyphs_len > 65536 or p.glyphs > mmu.BOOT_RAM - glyphs_len) return;
+    const at = mmu.mapPicture(p.address, @intCast(bytes)) orelse return;
+    vga.initPicture(.{
+        .pixels = @ptrFromInt(at),
+        .width = p.width,
+        .height = p.height,
+        .stride = p.stride,
+        .red_shift = if (p.red_shift == 0) 0 else 16,
+        .glyphs = @as([*]const u8, @ptrFromInt(mmu.KERNEL_OFFSET + @as(usize, @intCast(p.glyphs))))[0..glyphs_len],
+        .glyph_width = p.glyph_width,
+        .glyph_height = p.glyph_height,
+    }, deviceTyped);
+}
+
+fn startPolling(tsc_hz: u64) void {
+    if (mmu.mapDevice(apic.IO_APIC, 0x20)) |base| apic.silenceLines(base);
+    apic.start(@intCast(cpu.VEC_IRQ0 + TIMER_IRQ), @intCast(cpu.VEC_IRQ0 + 15), POLL_HZ, tsc_hz, mmu.mapDevice) catch |err| {
+        var buf: [80]u8 = undefined;
+        return writePolled(std.fmt.bufPrint(&buf, "The CPU's timer doesn't start ({s}), trying the old one\r\n", .{@errorName(err)}) catch "");
+    };
+    pic.mute();
+    tick_tsc = tsc_hz / TICK_HZ;
+    next_tick = cpu.readTsc() +% tick_tsc;
+    polled = true;
 }
 
 fn initLink() void {
@@ -298,7 +359,7 @@ fn initIntelEthernet() void {
         .pciWrite = pciWrite,
         .mapMmio = mmu.mapDevice,
         .virtToPhys = virtToPhys,
-        .delayUs = pic.delayUs,
+        .delayUs = delayUs,
         .disableInterrupts = irqDisable,
         .restoreInterrupts = irqRestore,
     }) catch |err| {
@@ -401,8 +462,7 @@ fn showHeartbeat() void {
     const usb_n = irq_total[usb_irq];
     const net_n = irq_total[intel_eth.irq() & 15];
     const text = std.fmt.bufPrint(&buf, " {x:0>4} {d}:{x:0>6} {d}:{x:0>6}", .{ @as(u16, @truncate(tick_counter)), usb_irq, usb_n & 0xFFFFFF, intel_eth.irq(), net_n & 0xFFFFFF }) catch return;
-    const cells: [*]volatile u16 = @ptrFromInt(mmu.KERNEL_OFFSET + VGA_TEXT);
-    for (text, 80 - text.len..) |c, i| cells[i] = 0x1F00 | @as(u16, c);
+    vga.corner(text);
 }
 
 /// Interrupts of each line since the last tick, and since the start.
@@ -534,44 +594,31 @@ fn serveConsole() bool {
     return woke;
 }
 
-fn handleIrq(irq: usize, from_user: bool) usize {
-    if (pic.isSpurious(irq)) return 0;
-
-    if (irq == TIMER_IRQ) {
-        const tc: *volatile u64 = &tick_counter;
-        tc.* = tc.* + 1;
-        pic.endOfInterrupt(irq);
-        irq_count = @splat(0);
-        if (build_options.trace_usb) showHeartbeat();
-        // Also here, for a PC whose firmware gave the card no interrupt.
-        if (build_options.has_ckte1k and intel_eth.handleInterrupt()) {
-            if (link_handler) |h| h();
-        }
-        if (build_options.has_usbmgr) {
-            _ = xhci.handleInterrupt();
-            usb.tick();
-        }
-        if (build_options.has_comuart) {
-            if (uart_comm.tick()) if (comm_handler) |h| h();
-            // Another port on the line can have hidden a request of the console.
-            if (uart_comm.usesIrq(COM1_IRQ)) _ = serveConsole();
-        }
-        if (timer_handler) |h| h();
-        if (from_user) {
-            if (user_tick_handler) |uh| {
-                cpu.enableInterrupts();
-                const keep_going = uh();
-                _ = cpu.disableInterrupts();
-                if (!keep_going) {
-                    user_exit_result = .aborted;
-                    return 1;
-                }
-            }
-        }
-        return 0;
+/// Fifty times a second.
+fn tick() void {
+    const tc: *volatile u64 = &tick_counter;
+    tc.* = tc.* + 1;
+    irq_count = @splat(0);
+    if (build_options.trace_usb and build_options.has_convga) showHeartbeat();
+    if (build_options.has_convga) vga.show();
+    // Also here, for a PC whose firmware gave the card no interrupt.
+    if (build_options.has_ckte1k and intel_eth.handleInterrupt()) {
+        if (link_handler) |h| h();
     }
+    if (build_options.has_usbmgr) {
+        _ = xhci.handleInterrupt();
+        usb.tick();
+    }
+    if (build_options.has_comuart) {
+        if (uart_comm.tick()) if (comm_handler) |h| h();
+        // Another port on the line can have hidden a request of the console.
+        if (uart_comm.usesIrq(COM1_IRQ)) _ = serveConsole();
+    }
+    if (timer_handler) |h| h();
+}
 
-    if ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and irq == usb_irq)) guardLine(irq);
+/// Serves the devices on a line. Tells whether a process has been woken.
+fn serveLine(irq: usize) bool {
     var woke = false;
     if (irq == COM1_IRQ) woke = serveConsole();
     if (build_options.has_comuart and uart_comm.handleInterrupt(@intCast(irq))) {
@@ -603,19 +650,57 @@ fn handleIrq(irq: usize, from_user: bool) usize {
             woke = true;
         }
     }
-    pic.endOfInterrupt(irq);
-    if (from_user and woke) {
-        if (user_tick_handler) |uh| {
-            cpu.enableInterrupts();
-            const keep_going = uh();
-            _ = cpu.disableInterrupts();
-            if (!keep_going) {
-                user_exit_result = .aborted;
-                return 1;
-            }
+    return woke;
+}
+
+/// The program goes on, or another process runs first. Non-zero ends the program.
+fn leaveToUser() usize {
+    const uh = user_tick_handler orelse return 0;
+    cpu.enableInterrupts();
+    const keep_going = uh();
+    _ = cpu.disableInterrupts();
+    if (keep_going) return 0;
+    user_exit_result = .aborted;
+    return 1;
+}
+
+/// The CPU's timer, POLL_HZ times a second.
+fn poll(from_user: bool) usize {
+    apic.endOfInterrupt();
+    var woke = false;
+    for (0..16) |irq| woke = serveLine(irq) or woke;
+    // These may have no line at all.
+    if (build_options.has_ckte1k and intel_eth.irq() == 0 and intel_eth.handleInterrupt()) {
+        if (link_handler) |h| {
+            h();
+            woke = true;
         }
     }
-    return 0;
+    const now = cpu.readTsc();
+    // After a second without interrupts, time has stood still.
+    if (now -% next_tick < 1 << 63 and now -% next_tick > tick_tsc * TICK_HZ) next_tick = now;
+    while (now -% next_tick < 1 << 63) {
+        next_tick +%= tick_tsc;
+        tick();
+        woke = true;
+    }
+    return if (from_user and woke) leaveToUser() else 0;
+}
+
+fn handleIrq(irq: usize, from_user: bool) usize {
+    if (polled) return if (irq == TIMER_IRQ) poll(from_user) else 0;
+    if (pic.isSpurious(irq)) return 0;
+
+    if (irq == TIMER_IRQ) {
+        pic.endOfInterrupt(irq);
+        tick();
+        return if (from_user) leaveToUser() else 0;
+    }
+
+    if ((build_options.has_ckte1k and irq == intel_eth.irq()) or (build_options.has_usbmgr and irq == usb_irq)) guardLine(irq);
+    const woke = serveLine(irq);
+    pic.endOfInterrupt(irq);
+    return if (from_user and woke) leaveToUser() else 0;
 }
 
 /// Called by `trap.S` for every vector. Non-zero ends the running program.
@@ -627,6 +712,11 @@ export fn trapDispatch(tf: *cpu.TrapFrame) callconv(.c) usize {
 
     if (tf.vector >= cpu.VEC_IRQ0 and tf.vector < cpu.VEC_IRQ0 + 16) {
         return handleIrq(tf.vector - cpu.VEC_IRQ0, from_user);
+    }
+
+    if (tf.vector == cpu.VEC_STRAY) {
+        apic.endOfInterrupt();
+        return 0;
     }
 
     if (from_user) {

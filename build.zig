@@ -240,7 +240,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
 }
 
 /// `zig build stick`: the image of a USB stick that starts this kernel on a PC
-/// with a BIOS.
+/// with a BIOS or a UEFI.
 fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
     const loader_mod = b.createModule(.{
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86, .os_tag = .freestanding, .abi = .none }),
@@ -249,6 +249,15 @@ fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
     loader_mod.addAssemblyFile(b.path("src/platform/pc/stickboot.S"));
     const loader = b.addExecutable(.{ .name = "stickboot.elf", .root_module = loader_mod });
     loader.setLinkerScript(b.path("src/platform/pc/stickboot.ld"));
+    const uefi_mod = b.createModule(.{
+        .root_source_file = b.path("src/platform/pc/uefiboot.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .uefi }),
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    uefi_mod.addAnonymousImport("font_small", .{ .root_source_file = b.path("third_party/spleen/cp437-8x16.fnt") });
+    uefi_mod.addAnonymousImport("font_big", .{ .root_source_file = b.path("third_party/spleen/cp437-16x32.fnt") });
+    const uefi_loader = b.addExecutable(.{ .name = "BOOTX64", .root_module = uefi_mod });
     const mkstick = b.addExecutable(.{
         .name = "mkstick",
         .root_module = b.createModule(.{
@@ -259,12 +268,14 @@ fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
     });
     const run = b.addRunArtifact(mkstick);
     run.addArtifactArg(loader);
+    run.addArtifactArg(uefi_loader);
     run.addArtifactArg(kernel);
     const system = run.addOutputFileArg("OSMASTER.SYS");
     const image = run.addOutputFileArg("tdos-pc.img");
     const step = b.step("stick", "Make OSMASTER.SYS, the PC kernel as a file, and tdos-pc.img, a USB stick that starts it");
     step.dependOn(&b.addInstallBinFile(system, "OSMASTER.SYS").step);
     step.dependOn(&b.addInstallBinFile(image, "tdos-pc.img").step);
+    step.dependOn(&b.addInstallBinFile(uefi_loader.getEmittedBin(), "BOOTX64.EFI").step);
 }
 
 pub fn build(b: *std.Build) void {
@@ -1191,6 +1202,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_msc_tests.step);
     test_step.dependOn(&b.addRunArtifact(xhci_tests).step);
+    const framebuffer_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/drivers/framebuffer.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(framebuffer_tests).step);
     const ehci_off_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/drivers/ehci_off.zig"),
         .target = b.graph.host,

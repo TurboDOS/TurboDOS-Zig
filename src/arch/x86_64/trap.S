@@ -2,7 +2,7 @@
  * Interrupt, exception and system call entry, and entry to user mode.
  *
  * Vectors: 0..31 CPU exceptions, 32..47 the two 8259 PICs, 48 (INT 0x30)
- * system calls. The frame built here matches cpu.TrapFrame (24 quadwords).
+ * system calls, 49 all others. The frame built here matches cpu.TrapFrame (24 quadwords).
  */
 #define UCODE32     0x3B            /* cpu.SEL_UCODE32 */
 #define FRAME_SIZE  (24 * 8)
@@ -14,7 +14,7 @@
 .global trap_stubs
 .balign 16
 trap_stubs:
-.irp vec, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48
+.irp vec, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49
 .balign 16
     .if (\vec != 8) && ((\vec < 10) || (\vec > 14)) && (\vec != 17) && (\vec != 21) && (\vec != 29) && (\vec != 30)
     pushq   $0

@@ -1,7 +1,9 @@
 //! Text screen of a PC (`CONVGA` with `PLAT_PC`): the 80 x 25 characters of VGA
-//! mode 3, which the firmware or the boot loader has set. The terminal is
-//! `vt100.zig`. Callers hold interrupts disabled.
+//! mode 3, which the firmware or the boot loader has set. A PC that a UEFI has
+//! started has no such mode: then `framebuffer.zig` draws them in its picture.
+//! The terminal is `vt100.zig`. Callers hold interrupts disabled.
 
+const framebuffer = @import("framebuffer.zig");
 const vt100 = @import("vt100.zig");
 
 pub const COLS = 80;
@@ -29,6 +31,9 @@ var cursor_start: u8 = 0;
 var cursor_at: ?u16 = null;
 var cursor_shown: bool = true;
 var replies: ?*const fn (bytes: []const u8) void = null;
+/// The picture, and if it is in use.
+var picture: framebuffer.Screen(COLS, ROWS) = undefined;
+var drawing = false;
 var terminal: vt100.Vt100(Device) = .{};
 
 /// Swaps red and blue in both colours: bit 0 is red for the terminal and blue
@@ -46,10 +51,11 @@ const Device = struct {
     pub const cols = COLS;
     pub const rows = ROWS;
 
-    pub fn put(row: u8, col: u8, cell: u16) void {
+    /// Not in each place that calls it, which would cost 4 KB.
+    pub noinline fn put(row: u8, col: u8, cell: u16) void {
         const i = @as(usize, row) * COLS + col;
         shadow[i] = swapColours(cell);
-        video.?[i] = shadow[i];
+        if (!drawing) video.?[i] = shadow[i];
     }
     pub fn get(row: u8, col: u8) u16 {
         return swapColours(shadow[@as(usize, row) * COLS + col]);
@@ -61,6 +67,7 @@ const Device = struct {
         } else {
             @memmove(shadow[COLS..], shadow[0..kept]);
         }
+        if (drawing) return;
         // Four characters at a time: each access takes the same time.
         const from: *const [CELLS / 4]u64 = @ptrCast(&shadow);
         const to: *volatile [CELLS / 4]u64 = @ptrCast(video.?);
@@ -68,6 +75,11 @@ const Device = struct {
     }
     pub fn cursor(row: u8, col: u8, on: bool) void {
         const at = @as(u16, row) * COLS + col;
+        if (drawing) {
+            cursor_at = at;
+            cursor_shown = on;
+            return;
+        }
         if (cursor_at != at) {
             cursor_at = at;
             crtc(CURSOR_HIGH, @truncate(at >> 8));
@@ -103,9 +115,32 @@ pub fn init(memory: usize, port_ops: PortOps, on_reply: *const fn (bytes: []cons
     terminal.reset();
 }
 
+/// The same in a picture. What is written is seen after `show`.
+pub fn initPicture(cfg: framebuffer.Config, on_reply: *const fn (bytes: []const u8) void) void {
+    replies = on_reply;
+    picture.init(cfg) catch return;
+    drawing = true;
+    terminal.reset();
+}
+
 /// Never has to wait.
 pub fn write(bytes: []const u8) void {
-    if (video != null) terminal.write(bytes);
+    if (drawing or video != null) terminal.write(bytes);
+}
+
+/// Draws the picture. Not for each character, because that takes long.
+pub fn show() void {
+    if (drawing) picture.show(&shadow, if (cursor_shown) cursor_at else null);
+}
+
+/// In the top right corner until the program writes there.
+pub fn corner(text: []const u8) void {
+    for (text, COLS - text.len..) |c, i| {
+        shadow[i] = 0x1F00 | @as(u16, c);
+        if (!drawing) if (video) |v| {
+            v[i] = shadow[i];
+        };
+    }
 }
 
 // --- Host unit tests ---

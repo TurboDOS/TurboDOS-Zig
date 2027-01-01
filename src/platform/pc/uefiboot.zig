@@ -1,0 +1,313 @@
+//! Starts TurboDOS-Zig on a PC with a UEFI: `\EFI\BOOT\BOOTX64.EFI` on the stick,
+//! which is where a UEFI looks on a disk that it doesn't know. It does what
+//! `stickboot.S` does with a BIOS: it reads OSMASTER.SYS from the root directory
+//! of the FAT volume that it was started from, and enters the kernel with a PVH
+//! start-info block. It only reads, and only from that volume.
+//!
+//! A UEFI has no text mode and no BIOS to ask later, so the kernel also gets the
+//! address of the picture, characters to draw in it, and the speed of the time
+//! stamp counter (`efi_info.zig`).
+//!
+//! Chapters 4, 7, 12 and 13 of the UEFI specification 2.10.
+
+const std = @import("std");
+const uefi = std.os.uefi;
+const efi_info = @import("efi_info.zig");
+const pvh = @import("pvh.zig");
+
+const MIB = 1 << 20;
+const PAGE = 4096;
+const KERNEL_PHYS = MIB;
+/// What boot.S maps, and so where the kernel can read our block.
+const KERNEL_SEES = 1024 * MIB;
+/// The page tables that the kernel puts behind itself, at most.
+const KERNEL_TABLES = 4 * MIB;
+const SECTOR = 512;
+const MAX_FILE = 16 * MIB;
+const MAX_REGIONS = 128;
+/// Smaller pieces of memory aren't worth one of the kernel's few places.
+const SMALL = 64 * 1024;
+
+/// The first sector of OSMASTER.SYS, from tools/mkstick.zig.
+const Header = extern struct { magic: [4]u8, bytes: u32, mem: u32, entry: u32 };
+
+const font_small = @embedFile("font_small");
+const font_big = @embedFile("font_big");
+
+/// All that the kernel reads, and the code that leaves 64-bit mode. Code and data
+/// in one, because it all has to be at a low address.
+const Block = extern struct {
+    start_info: pvh.StartInfo,
+    module: pvh.Module,
+    efi: efi_info.EfiInfo,
+    regions: [MAX_REGIONS]pvh.MemmapEntry,
+    glyphs: [font_big.len]u8,
+    code: [512]u8 align(16),
+};
+
+/// Copies the kernel to its place and enters it: 32-bit protected mode without
+/// paging, %ebx = start info. The firmware's own code and tables may be where the
+/// kernel goes, so nothing of them is used after the far return.
+/// In: %rsi, %rdi, %rcx: from, to, bytes. %rbx: start info. %rdx: entry.
+extern const leave_start: u8;
+extern const leave_end: u8;
+comptime {
+    asm (
+        \\.section .text
+        \\.balign 16
+        \\.global leave_start
+        \\.global leave_end
+        \\leave_start:
+        \\    cli
+        \\    cld
+        \\    leaq    5f(%rip), %rax
+        \\    movq    %rax, 6f+2(%rip)
+        \\    lgdtq   6f(%rip)
+        \\    leaq    1f(%rip), %rax
+        \\    pushq   $0x08
+        \\    pushq   %rax
+        \\    lretq
+        \\.code32
+        \\1:
+        \\    movl    $0x10, %eax
+        \\    movl    %eax, %ds
+        \\    movl    %eax, %es
+        \\    movl    %eax, %ss
+        \\    movl    %eax, %fs
+        \\    movl    %eax, %gs
+        \\    movl    %cr0, %eax
+        \\    andl    $0x7FFFFFFF, %eax
+        \\    movl    %eax, %cr0
+        \\    xorl    %eax, %eax
+        \\    movl    %eax, %cr4
+        \\    movl    $0x11, %eax
+        \\    movl    %eax, %cr0
+        \\    movl    %ecx, %esp
+        \\    movl    %edx, %ebp
+        \\    movl    $0xC0000080, %ecx
+        \\    xorl    %eax, %eax
+        \\    xorl    %edx, %edx
+        \\    wrmsr
+        \\    movl    %esp, %ecx
+        \\    rep movsb
+        \\    jmpl    *%ebp
+        \\.code64
+        \\.balign 8
+        \\5:
+        \\    .quad   0
+        \\    .quad   0x00CF9A000000FFFF
+        \\    .quad   0x00CF92000000FFFF
+        \\6:
+        \\    .word   23
+        \\    .quad   0
+        \\leave_end:
+    );
+}
+
+var boot: *uefi.tables.BootServices = undefined;
+var map_buf: [64 * 1024]u8 align(16) = undefined;
+
+fn print(comptime fmt: []const u8, args: anytype) void {
+    const out = uefi.system_table.con_out orelse return;
+    var bytes: [256]u8 = undefined;
+    const text = std.fmt.bufPrint(&bytes, fmt, args) catch return;
+    var wide: [257]u16 = undefined;
+    for (text, 0..) |c, i| wide[i] = c;
+    wide[text.len] = 0;
+    _ = out.outputString(wide[0..text.len :0]) catch {};
+}
+
+/// Says what is wrong, and goes back to the firmware after a key or a minute.
+fn fail(comptime fmt: []const u8, args: anytype) uefi.Status {
+    print("\r\n" ++ fmt ++ "\r\nPress a key.\r\n", args);
+    const in = uefi.system_table.con_in orelse return .load_error;
+    in.reset(false) catch {};
+    for (0..600) |_| {
+        if (in.readKeyStroke()) |_| break else |_| {}
+        boot.stall(100_000) catch {};
+    }
+    return .load_error;
+}
+
+fn readTsc() u64 {
+    var hi: u32 = undefined;
+    const lo = asm volatile ("lfence; rdtsc"
+        : [lo] "={eax}" (-> u32),
+          [hi] "={edx}" (hi),
+    );
+    return (@as(u64, hi) << 32) | lo;
+}
+
+fn pagesFor(bytes: usize) usize {
+    return (bytes + PAGE - 1) / PAGE;
+}
+
+/// Pages that end below `limit`, and are not where the kernel goes.
+fn allocate(bytes: usize, limit: usize, kernel_end: usize) ?[]align(PAGE) u8 {
+    const pages = pagesFor(bytes);
+    // The ones that don't fit stay taken, or they would come again.
+    for (0..8) |_| {
+        const got = boot.allocatePages(.{ .max_address = @ptrFromInt(limit - PAGE) }, .loader_code, pages) catch return null;
+        const at = @intFromPtr(got.ptr);
+        if (at + pages * PAGE > KERNEL_PHYS and at < kernel_end) continue;
+        return @as([*]align(PAGE) u8, @ptrCast(got.ptr))[0 .. pages * PAGE];
+    }
+    return null;
+}
+
+fn isRam(kind: uefi.tables.MemoryType) bool {
+    return switch (kind) {
+        .loader_code, .loader_data, .boot_services_code, .boot_services_data, .conventional_memory => true,
+        else => false,
+    };
+}
+
+/// The RAM after the firmware has gone, in few pieces. Returns how many.
+fn regionsOf(map: uefi.tables.MemoryMapSlice, out: []pvh.MemmapEntry) usize {
+    var n: usize = 0;
+    var it = map.iterator();
+    while (it.next()) |d| {
+        if (!isRam(d.type) or d.number_of_pages == 0) continue;
+        var start = d.physical_start;
+        var end = start + d.number_of_pages * PAGE;
+        // Joined with those that touch it: the map needn't be in order.
+        var i: usize = 0;
+        while (i < n) {
+            const r = out[i];
+            if (r.addr > end or r.addr + r.size < start) {
+                i += 1;
+                continue;
+            }
+            start = @min(start, r.addr);
+            end = @max(end, r.addr + r.size);
+            n -= 1;
+            out[i] = out[n];
+            i = 0;
+        }
+        if (n == out.len) continue;
+        out[n] = .{ .addr = start, .size = end - start, .type = pvh.TYPE_RAM, .reserved = 0 };
+        n += 1;
+    }
+    var kept: usize = 0;
+    for (out[0..n]) |r| {
+        if (r.size < SMALL) continue;
+        out[kept] = r;
+        kept += 1;
+    }
+    return kept;
+}
+
+fn findPicture(block: *Block) efi_info.Picture {
+    const gop = (boot.locateProtocol(uefi.protocol.GraphicsOutput, null) catch null) orelse return .{};
+    const info = gop.mode.info;
+    const big = info.horizontal_resolution >= 80 * 16 and info.vertical_resolution >= 25 * 32;
+    const font: []const u8 = if (big) font_big else font_small;
+    @memcpy(block.glyphs[0..font.len], font);
+    return .{
+        .address = gop.mode.frame_buffer_base,
+        .width = info.horizontal_resolution,
+        .height = info.vertical_resolution,
+        .stride = info.pixels_per_scan_line,
+        .red_shift = switch (info.pixel_format) {
+            .red_green_blue_reserved_8_bit_per_color => 0,
+            .blue_green_red_reserved_8_bit_per_color => 16,
+            .bit_mask => switch (info.pixel_information.red_mask) {
+                0xFF => 0,
+                0xFF0000 => 16,
+                else => return .{},
+            },
+            else => return .{},
+        },
+        .glyphs = @intFromPtr(&block.glyphs),
+        .glyph_width = if (big) 16 else 8,
+        .glyph_height = if (big) 32 else 16,
+    };
+}
+
+pub fn main() uefi.Status {
+    boot = uefi.system_table.boot_services orelse return .load_error;
+    print("TurboDOS-Zig ", .{});
+
+    const image = (boot.handleProtocol(uefi.protocol.LoadedImage, uefi.handle) catch null) orelse return fail("The UEFI doesn't say where it found this.", .{});
+    const device = image.device_handle orelse return fail("The UEFI doesn't say where it found this.", .{});
+    const volume = (boot.handleProtocol(uefi.protocol.SimpleFileSystem, device) catch null) orelse return fail("This wasn't started from a stick.", .{});
+    const root = volume.openVolume() catch |err| return fail("Can't read the stick: {s}", .{@errorName(err)});
+    const file = root.open(std.unicode.utf8ToUtf16LeStringLiteral("\\OSMASTER.SYS"), .read, .{}) catch |err| switch (err) {
+        error.NotFound => return fail("No OSMASTER.SYS in the root directory.", .{}),
+        else => return fail("Can't read OSMASTER.SYS: {s}", .{@errorName(err)}),
+    };
+
+    const not_ours = "OSMASTER.SYS is not a system for this loader, or not complete.";
+    var first: [SECTOR]u8 align(@alignOf(Header)) = undefined;
+    if (!readAll(file, &first)) return fail(not_ours, .{});
+    const header: *const Header = @ptrCast(&first);
+    if (!std.mem.eql(u8, &header.magic, "TDZB") or header.bytes > MAX_FILE or header.mem < header.bytes or header.mem > KERNEL_SEES / 2)
+        return fail(not_ours, .{});
+    const kernel_end: usize = KERNEL_PHYS + @as(usize, header.mem) + KERNEL_TABLES;
+
+    const kernel = allocate(header.bytes, 1 << 32, kernel_end) orelse return fail("Not enough memory for the system.", .{});
+    if (!readAll(file, kernel[0..header.bytes])) return fail(not_ours, .{});
+    file.close() catch {};
+    print("{d} KB ", .{header.bytes / 1024});
+
+    const place = allocate(@sizeOf(Block), KERNEL_SEES, kernel_end) orelse return fail("No memory below 1 GB.", .{});
+    const block: *Block = @ptrCast(@alignCast(place.ptr));
+    const code = @as([*]const u8, @ptrCast(&leave_start))[0 .. @intFromPtr(&leave_end) - @intFromPtr(&leave_start)];
+    @memcpy(block.code[0..code.len], code);
+
+    const before = readTsc();
+    boot.stall(50_000) catch {};
+    block.efi = .{ .tsc_hz = (readTsc() - before) * 20, .picture = findPicture(block) };
+    block.module = .{ .paddr = @intFromPtr(&block.efi), .size = @sizeOf(efi_info.EfiInfo), .cmdline_paddr = 0, .reserved = 0 };
+
+    // Nothing may be allocated or printed between the map and the end of the firmware's
+    // services. If an event changes the map all the same, the second time is the last.
+    for (0..2) |_| {
+        const map = boot.getMemoryMap(&map_buf) catch |err| return fail("No memory map: {s}", .{@errorName(err)});
+        const n = regionsOf(map, &block.regions);
+        for (block.regions[0..n]) |r| {
+            if (r.addr <= KERNEL_PHYS and r.addr + r.size >= kernel_end) break;
+        } else return fail("The memory from 1 MB is not free in this PC.", .{});
+        block.start_info = .{
+            .magic = pvh.MAGIC,
+            .version = 1,
+            .flags = 0,
+            .nr_modules = 1,
+            .modlist_paddr = @intFromPtr(&block.module),
+            .cmdline_paddr = 0,
+            .rsdp_paddr = 0,
+            .memmap_paddr = @intFromPtr(&block.regions),
+            .memmap_entries = @intCast(n),
+            .reserved = 0,
+        };
+        boot.exitBootServices(uefi.handle, map.info.key) catch continue;
+        asm volatile ("jmpq *%[code]"
+            :
+            : [code] "{rax}" (&block.code),
+              [from] "{rsi}" (kernel.ptr),
+              [to] "{rdi}" (@as(usize, KERNEL_PHYS)),
+              [bytes] "{rcx}" (@as(usize, header.bytes)),
+              [info] "{rbx}" (&block.start_info),
+              [entry] "{rdx}" (@as(usize, header.entry)),
+            : .{ .memory = true }
+        );
+        unreachable;
+    }
+    return .load_error;
+}
+
+fn readAll(file: *uefi.protocol.File, out: []u8) bool {
+    var done: usize = 0;
+    while (done < out.len) {
+        // In pieces, because some firmwares don't manage a large one.
+        const n = file.read(out[done..][0..@min(out.len - done, 64 * 1024)]) catch return false;
+        if (n == 0) return false;
+        done += n;
+    }
+    return true;
+}
+
+pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
+    print("\r\nThe loader has failed: {s}\r\n", .{msg[0..@min(msg.len, 200)]});
+    while (true) asm volatile ("hlt");
+}
