@@ -270,6 +270,7 @@ fn addDrivers(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const drivers = [_]struct { []const u8, []const u8 }{
         .{ "CKTE1K", "src/drivers/intel_eth.zig" },
         .{ "CKTASX", "src/drivers/asix_eth.zig" },
+        .{ "CKTRTL", "src/drivers/realtek_eth.zig" },
     };
     for (drivers) |d| {
         const root = b.createModule(.{
@@ -1327,6 +1328,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
     }) });
     test_step.dependOn(&b.addRunArtifact(asix_eth_tests).step);
+    const realtek_eth_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/drivers/realtek_eth.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(realtek_eth_tests).step);
     const framebuffer_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/drivers/framebuffer.zig"),
         .target = b.graph.host,
