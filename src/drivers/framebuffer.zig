@@ -20,6 +20,8 @@ pub const Config = struct {
 };
 
 const MAX_GLYPHS = 256 * 2 * 32;
+/// The widest character that `drawPictures` can draw, in pixels of the screen.
+pub const MAX_CELL_WIDTH = 128;
 
 /// The colours of the VGA, as red, green and blue.
 const colours = [16][3]u8{
@@ -44,6 +46,11 @@ pub fn Screen(comptime cols: usize, comptime rows: usize) type {
         palette: [16]u32,
         drawn: [CELLS]u32,
         glyphs: [MAX_GLYPHS]u8,
+        /// Cells that a picture touches, and those that `drawPictures` has to draw.
+        covered: std.StaticBitSet(CELLS),
+        waiting: std.StaticBitSet(CELLS),
+        /// Where `drawPictures` goes on.
+        next: usize,
 
         /// Null if the picture is too small for the text. Copies the characters.
         pub fn init(self: *Self, cfg: Config) error{Unusable}!void {
@@ -62,6 +69,9 @@ pub fn Screen(comptime cols: usize, comptime rows: usize) type {
                 p.* = @as(u32, c[0]) << cfg.red_shift | @as(u32, c[1]) << 8 | @as(u32, c[2]) << (16 - cfg.red_shift);
             }
             self.drawn = @splat(UNKNOWN);
+            self.covered = .empty;
+            self.waiting = .empty;
+            self.next = 0;
             for (0..cfg.height) |y| {
                 for (cfg.pixels[y * cfg.stride ..][0..cfg.width]) |*p| p.* = 0;
             }
@@ -74,22 +84,82 @@ pub fn Screen(comptime cols: usize, comptime rows: usize) type {
                 const want = @as(u32, cell) | if (cursor != null and cursor.? == i) CURSOR else 0;
                 if (drawn.* == want) continue;
                 drawn.* = want;
-                self.draw(i, want);
+                if (self.covered.isSet(i)) self.waiting.set(i) else self.draw(i, want);
             }
+        }
+
+        /// The pictures have changed (`conpic.zig`): before `show`, which then draws
+        /// the cells that have none any more.
+        pub fn changePictures(self: *Self, Pictures: type) void {
+            var now: std.StaticBitSet(CELLS) = undefined;
+            Pictures.cover(&now);
+            for (&self.drawn, 0..) |*drawn, i| {
+                if (self.covered.isSet(i) and !now.isSet(i)) drawn.* = UNKNOWN;
+            }
+            self.covered = now;
+            self.waiting = now;
+        }
+
+        /// Draws up to `count` of the cells with pictures. All of them take too long
+        /// for one go.
+        pub fn drawPictures(self: *Self, Pictures: type, count: usize) void {
+            if (self.waiting.findFirstSet() == null) return;
+            var left = count;
+            for (0..CELLS) |_| {
+                const i = self.next;
+                self.next = if (i == CELLS - 1) 0 else i + 1;
+                if (!self.waiting.isSet(i)) continue;
+                self.waiting.unset(i);
+                self.drawMixed(i, self.drawn[i], Pictures.layers(i));
+                left -= 1;
+                if (left == 0) return;
+            }
+        }
+
+        /// The background, the pictures under the text, the character, the others.
+        fn drawMixed(self: *const Self, at: usize, cell: u32, layers: anytype) void {
+            const cfg = &self.cfg;
+            const swap = cfg.red_shift != 0;
+            const plain = cell >> 12 & 15 == 0;
+            const width = cfg.glyph_width * self.scale;
+            var buf: [MAX_CELL_WIDTH]u32 = undefined;
+            const line = buf[0..width];
+            var to = self.corner(at);
+            for (0..cfg.glyph_height * self.scale) |y| {
+                @memset(line, self.palette[cell >> 12 & 15]);
+                layers.mix(y, line, .under, plain, swap);
+                const bits = self.glyphLine(cell, y / self.scale);
+                for (line, 0..) |*p, x| {
+                    if (bits & @as(u16, 0x8000) >> @intCast(x / self.scale) != 0) p.* = self.palette[cell >> 8 & 15];
+                }
+                layers.mix(y, line, .over, plain, swap);
+                for (cfg.pixels[to..][0..width], line) |*p, colour| p.* = colour;
+                to += cfg.stride;
+            }
+        }
+
+        fn corner(self: *const Self, at: usize) usize {
+            const cfg = &self.cfg;
+            return self.origin + at / cols * cfg.glyph_height * self.scale * cfg.stride + at % cols * cfg.glyph_width * self.scale;
+        }
+
+        /// A line of the character, the first pixel in bit 15.
+        fn glyphLine(self: *const Self, cell: u32, y: usize) u16 {
+            const cfg = &self.cfg;
+            const row_bytes = cfg.glyph_width / 8;
+            const glyph = self.glyphs[((cell & 0xFF) * cfg.glyph_height + y) * row_bytes ..];
+            // A line at the foot, as on the VGA.
+            if (cell & CURSOR != 0 and y >= cfg.glyph_height - cfg.glyph_height / 8) return 0xFFFF;
+            return @as(u16, glyph[0]) << 8 | if (row_bytes == 2) glyph[1] else 0;
         }
 
         fn draw(self: *const Self, at: usize, cell: u32) void {
             const cfg = &self.cfg;
             const front = self.palette[cell >> 8 & 15];
             const back = self.palette[cell >> 12 & 15];
-            const row_bytes = cfg.glyph_width / 8;
-            const glyph = self.glyphs[(cell & 0xFF) * row_bytes * cfg.glyph_height ..];
-            var line = self.origin + at / cols * cfg.glyph_height * self.scale * cfg.stride + at % cols * cfg.glyph_width * self.scale;
+            var line = self.corner(at);
             for (0..cfg.glyph_height) |y| {
-                var bits: u16 = @as(u16, glyph[y * row_bytes]) << 8;
-                if (row_bytes == 2) bits |= glyph[y * 2 + 1];
-                // A line at the foot, as on the VGA.
-                if (cell & CURSOR != 0 and y >= cfg.glyph_height - cfg.glyph_height / 8) bits = 0xFFFF;
+                const bits = self.glyphLine(cell, y);
                 for (0..self.scale) |_| {
                     var p = cfg.pixels + line;
                     for (0..cfg.glyph_width) |x| {

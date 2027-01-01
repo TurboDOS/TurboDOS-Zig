@@ -5,22 +5,27 @@
                                                         uefi usbnet biosnet
 
 The image of `zig build stick` is a USB stick, which the PC's BIOS starts, or in
-`uefi` and `usbnet` its UEFI firmware (Debian's package ovmf). There is no COM1 (but in `com1`), so commands are typed on the PS/2 keyboard and the
+`uefi` and `usbnet` its UEFI firmware (Debian's package ovmf). There is no COM1 (but in `com1` and `usbnet`), so commands are typed on the PS/2 keyboard and the
 answers are read from the text screen. The network card is an e1000e (82574L);
 QEMU has no 82579. In `usbnet` and `biosnet` it is an adapter on USB, and
 `usbnet` has two xHCI controllers, as a laptop with an AMD chip. Environment: TDFSD_BIN, and SHOTS=DIR keeps the pictures of
-the screen.
+the screen. On the UEFI machines pictures are shown too, and compared pixel by
+pixel.
 """
+import base64
 import json
 import os
+import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -40,7 +45,8 @@ MACHINES = {
     "uefi": ["-machine", "q35", "-m", "6144", *UEFI, "-device", "qemu-xhci", *STICK,
              "-device", "usb-storage,drive=s,bootindex=1", *NO_COM1],
     "usbnet": ["-machine", "q35", "-m", "2048", *UEFI, "-device", "qemu-xhci,id=x", "-device", "qemu-xhci,id=y", *STICK,
-               "-device", "usb-storage,drive=s,bus=y.0,bootindex=1", *USB_NET[:1], USB_NET[1] + ",bus=x.0", *NO_COM1],
+               "-device", "usb-storage,drive=s,bus=y.0,bootindex=1", *USB_NET[:1], USB_NET[1] + ",bus=x.0",
+               "-serial", "file:{work}/com1"],
     "biosnet": ["-machine", "pc", "-m", "512", "-device", "qemu-xhci", *STICK, "-device", "usb-storage,drive=s", *USB_NET, *NO_COM1],
 }
 
@@ -183,6 +189,16 @@ class Machine:
         if folder:
             self.monitor(f"screendump {os.path.abspath(folder)}/{self.name}-{name}.ppm")
 
+    def pixels(self):
+        """Width and height of the screen, and its pixels."""
+        path = os.path.join(self.work, "shot.ppm")
+        self.command("screendump", filename=path)
+        with open(path, "rb") as f:
+            kind, size, _, data = f.read().split(b"\n", 3)
+        assert kind == b"P6"
+        w, h = map(int, size.split())
+        return w, h, data
+
     def close(self):
         for p in (self.qemu, self.tdfsd):
             if p.poll() is None:
@@ -274,6 +290,111 @@ def session_keys(m):
     m.wait(lambda l: "TurboDOS-Zig" in [x for x in l if x][-2], 10)
 
 
+def png(pic):
+    """A picture is its width, its height and its pixels."""
+    w, h, data = pic
+    lines = b"".join(b"\0" + data[y * w * 3:][:w * 3] for y in range(h))
+    return b"\x89PNG\r\n\x1a\n" + b"".join(
+        struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d)) for k, d in
+        ((b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(lines, 1)), (b"IEND", b"")))
+
+
+def text_area(shot):
+    """Width and height of a character, and where the first one is."""
+    w, h, _ = shot
+    cw, ch = (16, 32) if w >= 1280 and h >= 768 else (8, 16)
+    scale = min(w // (80 * cw), h // (24 * ch))
+    cw, ch = cw * scale, ch * scale
+    return cw, ch, (w - 80 * cw) // 2, (h - 24 * ch) // 2
+
+
+def is_at(shot, pic, row, col=0, first=0):
+    """The lines of the picture from `first` on are on the screen, in this cell."""
+    cw, ch, left, top = text_area(shot)
+    w, h, data = pic
+    for y in range(first, h):
+        at = ((top + row * ch + y - first) * shot[0] + left + col * cw) * 3
+        if shot[2][at:at + w * 3] != data[y * w * 3:][:w * 3]:
+            return False
+    return True
+
+
+def wait_picture(m, pic, row, limit=20, **more):
+    end = time.monotonic() + limit
+    while not is_at(m.pixels(), pic, row, **more):
+        if time.monotonic() > end:
+            m.shot("failed")
+            raise RuntimeError(f"{m.name}: the picture of {pic[0]} x {pic[1]} isn't at row {row}:\n" + "\n".join(m.screen()))
+        time.sleep(0.2)
+
+
+def pictures(m):
+    """VIEW on the screen itself, and what a program can do with pictures."""
+    rnd = random.Random(1)
+    cw, ch, left, top = text_area(m.pixels())
+    small = (200, 100, rnd.randbytes(200 * 100 * 3))
+    big = (80 * cw, 23 * ch, rnd.randbytes(23 * ch * 80 * cw * 3))
+    for name, pic in (("SMALL.PNG", small), ("BIG.PNG", big)):
+        with open(os.path.join(m.drive, name), "wb") as f:
+            f.write(png(pic))
+    with open(os.path.join(m.drive, "CLEAR.TXT"), "w") as f:
+        f.write("\x1b[2J\x1b[H")
+    empty = (small[0], small[1], bytes(len(small[2])))
+
+    def clear():
+        m.type("type clear.txt\n")
+        m.wait(lambda l: [x for x in l if x] == ["0A}"], 10)
+    # The prompt is below the picture, and they scroll together.
+    clear()
+    m.type("view small.png\n")
+    rows = -(-small[1] // ch)
+    m.wait(lambda l: l[1 + rows] == "0A}" or l[2 + rows] == "0A}", 20)
+    at = m.screen().index("0A}") - rows
+    wait_picture(m, small, at)
+    m.shot("view")
+    for _ in range(24 - at - rows):
+        m.type("\n")
+    wait_picture(m, small, at - 1)
+    for _ in range(at):
+        m.type("\n")
+    wait_picture(m, small, 0, first=ch)
+    # The other session has its own, which arrives while this one is in front.
+    m.type("②")
+    m.wait(front(2), 10)
+    clear()
+    wait_picture(m, empty, 5)
+    t = time.monotonic()
+    m.type("view big.png\n①")
+    wait_picture(m, small, 0, first=ch)
+    time.sleep(5)
+    wait_picture(m, small, 0, first=ch)
+    m.type("②")
+    wait_picture(m, big, 0, 40)
+    took = time.monotonic() - t
+    m.shot("big")
+    # Erasing the screen takes it away.
+    clear()
+    wait_picture(m, empty, 5)
+    # A program's own codes: scaled and half seen through, under a text, and deleted.
+    with open(os.path.join(m.drive, "CODES.TXT"), "w") as f:
+        f.write("\x1b[2J\x1b[?25l\x1b[3;5H\x1b[44m    \x1b[m\x1b[3;5H"
+                f"\x1b_Ga=T,f=32,s=2,v=1,c=4,r=1,C=1,i=5,q=2;{base64.b64encode(bytes([255, 0, 0, 255, 0, 255, 0, 128])).decode()}\x1b\\"
+                "\x1b[3;40H\x1b_Ga=p,i=5,c=2,r=2,q=2,p=9\x1b\\\x1b[3;40H\x1b_Ga=p,i=5,c=1,r=1,q=2\x1b\\"
+                "\x1b_Ga=d,d=i,i=5,p=9\x1b\\\x1b[10;1H")
+    m.type("type codes.txt\n")
+    m.wait(lambda l: l[9] == "0A}" or l[10] == "0A}", 10)
+    half = (0, 128, 255 * 0 + (0xAA * 127 + 127) // 255)
+    wait_picture(m, (4 * cw, ch, (bytes((255, 0, 0)) * 2 * cw + bytes(half) * 2 * cw) * ch), 2, col=4)
+    wait_picture(m, (2 * cw, 2 * ch, ((bytes((255, 0, 0)) * (cw // 2) + bytes((0, 128, 0)) * (cw // 2) + bytes(3 * cw)) * ch + bytes(6 * cw * ch))), 2, col=39)
+    with open(os.path.join(m.drive, "CLEAR.TXT"), "w") as f:
+        f.write("\x1bc")
+    clear()
+    m.type("①")
+    wait_picture(m, small, 0, first=ch)
+    clear()
+    return f", pictures (VIEW of a full one {took:.1f} s)"
+
+
 def check(name, image, tmp):
     work = os.path.join(tmp, name)
     os.makedirs(work)
@@ -320,15 +441,24 @@ def check(name, image, tmp):
         m.run("ver")
         session_keys(m)
         own_screens(m)
-        if name == "com1":
+        seen = ""
+        if m.front:
+            seen = pictures(m)
+        elif name == "disk":  # the VGA's text mode has none
+            with open(os.path.join(m.drive, "ONE.PNG"), "wb") as f:
+                f.write(png((1, 1, b"abc")))
+            m.run("view one.png")
+            assert any("picture" in l for l in m.screen()[-5:]), m.screen()
+        if "/com1" in " ".join(MACHINES[name]):
             with open(os.path.join(work, "com1"), "rb") as f:
                 out = f.read()
-            assert b"0A}" in out and b"Intel 82574L" in out, out[-500:]
+            assert b"0A}" in out and card.encode() in out, out[-500:]
+            assert b"\x1b_" not in out and (not seen or b"}view big.png\r\n" in out), out[-500:]
         m.type("shutdown\n")
         m.qemu.wait(timeout=20)
         with open(m.img, "rb") as f:
             assert f.read() == m.before, "the stick has changed"
-        return f"  [{name}] start, keyboard, screen, network, COPY 300 KB ({took:.1f} s), Ctrl-S Ctrl-C, Alt-F1, own screens, shutdown PASS"
+        return f"  [{name}] start, keyboard, screen, network, COPY 300 KB ({took:.1f} s), Ctrl-S Ctrl-C, Alt-F1, own screens{seen}, shutdown PASS"
     finally:
         m.close()
 

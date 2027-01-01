@@ -160,6 +160,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
 
     memmgr.init();
     hal.mmuSetPageAllocator(memmgr.allocUserPages, memmgr.freePages);
+    if (build_options.has_conpic) hal.setPictureMemory(memmgr.allocUserPages, memmgr.freePages, @as(usize, cfg.picmb) * (1024 * 1024 / memmgr.PAGE_SIZE));
     dspchr.init();
     @import("commgr.zig").init();
     if (build_options.has_disk) {

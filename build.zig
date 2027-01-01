@@ -20,6 +20,7 @@ const GenConfig = struct {
     has_stdslave: bool = false,
     has_conuart: bool = false,
     has_convga: bool = false,
+    has_conpic: bool = false,
     has_usbisp: bool = false,
     has_usbxhc: bool = false,
     has_usbmgr: bool = false,
@@ -152,6 +153,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_conuart = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CONVGA")) {
                 cfg.has_convga = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CONPIC")) {
+                cfg.has_conpic = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "USBISP")) {
                 cfg.has_usbisp = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "USBXHC")) {
@@ -249,6 +252,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
         if (!cfg.has_svcmgr or !cfg.has_dskusb or !cfg.has_vfs_fat32) std.process.fatal("{s}: LODDRV needs SVCMGR, DSKUSB and VFS_FAT32", .{gen_path});
     }
     if (cfg.has_cktusb and !cfg.has_usbxhc) std.process.fatal("{s}: CKTUSB needs USBXHC", .{gen_path});
+    if (cfg.has_conpic and (cfg.platform.? != .pc or !cfg.has_convga)) std.process.fatal("{s}: CONPIC needs PLAT_PC and CONVGA", .{gen_path});
     if (cfg.has_kbdps2 and cfg.platform.? != .pc) std.process.fatal("{s}: KBDPS2 needs PLAT_PC", .{gen_path});
 
     return cfg;
@@ -457,6 +461,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_stdslave", gen_cfg.has_stdslave);
     opts.addOption(bool, "has_conuart", gen_cfg.has_conuart);
     opts.addOption(bool, "has_convga", gen_cfg.has_convga);
+    opts.addOption(bool, "has_conpic", gen_cfg.has_conpic);
     opts.addOption(bool, "has_usbmgr", gen_cfg.has_usbmgr);
     opts.addOption(bool, "has_kbdusb", gen_cfg.has_kbdusb);
     opts.addOption(bool, "has_kbdps2", gen_cfg.has_kbdps2);
@@ -940,6 +945,9 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const vga_text_options = b.addOptions();
+    vga_text_options.addOption(bool, "has_conpic", true);
+    vga_text_tests.root_module.addImport("build_options", vga_text_options.createModule());
     const pano_vga_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/pano_vga.zig"),
@@ -1397,6 +1405,11 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
     }) });
     test_step.dependOn(&b.addRunArtifact(framebuffer_tests).step);
+    const conpic_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/drivers/conpic.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(conpic_tests).step);
     const ehci_off_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/drivers/ehci_off.zig"),
         .target = b.graph.host,

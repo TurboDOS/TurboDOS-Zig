@@ -5,6 +5,8 @@
 //! WordStar clear the screen with 24 line feeds. The 25th line stays empty.
 //! Callers hold interrupts disabled.
 
+const build_options = @import("build_options");
+const conpic = @import("conpic.zig");
 const framebuffer = @import("framebuffer.zig");
 const vt100 = @import("vt100.zig");
 
@@ -41,6 +43,10 @@ var replies: ?*const fn (bytes: []const u8) void = null;
 var picture: framebuffer.Screen(COLS, ROWS) = undefined;
 var drawing = false;
 pub const screens = vt100.Screens(Device, SCREENS);
+/// Cells with pictures that are drawn in one go: under half a millisecond.
+const CELLS_AT_ONCE = 40;
+const has_pictures = build_options.has_conpic;
+const Store = conpic.Pictures(SCREENS, ROWS, COLS, Device.reply);
 
 /// Swaps red and blue in both colours: bit 0 is red for the terminal and blue
 /// for the VGA. Doing it twice changes nothing.
@@ -53,9 +59,39 @@ fn crtc(index: u8, val: u8) void {
     ports.out8(CRTC + 1, val);
 }
 
+/// What the terminal tells `conpic.zig` about the selected screen.
+const Pictures = struct {
+    pub fn on() bool {
+        return drawing and Store.on();
+    }
+    pub const cellSize = Store.cellSize;
+    pub fn start() void {
+        Store.start(screens.selected);
+    }
+    pub fn byte(ch: u8) void {
+        Store.byte(screens.selected, ch);
+    }
+    pub fn abort() void {
+        Store.abort(screens.selected);
+    }
+    pub fn end(row: u8, col: u8) ?conpic.Move {
+        return Store.end(screens.selected, row, col);
+    }
+    pub fn scrolled(first: u8, last: u8, by: u8, up: bool) void {
+        Store.scrolled(screens.selected, first, last, by, up);
+    }
+    pub fn erase() void {
+        Store.erase(screens.selected);
+    }
+    pub fn clear() void {
+        Store.clear(screens.selected);
+    }
+};
+
 const Device = struct {
     pub const cols = COLS;
     pub const rows = ROWS;
+    pub const pictures = if (has_pictures) Pictures else void;
 
     pub fn isOn() bool {
         return drawing or video != null;
@@ -63,6 +99,7 @@ const Device = struct {
     /// A picture is drawn by `show`.
     pub fn paint() void {
         cursor_at = null;
+        if (has_pictures) Store.bringToFront(screens.front);
         if (drawing) return;
         // Four characters at a time: each access takes the same time.
         const from: *const [CELLS / 4]u64 = @ptrCast(&shadow[screens.front]);
@@ -138,12 +175,34 @@ pub fn initPicture(cfg: framebuffer.Config, on_reply: *const fn (bytes: []const 
     replies = on_reply;
     picture.init(cfg) catch return;
     drawing = true;
+    if (has_pictures) Store.setCell(cfg.glyph_width * picture.scale, cfg.glyph_height * picture.scale);
     screens.clear(screens.front);
 }
 
 /// Draws the picture. Not for each character, because that takes long.
 pub fn show() void {
-    if (drawing) picture.show(&shadow[screens.front], if (cursor_shown) cursor_at else null);
+    if (!drawing) return;
+    if (has_pictures and Store.changed) {
+        Store.changed = false;
+        picture.changePictures(Store);
+    }
+    picture.show(&shadow[screens.front], if (cursor_shown) cursor_at else null);
+    showPictures();
+}
+
+/// Draws the next part of the pictures. To be called often.
+pub fn showPictures() void {
+    if (has_pictures and drawing) picture.drawPictures(Store, CELLS_AT_ONCE);
+}
+
+/// The pictures of each screen may take this many pages of 4 KB.
+pub fn setPictureMemory(alloc: conpic.AllocFn, free: conpic.FreeFn, pages: usize) void {
+    if (has_pictures) Store.setMemory(alloc, free, pages);
+}
+
+/// Pictures are shown here, so a second terminal doesn't need them.
+pub fn showsPictures() bool {
+    return has_pictures and Pictures.on();
 }
 
 /// In the top right corner until the program writes there.
@@ -239,4 +298,145 @@ test "a screen that isn't in front keeps its own text, colours and cursor" {
     try std.testing.expectEqual(@as(u8, @truncate(23 * 80 + 3)), Fake.crtc_regs[CURSOR_LOW]);
     try std.testing.expect(Fake.crtc_regs[CURSOR_START] & CURSOR_OFF == 0);
     try std.testing.expectEqual(before[24 * 80 ..].*, Fake.memory[24 * 80 ..].*);
+}
+
+/// A UEFI PC's picture of 80 x 24 characters of 8 x 16, with a frame of 8 around it.
+const Drawn = struct {
+    const W = 656;
+    const H = 400;
+    var pixels: [W * H]u32 = undefined;
+    var glyphs: [256 * 16]u8 = @splat(0);
+    var answers: [200]u8 = undefined;
+    var answered: usize = 0;
+    var pages: [64][4096]u8 align(4096) = undefined;
+    var used: [64]bool = @splat(false);
+
+    fn reply(bytes: []const u8) void {
+        @memcpy(answers[answered..][0..bytes.len], bytes);
+        answered += bytes.len;
+    }
+    fn expectAnswer(wanted: []const u8) !void {
+        defer answered = 0;
+        try std.testing.expectEqualStrings(wanted, answers[0..answered]);
+    }
+    fn alloc(_: usize) ?[*]align(4096) u8 {
+        for (&used, &pages) |*u, *page| if (!u.*) {
+            u.* = true;
+            page.* = @splat(0);
+            return page;
+        };
+        return null;
+    }
+    fn free(ptr: [*]align(4096) u8, _: usize) void {
+        used[(@intFromPtr(ptr) - @intFromPtr(&pages)) / 4096] = false;
+    }
+    fn start() void {
+        glyphs['#' * 16 + 3] = 0xFF; // one line
+        initPicture(.{
+            .pixels = &pixels,
+            .width = W,
+            .height = H,
+            .stride = W,
+            .red_shift = 16,
+            .glyphs = &glyphs,
+            .glyph_width = 8,
+            .glyph_height = 16,
+        }, @This().reply);
+        setPictureMemory(alloc, free, 32);
+        answered = 0;
+    }
+    fn end() void {
+        for (0..SCREENS) |n| screens.clear(@intCast(n));
+        screens.bringToFront(0);
+        drawing = false;
+    }
+    /// The first `show` draws the text, and the pictures take a few more.
+    fn showAll() void {
+        show();
+        for (0..CELLS / CELLS_AT_ONCE) |_| showPictures();
+    }
+    fn at(row: usize, col: usize, y: usize) u32 {
+        return pixels[(8 + row * 16 + y) * W + 8 + col * 8];
+    }
+};
+
+test "pictures on a drawn screen: under and above the text, scrolling, clearing" {
+    Drawn.start();
+    defer Drawn.end();
+    write("\x1b[14t\x1b[16t\x1b[18t");
+    try Drawn.expectAnswer("\x1b[4;384;640t\x1b[6;16;8t\x1b[8;24;80t");
+    write("\x1b[?25l\x1b[3;5H\x1b[44m##\x1b[m##\x1b[3;5H");
+    // Red below the text, 4 columns and 2 rows.
+    write("\x1b_Ga=T,f=24,s=1,v=1,c=4,r=2,z=-1,i=1;/wAA\x1b\\\x1b[6n");
+    try Drawn.expectAnswer("\x1b_Gi=1;OK\x1b\\\x1b[4;9R");
+    Drawn.showAll();
+    try std.testing.expectEqual(0xFF0000, Drawn.at(2, 4, 0));
+    try std.testing.expectEqual(0xAAAAAA, Drawn.at(2, 4, 3));
+    try std.testing.expectEqual(0xFF0000, Drawn.at(3, 7, 15));
+    try std.testing.expectEqual(0, Drawn.at(3, 8, 15));
+    // Far below it, a background hides it.
+    write("\x1b_Ga=d\x1b\\\x1b[3;5H\x1b_Ga=p,i=1,c=4,r=2,z=-2000000000,C=1,q=1\x1b\\");
+    Drawn.showAll();
+    try std.testing.expectEqual(0x0000AA, Drawn.at(2, 4, 0));
+    try std.testing.expectEqual(0xFF0000, Drawn.at(2, 6, 0));
+    // Above the text, half of it seen through.
+    write("\x1b_Ga=d\x1b\\\x1b_Ga=T,f=32,s=1,v=1,c=4,r=2,C=1;AP8AgA==\x1b\\");
+    Drawn.showAll();
+    try std.testing.expectEqual(0x008055, Drawn.at(2, 4, 0));
+    try std.testing.expectEqual(0x55D555, Drawn.at(2, 6, 3));
+    // The cursor is at its place, and the text that comes later too.
+    write("#");
+    Drawn.showAll();
+    try std.testing.expectEqual(0x008000, Drawn.at(2, 4, 0));
+    write("\x1b[24;1H\r\n\r\n\r\n");
+    Drawn.showAll();
+    try std.testing.expectEqual(0x008000, Drawn.at(0, 4, 0));
+    try std.testing.expectEqual(0, Drawn.at(1, 4, 0));
+    try std.testing.expectEqual(0, Drawn.at(2, 4, 0));
+    write("\x1b[2J");
+    Drawn.showAll();
+    try std.testing.expectEqual(0, Drawn.at(0, 4, 0));
+    // A picture at the foot scrolls the text, and the cursor is right of it.
+    write("\x1b[23;80H\x1b_Ga=T,f=24,s=1,v=1,c=1,r=4;/wAA\x1b\\\x1b[6n");
+    try Drawn.expectAnswer("\x1b[24;80R");
+    Drawn.showAll();
+    try std.testing.expectEqual(0, Drawn.at(19, 79, 0));
+    for (20..24) |row| try std.testing.expectEqual(0xFF0000, Drawn.at(row, 79, 0));
+    write("\x1bc");
+    for (Drawn.used) |u| try std.testing.expect(!u);
+}
+
+test "each screen has its own pictures" {
+    Drawn.start();
+    defer Drawn.end();
+    write("\x1b[?25l\x1b_Ga=T,f=24,s=1,v=1,c=2,r=1,i=1,q=2;/wAA\x1b\\");
+    const red = "\x1b[?25l\x1b_Ga=T,f=24,s=1,v=1,c=1,r=2,i=1,q=2;AAD/\x1b\\";
+    // The bytes for two screens mix, and a picture in pieces goes on behind.
+    for (red, 0..) |ch, i| {
+        screens.writeTo(2, &.{ch});
+        write(&.{"text"[i % 4]});
+    }
+    Drawn.showAll();
+    try std.testing.expectEqual(0xFF0000, Drawn.at(0, 1, 0));
+    try std.testing.expectEqual(0, Drawn.at(1, 0, 0));
+    screens.bringToFront(2);
+    Drawn.showAll();
+    try std.testing.expectEqual(0x0000FF, Drawn.at(0, 0, 0));
+    try std.testing.expectEqual(0, Drawn.at(0, 1, 0));
+    try std.testing.expectEqual(0x0000FF, Drawn.at(1, 0, 0));
+    screens.writeTo(0, "\x1b[2J");
+    screens.bringToFront(0);
+    Drawn.showAll();
+    try std.testing.expectEqual(0, Drawn.at(0, 0, 0));
+    try std.testing.expectEqual(0, Drawn.at(1, 0, 0));
+}
+
+test "the VGA has no pictures" {
+    Fake.memory = @splat(0xCDCD);
+    init(@intFromPtr(&Fake.memory), .{ .in8 = Fake.in8, .out8 = Fake.out8 }, Drawn.reply);
+    Drawn.answered = 0;
+    write("\x1b_Gi=1,a=q,f=24,s=1,v=1;AAAA\x1b\\\x1b[16tX");
+    try Drawn.expectAnswer("");
+    try std.testing.expectEqual(@as(u16, 0x0700 | 'X'), Fake.memory[0]);
+    try std.testing.expect(!showsPictures());
 }

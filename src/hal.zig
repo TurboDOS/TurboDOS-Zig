@@ -140,6 +140,12 @@ pub const driver_process: ?DriverProcess = if (@hasDecl(impl, "driver_process"))
 pub const has_screens: bool = if (@hasDecl(impl, "has_screens")) impl.has_screens else false;
 pub const screens = if (has_screens) impl.screens else struct {};
 
+/// The display can show pictures: where their memory comes from, and how many pages
+/// those of one screen may take.
+pub fn setPictureMemory(alloc: PageAllocFn, free: PageFreeFn, pages: usize) void {
+    if (has_screens and @hasDecl(impl, "setPictureMemory")) impl.setPictureMemory(alloc, free, pages);
+}
+
 /// As `consoleTryWrite`, but only to the serial port: the display has it.
 pub fn consoleTryWriteSerial(ch: u8) bool {
     return if (has_screens) impl.consoleTryWriteSerial(ch) else impl.consoleTryWrite(ch);

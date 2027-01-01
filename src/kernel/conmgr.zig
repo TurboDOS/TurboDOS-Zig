@@ -119,6 +119,9 @@ pub const ConsoleState = struct {
     /// The terminal was told that this code has ended, or never saw its start: the
     /// rest of it is dropped.
     cut: bool = false,
+    /// Only the buffer has lost the start of this code: the session's own screen has
+    /// it, and still gets the rest.
+    on_screen: bool = false,
     /// The end of a code got lost, because the buffer of a holder was full.
     unclosed: bool = false,
     /// The attention process is writing: the session may only end its code.
@@ -291,6 +294,7 @@ noinline fn skipCodeLocked(con: *ConsoleState) void {
         _ = popTxLocked(con) orelse {
             con.tx_code = .{};
             con.cut = con.code.open();
+            con.on_screen = con.cut and con.screen != null and hal.has_screens;
         };
     }
 }
@@ -337,6 +341,15 @@ pub fn giveScreen(con: *ConsoleState, n: u8) void {
     screen_consoles[n] = con;
     hal.screens.backReply = onBackReply;
     if (hal.screens.front != n) hal.screens.clear(n);
+}
+
+/// The session is over, and its pictures may take much memory. The screen in front
+/// stays as it is.
+pub fn emptyScreen(con: *const ConsoleState) void {
+    if (!hal.has_screens) return;
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    if (con.screen) |n| if (hal.screens.front != n) hal.screens.clear(n);
 }
 
 const Source = enum {
@@ -412,8 +425,10 @@ noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
 noinline fn dropByte(con: *ConsoleState, ch: u8) void {
     const before = con.code.state;
     con.code.note(ch);
+    if (con.on_screen) drawOwn(con, ch);
     if (con.code.open()) return;
     con.cut = false;
+    con.on_screen = false;
     if (con.unclosed) {
         waitForHolder(con);
         if (!isTxFull(con)) endCode(con);
@@ -421,6 +436,20 @@ noinline fn dropByte(con: *ConsoleState, ch: u8) void {
     // `ESC [` after it is a new one.
     const esc = before == .esc or before == .string_esc;
     if (esc and ch != '\\') writeConsoleBytes(con, &.{ 0x1B, ch });
+}
+
+/// To the session's own screen, in front or not.
+noinline fn drawOwn(con: *const ConsoleState, ch: u8) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    drawBehindLocked(con, ch);
+}
+
+/// The rest of the code doesn't go to the session's own screen either.
+noinline fn endOnScreen(con: *ConsoleState) void {
+    if (!con.on_screen) return;
+    for (CODE_END) |ch| drawOwn(con, ch);
+    con.on_screen = false;
 }
 
 /// Ends the code that the terminal is in.
@@ -440,6 +469,7 @@ pub noinline fn closeCode() void {
         endCode(con);
         con.closing = false;
     }
+    endOnScreen(con);
     con.code = .{};
     con.cut = false;
 }
@@ -448,6 +478,7 @@ pub noinline fn closeCode() void {
 /// the session is writing, or cuts it. The session then waits until `quiet` ends.
 noinline fn beQuiet(con: *ConsoleState) void {
     con.quiet = true;
+    endOnScreen(con);
     var len = con.code.len;
     var still: u64 = 0;
     while (con.code.open() and !con.cut) {
