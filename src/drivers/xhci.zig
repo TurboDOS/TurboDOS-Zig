@@ -368,8 +368,8 @@ fn waitFor(addr: usize, mask: u32, want: u32, ticks: usize, delay: DelayFn) bool
 
 /// The BIOS may use the controller for a stick or a USB keyboard, by interrupts that
 /// no system sees (SMI). It isn't asked to stop [4.22.1], because asking is such an
-/// interrupt too: a ThinkPad T430s stood still at that point. First its interrupts go off, then the
-/// controller is taken. All it did there ends with the reset that follows.
+/// interrupt too: a ThinkPad T430s stood still at that point. First its interrupts
+/// go off, then the controller is taken. All it did there ends with the reset.
 fn takeFromBios(base: usize) void {
     var at: usize = @as(usize, reg(base + CAP_HCC1).* >> 16) * 4;
     for (0..64) |_| {
