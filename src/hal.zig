@@ -267,6 +267,11 @@ pub fn linkMac() [6]u8 {
     return impl.linkMac();
 }
 
+/// Has the network card a link with the other end of its cable? Null: it can't tell.
+pub fn linkCable() ?bool {
+    return if (@hasDecl(impl, "linkCable")) impl.linkCable() else null;
+}
+
 pub fn linkSend(frame: []const u8) bool {
     return impl.linkSend(frame);
 }

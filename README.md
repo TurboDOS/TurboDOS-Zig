@@ -30,7 +30,27 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_x64.py          # the checks of run_q
 TDFSD=/path/to/tdfsd-repo python3 tests/compare86/compare86.py SYSDIR86   # against a real 8086 slave (OSSLAVEV.SYS)
 ```
 
-It boots only through QEMU's `-kernel` (PVH), uses one CPU and at most 512 GB of RAM (tried with 6 GB), and has not been tried on a real PC. It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.
+`X64SLV.GEN` boots only through QEMU's `-kernel` (PVH); for a real PC, see below. The kernel uses one CPU and at most 512 GB of RAM (tried with 6 GB). It starts as CPU 0 of its own machine: running beside the 16-bit master, as the plan for `KER64` has it, is not part of it.
+
+### A real PC, from a USB stick (`PCSLV.GEN`)
+
+`sys/PCSLV.GEN` is the system for a real PC with a BIOS (or a UEFI in legacy mode). `zig build stick` makes the image of a USB stick:
+
+```sh
+.tools/zig build stick -Dgen=sys/PCSLV.GEN      # zig-out/bin/tdos-pc.img
+sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=1M conv=fsync    # sdX: the stick. All on it is lost
+python3 tests/run_pc.py                         # starts the image in QEMU, TDFSD_BIN as above
+```
+
+- **Loader:** `src/platform/pc/stickboot.S` reads the kernel through the BIOS and starts it the way QEMU's `-kernel` does. It only reads, and only from the stick. The kernel can have 512 KB in the image.
+- **Screen (`CONVGA`)** `src/drivers/vga_text.zig`: 80 x 25 characters in VGA text mode, with the terminal of the Pano (`vt100.zig`). It needs a BIOS that sets text mode: started by a UEFI, there is no picture.
+- **Keyboard (`KBDPS2`)** `src/drivers/i8042.zig`: PS/2 and the built-in keyboards of most laptops, US keys. A USB keyboard works while the BIOS makes it look like a PS/2 one. The mouse is off.
+- **Network (`CKTE1K`)** `src/drivers/intel_eth.zig`: Intel 82579LM, 82579V and 82574L. The PC names its card at the start, or the Ethernet chips it has when it knows none of them. tdfsd has to be on the same Ethernet segment (`ether = INTERFACE` in its configuration).
+- **COM1 (`CONUART`)** has the same console when the PC has a COM1.
+- There is no driver for the internal disk, so nothing on it can change.
+- `SHUTDOWN` stops the system, but doesn't switch a real PC off.
+
+Tried in QEMU only, with the 82574L (`e1000e`): QEMU has no 82579.
 
 ### `.386` programs (`LOD386`)
 
