@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drivers in files (LODDRV) on a PC in QEMU: docs/TURBODOS_ZIG_DRIVERS.md.
 
-    tests/run_drivers.py [--no-build] [CHECK ...]
+    tests/run_drivers.py [CHECK ...]
 
 The system is sys/PCSLV.GEN without CKTE1K. So the network card has no driver until
 CKTE1K.DRV is loaded from the stick, and there is a prompt only if that works.
@@ -18,14 +18,12 @@ none        without the directory, without a driver for the card, with DRIVERS =
 crash       a driver with a fault is named before the system stops.
 Needs mtools. Environment: TDFSD_BIN.
 """
-import io
 import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import zlib
@@ -33,6 +31,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import run_pc
 
+# The commit that fixed the interface for network cards. It never changes.
+NETWORK_1_0 = "0203884e74244c3e17bb23d42c98ab7ada072530"
 BIOS = ["-machine", "pc", "-m", "512", "-device", "qemu-xhci", *run_pc.STICK, "-device", "usb-storage,drive=s", *run_pc.NO_COM1]
 UEFI = run_pc.MACHINES["uefi"]
 os.environ["MTOOLS_SKIP_CHECK"] = "1"
@@ -151,6 +151,18 @@ class Checks:
         self.works(name, {"DRIVERS/CKTE1K.DRV": self.driver}, ("service", r"^CKTE1K +1\.0 +running"), machine=UEFI)
         return "the same, started by a UEFI"
 
+    def first(self, name):
+        source = os.path.join(self.tmp, "source")
+        os.makedirs(source)
+        # A clone without the history doesn't have it: git fetch --unshallow.
+        tar = subprocess.run(["git", "archive", NETWORK_1_0], cwd=run_pc.ROOT, check=True, capture_output=True).stdout
+        subprocess.run(["tar", "-x", "-C", source], input=tar, check=True)
+        out = os.path.join(self.tmp, "first-out")
+        subprocess.run([run_pc.ZIG, "build", "drivers", "-Dgen=sys/PCSLV.GEN", "-p", out], cwd=source, check=True)
+        with open(os.path.join(out, "bin", "CKTE1K.DRV"), "rb") as f:
+            self.works(name, {"DRIVERS/CKTE1K.DRV": f.read()})
+        return "a driver from the time when interface 1.0 was fixed"
+
     def beside(self, name):
         d = self.driver
         cut = d[:len(d) // 2]
@@ -210,7 +222,7 @@ class Checks:
         return "a fault or a failed check in a driver stops the system and names the driver"
 
 
-NAMES = ["bios", "uefi", "beside", "services", "pardir", "none", "crash"]
+NAMES = ["bios", "uefi", "first", "beside", "services", "pardir", "none", "crash"]
 
 
 def main():
