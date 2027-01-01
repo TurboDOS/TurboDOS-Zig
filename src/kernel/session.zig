@@ -298,6 +298,7 @@ pub fn destroy(sess: *SessionCtx) void {
             conmgr.detachUart(&sess.console);
         }
     }
+    conmgr.emptyScreen(&sess.console);
     sess.do_mgr.cancelAll();
     vfs.closeSessionHandles(sess.id);
     vfs.unlockSessionDrives(sess.id);
