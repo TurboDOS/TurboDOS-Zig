@@ -45,12 +45,12 @@ python3 tests/run_usb.py                        # USB devices, and other sticks 
 
 The stick has one FAT32 partition of 71 MB, with the system in the file `OSMASTER.SYS`, the name from the Implementor's Guide, and the loader for UEFI in `EFI/BOOT/BOOTX64.EFI`. For a new system copy that file (`zig-out/bin/OSMASTER.SYS`) to the stick, on any computer, or in TurboDOS with `COPY OSMASTER.SYS K:`. Keep a second stick: a stick whose copy was interrupted doesn't start.
 
-A stick that already has a partition with FAT32 (or FAT16, which most UEFI firmware reads too) keeps its files. For a PC with UEFI, copy `OSMASTER.SYS` to its root directory and `zig-out/bin/BOOTX64.EFI` to `EFI/BOOT/`, and that is all. To start from a BIOS it needs a partition table (MBR, not GPT) and a first partition from sector 16 or later, as nearly all have. Write the loader in front of the partition:
+A stick that already has a partition with FAT32 (or FAT16, which most UEFI firmware reads too) keeps its files. For a PC with UEFI, copy `OSMASTER.SYS` to its root directory and `zig-out/bin/BOOTX64.EFI` to `EFI/BOOT/`, and that is all. To start from a BIOS it also needs the loader in front of the partition, so a partition table (MBR, not GPT) and a first partition from sector 16 or later, as nearly all have. Two scripts put it there, without changing a file or a partition:
 
-```sh
-sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=440 count=1 conv=notrunc
-sudo dd if=zig-out/bin/tdos-pc.img of=/dev/sdX bs=512 skip=1 seek=1 count=15 conv=notrunc,fsync
-```
+- **Windows:** copy `zig-out/bin/BIOSBOOT.CMD` to the stick and double-click it there. Windows asks for permission, and the script shows the stick and asks before it writes.
+- **Linux:** `sudo python3 zig-out/bin/biosboot.py /where/the/stick/is/mounted`.
+
+Both only write to the USB stick that they lie on, or that is named. They refuse other disks, and sticks where the loader has no place. They write the first 440 bytes and sectors 1 to 15, and mark the partition active, which some BIOSes ask for. `tests/run_biosboot.py` tests them.
 
 - **BIOS loader:** `src/platform/pc/stickboot.S` is in the 16 sectors before the first partition. It reads `OSMASTER.SYS` through the BIOS from the active partition, or from the first one with FAT, and starts it the way QEMU's `-kernel` does. It only reads, and only from the stick. The file can have 512 KB.
 - **UEFI loader:** `src/platform/pc/uefiboot.zig` reads `OSMASTER.SYS` from the partition that it was started from, and hands over the memory map, the screen's picture memory and the speed of the clock. Such a PC often has none of the old timer and interrupt chips in working order, so the system then uses only the timer of the processor (local APIC) and looks at all devices 1000 times a second. That limits an Ethernet adapter on USB to about that many frames a second.

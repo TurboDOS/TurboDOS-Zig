@@ -277,11 +277,17 @@ fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
     run.addArtifactArg(loader);
     run.addArtifactArg(uefi_loader);
     run.addArtifactArg(kernel);
+    run.addFileArg(b.path("tools/biosboot.cmd"));
+    run.addFileArg(b.path("tools/biosboot.py"));
     const system = run.addOutputFileArg("OSMASTER.SYS");
     const image = run.addOutputFileArg("tdos-pc.img");
+    const on_windows = run.addOutputFileArg("BIOSBOOT.CMD");
+    const on_linux = run.addOutputFileArg("biosboot.py");
     const step = b.step("stick", "Make OSMASTER.SYS, the PC kernel as a file, and tdos-pc.img, a USB stick that starts it");
     step.dependOn(&b.addInstallBinFile(system, "OSMASTER.SYS").step);
     step.dependOn(&b.addInstallBinFile(image, "tdos-pc.img").step);
+    step.dependOn(&b.addInstallBinFile(on_windows, "BIOSBOOT.CMD").step);
+    step.dependOn(&b.addInstallBinFile(on_linux, "biosboot.py").step);
     step.dependOn(&b.addInstallBinFile(uefi_loader.getEmittedBin(), "BOOTX64.EFI").step);
 }
 
