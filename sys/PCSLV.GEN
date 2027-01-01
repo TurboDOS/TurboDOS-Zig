@@ -3,7 +3,7 @@ ARCH_X86_64
 PLAT_PC
 STDSLAVE
 CONUART		; console on COM1, if the PC has one
-CONVGA		; the same console on the screen, a VT100 with 80 x 25 characters
+CONVGA		; the same console on the screen, a VT100 with 80 x 24 characters
 KBDPS2		; PS/2 or built-in laptop keyboard (US keys), types on the same console
 USBXHC		; USB 3 controller (xHCI)
 USBMGR		; USB bus: hubs, and a driver for each device
