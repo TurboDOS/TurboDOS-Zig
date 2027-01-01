@@ -1363,6 +1363,10 @@ pub fn diskInfo(idx: usize) ?hal.DiskInfo {
     };
 }
 
+pub fn diskIsStarting(idx: usize) bool {
+    return build_options.has_dskusb and usb.diskIsStarting(idx);
+}
+
 pub fn diskIsComplete(idx: usize) bool {
     if (build_options.has_dskusb) return usb.diskIsComplete(idx);
     if (!build_options.has_disk_virtio) return true;
