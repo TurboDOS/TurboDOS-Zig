@@ -48,7 +48,8 @@ PORTS = threading.Lock()
 USED = set()
 
 KEYS = {" ": "spc", "\n": "ret", ".": "dot", ":": "shift-semicolon", ";": "semicolon", "/": "slash",
-        "*": "shift-8", "-": "minus", "=": "equal", "_": "shift-minus", "\x13": "ctrl-s", "\x03": "ctrl-c", "\0": "ctrl-2"}
+        "*": "shift-8", "-": "minus", "=": "equal", "_": "shift-minus", "\x13": "ctrl-s", "\x03": "ctrl-c", "\0": "ctrl-2",
+        "①": "alt-f1", "②": "alt-f2", "③": "alt-f3"}
 
 
 def free_ports(n):
@@ -181,6 +182,47 @@ class Machine:
         self.log.close()
 
 
+def front(number, last="0A}"):
+    """Session `number` is in front, and `last` is its last line."""
+    def seen(lines):
+        text = [l for l in lines if l]
+        return text[-1].endswith(last) and [l for l in text if "[Session" in l][-1:] == [f"[Session {number}]"]
+    return seen
+
+
+def session_keys(m):
+    """Alt-F1 and Alt-F2 with sessions 1 and 2, from session 1."""
+    # What is typed right before the key and right after it goes to the right session.
+    m.type("us②ver\n")
+    m.wait(front(2), 10)
+    assert any("}ver" in l for l in m.screen()), m.screen()
+    m.type("①er\n")
+    m.wait(front(1), 10)
+    assert any("Current user: 0" in l for l in m.screen()[-6:]), m.screen()
+    # It also leaves a program that computes, one that has stopped, and a console
+    # without an attention character, and the session's own key does nothing.
+    m.type("spin\n")
+    m.wait(lambda l: [x for x in l if x][-1] == "SPINNING", 10)
+    m.type("②")
+    m.wait(front(2), 10)
+    m.type("①\x13②")
+    m.wait(front(2), 10)
+    m.type("①")
+    time.sleep(0.5)
+    m.type("\x13\x03")
+    m.wait(front(1), 10)
+    m.run("setattn off")
+    m.type("②")
+    m.wait(front(2), 10)
+    m.type("②①")
+    m.wait(front(1), 10)
+    m.run("setattn on")
+    m.type("v③")
+    m.wait(lambda l: [x for x in l if x][-2:] == ["[No session 3]", "0A}v"], 10)
+    m.type("er\n")
+    m.wait(lambda l: "TurboDOS-Zig" in [x for x in l if x][-2], 10)
+
+
 def check(name, image, tmp):
     work = os.path.join(tmp, name)
     os.makedirs(work)
@@ -225,6 +267,7 @@ def check(name, image, tmp):
         m.type("\x13l7")
         m.wait("[No session 7]", 10)
         m.run("ver")
+        session_keys(m)
         if name == "com1":
             with open(os.path.join(work, "com1"), "rb") as f:
                 out = f.read()
@@ -233,7 +276,7 @@ def check(name, image, tmp):
         m.qemu.wait(timeout=20)
         with open(m.img, "rb") as f:
             assert f.read() == m.before, "the stick has changed"
-        return f"  [{name}] start, keyboard, screen, network, COPY 300 KB ({took:.1f} s), Ctrl-S Ctrl-C, shutdown PASS"
+        return f"  [{name}] start, keyboard, screen, network, COPY 300 KB ({took:.1f} s), Ctrl-S Ctrl-C, Alt-F1, shutdown PASS"
     finally:
         m.close()
 

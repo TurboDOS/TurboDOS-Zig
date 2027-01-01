@@ -392,6 +392,10 @@ pub fn setAttentionChar(ch: ?u8) void {
     uart.setAttentionCharLocked(ch);
 }
 
+pub fn setSessionKeyHandler(handler: *const fn (number: u8) void) void {
+    @import("../../drivers/hid_keys.zig").sessionKey = handler;
+}
+
 pub fn takeAttentionFlag() bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
