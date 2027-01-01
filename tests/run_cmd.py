@@ -47,6 +47,13 @@ def make_cmd(*groups: tuple[int, bytes, int, int]) -> bytes:
     return head.ljust(128, b"\0") + body
 
 
+def short_cmd() -> bytes:
+    """A .CMD file that is shorter than its header says, as WordStar's WS.CMD."""
+    # MOV DX,110h; MOV CL,9; INT E0h; MOV CL,0; INT E0h
+    code = bytes(0x100) + bytes.fromhex("BA1001B109CDE0B100CDE0").ljust(16, b"\0") + b"SHORT FILE RUNS$"
+    return struct.pack("<BHHHH", 1, 0x9FB, 0, 0xC6F, 0xFFF).ljust(128, b"\0") + code.ljust(384, b"\0")
+
+
 def build_t86(tmp: str) -> bytes:
     path = os.path.join(tmp, "t86.bin")
     subprocess.run(["nasm", "-f", "bin", "-o", path, os.path.join(ROOT, "tests", "prog86", "t86.asm")], check=True)
@@ -139,7 +146,9 @@ def test_lookup(sess: QemuSession, ext: str) -> None:
 
 
 def test_damaged(sess: QemuSession) -> None:
-    for name in ("EMPTY", "SHORT", "TOOBIG", "NOCODE", "ONES"):
+    out = sess.run_cmd("SHORT")
+    assert "SHORT FILE RUNS" in out, f"SHORT.CMD didn't run:\n{out}"
+    for name in ("EMPTY", "HEADER", "TOOBIG", "NOCODE", "ONES"):
         out = sess.run_cmd(name)
         assert "Program load unsuccessful" in out, f"{name}.CMD was not refused:\n{out}"
     out = sess.run_cmd("RANDOM", timeout=15)  # no code in it: any message will do
@@ -189,7 +198,8 @@ def run(arch: str, emu86_dir: str, cmd_dir: str) -> None:
         with open(os.path.join(drive_a, f"VER.{ext}"), "rb") as f:
             put(drive_a, f"BOTH.{ext}", f.read())
         put(drive_a, "EMPTY.CMD", b"")
-        put(drive_a, "SHORT.CMD", prog[:512])
+        put(drive_a, "SHORT.CMD", short_cmd())
+        put(drive_a, "HEADER.CMD", prog[:128])
         put(drive_a, "TOOBIG.CMD", make_cmd((1, b"\xcb", 0xF000, 0)))
         put(drive_a, "NOCODE.CMD", make_cmd((2, b"\xcb", 1, 0)))
         put(drive_a, "ONES.CMD", b"\xff" * 4096)
