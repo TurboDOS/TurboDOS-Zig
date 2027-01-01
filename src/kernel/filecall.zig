@@ -1,7 +1,7 @@
 //! Functions 256 to 261 for programs: files and directories by path, with long names.
 //!
-//! They work on FAT drives, for reading. On other drives they answer -95 (not supported),
-//! and a name is never shortened. `docs/TURBODOS_ZIG_FILES.md` describes them for programs,
+//! They work on FAT drives. On other drives they answer -95 (not supported), and a name is
+//! never shortened. `docs/TURBODOS_ZIG_FILES.md` describes them for programs,
 //! and `src/user/libtdos/files.zig` has the same structures.
 //!
 //! The rules are those of the calls with an FCB, because the same code applies them: who may
@@ -27,14 +27,25 @@ pub const TEST_DRIVE = 0;
 pub const STAT = 1;
 pub const STAT_HANDLE = 2;
 pub const READ_DIRECTORY = 3;
+pub const DELETE = 4;
+pub const RENAME = 5;
+pub const MAKE_DIRECTORY = 6;
+pub const REMOVE_DIRECTORY = 7;
+pub const SET_LENGTH = 8;
+pub const CHANGE_ENTRY = 9;
+pub const FLUSH = 10;
 
-/// What `TEST_DRIVE` answers. Writing and user areas get a bit when they come.
+/// What `TEST_DRIVE` answers. User areas get a bit when they come.
 pub const LONG_NAMES = 0x01;
 pub const DIRECTORIES = 0x02;
 pub const DOS_ATTRIBUTES = 0x04;
+pub const WRITING = 0x08;
 
 /// With the sharing vector of `OPEN`.
 pub const OPEN_DIRECTORY = 0x100;
+pub const OPEN_CREATE = 0x200;
+pub const OPEN_EXCLUSIVE = 0x400;
+pub const OPEN_TRUNCATE = 0x800;
 const ACCESS_WRITE = 0x04;
 
 pub const MAX_PATH = 1023;
@@ -67,8 +78,25 @@ pub const Entry = extern struct {
     name: [768]u8 = @splat(0),
 };
 
+/// What `CHANGE_ENTRY` sets. Dates and times as FAT has them.
+pub const Change = extern struct {
+    /// Which of the others count: 1 the attributes, 2 the last change, 4 the creation,
+    /// 8 the last access.
+    what: u8,
+    attr: u8,
+    write_date: u16,
+    write_time: u16,
+    create_date: u16,
+    create_time: u16,
+    access_date: u16,
+    reserved: [4]u8,
+};
+
+/// Read-only, hidden, system and archive.
+const SETTABLE = 0x27;
+
 comptime {
-    if (@sizeOf(Path) != 16 or @sizeOf(Entry) != 840 or @offsetOf(Entry, "name") != 72)
+    if (@sizeOf(Change) != 16 or @sizeOf(Path) != 16 or @sizeOf(Entry) != 840 or @offsetOf(Entry, "name") != 72)
         @compileError("programs know these structures");
 }
 
@@ -80,12 +108,18 @@ const Errno = enum(i32) {
     access = 13,
     fault = 14,
     busy = 16,
+    exists = 17,
+    other_device = 18,
     no_device = 19,
     not_directory = 20,
     is_directory = 21,
     invalid = 22,
     too_many_open = 23,
+    too_big = 27,
+    disk_full = 28,
+    read_only_disk = 30,
     name_too_long = 36,
+    not_empty = 39,
     not_supported = 95,
 
     fn answer(self: Errno) isize {
@@ -105,6 +139,12 @@ fn errnoOf(err: vfs.PathError) error{ServerAbort}!Errno {
         error.TooManyOpen => .too_many_open,
         error.BadHandle => .bad_handle,
         error.NameTooLong => .name_too_long,
+        error.Exists => .exists,
+        error.NotEmpty => .not_empty,
+        error.NoAccess => .access,
+        error.ReadOnlyDisk, error.ReadOnly => .read_only_disk,
+        error.DiskFull => .disk_full,
+        error.TooBig => .too_big,
         error.BadName, error.InvalidArgument => .invalid,
         else => .io,
     };
@@ -118,6 +158,7 @@ pub fn call(func: usize, a0: usize, a1: usize, a2: usize, mem: osntry.UserMem) e
     const result = switch (func) {
         OPEN => open(a0, a1, mem),
         READ => return read(a0, a1, a2, mem),
+        WRITE => return write(a0, a1, a2, mem),
         SEEK => seek(a0, a1, a2, mem),
         CLOSE => if (handleNumber(a0)) |h| if (vfs.closeHandle(h)) |_| @as(isize, 0) else |e| e else error.BadHandle,
         CONTROL => control(a0, a1, a2, mem),
@@ -125,11 +166,13 @@ pub fn call(func: usize, a0: usize, a1: usize, a2: usize, mem: osntry.UserMem) e
     };
     return result catch |err| switch (err) {
         error.Fault => Errno.fault.answer(),
+        error.Aborted => error.Aborted,
+        error.OtherDrive => Errno.other_device.answer(),
         else => |e| (try errnoOf(e)).answer(),
     };
 }
 
-const CallError = vfs.PathError || error{Fault};
+const CallError = vfs.PathError || error{ Fault, Aborted, OtherDrive };
 
 fn handleNumber(value: usize) ?u32 {
     return std.math.cast(u32, value);
@@ -163,10 +206,17 @@ fn getPath(address: usize, buf: *PathBuffer, mem: osntry.UserMem) CallError!stru
 noinline fn open(a0: usize, flags: usize, mem: osntry.UserMem) CallError!isize {
     var buf: PathBuffer = undefined;
     const asker, const path = try getPath(a0, &buf, mem);
-    if (flags & ~@as(usize, 0xFF | OPEN_DIRECTORY) != 0) return error.InvalidArgument;
-    const directory = flags & OPEN_DIRECTORY != 0;
-    if (flags & ACCESS_WRITE != 0) return if (directory) error.IsDirectory else error.NotSupported;
-    return try vfs.openPath(asker, path, @truncate(flags), directory);
+    if (flags & ~@as(usize, 0xFF | OPEN_DIRECTORY | OPEN_CREATE | OPEN_EXCLUSIVE | OPEN_TRUNCATE) != 0) return error.InvalidArgument;
+    const options: vfs.fat_fs.OpenOptions = .{
+        .directory = flags & OPEN_DIRECTORY != 0,
+        .create = flags & OPEN_CREATE != 0,
+        .exclusive = flags & OPEN_EXCLUSIVE != 0,
+        .truncate = flags & OPEN_TRUNCATE != 0,
+    };
+    const to_write = flags & ACCESS_WRITE != 0;
+    if (options.directory and (to_write or options.create or options.truncate)) return error.IsDirectory;
+    if (options.exclusive and !options.create or options.truncate and !to_write) return error.InvalidArgument;
+    return try vfs.openPath(asker, path, @truncate(flags), options);
 }
 
 /// A sector at a time. What was read before an error counts; the next call finds the error.
@@ -190,6 +240,25 @@ noinline fn read(a0: usize, address: usize, len: usize, mem: osntry.UserMem) err
     }
 }
 
+/// As `read`. A gap between the end of the file and the position becomes zeros.
+noinline fn write(a0: usize, address: usize, len: usize, mem: osntry.UserMem) error{ Aborted, ServerAbort }!isize {
+    const h = handleNumber(a0) orelse return Errno.bad_handle.answer();
+    if (len > std.math.maxInt(isize)) return Errno.invalid.answer();
+    if (len > 0 and !mem.isValidUserRange(address, len)) return Errno.fault.answer();
+    var sector: [512]u8 = undefined;
+    var done: usize = 0;
+    while (true) {
+        const piece = sector[0..@min(sector.len, len - done)];
+        if (!mem.copyFromUser(piece, address + done)) return if (done > 0) @intCast(done) else Errno.fault.answer();
+        done += vfs.writeHandle(h, piece) catch |err| {
+            const errno = try errnoOf(err);
+            return if (done > 0) @intCast(done) else errno.answer();
+        };
+        if (done == len) return @intCast(done);
+        osntry.checkAbort() catch return error.Aborted;
+    }
+}
+
 /// `address`: the offset (64 bits), and the new position goes back there.
 fn seek(a0: usize, address: usize, from: usize, mem: osntry.UserMem) CallError!isize {
     const h = handleNumber(a0) orelse return error.BadHandle;
@@ -204,8 +273,17 @@ noinline fn control(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem)
     switch (operation) {
         TEST_DRIVE => {
             try vfs.testHandles(std.math.cast(u8, a1) orelse return error.InvalidDrive);
-            return LONG_NAMES | DIRECTORIES | DOS_ATTRIBUTES;
+            return LONG_NAMES | DIRECTORIES | DOS_ATTRIBUTES | WRITING;
         },
+        DELETE, MAKE_DIRECTORY, REMOVE_DIRECTORY, CHANGE_ENTRY => try changeOne(operation, a1, a2, mem),
+        RENAME => try rename(a1, a2, mem),
+        SET_LENGTH => {
+            const h = handleNumber(a1) orelse return error.BadHandle;
+            var length: u64 = undefined;
+            if (!mem.copyFromUser(std.mem.asBytes(&length), a2)) return error.Fault;
+            while (!try vfs.setHandleLength(h, length)) osntry.checkAbort() catch return error.Aborted;
+        },
+        FLUSH => try vfs.flushHandle(handleNumber(a1) orelse return error.BadHandle),
         STAT, STAT_HANDLE, READ_DIRECTORY => {
             var entry: Entry = .{};
             if (!try describe(operation, a1, &entry, mem)) return 0;
@@ -214,6 +292,46 @@ noinline fn control(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem)
         },
         else => return error.InvalidArgument,
     }
+    return 0;
+}
+
+noinline fn changeOne(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem) CallError!void {
+    var buf: PathBuffer = undefined;
+    const asker, const path = try getPath(a1, &buf, mem);
+    switch (operation) {
+        DELETE => try vfs.deletePath(asker, path),
+        MAKE_DIRECTORY => try vfs.makeDirectoryPath(asker, path),
+        REMOVE_DIRECTORY => try vfs.deleteDirectoryPath(asker, path),
+        else => {
+            var c: Change = undefined;
+            if (!mem.copyFromUser(std.mem.asBytes(&c), a2)) return error.Fault;
+            if (c.what & ~@as(u8, 0x0F) != 0 or c.what & 1 != 0 and c.attr & ~@as(u8, SETTABLE) != 0) return error.InvalidArgument;
+            try vfs.changePath(asker, path, .{
+                .attr = if (c.what & 1 != 0) c.attr else null,
+                .written = if (c.what & 2 != 0) try dateTime(c.write_date, c.write_time) else null,
+                .created = if (c.what & 4 != 0) try dateTime(c.create_date, c.create_time) else null,
+                .accessed = if (c.what & 8 != 0) (try dateTime(c.access_date, 0)).date else null,
+            });
+        },
+    }
+}
+
+/// A date that FAT can have, or 0 for none.
+fn dateTime(date: u16, time: u16) error{InvalidArgument}!vfs.fat_fs.DosDateTime {
+    const day = date & 0x1F;
+    const month = date >> 5 & 0x0F;
+    const date_ok = date == 0 or day >= 1 and month >= 1 and month <= 12;
+    if (!date_ok or time >> 11 > 23 or time >> 5 & 0x3F > 59 or time & 0x1F > 29) return error.InvalidArgument;
+    return .{ .date = date, .time = time };
+}
+
+noinline fn rename(a1: usize, a2: usize, mem: osntry.UserMem) CallError!void {
+    var old_buf: PathBuffer = undefined;
+    var new_buf: PathBuffer = undefined;
+    const asker, const old = try getPath(a1, &old_buf, mem);
+    // The rights are those with which the old name is used.
+    _, const new = try getPath(a2, &new_buf, mem);
+    try vfs.renamePath(asker, old, new);
 }
 
 /// False: there are no more entries.
