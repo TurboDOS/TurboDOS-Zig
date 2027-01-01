@@ -190,7 +190,7 @@ def test_keys(m: Machine, sess: QemuSession) -> None:
     do(sess, "W 11 VER~r~S")
     do(sess, "O 11 1", "<<~07>>")
     do(sess, "W 11 1~S~Q")  # a digit is for the machine's own console
-    do(sess, "O 11 1", "<<~07~07>>")
+    do(sess, "O 11 1", "<<~07|[Can't go to session 1]|~07>>")
     do(sess, "W 11 ~SL~Q")
     do(sess, "O 11 1", "ID  USR", "* 11    0")
     do(sess, "W 11 ~S~C")
@@ -264,8 +264,8 @@ def test_ends(m: Machine, sess: QemuSession) -> None:
     do(sess, "X 11 PTY~g", "Session 2 ready")
     sess.run_cmd("Q")
     expect(sess.run_cmd("SESSION SWITCH 2"), "not found")
-    sess.proc.stdin.write(b"\x132\x11")
-    assert b"[Session" not in sess.wait_for(b"\x07\x07", 5)
+    sess.proc.stdin.write(b"\x132")
+    assert b"[Session" not in sess.wait_for(b"[Can't go to session 2]\r\n0A}", 5)
     # Session 1 ends: the machine's own console needs session 2, and 11 loses it.
     sess.proc.stdin.write(b"SESSION END 1\r")
     sess.wait_for(b"0A}")

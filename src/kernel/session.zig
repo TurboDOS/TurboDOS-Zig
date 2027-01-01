@@ -546,7 +546,9 @@ pub fn attentionProc(_: usize) callconv(.c) void {
 /// request stays open.
 fn handleSessionKey(s: *SessionCtx, key: u8) void {
     switch (key) {
-        '1'...'9' => if (switchByKey(s, key - '0')) return,
+        // A PC's keyboard sends 0 for a 2 when Ctrl is still down.
+        0 => return switchByKey(s, 2),
+        '1'...'9' => return switchByKey(s, key - '0'),
         'D', 'd' => if (conmgr.askToLeave(&s.console)) return,
         'L', 'l' => {
             var buf: [400]u8 = undefined;
@@ -558,13 +560,20 @@ fn handleSessionKey(s: *SessionCtx, key: u8) void {
     conmgr.writeAttention(&s.console, "\x07");
 }
 
-fn switchByKey(from: *SessionCtx, id: SessionId) bool {
-    const to = findById(id) orelse return false;
-    if (to == from or !canHaveUart(to) or !conmgr.canLeaveUart(&from.console)) return false;
-    var buf: [24]u8 = undefined;
-    const banner = std.fmt.bufPrint(&buf, "\r\n[Session {d}]\r\n", .{id}) catch "\r\n";
-    conmgr.switchUart(&to.console, banner);
-    return true;
+/// A session that can't be reached is told in words, as not every screen has a
+/// bell, and the program runs on. So it does after the session's own number.
+fn switchByKey(from: *SessionCtx, id: SessionId) void {
+    const to = findById(id);
+    var buf: [40]u8 = undefined;
+    if (to != from) {
+        if (to != null and canHaveUart(to.?) and conmgr.canLeaveUart(&from.console)) {
+            const banner = std.fmt.bufPrint(&buf, "\r\n[Session {d}]\r\n", .{id}) catch "\r\n";
+            return conmgr.switchUart(&to.?.console, banner);
+        }
+        const why = if (to == null) "No session" else "Can't go to session";
+        conmgr.showAttentionList(&from.console, std.fmt.bufPrint(&buf, "\x07\r\n[{s} {d}]", .{ why, id }) catch "\x07");
+    }
+    conmgr.resumeAfterAttention(&from.console);
 }
 
 /// The list for `L`, in the order of the numbers. `cur` is marked with `*`.

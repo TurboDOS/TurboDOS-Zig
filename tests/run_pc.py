@@ -48,7 +48,7 @@ PORTS = threading.Lock()
 USED = set()
 
 KEYS = {" ": "spc", "\n": "ret", ".": "dot", ":": "shift-semicolon", ";": "semicolon", "/": "slash",
-        "*": "shift-8", "-": "minus", "=": "equal", "_": "shift-minus", "\x13": "ctrl-s", "\x03": "ctrl-c"}
+        "*": "shift-8", "-": "minus", "=": "equal", "_": "shift-minus", "\x13": "ctrl-s", "\x03": "ctrl-c", "\0": "ctrl-2"}
 
 
 def free_ports(n):
@@ -217,6 +217,14 @@ def check(name, image, tmp):
         time.sleep(0.3)
         m.type("\x03")
         m.wait(lambda l: [x for x in l if x][-1].endswith("0A}"), 10)
+        # A session's number after Ctrl-S L, also with Ctrl still down, and one that isn't there.
+        m.run("session new")
+        for keys, at in (("\x13l2", 2), ("\x13l\x131", 1), ("\x13l\0", 2), ("\x131", 1)):
+            m.type(keys)
+            m.wait(lambda l: [x for x in l if x][-1] == "0A}" and [x for x in l if "[Session" in x][-1:] == [f"[Session {at}]"], 10)
+        m.type("\x13l7")
+        m.wait("[No session 7]", 10)
+        m.run("ver")
         if name == "com1":
             with open(os.path.join(work, "com1"), "rb") as f:
                 out = f.read()

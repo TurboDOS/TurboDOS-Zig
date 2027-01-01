@@ -67,7 +67,7 @@ left at.
 - Ctrl-S `D` or Ctrl-] `D` in `tdattach` leaves the console as it is. At the machine's
   keyboard, `D` only rings the bell.
 - Ctrl-S and a digit at the machine's keyboard shows another session there, as always.
-  `tdattach` stays with its own. In `tdattach`, digits ring the bell.
+  `tdattach` stays with its own. In `tdattach`, digits don't switch.
 - Programs wait until `tdattach` has fetched the output. When it hangs, that holds up the
   console for 10 seconds at most.
 - Only one `tdattach` can join a session.

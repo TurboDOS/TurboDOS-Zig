@@ -41,7 +41,7 @@ connection.
   Y goes back to it, and N keeps the new session. With several, it asks for each. Nobody else
   is offered the session. The first thing to see is the line that it was left at. A
   full-screen program must be told to draw its screen again.
-- Ctrl-S Ctrl-C ends a program, as at the console. Digits after Ctrl-S ring the bell.
+- Ctrl-S Ctrl-C ends a program, as at the console. Digits after Ctrl-S don't switch.
 - A session that nobody needs any more takes one of the places. `SESSION` lists the sessions,
   and `SESSION END n` ends one, for its user or a privileged user.
 
