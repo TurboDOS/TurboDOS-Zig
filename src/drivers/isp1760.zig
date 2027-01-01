@@ -370,7 +370,7 @@ fn bulkPtd(slot: usize) usize {
     return ATL_PTDS + (ATL_BULK + slot) * PTD_BYTES;
 }
 
-fn openBulk() ?u8 {
+fn openBulk(_: []const *const usb.Bulk, _: DelayFn) ?u8 {
     for (&bulks, 0..) |*s, i| if (!s.open) {
         s.* = .{ .open = true };
         return @intCast(i);
@@ -440,7 +440,8 @@ fn bulkDone(slot: usize) void {
 }
 
 /// `handleInterrupt` hands over what comes.
-fn openInterrupt(t: Target, endpoint: u4, on_data: usb.DataFn) ?u8 {
+/// Every endpoint is read every 8 ms.
+fn openInterrupt(t: Target, endpoint: u4, _: u8, on_data: usb.DataFn, _: DelayFn) ?u8 {
     const irq = ops.irq.disable();
     defer ops.irq.restore(irq);
     for (&reports, 0..) |*r, i| if (r.on_data == null) {

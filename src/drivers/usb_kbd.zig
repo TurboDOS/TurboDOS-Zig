@@ -43,7 +43,7 @@ fn attach(place: u8, t: usb.Target, config: []const u8) usb.Error!bool {
     var kt = t;
     // The boot report has 8 bytes, but a longer packet has to fit too.
     kt.max_packet = b.max_packet;
-    const pipe = usb.openInterrupt(kt, b.endpoint, onReport) orelse return false;
+    const pipe = usb.openInterrupt(kt, b.endpoint, b.interval, onReport) orelse return false;
     keyboards[place] = .{ .target = t, .interface = b.interface, .pipe = pipe };
     return true;
 }
@@ -58,7 +58,7 @@ fn detach(place: u8) void {
     ops.irq.restore(irq);
 }
 
-const BootKeyboard = struct { interface: u8, endpoint: u4, max_packet: u11 };
+const BootKeyboard = struct { interface: u8, endpoint: u4, max_packet: u11, interval: u8 };
 
 fn findKeyboard(config: []const u8) ?BootKeyboard {
     var interface: ?u8 = null;
@@ -70,7 +70,7 @@ fn findKeyboard(config: []const u8) ?BootKeyboard {
         } else if (d[1] == 5 and d.len >= 7 and interface != null) {
             const size = std.mem.readInt(u16, d[4..6], .little) & 0x7FF;
             if (d[2] & 0x80 != 0 and d[3] & 3 == 3 and size >= 3 and size <= usb.MAX_INTERRUPT)
-                return .{ .interface = interface.?, .endpoint = @truncate(d[2]), .max_packet = @intCast(size) };
+                return .{ .interface = interface.?, .endpoint = @truncate(d[2]), .max_packet = @intCast(size), .interval = d[6] };
         }
     }
     return null;
@@ -108,7 +108,7 @@ test "the keyboard among the interfaces of a device" {
         9, 0x21, 0x11, 1, 0, 1, 0x22, 65, 0,
         7, 5,    0x82, 3, 8, 0, 10,
     };
-    try std.testing.expectEqual(BootKeyboard{ .interface = 1, .endpoint = 2, .max_packet = 8 }, findKeyboard(&config).?);
+    try std.testing.expectEqual(BootKeyboard{ .interface = 1, .endpoint = 2, .max_packet = 8, .interval = 10 }, findKeyboard(&config).?);
     try std.testing.expectEqual(null, findKeyboard(config[0..34]));
     try std.testing.expectEqual(null, findKeyboard(&.{ 9, 4, 0 }));
 }

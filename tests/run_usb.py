@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""USB on a PC (USBXHC) and the FAT stick that starts it, in QEMU.
+
+    tests/run_usb.py [--no-build] [CHECK ...]       CHECK: drives hs own loader
+
+drives  the image of `zig build stick` starts the PC. Files go to a second stick
+        and back, a stick is changed while the system runs, and a keyboard behind
+        a hub types.
+hs      the same with ports for high speed only.
+own     a FAT32 stick that somebody else has formatted gets the loader and
+        OSMASTER.SYS, in many pieces. TurboDOS then writes a new OSMASTER.SYS to
+        it. A serial adapter sends back what it gets.
+loader  what the loader says when there is nothing it can start.
+Needs mtools, dosfstools and sfdisk. Environment: TDFSD_BIN.
+"""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import run_pc
+
+BIN = os.path.join(run_pc.ROOT, "zig-out", "bin")
+IMAGE = os.path.join(BIN, "tdos-pc.img")
+SYSTEM = os.path.join(BIN, "OSMASTER.SYS")
+SECTOR = 512
+BIG = bytes(i * 7 + (i >> 8) & 0xFF for i in range(1_500_000))
+os.environ["MTOOLS_SKIP_CHECK"] = "1"
+
+
+def sh(*args):
+    return subprocess.run(args, check=True, capture_output=True, text=True).stdout
+
+
+def make_stick(path, megabytes, start, kind):
+    """One active partition with a file system, and no loader."""
+    with open(path, "wb") as f:
+        f.truncate(megabytes << 20)
+    subprocess.run(["sfdisk", "-q", path], input=f"start={start},type={kind},bootable\n", text=True, check=True, capture_output=True)
+    sectors = (megabytes << 20) // SECTOR - start
+    sh("mformat", "-i", f"{path}@@{start * SECTOR}", *(["-F"] if kind == "c" else []), "-T", str(sectors), "::")
+    return f"{path}@@{start * SECTOR}"
+
+
+def add_loader(path):
+    """What README.md does with dd: all but the partition table."""
+    with open(IMAGE, "rb") as f, open(path, "r+b") as out:
+        loader = f.read(16 * SECTOR)
+        out.write(loader[:440])
+        out.seek(SECTOR)
+        out.write(loader[SECTOR:])
+
+
+def check_fat(path, start, work):
+    part = os.path.join(work, "part")
+    with open(path, "rb") as f, open(part, "wb") as out:
+        f.seek(start * SECTOR)
+        shutil.copyfileobj(f, out)
+    r = subprocess.run(["fsck.fat", "-n", part], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return part
+
+
+def shutdown(m):
+    m.type("shutdown\n")
+    m.qemu.wait(timeout=20)
+
+
+def drives(name, work, controller):
+    fat = os.path.join(work, "second.img")
+    make_stick(fat, 64, 2048, "6")
+    third = os.path.join(work, "third.img")
+    sh("mcopy", "-i", make_stick(third, 32, 2048, "6"), run_pc.__file__, "::THIRD.TXT")
+    run_pc.MACHINES[name] = [
+        "-machine", "q35", "-m", "1024", "-device", controller + ",id=x", *run_pc.STICK,
+        "-device", "usb-storage,drive=s,bus=x.0,port=1,bootindex=1",
+        "-drive", f"if=none,id=f,format=raw,file={fat}", "-device", "usb-storage,drive=f,bus=x.0,port=2,id=second",
+        "-device", "usb-hub,bus=x.0,port=3", "-device", "usb-kbd,bus=x.0,port=3.1", *run_pc.NO_COM1]
+    m = run_pc.Machine(name, work, IMAGE)
+    try:
+        with open(os.path.join(m.drive, "BIG.DAT"), "wb") as f:
+            f.write(BIG)
+        m.wait("0A}", 60)
+        time.sleep(3)
+        usb = m.monitor("info usb")
+        # QEMU gives keys to the USB keyboard once the system has set it up.
+        assert "Port 3.1" in usb and "Keyboard" in usb, usb
+        m.run("copy big.dat l:", 60)
+        m.run("copy l:big.dat l:two.dat", 60)
+        m.run("copy l:two.dat a:back.dat", 60)
+        with open(os.path.join(m.drive, "BACK.DAT"), "rb") as f:
+            assert f.read(len(BIG)) == BIG, "the copy differs"
+        m.run("delete l:big.dat")
+        m.run("dir k:")
+        assert any("OSMASTER.SYS" in l for l in m.screen()), m.screen()
+        m.command("device_del", id="second")
+        time.sleep(1.5)
+        m.type("dir l:\n")
+        m.wait("Not Ready Error, Drive L")
+        m.type("a")
+        m.wait(lambda l: [x for x in l if x][-1].endswith("0A}"))
+        m.monitor(f"drive_add 0 if=none,id=t,format=raw,file={third}")
+        m.command("device_add", driver="usb-storage", drive="t", bus="x.0", port="4", id="third")
+        time.sleep(2.5)
+        m.run("dir l:")
+        assert any("THIRD " in l for l in m.screen()), m.screen()
+        shutdown(m)
+        part = check_fat(fat, 2048, work)
+        listing = sh("mdir", "-b", "-i", part, "::")
+        assert "TWO.DAT" in listing and "BIG.DAT" not in listing, listing
+        got = os.path.join(work, "two")
+        sh("mcopy", "-i", part, "::TWO.DAT", got)
+        with open(got, "rb") as f:
+            assert f.read(len(BIG)) == BIG, "the file on the stick differs"
+        with open(m.img, "rb") as f:
+            assert f.read() == m.before, "the boot stick has changed"
+        return "keyboard behind a hub, files to a stick and back, change of a stick"
+    finally:
+        m.close()
+
+
+def own(name, work):
+    start = 8192
+    stick = os.path.join(work, "own.img")
+    part = make_stick(stick, 300, start, "c")
+    # Holes of one cluster each, so that the system is in pieces.
+    small = os.path.join(work, "small")
+    os.makedirs(small)
+    for i in range(400):
+        with open(os.path.join(small, f"S{i:03}"), "wb") as f:
+            f.write(bytes(4096))
+    sh("mcopy", "-i", part, *[os.path.join(small, f) for f in sorted(os.listdir(small))], "::")
+    full = os.path.join(work, "full")
+    with open(full, "wb") as f:  # the rest, so that only the holes are free
+        f.write(bytes(int(sh("mdir", "-i", part, "::").split("bytes free")[0].split("\n")[-1].replace(" ", ""))))
+    sh("mcopy", "-i", part, full, "::FULL")
+    sh("mdel", "-i", part, *[f"::S{i:03}" for i in range(0, 400, 2)])
+    sh("mcopy", "-i", part, SYSTEM, "::OSMASTER.SYS")
+    pieces = sh("mshowfat", "-i", part, "::OSMASTER.SYS").count("<")
+    assert pieces > 50, f"only {pieces} pieces"
+    sh("mdel", "-i", part, "::FULL")
+    add_loader(stick)
+
+    # A serial adapter whose other end sends everything back.
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(os.path.join(work, "ser"))
+    server.listen(1)
+
+    def echo():
+        c, _ = server.accept()
+        while data := c.recv(4096):
+            c.sendall(data)
+    threading.Thread(target=echo, daemon=True).start()
+    run_pc.MACHINES[name] = [
+        "-machine", "pc", "-m", "512", "-device", "qemu-xhci,id=x", *run_pc.STICK,
+        "-device", "usb-storage,drive=s,bus=x.0,port=1,bootindex=1", "-chardev", f"socket,id=c,path={work}/ser",
+        "-device", "usb-serial,chardev=c,bus=x.0,port=3", *run_pc.NO_COM1]
+    m = run_pc.Machine(name, work, stick)
+    try:
+        shutil.copy(SYSTEM, m.drive)
+        m.wait("0A}", 60)
+        time.sleep(3)
+        m.run("COMTST LOOP 0 1000", 30)
+        assert any("ALL 4096 CAME BACK" in l for l in m.screen()), m.screen()
+        m.type("copy osmaster.sys k:\n")
+        m.wait("(y/n)?")
+        m.type("y")
+        m.wait("copied to 0K:OSMASTER.SYS")
+        time.sleep(1)
+        shutdown(m)
+        new = check_fat(m.img, start, work)
+        got = os.path.join(work, "got")
+        sh("mcopy", "-i", new, "::OSMASTER.SYS", got)
+        with open(got, "rb") as f, open(SYSTEM, "rb") as g:
+            assert f.read() == g.read(), "the new system differs"
+    finally:
+        m.close()
+    # Does the PC start from what TurboDOS wrote?
+    again = os.path.join(work, "again")
+    os.makedirs(again)
+    run_pc.MACHINES[name] = run_pc.MACHINES["xhci"]
+    m2 = run_pc.Machine(name, again, m.img)
+    try:
+        m2.wait("0A}", 60)
+        shutdown(m2)
+    finally:
+        m2.close()
+    return f"system in {pieces} pieces on FAT32, serial adapter, new system written by TurboDOS and started"
+
+
+def loader(name, work):
+    def case(label, message, prepare):
+        folder = os.path.join(work, label)
+        os.makedirs(folder)
+        stick = os.path.join(folder, "s.img")
+        prepare(stick)
+        add_loader(stick)
+        key = f"{name}-{label}"
+        run_pc.MACHINES[key] = run_pc.MACHINES["disk"]
+        m = run_pc.Machine(key, folder, stick)
+        try:
+            m.wait(message, 20)
+        finally:
+            m.close()
+
+    def no_file(stick):
+        make_stick(stick, 32, 2048, "6")
+
+    def short(stick):
+        cut = stick + ".sys"
+        with open(SYSTEM, "rb") as f, open(cut, "wb") as out:
+            out.write(f.read(100_000))
+        sh("mcopy", "-i", make_stick(stick, 32, 2048, "6"), cut, "::OSMASTER.SYS")
+
+    def other(stick):
+        sh("mcopy", "-i", make_stick(stick, 32, 2048, "6"), run_pc.__file__, "::OSMASTER.SYS")
+
+    def no_fat(stick):
+        make_stick(stick, 32, 2048, "6")
+        with open(stick, "r+b") as f:
+            f.seek(2048 * SECTOR)
+            f.write(bytes(SECTOR))
+    case("nofile", "No OSMASTER.SYS in the root", no_file)
+    case("short", "is not a system for this loader, or not complete", short)
+    case("other", "is not a system for this loader, or not complete", other)
+    case("nofat", "No partition with FAT16 or FAT32", no_fat)
+    return "no file, a file cut short, another file, no file system"
+
+
+CHECKS = {
+    "drives": lambda n, w: drives(n, w, "qemu-xhci"),
+    "hs": lambda n, w: drives(n, w, "nec-usb-xhci,p3=0"),
+    "own": own,
+    "loader": loader,
+}
+
+
+def main():
+    args = sys.argv[1:]
+    names = [a for a in args if a != "--no-build"] or list(CHECKS)
+    if any(n not in CHECKS for n in names):
+        raise SystemExit(__doc__)
+    if "--no-build" not in args:
+        subprocess.run([run_pc.ZIG, "build", "install", "stick", "-Dgen=sys/PCSLV.GEN"], cwd=run_pc.ROOT, check=True)
+    failed = False
+    with tempfile.TemporaryDirectory(prefix="tdos-usb-") as tmp, ThreadPoolExecutor(4) as pool:
+        jobs = []
+        for n in names:
+            os.makedirs(os.path.join(tmp, n))
+            jobs.append((n, pool.submit(CHECKS[n], n, os.path.join(tmp, n))))
+        for n, job in jobs:
+            try:
+                print(f"  [{n}] {job.result()} PASS", flush=True)
+            except Exception as e:  # report every check
+                failed = True
+                print(f"  [{n}] FAILED: {type(e).__name__}: {e} {getattr(e, 'stderr', '') or ''}", flush=True)
+    if failed:
+        raise SystemExit("USB: some checks FAILED")
+    print("=== USB: all checks passed")
+
+
+if __name__ == "__main__":
+    main()

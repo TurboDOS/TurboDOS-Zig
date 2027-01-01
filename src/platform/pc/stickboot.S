@@ -1,27 +1,38 @@
 /*
  * Starts TurboDOS-Zig from a USB stick (or any disk) on a PC with a BIOS.
  *
- * Sector 0 is the boot sector with a partition table, sectors 1 to 6 the rest
- * of this loader, and from sector KERNEL_LBA the kernel as it lies in memory
- * from 1 MiB (tools/mkstick.zig puts them together). The loader only reads, and
- * only from the drive that the BIOS started. It hands the kernel what QEMU's
+ * Sector 0 is the boot sector with a partition table, and sectors 1 to 15 are the
+ * rest of this loader, in front of the first partition: so it stays when that is
+ * formatted. The system is the file OSMASTER.SYS in the root directory of the
+ * active partition (or of the first one with FAT), which is FAT16 or FAT32.
+ * tools/mkstick.zig makes that file and a stick with it. The loader only reads,
+ * and only from the drive that the BIOS started. It hands the kernel what QEMU's
  * `-kernel` does: 32-bit protected mode, and a PVH start-info block in %ebx
  * with the BIOS's memory map (see boot.S and pvh.zig).
  *
- *   0x07C00  this code            0x09000  start-info block, memory map
- *   0x10000  the kernel, until it is copied to 1 MiB (at most 512 KB)
+ *   0x01000  start-info block, memory map       0x02000  a sector of the FAT
+ *   0x02200  a sector of a directory            0x07C00  this code
+ *   0x10000  the file, until the kernel is copied to 1 MiB (at most 512 KB)
  */
 #define STACK           0x7C00
 #define STAGE2          0x7E00
-#define STAGE2_SECTORS  6
-#define INFO            0x9000
-#define MEMMAP          0x9100
+#define STAGE2_SECTORS  15
+#define INFO            0x1000
+#define MEMMAP          0x1100
+#define FATBUF          0x2000
+#define DIRBUF          0x2200
+#define PARTITIONS      0x7DBE
 #define MAX_REGIONS     64
 #define LOAD_SEG        0x1000
 #define LOAD_END_KB     576             /* 0x90000 */
 #define KERNEL_PHYS     0x100000
-#define KERNEL_LBA      2048            /* also in tools/mkstick.zig */
 #define CHUNK           64              /* sectors: 32 KB, never across 64 KB */
+#define MAX_SECTORS     1024
+/* In front of the kernel in the file, one sector: also in tools/mkstick.zig. */
+#define HEADER          (LOAD_SEG << 4)
+#define KERNEL_BYTES    (HEADER + 4)    /* in the file */
+#define KERNEL_MEM      (HEADER + 8)    /* in memory: the rest is zero */
+#define KERNEL_ENTRY    (HEADER + 12)
 
 .section .text, "ax", @progbits
 .code16
@@ -150,25 +161,12 @@ msg_disk:
 .set DISK_DIGITS, . - msg_disk
     .asciz  "xx from the stick.\r\n"
 
-    /* The partition table: some BIOSes start a stick only if one is there.
-       One active partition with the kernel, of a type that no system opens.
-       mkstick.zig fills in its size. */
+    /* The partition table. mkstick.zig fills it in. */
     .org    0x1BE
-    .byte   0x80, 0xFE, 0xFF, 0xFF, 0xDA, 0xFE, 0xFF, 0xFF
-    .long   KERNEL_LBA, 0
     .org    0x1FE
     .word   0xAA55
 
 /* ---- sector 1 ---- */
-    /* mkstick.zig fills these in. */
-    .ascii  "TDZB"
-kernel_bytes:
-    .long   0                       /* in the image */
-kernel_mem:
-    .long   0                       /* in memory: the rest is zero */
-kernel_entry:
-    .long   0
-
 stage2:
     /* A 64-bit CPU, with the execute-disable bit that the kernel uses? */
     movl    $0x80000000, %eax
@@ -192,32 +190,9 @@ stage2:
 
     call    memory_map
 
-    /* Read the kernel, 32 KB at a time. */
-    movw    $0, dap_offset
-    movw    $LOAD_SEG, dap_segment
-    movl    $KERNEL_LBA, dap_lba
-    movl    kernel_bytes, %eax
-    addl    $511, %eax
-    shrl    $9, %eax
-    movl    %eax, sectors_left
-1:
-    movl    sectors_left, %eax
-    testl   %eax, %eax
-    jz      3f
-    cmpl    $CHUNK, %eax
-    jbe     2f
-    movl    $CHUNK, %eax
-2:
-    movw    %ax, dap_count
-    call    read
-    movzwl  dap_count, %eax
-    subl    %eax, sectors_left
-    addl    %eax, dap_lba
-    addw    $CHUNK * 32, dap_segment
-    movw    $msg_dot, %si
-    call    puts
-    jmp     1b
-3:
+    call    find_volume
+    call    find_file
+    call    read_file
     call    a20_on
 
     cli
@@ -226,6 +201,266 @@ stage2:
     orl     $1, %eax
     movl    %eax, %cr0
     ljmpl   $0x08, $protected
+
+/* One sector, number %eax, to %di. */
+read_sector:
+    movw    $1, dap_count
+    movw    %di, dap_offset
+    movw    $0, dap_segment
+    movl    %eax, dap_lba
+    jmp     read
+
+/* The active partition, or the first one, with a type of FAT. */
+find_volume:
+    movw    $PARTITIONS, %si
+    movw    $4, %cx
+    xorw    %bx, %bx
+1:
+    movb    4(%si), %al
+    movw    $fat_types, %di
+2:
+    cmpb    $0, (%di)
+    je      4f
+    cmpb    (%di), %al
+    je      3f
+    incw    %di
+    jmp     2b
+3:
+    testb   $0x80, (%si)
+    jnz     5f
+    testw   %bx, %bx
+    jnz     4f
+    movw    %si, %bx
+4:
+    addw    $16, %si
+    loop    1b
+    movw    %bx, %si
+    testw   %si, %si
+    jnz     5f
+    movw    $msg_volume, %si
+    jmp     fail
+5:
+    movl    8(%si), %ebp            /* its first sector */
+    movl    %ebp, %eax
+    movw    $DIRBUF, %di
+    call    read_sector
+
+    movw    $msg_volume, %si
+    cmpw    $0xAA55, DIRBUF + 510
+    jne     fail
+    cmpw    $512, DIRBUF + 11
+    jne     fail
+    movzbl  DIRBUF + 13, %eax
+    testl   %eax, %eax
+    jz      fail
+    movl    %eax, cluster_sectors
+    movzwl  DIRBUF + 14, %eax
+    addl    %eax, %ebp
+    movl    %ebp, fat_start
+    movzwl  DIRBUF + 22, %eax       /* 0: FAT32 */
+    testl   %eax, %eax
+    jnz     6f
+    incw    is_fat32
+    movl    DIRBUF + 44, %eax
+    movl    %eax, cluster
+    movl    DIRBUF + 36, %eax
+6:
+    movzbl  DIRBUF + 16, %ecx
+    mull    %ecx
+    addl    %eax, %ebp
+    movl    %ebp, root_start
+    movzwl  DIRBUF + 17, %eax
+    shrl    $4, %eax
+    movl    %eax, root_sectors
+    addl    %eax, %ebp
+    movl    %ebp, data_start
+    cmpw    $0, is_fat32
+    jne     7f
+
+    movzwl  DIRBUF + 19, %eax       /* FAT12 has less than 4085 clusters */
+    testl   %eax, %eax
+    jnz     8f
+    movl    DIRBUF + 32, %eax
+8:
+    addl    DIRBUF + 28, %eax
+    subl    %ebp, %eax
+    xorl    %edx, %edx
+    divl    cluster_sectors
+    cmpl    $4085, %eax
+    jb      fail
+7:
+    ret
+
+/* Leaves the file's first cluster in `cluster`, and its size. */
+find_file:
+    cmpw    $0, is_fat32
+    jne     2f
+    movl    root_start, %ebx
+    movl    root_sectors, %ebp
+    call    search
+    jmp     no_file
+2:
+    call    cluster_start           /* the root directory is a chain */
+    movl    %eax, %ebx
+    movl    cluster_sectors, %ebp
+    call    search
+    call    next_cluster
+    jnc     2b
+no_file:
+    movw    $msg_file, %si
+    jmp     fail
+
+/* Looks in %ebp sectors from %ebx. Returns to find_file's caller if it is there. */
+search:
+    movl    %ebx, %eax
+    movw    $DIRBUF, %di
+    call    read_sector
+    movw    $DIRBUF, entry
+1:
+    movw    entry, %di
+    cmpb    $0, (%di)               /* the end of the directory */
+    je      no_file
+    testb   $0x18, 11(%di)          /* a label, a directory, part of a long name */
+    jnz     2f
+    movw    $file_name, %si
+    movw    $11, %cx
+    repe cmpsb
+    je      3f
+2:
+    addw    $32, entry
+    cmpw    $DIRBUF + 512, entry
+    jb      1b
+    incl    %ebx
+    decl    %ebp
+    jnz     search
+    ret
+3:
+    popw    %ax
+    movw    entry, %di
+    movw    20(%di), %ax
+    cmpw    $0, is_fat32
+    jne     4f
+    xorw    %ax, %ax
+4:
+    shll    $16, %eax
+    movw    26(%di), %ax
+    movl    %eax, cluster
+    movl    28(%di), %eax
+    movl    %eax, file_size
+    ret
+
+/* The first sector of `cluster` to %eax. */
+cluster_start:
+    movl    cluster, %eax
+    subl    $2, %eax
+    jb      bad_chain
+    mull    cluster_sectors
+    addl    data_start, %eax
+    ret
+bad_chain:
+    movw    $msg_chain, %si
+    jmp     fail
+
+/* Follows the FAT. Carry: that was the last one. */
+next_cluster:
+    movl    cluster, %eax
+    movw    $7, %cx
+    cmpw    $0, is_fat32
+    jne     1f
+    incw    %cx
+1:
+    movl    %eax, %edx
+    shrl    %cl, %eax
+    addl    fat_start, %eax
+    cmpl    fat_cached, %eax
+    je      2f
+    movl    %eax, fat_cached
+    pushl   %edx
+    movw    $FATBUF, %di
+    call    read_sector
+    popl    %edx
+2:
+    movw    %dx, %bx
+    cmpw    $0, is_fat32
+    jne     3f
+    andw    $255, %bx
+    addw    %bx, %bx
+    movzwl  FATBUF(%bx), %eax
+    cmpl    $0xFFF8, %eax
+    jmp     4f
+3:
+    andw    $127, %bx
+    shlw    $2, %bx
+    movl    FATBUF(%bx), %eax
+    andl    $0x0FFFFFFF, %eax
+    cmpl    $0x0FFFFFF8, %eax
+4:
+    movl    %eax, cluster
+    cmc
+    ret
+
+read_file:
+    movl    file_size, %eax
+    movw    $msg_system, %si
+    cmpl    $MAX_SECTORS * 512, %eax
+    ja      fail
+    addl    $511, %eax
+    shrl    $9, %eax
+    jz      fail
+    movl    %eax, sectors_left
+1:
+    call    cluster_start
+    movl    %eax, next_lba
+    movl    cluster_sectors, %ebp
+2:
+    /* As much as is left of the cluster, of the file, and of 32 KB in memory. */
+    movl    $CHUNK, %eax
+    movl    sectors_done, %ecx
+    andl    $CHUNK - 1, %ecx
+    subl    %ecx, %eax
+    cmpl    %ebp, %eax
+    jbe     3f
+    movl    %ebp, %eax
+3:
+    cmpl    sectors_left, %eax
+    jbe     4f
+    movl    sectors_left, %eax
+4:
+    movw    %ax, dap_count
+    movl    next_lba, %ecx
+    movl    %ecx, dap_lba
+    movw    $0, dap_offset
+    movl    sectors_done, %ecx
+    shll    $5, %ecx
+    addw    $LOAD_SEG, %cx
+    movw    %cx, dap_segment
+    pushl   %eax
+    call    read
+    popl    %eax
+    addl    %eax, next_lba
+    addl    %eax, sectors_done
+    subl    %eax, %ebp
+    subl    %eax, sectors_left
+    jz      5f
+    testl   %ebp, %ebp
+    jnz     2b
+    movw    $msg_dot, %si
+    call    puts
+    call    next_cluster
+    jnc     1b
+    jmp     bad_chain
+5:
+    /* All of a file that mkstick.zig has made? */
+    movw    $LOAD_SEG, %ax
+    movw    %ax, %fs
+    movw    $msg_system, %si
+    cmpl    $0x425A4454, %fs:0      /* "TDZB" */
+    jne     fail
+    movl    %fs:4, %eax
+    addl    $512, %eax
+    cmpl    file_size, %eax
+    jne     fail
+    ret
 
 /* The BIOS's memory map, in the layout of PVH: 24 bytes for each region. */
 memory_map:
@@ -292,12 +527,12 @@ protected:
     movw    %ax, %gs
     movl    $STACK, %esp
     cld
-    movl    $(LOAD_SEG << 4), %esi
+    movl    $(HEADER + 512), %esi
     movl    $KERNEL_PHYS, %edi
-    movl    kernel_bytes, %ecx
+    movl    KERNEL_BYTES, %ecx
     rep movsb
-    movl    kernel_mem, %ecx
-    subl    kernel_bytes, %ecx
+    movl    KERNEL_MEM, %ecx
+    subl    KERNEL_BYTES, %ecx
     xorl    %eax, %eax
     rep stosb
 
@@ -310,7 +545,7 @@ protected:
     movl    regions, %eax
     movl    %eax, INFO + 48
     movl    $INFO, %ebx
-    jmpl    *kernel_entry
+    jmpl    *KERNEL_ENTRY
 
 .balign 8
 gdt:
@@ -324,9 +559,46 @@ regions:
     .long   0
 sectors_left:
     .long   0
+sectors_done:
+    .long   0
+next_lba:
+    .long   0
+cluster:
+    .long   0
+cluster_sectors:
+    .long   0
+fat_start:
+    .long   0
+fat_cached:
+    .long   0
+root_start:
+    .long   0
+root_sectors:
+    .long   0
+data_start:
+    .long   0
+file_size:
+    .long   0
+is_fat32:
+    .word   0
+entry:
+    .word   0
+
+fat_types:
+    .byte   0x04, 0x06, 0x0B, 0x0C, 0x0E, 0
+file_name:
+    .ascii  "OSMASTERSYS"
 
 msg_dot:
     .asciz  "."
+msg_volume:
+    .asciz  "\r\nNo partition with FAT16 or FAT32 on the stick.\r\n"
+msg_file:
+    .asciz  "\r\nNo OSMASTER.SYS in the root directory.\r\n"
+msg_chain:
+    .asciz  "\r\nThe FAT of the stick is damaged.\r\n"
+msg_system:
+    .asciz  "\r\nOSMASTER.SYS is not a system for this loader, or not complete.\r\n"
 msg_cpu:
     .asciz  "\r\nThis needs a 64-bit CPU.\r\n"
 msg_nx:

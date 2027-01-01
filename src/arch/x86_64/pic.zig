@@ -38,6 +38,12 @@ pub fn enableIrq(irq: u32) void {
     writeMask();
 }
 
+pub fn disableIrq(irq: u32) void {
+    if (irq > 15) return;
+    mask |= @as(u16, 1) << @as(u4, @intCast(irq));
+    writeMask();
+}
+
 /// IRQ 7 and 15 also appear when a request vanishes. Those are not in service
 /// and must not be acknowledged (the first PIC still wants its EOI for 15).
 pub fn isSpurious(irq: usize) bool {

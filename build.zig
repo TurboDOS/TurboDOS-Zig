@@ -21,6 +21,7 @@ const GenConfig = struct {
     has_conuart: bool = false,
     has_convga: bool = false,
     has_usbisp: bool = false,
+    has_usbxhc: bool = false,
     has_usbmgr: bool = false,
     has_kbdusb: bool = false,
     has_kbdps2: bool = false,
@@ -151,6 +152,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_convga = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "USBISP")) {
                 cfg.has_usbisp = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "USBXHC")) {
+                cfg.has_usbxhc = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "USBMGR")) {
                 cfg.has_usbmgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "KBDUSB")) {
@@ -207,7 +210,9 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if ((cfg.arch.? == .x86_64) != (cfg.platform.? == .pc)) std.process.fatal("{s}: ARCH_X86_64 and PLAT_PC go together", .{gen_path});
     if (cfg.has_lod386 and cfg.arch.? != .x86_64) std.process.fatal("{s}: LOD386 needs ARCH_X86_64", .{gen_path});
     if (cfg.has_socmgr and !cfg.has_netfrm) std.process.fatal("{s}: SOCMGR needs NETFRM", .{gen_path});
-    if (cfg.has_usbmgr != cfg.has_usbisp) std.process.fatal("{s}: USBMGR and its host controller USBISP go together", .{gen_path});
+    if (cfg.has_usbmgr != (cfg.has_usbisp or cfg.has_usbxhc)) std.process.fatal("{s}: USBMGR and a host controller, USBISP or USBXHC, go together", .{gen_path});
+    if (cfg.has_usbxhc and cfg.platform.? != .pc) std.process.fatal("{s}: USBXHC needs PLAT_PC", .{gen_path});
+    if (cfg.has_dskusb and cfg.has_disk_virtio) std.process.fatal("{s}: DSKUSB and DISK_VIRTIO don't go together yet", .{gen_path});
     if (cfg.has_comusb and !cfg.has_usbmgr) std.process.fatal("{s}: COMUSB needs USBMGR", .{gen_path});
     if (cfg.has_comuart and cfg.platform.? == .pano_g1) std.process.fatal("{s}: COMUART needs PLAT_PC or PLAT_QEMU_VIRT", .{gen_path});
     if (cfg.has_dskusb and !cfg.has_usbmgr) std.process.fatal("{s}: DSKUSB needs USBMGR", .{gen_path});
@@ -255,8 +260,10 @@ fn addStick(b: *std.Build, kernel: *std.Build.Step.Compile) void {
     const run = b.addRunArtifact(mkstick);
     run.addArtifactArg(loader);
     run.addArtifactArg(kernel);
+    const system = run.addOutputFileArg("OSMASTER.SYS");
     const image = run.addOutputFileArg("tdos-pc.img");
-    const step = b.step("stick", "Make tdos-pc.img, a USB stick that starts the PC kernel");
+    const step = b.step("stick", "Make OSMASTER.SYS, the PC kernel as a file, and tdos-pc.img, a USB stick that starts it");
+    step.dependOn(&b.addInstallBinFile(system, "OSMASTER.SYS").step);
     step.dependOn(&b.addInstallBinFile(image, "tdos-pc.img").step);
 }
 
@@ -267,6 +274,8 @@ pub fn build(b: *std.Build) void {
     const test_link = b.option(bool, "test_link", "Build Step 1.3 link_v3/virtio-net self-test kernel") orelse false;
     const test_netreq = b.option(bool, "test_netreq", "Build Step 1.4 network request self-test kernel") orelse false;
     const test_blk = b.option(bool, "test_blk", "Build Phase 2a VirtIO block self-test kernel") orelse false;
+
+    const trace_usb = b.option(bool, "trace_usb", "PC: show each step of the USB start, and a heartbeat in the corner of the screen") orelse false;
 
     const gen_src = readBuildInputFile(b, gen_path);
     const gen_cfg = parseGen(gen_src, gen_path);
@@ -362,6 +371,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_rndmgr", gen_cfg.has_rndmgr);
     opts.addOption(bool, "has_usrsup", gen_cfg.has_usrsup);
     opts.addOption(bool, "test_dspchr", test_dspchr);
+    opts.addOption(bool, "trace_usb", trace_usb);
     opts.addOption(bool, "test_link", test_link);
     opts.addOption(bool, "test_netreq", test_netreq);
     opts.addOption(bool, "test_blk", test_blk);
@@ -784,6 +794,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const xhci_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/xhci.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const i8042_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/i8042.zig"),
@@ -1173,6 +1190,12 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(i8042_tests).step);
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_msc_tests.step);
+    test_step.dependOn(&b.addRunArtifact(xhci_tests).step);
+    const ehci_off_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/drivers/ehci_off.zig"),
+        .target = b.graph.host,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(ehci_off_tests).step);
     test_step.dependOn(&b.addRunArtifact(usb_serial_tests).step);
     test_step.dependOn(&b.addRunArtifact(uart_comm_tests).step);
     test_step.dependOn(&b.addRunArtifact(pci_serial_tests).step);

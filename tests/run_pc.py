@@ -70,7 +70,7 @@ class Machine:
         self.drive = os.path.join(work, "A")
         os.makedirs(self.drive)
         os.makedirs(os.path.join(work, "sys"))
-        bindir = os.path.dirname(image)
+        bindir = os.path.join(ROOT, "zig-out", "bin")
         for f in os.listdir(bindir):
             if f.endswith(".X64"):
                 shutil.copy2(os.path.join(bindir, f), self.drive)
