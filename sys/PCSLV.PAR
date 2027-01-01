@@ -1,7 +1,7 @@
 ; PCSLV.PAR - TurboDOS-Zig slave on a real PC, parameters
 AUTUSR = 0x80		; no logon, user 0, privileged
 COMPAT = 0x80		; permissive file sharing (FIFO mode)
-SRHDRV = 0xFF		; search system drive for commands
+SRHDRV = 1		; search drive A: for commands (0xFF: the stick it started from)
 ATNCHR = 0x13		; attention character (CTRL-S)
 DEFDID = (0x0101)	; default destination ID (master)
 NMBCKT = 1		; 1 network circuit
@@ -23,4 +23,4 @@ QUEAST = 0x80,(0x0101)	; A: = remote queue 0 on 0x0101
 COMAST = 0,(COMDRA)	; comm channel 0 = first USB serial adapter
 	 1,(COMDRA)	; comm channel 1 = second one
 TPAMB = 1024		; a program may use up to 1024 MB, and takes only what it touches
-; SVCFN = 0,"SERVICES","SYS"	; starts the services in SERVICES.SYS (docs/TURBODOS_ZIG_SERVICES.md)
+; SVCFN = 0,"SERVICES","SYS"	; starts the services in SERVICES.SYS on the stick, 1: on A: (docs/TURBODOS_ZIG_SERVICES.md)

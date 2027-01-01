@@ -28,6 +28,7 @@ const session = if (builtin.is_test) struct {} else @import("session.zig");
 const logon = if (builtin.is_test) struct {} else @import("logon.zig");
 const svcmgr = if (builtin.is_test) struct {} else @import("svcmgr.zig");
 const svctab = @import("svctab.zig");
+const sysdsk = if (builtin.is_test) struct {} else @import("sysdsk.zig");
 const autlod = if (builtin.is_test) struct {} else @import("autlod.zig");
 
 pub const MAX_SAVED_LINES: usize = 16;
@@ -566,6 +567,16 @@ fn openCommandFile(fcb: *[36]u8, types: []const [3]u8, search_drv: ?u8, cur_drv:
     return 0xFF;
 }
 
+/// The second drive for commands, 0 is A. Asked for only when the current drive doesn't
+/// have the command, because the system disk may not be known yet.
+fn searchDrive(number: u8) ?u8 {
+    return switch (number) {
+        0xFF => sysdsk.drive(),
+        1...16 => number - 1,
+        else => null,
+    };
+}
+
 noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     var parsed = parseFcb(cmd) catch {
         conmgr.writeStr(cmd);
@@ -584,19 +595,13 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     const cur_drv = osntry.currentDrive() catch 0;
     const cfg = sysgen_par.readConfig();
     const srhdrv = if (netreq.currentSession()) |log| log.srhdrv else |_| 0;
-    const srh_1based: u8 = if (srhdrv == 0xFF)
-        1
-    else if (srhdrv <= 16)
-        srhdrv
-    else
-        0;
 
     var types: []const [3]u8 = &default_types;
     if (!std.mem.eql(u8, parsed.fcb[9..12], "   ")) types = &.{parsed.fcb[9..12].*};
 
     var open_rc = try openCommandFile(&parsed.fcb, types, null, cur_drv);
-    if (open_rc != 0 and !parsed.has_drive and srh_1based != 0) {
-        open_rc = try openCommandFile(&parsed.fcb, types, srh_1based - 1, cur_drv);
+    if (open_rc != 0 and !parsed.has_drive) {
+        if (searchDrive(srhdrv)) |drv| open_rc = try openCommandFile(&parsed.fcb, types, drv, cur_drv);
     }
 
     if (open_rc != 0) {
@@ -616,8 +621,8 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         parsed.fcb = @splat(0);
         @memcpy(parsed.fcb[1..9], "EMU86   ");
         open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], null, cur_drv);
-        if (open_rc != 0 and srh_1based != 0) {
-            open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], srh_1based - 1, cur_drv);
+        if (open_rc != 0) {
+            if (searchDrive(srhdrv)) |drv| open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], drv, cur_drv);
         }
         if (open_rc != 0) {
             conmgr.writeStr(cmd);
