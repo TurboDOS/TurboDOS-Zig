@@ -50,6 +50,19 @@ pub fn openRead(spec: []const u8, file: *File) bool {
     return true;
 }
 
+/// Record count times 128, as YM.COM reported the YMODEM length field.
+pub fn byteSize(file: *File) u32 {
+    if (!file.open) return 0;
+    setDma();
+    _ = sys.fSize(&file.fcb);
+    const recs = @as(u32, file.fcb[33]) | (@as(u32, file.fcb[34]) << 8) | (@as(u32, file.fcb[35]) << 16);
+    file.fcb[32] = 0;
+    file.rec = 0;
+    file.rec_len = 0;
+    file.eof = false;
+    return recs * 128;
+}
+
 pub fn create(spec: []const u8, file: *File) bool {
     file.* = .{};
     file.fcb = parse(spec) orelse return false;

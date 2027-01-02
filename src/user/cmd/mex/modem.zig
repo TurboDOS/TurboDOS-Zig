@@ -42,6 +42,11 @@ pub fn hasInput() bool {
 var pending: u8 = 0;
 var has_pending: bool = false;
 
+pub fn unread(ch: u8) void {
+    pending = ch;
+    has_pending = true;
+}
+
 pub fn read() ?u8 {
     if (has_pending) {
         has_pending = false;

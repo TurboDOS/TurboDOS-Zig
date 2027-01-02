@@ -9,6 +9,8 @@ const tdos = @import("libtdos");
 const disk = @import("disk.zig");
 const modem = @import("modem.zig");
 const xmodem = @import("xmodem.zig");
+const ymodem = @import("ymodem.zig");
+const zmodem = @import("zmodem.zig");
 const kermit = @import("kermit.zig");
 const cis = @import("cis.zig");
 const help = @import("help.zig");
@@ -82,7 +84,8 @@ var skip_next: bool = false;
 var stop_read: bool = false;
 var ret_value: u16 = 0;
 var ret_stack: u16 = 0;
-var proto_kermit: bool = false;
+const Proto = enum { modem7, kermit, ymodem, zmodem };
+var proto: Proto = .modem7;
 var global_opts: [12]u8 = @splat(0);
 var global_len: u8 = 0;
 var search_mode: u8 = 2;
@@ -896,6 +899,8 @@ fn doStat(args: []const u8) void {
         if (onOff(val)) |v| {
             bakfile = v;
             xmodem.bakfile = v;
+            ymodem.bakfile = v;
+            zmodem.bakfile = v;
         }
         io.writeFmt("BAKFILE {s}\r\n", .{if (bakfile) "ON" else "OFF"});
         return;
@@ -1207,39 +1212,69 @@ fn afterXfer(opts: []const u8) void {
     }
 }
 
-fn doSend(args: []const u8, kermit_mode: bool) void {
+fn protoName() []const u8 {
+    return switch (proto) {
+        .kermit => "Kermit",
+        .ymodem => "YMODEM",
+        .zmodem => "ZMODEM",
+        .modem7 => "MODEM7",
+    };
+}
+
+fn doSend(args: []const u8, force: ?Proto) void {
     if (!needModem()) return;
     const p = secondaryAndName(args);
     xmodem.quiet = hasOpt(p.opts, 'Q');
     kermit.quiet = xmodem.quiet;
+    ymodem.quiet = xmodem.quiet;
+    zmodem.quiet = xmodem.quiet;
     xmodem.view = hasOpt(p.opts, 'V') or hasOpt(p.opts, 'S');
+    ymodem.view = xmodem.view;
+    zmodem.view = xmodem.view;
     xmodem.use_1k = hasOpt(p.opts, 'K');
+    ymodem.use_1k = xmodem.use_1k;
     if (p.name.len == 0) {
         err("No filename");
         return;
     }
-    if (kermit_mode or proto_kermit) {
-        _ = kermit.sendFiles(p.name);
-    } else if (hasOpt(p.opts, 'B') or std.mem.indexOfScalar(u8, p.name, '*') != null or std.mem.indexOfScalar(u8, p.name, '?') != null) {
-        _ = xmodem.sendBatch(p.name);
-    } else {
-        _ = xmodem.sendFile(p.name);
+    const use = force orelse proto;
+    switch (use) {
+        .kermit => _ = kermit.sendFiles(p.name),
+        .ymodem => _ = ymodem.sendBatch(p.name),
+        .zmodem => _ = zmodem.sendBatch(p.name),
+        .modem7 => {
+            if (hasOpt(p.opts, 'B') or std.mem.indexOfScalar(u8, p.name, '*') != null or std.mem.indexOfScalar(u8, p.name, '?') != null) {
+                _ = xmodem.sendBatch(p.name);
+            } else {
+                _ = xmodem.sendFile(p.name);
+            }
+        },
     }
     afterXfer(p.opts);
 }
 
-fn doRecv(args: []const u8, kermit_mode: bool) void {
+fn doRecv(args: []const u8, force: ?Proto) void {
     if (!needModem()) return;
     const p = secondaryAndName(args);
     xmodem.quiet = hasOpt(p.opts, 'Q');
     kermit.quiet = xmodem.quiet;
+    ymodem.quiet = xmodem.quiet;
+    zmodem.quiet = xmodem.quiet;
     xmodem.view = hasOpt(p.opts, 'V') or hasOpt(p.opts, 'R');
-    if (kermit_mode or proto_kermit) {
-        _ = kermit.recvFiles(p.name);
-    } else if (hasOpt(p.opts, 'B') or p.name.len == 0) {
-        _ = xmodem.recvBatch();
-    } else {
-        _ = xmodem.recvFile(p.name);
+    ymodem.view = xmodem.view;
+    zmodem.view = xmodem.view;
+    const use = force orelse proto;
+    switch (use) {
+        .kermit => _ = kermit.recvFiles(p.name),
+        .ymodem => _ = ymodem.recvBatch(),
+        .zmodem => _ = zmodem.recvBatch(),
+        .modem7 => {
+            if (hasOpt(p.opts, 'B') or p.name.len == 0) {
+                _ = xmodem.recvBatch();
+            } else {
+                _ = xmodem.recvFile(p.name);
+            }
+        },
     }
     afterXfer(p.opts);
 }
@@ -1408,11 +1443,11 @@ fn doCommand(line_in: []const u8) bool {
                 return true;
             },
             'S' => {
-                doSend(line[1..], false);
+                doSend(line[1..], null);
                 return true;
             },
             'R' => {
-                doRecv(line[1..], false);
+                doRecv(line[1..], null);
                 return true;
             },
             '?' => {
@@ -1423,10 +1458,18 @@ fn doCommand(line_in: []const u8) bool {
         }
     }
 
-    if (cmd.len >= 2 and (upper(cmd[0]) == 'K' or upper(cmd[0]) == 'M') and (upper(cmd[1]) == 'S' or upper(cmd[1]) == 'R')) {
-        const k = upper(cmd[0]) == 'K';
-        if (upper(cmd[1]) == 'S') doSend(if (cmd.len > 2) line[2..] else args, k) else doRecv(if (cmd.len > 2) line[2..] else args, k);
-        return true;
+    if (cmd.len >= 2 and (upper(cmd[1]) == 'S' or upper(cmd[1]) == 'R')) {
+        const force: ?Proto = switch (upper(cmd[0])) {
+            'K' => .kermit,
+            'M' => .modem7,
+            'Y' => .ymodem,
+            'Z' => .zmodem,
+            else => null,
+        };
+        if (force) |f| {
+            if (upper(cmd[1]) == 'S') doSend(if (cmd.len > 2) line[2..] else args, f) else doRecv(if (cmd.len > 2) line[2..] else args, f);
+            return true;
+        }
     }
 
     if (eql(cmd, "BYE") or eql(cmd, "CPM") or eql(cmd, "EXIT") or eql(cmd, "SYSTEM") or eql(cmd, "DOS")) {
@@ -1605,9 +1648,15 @@ fn doCommand(line_in: []const u8) bool {
         return true;
     }
     if (eql(cmd, "PROTO")) {
-        if (args.len != 0 and upper(args[0]) == 'K') proto_kermit = true;
-        if (args.len != 0 and upper(args[0]) == 'M') proto_kermit = false;
-        io.writeFmt("PROTO {s}\r\n", .{if (proto_kermit) "Kermit" else "MODEM7"});
+        if (args.len != 0) {
+            proto = switch (upper(args[0])) {
+                'K' => .kermit,
+                'Y' => .ymodem,
+                'Z' => .zmodem,
+                else => .modem7,
+            };
+        }
+        io.writeFmt("PROTO {s}\r\n", .{protoName()});
         return true;
     }
     if (eql(cmd, "GLOBAL")) {
@@ -1653,11 +1702,27 @@ fn doCommand(line_in: []const u8) bool {
         return true;
     }
     if (eql(cmd, "KS") or eql(cmd, "KPUT")) {
-        doSend(args, true);
+        doSend(args, .kermit);
         return true;
     }
     if (eql(cmd, "KR")) {
-        doRecv(args, true);
+        doRecv(args, .kermit);
+        return true;
+    }
+    if (eql(cmd, "YS")) {
+        doSend(args, .ymodem);
+        return true;
+    }
+    if (eql(cmd, "YR")) {
+        doRecv(args, .ymodem);
+        return true;
+    }
+    if (eql(cmd, "ZS")) {
+        doSend(args, .zmodem);
+        return true;
+    }
+    if (eql(cmd, "ZR")) {
+        doRecv(args, .zmodem);
         return true;
     }
     if (eql(cmd, "KGET")) {
