@@ -499,30 +499,44 @@ fn reportDone(i: usize) void {
 
 /// Interrupts are off.
 pub fn handleInterrupt() void {
-    const causes = reg(REG_IRQ).*;
-    reg(REG_IRQ).* = causes;
-    if (causes & IRQ_ATL != 0) {
-        const done = reg(REG_ATL_DONE).*;
-        if (done >> ATL_CONTROL & 1 != 0) controlDone();
-        for (0..BULK_SLOTS) |i| if (done >> @intCast(ATL_BULK + i) & 1 != 0) bulkDone(i);
-    }
-    if (causes & IRQ_INT != 0) {
-        const done = reg(REG_INT_DONE).*;
-        for (0..REPORT_SLOTS) |i| {
-            if (done >> @intCast(i) & 1 != 0) reportDone(i);
-        }
+    // What ends while this works may come without another interrupt.
+    for (0..4) |_| {
+        reg(REG_IRQ).* = reg(REG_IRQ).*;
+        if (!takeDone()) return;
     }
 }
 
-/// 50 times a second, with interrupts off. The chip sometimes ends a transfer without
-/// an interrupt. It may just be writing a descriptor, so one has to be found twice.
-fn tick() void {
-    if (!running) return;
-    const atl = findDone(ATL_PTDS, ~atl_skip, &atl_waits);
+/// Reading the done maps clears them. True: there was something in them.
+fn takeDone() bool {
+    const atl = reg(REG_ATL_DONE).*;
+    const int = reg(REG_INT_DONE).*;
+    finish(atl, int);
+    return atl | int != 0;
+}
+
+fn finish(atl: u32, int: u32) void {
     if (atl >> ATL_CONTROL & 1 != 0) controlDone();
     for (0..BULK_SLOTS) |i| if (atl >> @intCast(ATL_BULK + i) & 1 != 0) bulkDone(i);
-    const int = findDone(INT_PTDS, ~int_skip, &int_waits);
     for (0..REPORT_SLOTS) |i| if (int >> @intCast(i) & 1 != 0) reportDone(i);
+}
+
+/// 50 times a second, with interrupts off. The chip sometimes ends a transfer without
+/// an interrupt. On a Pano hardly any came after that, until somebody had read the done
+/// maps. Without a bit there either, a descriptor has to be found twice, as the chip
+/// may just be writing it.
+fn tick() void {
+    if (!running) return;
+    const pending = reg(REG_IRQ).* & (IRQ_ATL | IRQ_INT) != 0;
+    if (takeDone() and !pending) countMissing(1);
+    const atl = findDone(ATL_PTDS, ~atl_skip, &atl_waits);
+    const int = findDone(INT_PTDS, ~int_skip, &int_waits);
+    countMissing(@popCount(atl) + @popCount(int));
+    finish(atl, int);
+}
+
+fn countMissing(n: u32) void {
+    const count: *volatile u32 = &missing;
+    if (n != 0) count.* += n;
 }
 
 /// The descriptors in use that the chip was done with now and at the last tick.
@@ -537,8 +551,6 @@ fn findDone(table: usize, used: u32, waits: *u32) u32 {
     }
     const found = now & waits.*;
     waits.* = now & ~found;
-    const count: *volatile u32 = &missing;
-    if (found != 0) count.* += @popCount(found);
     return found;
 }
 
