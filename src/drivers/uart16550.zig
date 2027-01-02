@@ -338,6 +338,13 @@ pub fn tryReadLocked() ?u8 {
     return ch;
 }
 
+/// No input waits here, and no attention request.
+pub fn isQuiet() bool {
+    return @atomicLoad(usize, &rx_head, .acquire) == @atomicLoad(usize, &rx_tail, .monotonic) and
+        @atomicLoad(bool, &atn_seen, .monotonic) == false and
+        @atomicLoad(bool, &rx_paused, .monotonic) == false;
+}
+
 /// Returns true if the software TX ring can accept at least one more byte.
 /// Caller must hold interrupts disabled.
 pub fn hasTxSpaceLocked() bool {
@@ -355,6 +362,11 @@ pub fn tryWriteByteLocked(ch: u8) bool {
     const next = (head + 1) & TX_BUF_MASK;
     if (next == tail) {
         return false;
+    }
+    // Nothing waits, and the UART has room: no interrupt is needed.
+    if (head == tail and !tx_active and regRead(REG_LSR) & LSR_THRE != 0) {
+        regWrite(REG_THR, ch);
+        return true;
     }
     tx_buf[head] = ch;
     @atomicStore(usize, &tx_head, next, .release);
@@ -417,9 +429,13 @@ pub fn write(bytes: []const u8) void {
 
 const FakeUart = struct {
     var input: []const u8 = "";
+    var room: usize = 0;
+    var ier: u8 = 0;
+    var sent: [16]u8 = undefined;
+    var sent_len: usize = 0;
 
     fn readReg(_: usize, offset: usize) u8 {
-        if (offset == REG_LSR) return if (input.len > 0) LSR_DR else 0;
+        if (offset == REG_LSR) return (if (input.len > 0) LSR_DR else 0) | (if (room > 0) LSR_THRE else 0);
         if (offset == REG_RBR and input.len > 0) {
             const b = input[0];
             input = input[1..];
@@ -428,10 +444,18 @@ const FakeUart = struct {
         return 0;
     }
 
-    fn writeReg(_: usize, _: usize, _: u8) void {}
+    fn writeReg(_: usize, offset: usize, val: u8) void {
+        if (offset == REG_IER) ier = val;
+        if (offset != REG_THR or room == 0) return;
+        sent[sent_len] = val;
+        sent_len += 1;
+        room -= 1;
+    }
 
     fn start() void {
         input = "";
+        room = 0;
+        sent_len = 0;
         init(1, .{ .read = readReg, .write = writeReg });
         enableRxInterrupt();
         setAttentionCharLocked(0x13);
@@ -464,6 +488,38 @@ test "the key after the attention character is found behind typed-ahead input" {
     try std.testing.expectEqual(@as(?u8, 0x13), tryReadLocked());
     beginAttentionLocked();
     try std.testing.expectEqual(@as(?u8, '2'), tryReadAttentionKeyLocked());
+}
+
+test "a byte goes out at once if the UART has room, and always after those that wait" {
+    const std = @import("std");
+    FakeUart.start();
+    FakeUart.room = 2;
+    for ("abcd") |b| {
+        try std.testing.expect(tryWriteByteLocked(b));
+        // No interrupt as long as nothing waits
+        try std.testing.expectEqual(b > 'b', FakeUart.ier & IER_ETBEI != 0);
+    }
+    FakeUart.room = 9;
+    try std.testing.expect(tryWriteByteLocked('e'));
+    try std.testing.expectEqualStrings("ab", FakeUart.sent[0..FakeUart.sent_len]);
+    try std.testing.expect(handleInterrupt().tx_drained);
+    try std.testing.expectEqualStrings("abcde", FakeUart.sent[0..FakeUart.sent_len]);
+    try std.testing.expect(FakeUart.ier & IER_ETBEI == 0);
+}
+
+test "the console isn't quiet as long as the kernel has to look at its input" {
+    const std = @import("std");
+    FakeUart.start();
+    try std.testing.expect(isQuiet());
+    FakeUart.receive("1");
+    try std.testing.expect(!isQuiet());
+    _ = tryReadLocked();
+    try std.testing.expect(isQuiet());
+    FakeUart.receive("\x13");
+    try std.testing.expect(!isQuiet());
+    _ = takeAttentionFlagLocked();
+    try std.testing.expect(isQuiet());
+    endAttentionLocked();
 }
 
 test "input from another device goes through the same ring" {
