@@ -123,6 +123,14 @@ Ok to update the FPGA (y/n)? Y
 Don't switch off: writing ............
 ```
 
+The FPGA's design can have a second core (`CPUPAN`, `src/drivers/pano_cpu2.zig`). It works like a slave processor: it has the upper 16 MB of the memory and a network address of its own, and gets its system `OSSLAVEI.SYS` from the server, `sys/PANOC2.GEN`. The first core then has the other 16 MB. Two programs can run at the same time; one program doesn't get faster.
+
+```sh
+.tools/zig build -Dgen=sys/PANOC2.GEN -p zig-out/second
+```
+
+`CPU2` starts the second core and shows its console, which is comm channel 2 of the first (`COMUART`). Ctrl-] `D` goes back, and the core goes on. In a session of its own (`SESSION NEW`), Ctrl-S and a digit switch between the two cores. Shut the second one down first: `SHUTDOWN` on the first core stops it at once. With an older design there is no second core, and the system has all 32 MB.
+
 `zig build pano-setup` makes `pano-setup.bin` (`src/pano_setup.zig`), which lies in the same flash: the setup screen that chooses whether the Pano starts from the network or from a USB stick (`OSMASTER.SYS`), once or as the default. A touch of the Pano's button during the start opens it. It uses the USB drivers of the kernel, and runs before there is one.
 
 `sys/PANOSGL.GEN` is the system for that stick: `STDSINGL` in place of `STDSLAVE`, a single-user system without a network. Drive A is the first stick and B the second, and the commands come from drive A. There is no clock chip and no server to ask, so the time starts at 1 January 1980 until `DATE` sets it.

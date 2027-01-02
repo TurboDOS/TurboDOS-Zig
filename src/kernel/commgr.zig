@@ -194,6 +194,8 @@ fn giveBack(channel: usize) void {
 
 /// What was typed for one program is not for the next. It can be a password.
 fn dropInput(channel: usize) void {
+    // The console of a second core waits for whoever shows it next (`CPU2`).
+    if (hal.isSecondCpuConsole(portOf(channel))) return;
     // More can come in meanwhile, but not for ever.
     for (0..4096) |_| if (hal.commRead(portOf(channel)) == null) return;
 }
@@ -353,6 +355,9 @@ const Fake = struct {
     pub fn restoreInterrupts(_: usize) void {}
     pub fn commState(port: u8) CommState {
         return if (port == 0x11) s else .{ .present = false, .room = false };
+    }
+    pub fn isSecondCpuConsole(_: u8) bool {
+        return false;
     }
     pub fn commRead(_: u8) ?u8 {
         s.input = false;

@@ -11,6 +11,8 @@ DSKUSB		; USB sticks: local disks 0 and 1
 COMUSB		; USB serial adapters: comm channels 0 and 1
 VFS_FAT32	; FAT drives on them
 CKTPAN		; Ethernet controller in the FPGA
+CPUPAN		; second core of the FPGA's design, for CPU2
+COMUART		; its console, as comm channel 2
 FLSPAN		; flash with the FPGA's design, for FPGAUPD
 EMU86		; runs .CMD programs through EMU86.R32
 SVCMGR		; starts the services named in the file of SVCFN

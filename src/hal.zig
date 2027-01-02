@@ -408,6 +408,13 @@ pub const flash = if (has_flash) impl.flash else struct {
     pub const PAGE = 256;
 };
 
+/// A second core with a system of its own: see `drivers/pano_cpu2.zig`.
+pub const has_second_cpu: bool = @hasDecl(impl, "second_cpu") and build_options.has_cpupan;
+pub const second_cpu = if (has_second_cpu) impl.second_cpu else struct {};
+pub fn isSecondCpuConsole(comm_port: u8) bool {
+    return has_second_cpu and second_cpu.isAvailable() and comm_port == second_cpu.CONSOLE_PORT;
+}
+
 pub fn diskCount() usize {
     if (!build_options.has_disk) return 0;
     return impl.diskCount();

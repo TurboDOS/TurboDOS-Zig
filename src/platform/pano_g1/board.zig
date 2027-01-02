@@ -21,6 +21,8 @@ const isp1760 = @import("../../drivers/isp1760.zig");
 const usb = @import("../usb_system.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
 pub const flash = @import("../../drivers/pano_flash.zig");
+pub const second_cpu = @import("../../drivers/pano_cpu2.zig");
+const uart_comm = @import("../../drivers/uart_comm.zig");
 const hal = @import("../../hal.zig");
 const user_mem = @import("../../arch/riscv/user_mem.zig");
 const mmu = @import("../../arch/riscv/mmu_sv32.zig");
@@ -42,7 +44,8 @@ pub const UserFpState = extern struct {
 
 pub const hw_info_name = "FPGA";
 
-pub const console_size = if (build_options.has_convga) .{ vga.COLS, vga.ROWS } else .{ 80, 24 };
+/// The second core has no screen of its own: its console is shown on that of the first.
+pub const console_size = .{ vga.COLS, vga.ROWS };
 
 const RAM_BASE: usize = 0x4000_0000;
 /// All devices lie in the 4 MB from here, which one MMU entry covers. The CPU
@@ -58,7 +61,10 @@ const TIMER_NOW_LO: usize = IO_BASE + 0x100;
 const TIMER_NOW_HI: usize = IO_BASE + 0x104;
 const TIMER_CMP_LO: usize = IO_BASE + 0x108;
 const TIMER_CMP_HI: usize = IO_BASE + 0x10C;
+const SYS_CPU: usize = IO_BASE + 0x110;
 const UART_BASE: usize = IO_BASE + 0x1000;
+/// The other side of the second core's console
+const COM_BASE: usize = IO_BASE + 0x1100;
 const ETH_BASE: usize = IO_BASE + 0x2000;
 const VGA_BASE: usize = IO_BASE + 0x7000;
 const FLASH_BASE: usize = IO_BASE + 0xE000;
@@ -72,6 +78,8 @@ const IRQ_TIMER: usize = 1 << 0;
 const IRQ_CONSOLE: usize = 1 << 1;
 const IRQ_ETH: usize = 1 << 2;
 const IRQ_USB: usize = 1 << 3;
+const COM_LINE = 4;
+const IRQ_COM: usize = if (build_options.has_cpupan) 1 << COM_LINE else 0;
 
 const TICK_HZ: u32 = 50;
 
@@ -161,6 +169,11 @@ pub fn init(_: usize, _: usize) void {
     }
     if (build_options.has_convga) vga.init(VGA_BASE, deviceTyped);
     ram_size = ioReg(SYS_RAM_SIZE).*;
+    if (build_options.has_cpupan and second_cpu.init(SYS_CPU)) {
+        ram_size /= 2; // the upper half is the second core's
+        uart_comm.init(.{ .disable = irqDisable, .restore = irqRestore });
+        _ = uart_comm.add(0, .{ .base = COM_BASE, .irq = COM_LINE, .read = uartRead, .write = uartWrite });
+    }
     timebase = ioReg(SYS_TIMEBASE).*;
     mmu.initKernel(RAM_BASE, ram_size);
     _ = mmu.mmio(IO_BASE); // the programs' tables get an entry for it
@@ -183,7 +196,7 @@ pub fn init(_: usize, _: usize) void {
     next_tick_deadline = readTime() + tick_interval;
     setTimer(next_tick_deadline);
 
-    setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH);
+    setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH | IRQ_COM);
     csr.setSie(csr.SIE_SEIE);
     _ = csr.setSstatus(csr.SSTATUS_SIE);
 
@@ -199,6 +212,7 @@ fn handleTimer() void {
     }
     setTimer(next_tick_deadline);
     if (build_options.has_usbmgr) usb.tick();
+    if (build_options.has_cpupan and uart_comm.tick()) wakeComm();
     if (timer_handler) |h| h();
 }
 
@@ -243,6 +257,10 @@ export fn trapDispatch(tf: *csr.TrapFrame) callconv(.c) usize {
         }
         if (build_options.has_usbmgr and (pending & IRQ_USB) != 0) {
             isp1760.handleInterrupt();
+            woke = true;
+        }
+        if (build_options.has_cpupan and (pending & IRQ_COM) != 0 and uart_comm.handleInterrupt(COM_LINE)) {
+            wakeComm();
             woke = true;
         }
         if (from_user and woke) {
@@ -338,7 +356,7 @@ fn usbReset(on: bool) void {
 }
 
 fn usbEnableInterrupt(on: bool) void {
-    setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH | if (on) IRQ_USB else 0);
+    setIrqMask(IRQ_TIMER | IRQ_CONSOLE | IRQ_ETH | IRQ_COM | if (on) IRQ_USB else 0);
 }
 
 fn wakeDisk() void {
