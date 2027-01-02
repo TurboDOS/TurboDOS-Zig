@@ -1153,6 +1153,15 @@ pub fn tryReadChar() ?u8 {
 }
 
 pub fn readChar() Error!u8 {
+    return readCharOf(true);
+}
+
+/// As `readChar`, but a do-file isn't the keyboard.
+pub fn readKeyboard() Error!u8 {
+    return readCharOf(false);
+}
+
+fn readCharOf(do_file: bool) Error!u8 {
     const con = activeConsole();
     while (true) {
         // Here it can only wait, so the code is cut.
@@ -1192,7 +1201,7 @@ pub fn readChar() Error!u8 {
             hal.restoreInterrupts(irq);
         }
 
-        if (domgr.isActive()) {
+        if (do_file and domgr.isActive()) {
             return domgr.nextChar();
         }
 

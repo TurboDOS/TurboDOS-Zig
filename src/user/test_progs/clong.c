@@ -5,7 +5,8 @@
    CLONG SERVER d:  the same on a server drive, which has user areas
    CLONG SHORT d:   a drive that has names of 8.3 characters only
    CLONG LINES      numbers the lines of its input, and tells on stderr what it knows of both
-   CLONG AGAIN      reads on for ever after the end of its input */
+   CLONG AGAIN      reads on for ever after the end of its input
+   CLONG FILL       writes for ever */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -163,7 +164,7 @@ static void short_names(void) {
 }
 
 static void lines(void) {
-    char line[40];
+    char line[200];
     int n = 0;
     while (fgets(line, sizeof(line), stdin)) printf("%d=%s", ++n, line);
     fprintf(stderr, "%d lines, in %d out %d err %d\n", n, isatty(0), isatty(1), isatty(2));
@@ -174,6 +175,7 @@ int main(int argc, char **argv) {
         lines();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "FILL") == 0) for (;;) puts("more and more and more and more and more");
     if (argc > 1 && strcmp(argv[1], "AGAIN") == 0) {
         char c;
         printf("begin\n");

@@ -46,7 +46,7 @@ Once the external Zig utilities replace the temporary Step 1.5 built-ins, `src/k
 
 **Long lines and quotes.** A line can have 1,023 characters, also from `AUTOLOAD` and from a program (function 150). Between quotes `\`, `;` and spaces are ordinary characters, as in `TYPE "B:My;file"`. A quote without its partner goes on to the end of the line. A program for this CPU finds the whole line at `0x1100` (`args.readTail`, and `argv` in C). `.386` and `.CMD` programs have only the base page: with more than 125 characters after the command they are not started (`Command line too long for this program`), and the rest of the line is cancelled.
 
-**Redirection.** With the module `CONRDR`, `>`, `>>` and `<` outside of quotes send the output of a command to a file, or its input from one: see `TURBODOS_ZIG_REDIRECTION.md`. The program gets its line without them.
+**Redirection.** With the module `CONRDR`, `>`, `>>` and `<` outside of quotes send the output of a command to a file, or its input from one, and `|` gives the output of one program to the next: see `TURBODOS_ZIG_REDIRECTION.md`. The program gets its line without them.
 
 > **Note on `SHUTDOWN`:** `SHUTDOWN` is a tiny external utility calling the local `T-41` module `"PCPOWER "` (matching `TurboDOS86` `PWRPC.A` / IPG5).
 
@@ -162,6 +162,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 |---|---|---|
 | **`COPY`** | `COPY {[u][d:][path/]src} {[u][d:][path/]dst} {;A ;B ;C ;E ;N ;R ;X ;Y}` | Exact UG5 options (`;A` unarchived only + mark archived, `;B` copy a large file in sections across multiple disks, `;C` change destination disk when full, `;E` erase source, `;N`/`;Y` prompts, `;R` replace existing only, `;X` skip existing; `;B` and `;C` deferred until removable multi-disk support) + `*` interactive prompt + user-prefixed drive specs (`0A:`, `7B:`). Preserves exact byte length via `T-44/45/48/49`; long names on FAT and `tdfsd` drives, and refuses to shorten one for a drive with 8.3 names. |
 | **`LS`**, **`CP`**, **`RM`** *(additions)* | `ls [-l] [-a] [name ...]`, `cp [-r] [-i] name ... name-or-directory`, `rm [-r] [-i] [-f] name ...` | List, copy and delete as in Unix, on every kind of drive, without questions unless `-i` is given. See `TURBODOS_ZIG_FILES.md`, "`ls`, `cp` and `rm`". |
+| **`MORE`** *(addition)* | `more [name ...]`, `... \| more` | Shows a text a page at a time. See `TURBODOS_ZIG_REDIRECTION.md`. |
 | **`SET`** | `SET {[d:][path/]filespec} {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;+D ;-D ;N ;Y}` / `SET d: {;+R ;-R}` | Exact UG5 attribute options (`A` archived, `F` FIFO, `G` global, `R` read-only, 1.43 `;+D`/`;-D` directory, `;N`/`;Y`, `*` prompt) via `C-30` and `FATDIR BL=6`, plus read-only drive toggle. *(Optional FAT `;+S`/`+H` deferred as marked additions only if needed later.)* |
 | **`SHOW`** | `SHOW {[d:][path/]filespec} {;L ;N ;Y}` / `SHOW d:` | Counterpart to `SET` per UG5: displays file attributes (`A`, `F`, `G`, `R`), supports `;L` (print to list device), `;N`, `;Y`, or reports whether a drive is read-only. |
 | **`DUMP`** | `DUMP [d:][path/]filename {;L}` | Combined hex + ASCII dump per UG5, `/` path-aware, exact byte length on FAT/`tdfsd`, `;L` print option. |

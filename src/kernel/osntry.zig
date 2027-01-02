@@ -56,6 +56,9 @@ const conmgr = if (builtin.is_test) struct {
     pub fn readRawByte() Self.Error!u8 {
         return 0;
     }
+    pub fn readKeyboard() Self.Error!u8 {
+        return 0;
+    }
     pub fn tryReadChar() ?u8 {
         return null;
     }
@@ -1245,6 +1248,11 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 if (req.dx > b.len) return 0xFF;
                 conmgr.writeStr(b[0..req.dx]);
                 req.ax_out = 0;
+                return 0;
+            },
+            21 => {
+                // From the keyboard, also when the input of the program comes from a file.
+                req.ax_out = try conmgr.readKeyboard();
                 return 0;
             },
             32 => {

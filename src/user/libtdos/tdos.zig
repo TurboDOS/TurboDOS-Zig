@@ -442,6 +442,14 @@ pub fn conctlSetAttentionChar(ch: u8) u8 {
     return @truncate(req.ax_out);
 }
 
+/// Waits for a key, also when the input of the program comes from a file, or from a do-file. Null: the kernel can't.
+pub fn conctlReadKey() ?u8 {
+    const base = conctlLookup() orelse return null;
+    var req: TdosUserFunc = .{ .func_bl = base +% 5 };
+    if (sys.tdosUserFunc(&req) >= 0xFF) return null;
+    return @truncate(req.ax_out);
+}
+
 /// Writes to the screen, also when the output of the program goes to a file. False: the kernel can't.
 pub fn conctlWriteScreen(text: []const u8) bool {
     const base = conctlLookup() orelse return false;

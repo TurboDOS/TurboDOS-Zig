@@ -160,6 +160,7 @@ Rather than inventing ad-hoc syscalls outside `ROADMAP.md` §3.3, expose per-ses
 | `2` | **Set session mode** *(persists across commands, for `SETATTN`)* | `flags` in record | `AL = 0` ok |
 | `3` | **Set attention char** *(persists at session scope after program exit)* | `DL = new atn_char` (`0` = disabled) | `AL = 0` ok |
 | `4` | **Write to the screen**, also when the output goes to a file (`TURBODOS_ZIG_REDIRECTION.md`) | `DX` = length, up to 128; the text in the record | `AL = 0` ok |
+| `5` | **Read a key**, also when the input comes from a file or a do-file | — | `AL` = the key |
 
 *(Note: we can also alias `"CONMDM  "` subfunctions `+5`/`+6` onto the same `VTerm` flags if legacy MJW tools ever run under `EMU86`/`TZ80` in Phase 3!)*
 

@@ -91,6 +91,7 @@
 /* T-41 to CONCTL, from the base on: docs/TURBODOS_ZIG_REDIRECTION.md */
 #define TDOS_CONCTL_STATUS     0
 #define TDOS_CONCTL_WRITE      4
+#define TDOS_CONCTL_KEY        5
 #define TDOS_CONCTL_REDIRECTED 11   /* byte in the status with these: */
 #define TDOS_REDIRECTED_INPUT  1
 #define TDOS_REDIRECTED_OUTPUT 2

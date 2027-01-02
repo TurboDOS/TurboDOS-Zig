@@ -23,6 +23,7 @@ QUEAST = 0x80,(0x0101)	; A: = remote queue 0 on 0x0101
 COMAST = 0,(COMDRA)	; comm channel 0 = first USB serial adapter
 	 1,(COMDRA)	; comm channel 1 = second one
 TPAMB = 1024		; a program may use up to 1024 MB, and takes only what it touches
+; PIPEMB = 64		; the pipes of a command line take at most 64 MB (CONRDR)
 ; PICMB = 32		; the pictures of a session take at most 32 MB (CONPIC), 0: no pictures
 ; DRVDIR = 0,"DRIVERS"	; directory with drivers in files, 11: on K: (docs/TURBODOS_ZIG_DRIVERS.md)
 ; SVCFN = 0,"SERVICES","SYS"	; starts the services in SERVICES.SYS on the stick, 1: on A: (docs/TURBODOS_ZIG_SERVICES.md)
