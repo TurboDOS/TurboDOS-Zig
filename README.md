@@ -300,6 +300,8 @@ With the module `PTYMGR`, a program can start up to eight more sessions and be t
 
 `VIEW` shows a PNG picture on the screen of a PC that a UEFI has started, and in a terminal that knows kitty's graphics protocol, such as kitty or Ghostty, over Telnet or a serial line: see `docs/TURBODOS_ZIG_COMMANDS.md`.
 
+With the module `CONRDR`, `DIR > LIST.TXT` writes the output of any program to a file, `>>` adds to it, and `<` takes the input from a file: see `docs/TURBODOS_ZIG_REDIRECTION.md`.
+
 With the module `RNDMGR`, programs get random numbers for keys: see `docs/TURBODOS_ZIG_RANDOM.md`.
 
 After the attention character (Ctrl-S), a digit goes to that session and `L` lists the sessions, also while a program runs: see "Attention Keys for Sessions" in `docs/TURBODOS_ZIG_SESSIONS.md`.

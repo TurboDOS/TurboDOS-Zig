@@ -136,6 +136,11 @@ test "rm: files, patterns, options and errors" {
     try t.expectEqual(0, rm("-i one.tmp"));
     try fake.expectOut("3A:ONE.TMP delete (y/n)? N\r\n");
     try t.expectEqual(6, fake.files.items.len);
+    fake.redirected = true;
+    try t.expectEqual(0, rm("-i one.tmp"));
+    fake.redirected = false;
+    try fake.expectOut("");
+    try t.expectEqualStrings("3A:ONE.TMP delete (y/n)? N\r\n", fake.screen.items);
 
     try t.expectEqual(1, rm("*.tmp 7A:ONE.TMP none.x"));
     try fake.expectOut("rm: 3A:LOCK.TMP: read-only, not deleted\r\nrm: none.x: File not found\r\n");
@@ -149,9 +154,9 @@ test "rm: files, patterns, options and errors" {
     try t.expectEqual(3, fake.user);
 
     for ([_][2][]const u8{
-        .{ "-r B:", "rm: B:: not deleted" },                 .{ "-rf 0B:/", "rm: 0B:/: not deleted" }, .{ "-r ..", "rm: ..: not deleted" },
-        .{ "-r 0B:/SUB/./", "rm: 0B:/SUB/./: not deleted" }, .{ "", "Usage: rm" },                     .{ "-q KEEP.TXT", "rm: Usage: rm" },
-        .{ "KEEP.TXT ;N", "rm: options start" },             .{ "KEEP.TXT > X", "rm: > < and |" },     .{ "Q:X", "rm: Q:X: Invalid drive" },
+        .{ "-r B:", "rm: B:: not deleted" },                 .{ "-rf 0B:/", "rm: 0B:/: not deleted" },      .{ "-r ..", "rm: ..: not deleted" },
+        .{ "-r 0B:/SUB/./", "rm: 0B:/SUB/./: not deleted" }, .{ "", "Usage: rm" },                          .{ "-q KEEP.TXT", "rm: Usage: rm" },
+        .{ "KEEP.TXT ;N", "rm: options start" },             .{ "KEEP.TXT > X", "rm: this system has no" }, .{ "Q:X", "rm: Q:X: Invalid drive" },
     }) |case| {
         try t.expectEqual(1, rm(case[0]));
         try t.expectStringStartsWith(fake.out.items, case[1]);

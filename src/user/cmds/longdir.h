@@ -14,6 +14,11 @@ const char *longread(u8 drive, const char *path, const char **leaf, struct file 
 /* The directory of longread, "" in a user area without directories, or 0 */
 const char *longcwd(void);
 
+/* A file (> in the command line) has no end of the screen to wait at */
+u16 longrows(void);
+#undef ROWS
+#define ROWS longrows()
+
 #define CWD (longcwd() ? longcwd() : cwd)
 #define AREA (!tree || !*CWD)
 

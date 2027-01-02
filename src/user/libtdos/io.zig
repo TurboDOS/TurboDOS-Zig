@@ -1,7 +1,9 @@
 //! Console I/O and formatting helpers for user-mode TurboDOS programs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys.zig");
+const tdos = @import("tdos.zig");
 
 pub fn writeByte(ch: u8) void {
     sys.cWrite(ch);
@@ -18,6 +20,27 @@ pub fn writeLine(s: []const u8) void {
 
 pub fn writeFmt(comptime fmt: []const u8, args: anytype) void {
     outFmt(false, fmt, args);
+}
+
+var redirected: ?bool = null;
+
+/// Whether `writeStr` goes to a file (`>` in the command line) and not to the screen.
+pub fn isRedirected() bool {
+    if (redirected) |known| return known;
+    var status: tdos.ConCtlStatus = .{};
+    const is = tdos.conctlGetStatus(&status) == 0 and status.redirected & tdos.REDIRECTED_OUTPUT != 0;
+    if (!builtin.is_test) redirected = is;
+    return is;
+}
+
+/// For errors and questions: always to the screen.
+pub fn writeScreen(s: []const u8) void {
+    if (!isRedirected() or !tdos.conctlWriteScreen(s)) writeStr(s);
+}
+
+pub fn screenFmt(comptime fmt: []const u8, args: anytype) void {
+    var out: Out = .{ .to = .screen };
+    out.writer.print(fmt, args) catch unreachable;
 }
 
 pub fn outByte(to_list: bool, ch: u8) void {
@@ -44,25 +67,29 @@ pub fn outLine(to_list: bool, s: []const u8) void {
 }
 
 pub fn outFmt(to_list: bool, comptime fmt: []const u8, args: anytype) void {
-    var out: Out = .{ .to_list = to_list };
+    var out: Out = .{ .to = if (to_list) .list else .out };
     out.writer.print(fmt, args) catch unreachable;
 }
 
 /// Writes text of any length, as it comes.
 const Out = struct {
-    to_list: bool,
+    to: enum { out, list, screen },
     writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *Out = @alignCast(@fieldParentPtr("writer", w));
         var n: usize = 0;
         for (data[0 .. data.len - 1]) |text| {
-            outStr(self.to_list, text);
+            self.put(text);
             n += text.len;
         }
         const last = data[data.len - 1];
-        for (0..splat) |_| outStr(self.to_list, last);
+        for (0..splat) |_| self.put(last);
         return n + splat * last.len;
+    }
+
+    fn put(self: *const Out, text: []const u8) void {
+        if (self.to == .screen) writeScreen(text) else outStr(self.to == .list, text);
     }
 };
 
@@ -84,29 +111,29 @@ pub fn readPromptLine(prompt_str: []const u8, buf: *[130]u8) ?[]const u8 {
 }
 
 pub fn askYesNo(comptime fmt: []const u8, args: anytype) bool {
-    writeFmt(fmt, args);
+    screenFmt(fmt, args);
     return promptYesNo("");
 }
 
 pub fn promptYesNo(prompt: []const u8) bool {
-    writeStr(prompt);
+    writeScreen(prompt);
     while (true) {
         const ch: u8 = @truncate(sys.ecall(6, 0xFD, 0, 0));
         switch (ch) {
             'Y', 'y' => {
-                writeStr("Y\r\n");
+                writeScreen("Y\r\n");
                 return true;
             },
             'N', 'n' => {
-                writeStr("N\r\n");
+                writeScreen("N\r\n");
                 return false;
             },
-            0x03 => {
-                writeStr("^C\r\n");
+            0x03, 0x1A => { // Ctrl-Z: the end of a file with the answers
+                writeScreen("^C\r\n");
                 sys.exit();
             },
             '\r', '\n' => {},
-            else => writeByte(0x07),
+            else => writeScreen("\x07"),
         }
     }
 }

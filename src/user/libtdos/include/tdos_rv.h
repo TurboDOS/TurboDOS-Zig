@@ -88,6 +88,14 @@
 #define TDOS_FO_NEW       0x400
 #define TDOS_FO_EMPTY     0x800
 
+/* T-41 to CONCTL, from the base on: docs/TURBODOS_ZIG_REDIRECTION.md */
+#define TDOS_CONCTL_STATUS     0
+#define TDOS_CONCTL_WRITE      4
+#define TDOS_CONCTL_REDIRECTED 11   /* byte in the status with these: */
+#define TDOS_REDIRECTED_INPUT  1
+#define TDOS_REDIRECTED_OUTPUT 2
+#define TDOS_INPUT_ENDED       4
+
 /* T-41 routing byte (tdos_usrfn_t.route_ch) */
 #define TDOS_ROUTE_LOCAL  0x00
 #define TDOS_ROUTE_DRV(d) ((uint8_t)(0x10U | ((d) & 0x0FU)))

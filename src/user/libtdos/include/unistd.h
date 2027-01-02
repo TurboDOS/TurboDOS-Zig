@@ -21,6 +21,7 @@ ssize_t write(int fd, const void *buf, size_t count);
 int     close(int fd);
 off_t   lseek(int fd, off_t offset, int whence);
 int     unlink(const char *path);
+int     isatty(int fd);
 
 void    _exit(int status) __attribute__((noreturn));
 

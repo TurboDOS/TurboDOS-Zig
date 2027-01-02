@@ -6,3 +6,4 @@ CONUART		; its console, which goes to the first core
 CONCPU		; a screen there for each session: Alt-F5 to Alt-F8
 CKTPAN		; its own Ethernet buffers and address
 EMU86		; runs .CMD programs through EMU86.R32
+CONRDR		; > >> and < in a command line, for every program

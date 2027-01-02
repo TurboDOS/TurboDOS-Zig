@@ -46,6 +46,8 @@ Once the external Zig utilities replace the temporary Step 1.5 built-ins, `src/k
 
 **Long lines and quotes.** A line can have 1,023 characters, also from `AUTOLOAD` and from a program (function 150). Between quotes `\`, `;` and spaces are ordinary characters, as in `TYPE "B:My;file"`. A quote without its partner goes on to the end of the line. A program for this CPU finds the whole line at `0x1100` (`args.readTail`, and `argv` in C). `.386` and `.CMD` programs have only the base page: with more than 125 characters after the command they are not started (`Command line too long for this program`), and the rest of the line is cancelled.
 
+**Redirection.** With the module `CONRDR`, `>`, `>>` and `<` outside of quotes send the output of a command to a file, or its input from one: see `TURBODOS_ZIG_REDIRECTION.md`. The program gets its line without them.
+
 > **Note on `SHUTDOWN`:** `SHUTDOWN` is a tiny external utility calling the local `T-41` module `"PCPOWER "` (matching `TurboDOS86` `PWRPC.A` / IPG5).
 
 ---

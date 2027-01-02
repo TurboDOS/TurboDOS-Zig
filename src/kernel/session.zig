@@ -33,6 +33,9 @@ const cpucon = if (builtin.is_test) struct {
 } else @import("cpucon.zig");
 const vfs = @import("vfs.zig");
 const netreq = @import("netreq.zig");
+const conrdr = if (builtin.is_test) struct {
+    const State = struct {};
+} else @import("conrdr.zig");
 const svctab = @import("svctab.zig");
 const autlod = @import("autlod.zig");
 
@@ -121,6 +124,7 @@ pub const SessionCtx = struct {
     fs_state: vfs.SessionFsState = .{},
     net_session: netreq.Session = .{},
     fp_state: UserFpState = .{},
+    redirect: conrdr.State = .{},
     /// Whether `WARMSTRT.AUT` runs before the next prompt.
     warm: autlod.Warm = .on,
     /// What to run, in the session of a service.
