@@ -1,19 +1,23 @@
 //! The second core of the Pano Logic G1 design (`CPUPAN`). It has the upper half of the
 //! memory, and a timer, a console and an Ethernet address of its own, so it is a slave
 //! processor like any other: its start program in the FPGA gets `OSSLAVEI.SYS` from the
-//! server. This core only starts and stops it. Its console is a serial port of this one
-//! (`COMUART`, port 0). Registers: `docs/registers.md` of the FPGA project.
+//! server. This core starts and stops it, and shows its consoles (`cpucon.zig`), which come
+//! through a serial port of this one (`COMUART`, port 0). Registers: `docs/registers.md` of the FPGA project.
+
+pub const link = @import("con_link.zig");
 
 const PRESENT: u32 = 1 << 1;
 const RUN: u32 = 1 << 2;
-/// An entry of `COMAST`: port 0 of `COMUART`.
+/// Port 0 of `COMUART`, as an entry of `COMAST`.
 pub const CONSOLE_PORT: u8 = 0x10;
+
+pub const DOWN: u16 = 0x5555;
 
 var reg: ?*volatile u32 = null;
 
 pub const State = struct {
     running: bool = false,
-    /// What it has written to its POWER register: 0x5555 after `SHUTDOWN`, 0x3333 after a fault.
+    /// What it has written to its POWER register: `DOWN` after `SHUTDOWN`, 0x3333 after a fault.
     power: u16 = 0,
 };
 

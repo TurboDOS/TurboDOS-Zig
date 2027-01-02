@@ -28,6 +28,9 @@ const cmdint = @import("cmdint.zig");
 const domgr = @import("domgr.zig");
 const vterm = @import("vterm.zig");
 const conmgr = if (builtin.is_test) struct {} else @import("conmgr.zig");
+const cpucon = if (builtin.is_test) struct {
+    const enabled = false;
+} else @import("cpucon.zig");
 const vfs = @import("vfs.zig");
 const netreq = @import("netreq.zig");
 const svctab = @import("svctab.zig");
@@ -535,9 +538,9 @@ pub fn attentionProc(_: usize) callconv(.c) void {
         conmgr.waitAttention();
         while (conmgr.sessionKey()) |id| {
             const from = for (sessions) |*s| {
-                if (s.in_use and conmgr.isUartAttached(&s.console)) break s;
-            } else null;
-            if (from == null or from.?.id == id) conmgr.dropSessionKey() else switchByKey(from.?, id);
+                if (s.in_use and conmgr.isUartAttached(&s.console)) break &s.console;
+            } else if (cpucon.enabled) cpucon.shown() else null;
+            if (from) |con| switchByKey(con, id) else conmgr.dropSessionKey();
         }
         for (sessions) |*s| {
             while (s.in_use and !s.exiting) {
@@ -555,8 +558,8 @@ pub fn attentionProc(_: usize) callconv(.c) void {
 fn handleSessionKey(s: *SessionCtx, key: u8) void {
     switch (key) {
         // A PC's keyboard sends 0 for a 2 when Ctrl is still down.
-        0 => return switchByKey(s, 2),
-        '1'...'9' => return switchByKey(s, key - '0'),
+        0 => return switchByKey(&s.console, 2),
+        '1'...'9' => return switchByKey(&s.console, key - '0'),
         'D', 'd' => if (conmgr.askToLeave(&s.console)) return,
         'L', 'l' => {
             var buf: [400]u8 = undefined;
@@ -570,19 +573,73 @@ fn handleSessionKey(s: *SessionCtx, key: u8) void {
 
 /// A session that can't be reached is told in words, as not every screen has a
 /// bell, and the program runs on. So it does after the session's own number.
-fn switchByKey(from: *SessionCtx, id: SessionId) void {
-    const to = findById(id);
+///
+/// The numbers after `MAX_SESSIONS` are the sessions of a second core (`cpucon`).
+fn switchByKey(from: *ConsoleState, id: SessionId) void {
     var buf: [40]u8 = undefined;
-    if (to != from) {
-        if (to != null and canHaveUart(to.?) and conmgr.canLeaveUart(&from.console)) {
+    if (cpucon.enabled) if (id > MAX_SESSIONS and hal.second_cpu.isAvailable()) return switchToSecondCpu(from, @intCast(id - MAX_SESSIONS));
+    const to = findById(id);
+    if (to == null or &to.?.console != from) {
+        if (to != null and canHaveUart(to.?) and conmgr.canLeaveUart(from)) {
             const banner = std.fmt.bufPrint(&buf, "\r\n[Session {d}]\r\n", .{id}) catch "\r\n";
             return conmgr.switchUart(&to.?.console, banner);
         }
         const why = if (to == null) "No session" else "Can't go to session";
-        conmgr.showAttentionList(&from.console, std.fmt.bufPrint(&buf, "\x07\r\n[{s} {d}]", .{ why, id }) catch "\x07");
+        conmgr.showAttentionList(from, std.fmt.bufPrint(&buf, "\x07\r\n[{s} {d}]", .{ why, id }) catch "\x07");
     }
+    endSwitch(from);
+}
+
+/// The console stays where it is.
+fn endSwitch(from: *ConsoleState) void {
     if (conmgr.sessionKey() != null) conmgr.dropSessionKey();
-    conmgr.resumeAfterAttention(&from.console);
+    conmgr.resumeAfterAttention(from);
+}
+
+fn switchToSecondCpu(from: *ConsoleState, n: SessionId) void {
+    var buf: [40]u8 = undefined;
+    const to = cpucon.find(n);
+    if (to == null or to.? != from) {
+        if (to != null and conmgr.canLeaveUart(from)) {
+            noteLeft(from);
+            cpucon.select(n);
+            return conmgr.switchUart(to.?, cpucon.banner(&buf, n));
+        }
+        const why = if (to == null) "No session" else "Can't go to session";
+        conmgr.showAttentionList(from, std.fmt.bufPrint(&buf, "\x07\r\n[{s} {d} on CPU 2]", .{ why, n }) catch "\x07");
+    }
+    endSwitch(from);
+}
+
+/// The session that the console was at before it went to the second core.
+var left_session: SessionId = 1;
+
+fn noteLeft(from: *const ConsoleState) void {
+    for (sessions[0..MAX_SESSIONS]) |*s| if (s.in_use and &s.console == from) {
+        left_session = s.id;
+    };
+}
+
+/// For the command `CPU2`. False: the caller isn't on the machine's own console.
+pub fn goToSecondCpu() bool {
+    const s = current() orelse return false;
+    if (!conmgr.isUartAttached(&s.console)) return false;
+    left_session = s.id;
+    const n = cpucon.current();
+    cpucon.select(n);
+    var buf: [40]u8 = undefined;
+    conmgr.switchUart(cpucon.find(n) orelse return false, cpucon.banner(&buf, n));
+    return true;
+}
+
+/// Back from there.
+pub fn leaveSecondCpu() void {
+    const to = blk: {
+        if (findById(left_session)) |s| if (canHaveUart(s)) break :blk s;
+        for (sessions[0..MAX_SESSIONS]) |*s| if (s.in_use and canHaveUart(s)) break :blk s;
+        return;
+    };
+    conmgr.switchUart(&to.console, "\r\n[CPU 2 goes on]\r\n");
 }
 
 /// The list for `L`, in the order of the numbers. `cur` is marked with `*`.

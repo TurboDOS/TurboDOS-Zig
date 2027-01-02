@@ -34,6 +34,7 @@ const GenConfig = struct {
     has_cktpan: bool = false,
     has_flspan: bool = false,
     has_cpupan: bool = false,
+    has_concpu: bool = false,
     has_ckte1k: bool = false,
     has_loddrv: bool = false,
     has_cktusb: bool = false,
@@ -187,6 +188,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_flspan = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CPUPAN")) {
                 cfg.has_cpupan = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CONCPU")) {
+                cfg.has_concpu = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "CKTE1K")) {
                 cfg.has_ckte1k = true;
                 cfg.bindings.cktdra = .ckte1k;
@@ -234,6 +237,7 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
     if (cfg.has_dskusb and cfg.has_disk_virtio) std.process.fatal("{s}: DSKUSB and DISK_VIRTIO don't go together yet", .{gen_path});
     if (cfg.has_comusb and !cfg.has_usbmgr) std.process.fatal("{s}: COMUSB needs USBMGR", .{gen_path});
     if (cfg.platform.? == .pano_g1 and cfg.has_comuart != cfg.has_cpupan) std.process.fatal("{s}: with PLAT_PANO_G1, CPUPAN and COMUART go together", .{gen_path});
+    if (cfg.has_concpu and (cfg.platform.? != .pano_g1 or cfg.has_convga or cfg.has_cpupan)) std.process.fatal("{s}: CONCPU needs PLAT_PANO_G1, and is for the core without CONVGA and CPUPAN", .{gen_path});
     if (cfg.has_dskusb and !cfg.has_usbmgr) std.process.fatal("{s}: DSKUSB needs USBMGR", .{gen_path});
     if (cfg.has_kbdusb and !cfg.has_usbmgr) std.process.fatal("{s}: KBDUSB needs USBMGR", .{gen_path});
     if (cfg.has_stdslave == cfg.has_stdsingl) std.process.fatal("{s}: needs STDSLAVE or STDSINGL", .{gen_path});
@@ -514,6 +518,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_circuit", gen_cfg.has_cktvio or gen_cfg.has_cktpan or gen_cfg.has_ckte1k or gen_cfg.has_cktusb or gen_cfg.has_loddrv);
     opts.addOption(bool, "has_flspan", gen_cfg.has_flspan);
     opts.addOption(bool, "has_cpupan", gen_cfg.has_cpupan);
+    opts.addOption(bool, "has_concpu", gen_cfg.has_concpu);
     opts.addOption(bool, "has_cktusb", gen_cfg.has_cktusb);
     opts.addOption(bool, "has_ckte1k", gen_cfg.has_ckte1k);
     opts.addOption(bool, "has_loddrv", gen_cfg.has_loddrv);
@@ -1028,6 +1033,13 @@ pub fn build(b: *std.Build) void {
     const pano_vga_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/drivers/pano_vga.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const pano_far_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/drivers/pano_far.zig"),
             .target = b.graph.host,
             .optimize = .Debug,
         }),
@@ -1555,6 +1567,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(vga_text_tests).step);
     test_step.dependOn(&b.addRunArtifact(pano_vga_tests).step);
     test_step.dependOn(&b.addRunArtifact(pano_cpu2_tests).step);
+    test_step.dependOn(&b.addRunArtifact(pano_far_tests).step);
     test_step.dependOn(&b.addRunArtifact(i8042_tests).step);
     test_step.dependOn(&run_isp1760_tests.step);
     test_step.dependOn(&run_usb_msc_tests.step);

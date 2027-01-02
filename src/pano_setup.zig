@@ -217,11 +217,35 @@ fn takeKey() u8 {
 var row: u32 = 0;
 var col: u32 = 0;
 
-fn clear() void {
-    for (0..COLS * ROWS) |i| reg(VGA + 0x1000 + 4 * i).* = 0x0720;
+// Of the letters, as in `monitor/start.c` and the last line of `pano_vga.zig`
+const GREY = 0x0700;
+const WHITE = 0x0F00;
+const YELLOW = 0x0B00;
+const BAR = 0x4F00;
+var colour: u32 = GREY;
+
+/// An empty screen with the title.
+fn title() void {
+    for (0..ROWS) |r| clearRow(@intCast(r));
+    for (0..COLS) |i| reg(VGA + 0x1000 + 4 * i).* = BAR | ' ';
     row = 0;
-    col = 0;
+    col = 1;
+    colour = BAR;
+    print("TurboDOS setup on the Pano G1\n\n");
+    colour = GREY;
 }
+
+/// What a line is about, and then the rest in the second column.
+fn label(text: []const u8) void {
+    if (col > 1) print("\n");
+    colour = GREY;
+    print(text);
+    while (col < 13) put(' ');
+    colour = WHITE;
+}
+
+/// Above the next menu: what has happened.
+var notice: []const u8 = "";
 
 fn clearRow(r: u32) void {
     for (0..COLS) |i| reg(VGA + 0x1000 + 4 * (r * COLS + i)).* = 0x0720;
@@ -231,11 +255,11 @@ fn put(c: u8) void {
     while (reg(CONSOLE + 20).* & 0x20 == 0) {}
     reg(CONSOLE).* = c;
     if (c == '\n') {
-        col = 0;
+        col = 1; // as the text of the title
         row = if (row + 1 == ROWS) 0 else row + 1;
         clearRow(row);
     } else if (c != '\r') {
-        if (col < COLS) reg(VGA + 0x1000 + 4 * (row * COLS + col)).* = 0x0700 | @as(u32, c);
+        if (col < COLS) reg(VGA + 0x1000 + 4 * (row * COLS + col)).* = colour | @as(u32, c);
         col += 1;
     }
 }
@@ -303,29 +327,33 @@ fn hasStick() bool {
 /// The size of the system that is in memory now, or null.
 fn load(out: []u8) ?u32 {
     led(BLUE);
-    print("Looking for the USB stick ");
+    title();
+    label("USB stick");
+    print("Looking for it");
     const start = ticks;
     var shown: u32 = 0;
     while (!hasStick()) {
         idle();
         const seconds = (ticks -% start) / 50;
         if (seconds >= STICK_TIME) {
-            print("\nThere is no USB stick\n");
+            notice = "There is no USB stick";
             return null;
         }
         if (seconds != shown) put('.');
         shown = seconds;
     }
-    print("\nOSMASTER.SYS ");
+    print(", found");
+    label("System");
+    print("OSMASTER.SYS ");
     reader.fat_at = 0;
     return reader.load(FILE, out, step) catch |err| {
-        print(switch (err) {
-            error.NoVolume => "\nThe stick has no FAT volume\n",
-            error.NoFile => "\nThe stick has no OSMASTER.SYS\n",
-            error.TooLong => "\nThe file is too long\n",
-            error.Damaged => "\nThe directory of the stick is damaged\n",
-            error.DiskError => "\nThe stick can't be read\n",
-        });
+        notice = switch (err) {
+            error.NoVolume => "The stick has no FAT volume",
+            error.NoFile => "The stick has no OSMASTER.SYS",
+            error.TooLong => "The file is too long",
+            error.Damaged => "The directory of the stick is damaged",
+            error.DiskError => "The stick can't be read",
+        };
         return null;
     };
 }
@@ -335,19 +363,38 @@ fn nameOf(place: Place) []const u8 {
 }
 
 fn menu(default: Place) void {
-    print("\nTurboDOS setup\n\n" ++
-        "  1  Start from the network (OSSLAVEG.SYS of the server)\n" ++
-        "  2  Start from the USB stick (OSMASTER.SYS)\n" ++
-        "  D  Change the default. It is now: ");
+    title();
+    if (notice.len != 0) {
+        colour = YELLOW;
+        print(notice);
+        print("\n\n");
+        notice = "";
+    }
+    item("1", "Start from the network", "OSSLAVEG.SYS of the server");
+    item("2", "Start from the USB stick", "OSMASTER.SYS of the stick");
+    item("D", "Change the default", "");
+    print("now: ");
     print(nameOf(default));
     print("\n\n> ");
+}
+
+fn item(letter: []const u8, text: []const u8, more: []const u8) void {
+    if (col > 1) print("\n");
+    colour = YELLOW;
+    print(letter);
+    colour = WHITE;
+    print("   ");
+    print(text);
+    while (col < 33) put(' ');
+    colour = GREY;
+    print(more);
 }
 
 /// Returns 0 to start from the network, or the size of the system from the stick.
 export fn setupMain(reason: Reason, kernel: [*]u8, max: u32) callconv(.c) u32 {
     tick_length = reg(SYS + 8).* / 50;
     last_tick = now();
-    clear();
+    title();
     _ = flash.init(FLASH);
     startUsb();
     defer stopUsb();
@@ -371,7 +418,7 @@ export fn setupMain(reason: Reason, kernel: [*]u8, max: u32) callconv(.c) u32 {
                     const other: Place = if (readDefault() == .usb) .network else .usb;
                     led(RED | GREEN);
                     print("Saving: don't switch off ...");
-                    print(if (saveDefault(other)) " done\n" else " FAILED\n");
+                    notice = if (saveDefault(other)) "The new default is saved" else "Saving the default FAILED";
                     next = other;
                     menu(readDefault());
                 },

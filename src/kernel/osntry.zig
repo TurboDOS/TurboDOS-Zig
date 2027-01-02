@@ -1163,7 +1163,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
                 return req.ax_out;
             },
-            cpumgr.MODULE_BASE...cpumgr.MODULE_BASE + 2 => |bl| {
+            cpumgr.MODULE_BASE...cpumgr.MODULE_BASE + 3 => |bl| {
                 req.ax_out = 0xFF;
                 if (comptime cpumgr.enabled) {
                     if (buf) |b| req.ax_out = try cpumgr.call(bl - cpumgr.MODULE_BASE, b);

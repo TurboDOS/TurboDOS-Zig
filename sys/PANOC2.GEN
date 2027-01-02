@@ -2,6 +2,7 @@
 ARCH_RV32
 PLAT_PANO_G1
 STDSLAVE
-CONUART		; its console, which is a serial port of the first core (CPU2 shows it)
+CONUART		; its console, which goes to the first core
+CONCPU		; a screen there for each session: Alt-F5 to Alt-F8
 CKTPAN		; its own Ethernet buffers and address
 EMU86		; runs .CMD programs through EMU86.R32
