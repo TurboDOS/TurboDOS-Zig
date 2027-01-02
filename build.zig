@@ -782,6 +782,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
             .{ .name = "SERIALD", .src = "src/user/cmd/seriald.zig" },
+            .{ .name = "MEX", .src = "src/user/cmd/mex/mex.zig" },
         };
 
         // The commands that are one C source for the Z80, the 8086 and here (src/user/cmds/README.md).
@@ -1183,6 +1184,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const mex_telnet_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/user/cmd/mex/telnet.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const logon_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/logon.zig"),
@@ -1546,6 +1554,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(svctab_tests).step);
     test_step.dependOn(&b.addRunArtifact(logon_tests).step);
     test_step.dependOn(&b.addRunArtifact(telnet_tests).step);
+    test_step.dependOn(&b.addRunArtifact(mex_telnet_tests).step);
     test_step.dependOn(&b.addRunArtifact(users_tests).step);
     test_step.dependOn(&b.addRunArtifact(user_logon_tests).step);
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);

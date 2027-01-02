@@ -169,6 +169,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 | **`ECHOD`** *(addition)* | `ECHOD [port]` | Sends back what it receives on a TCP port. Example and test for network services. |
 | **`ATTACHD`** *(addition)* | `ATTACHD` | The module `ATTACH` for other machines: `tdattach` on Linux gets a session that begins with `LOGON`, through tdfsd. Made to run as a service. Syscall `268` (module `USRSUP`). See `docs/TURBODOS_ZIG_ATTACH.md`. |
 | **`SERIALD`** *(addition)* | `SERIALD port{=rate{/CTS}} ...` | Gives serial ports sessions that begin with `LOGON`. Made to run as a service. Syscall `270` (modules `COMUART`, `COMUSB`). See `docs/TURBODOS_ZIG_SERIAL.md`. |
+| **`MEX`** *(addition)* | `MEX {channel} {commands}` | Modem Executive: terminal, Hayes dial, XMODEM, YMODEM, ZMODEM, Kermit, CIS, phone library, READ files. Uses TurboDOS comm channels as the MXH-TD overlay did. `CALL a.b.c.d:port` is TCP; port 23 is Telnet. `/` paths and exact lengths on FAT and tdfsd drives. The user's manual is `docs/TURBODOS_ZIG_MEX.md`. |
 
 ### Wave 3 — Phase 2 Local Disk & FAT32/exFAT Utilities
 *Lands alongside `virtio_blk.zig` and `src/kernel/fs/fat_fs.zig`.*
