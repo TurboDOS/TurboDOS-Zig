@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Redirection of the console (`CONRDR`): `>`, `>>` and `<` with native programs, the C library,
+"""Redirection of the console (`CONRDR`): `>`, `>>`, `<` and `|` with native programs, the C library,
 `.386` programs on x86-64, and on all kinds of drives, in QEMU.
 
 A: is a `tdfsd`, B: a FAT32 disk and C: a FAT12 disk of 1.44 MB.
@@ -19,10 +19,99 @@ import time
 from run_386 import build_t386
 from run_fat_ro import EXTRA_X64, QemuSession, build_fat_bundle, run_tool, rv32_bios_args, start_tdfsd
 
-COMMANDS = "AUTOLOAD CLONG COPY CP DELETE DIR DO LS MKDIR RM SET SHUTDOWN SPIN TYPE USER VER WAITKEY".split()
+COMMANDS = "AUTOLOAD CLONG COPY CP DELETE DIR DO LS MKDIR MORE RM SET SHUTDOWN SPIN TYPE USER VER WAITKEY".split()
 BIG = b"".join(b"%05d this is a line of a longer text\r\n" % i for i in range(1000))
 
 NUMBERED = b"1=one\r\n2=two\r\n3=three\r\n4=\r\n5=last"
+
+
+
+def pipes(s: QemuSession, do, quiet, put, get, label: str) -> None:
+    """`|`, and the command MORE."""
+
+    def keys(line: str, *steps: tuple[bytes, bytes]) -> bytes:
+        """Types the line, and waits for a text before each key."""
+        s.proc.stdin.write(line.encode() + b"\r")
+        for wanted, key in steps:
+            out = s.wait_for(wanted)
+            s.proc.stdin.write(key)
+        return out
+
+    nl = NUMBERED.decode().replace("\r", "")
+    assert do("TYPE LINES.TXT|CLONG LINES") == nl + "\n5 lines, in 0 out 1 err 1\n"
+    # Input from a file, three programs, and the output to a file; all of a long text.
+    out = do("CLONG LINES < BIG.TXT | CLONG LINES|CLONG LINES > PIPE.LST")
+    assert out == "1000 lines, in 0 out 0 err 1\n" * 3, out
+    assert get("PIPE.LST").startswith(b"1=1=1=00000 this") and get("PIPE.LST").endswith(b"1000=1000=1000=00999 this is a line of a longer text\r\n"), get("PIPE.LST")[-99:]
+    quiet("ls BIG.TXT LINES.TXT | CLONG ARGS \"a|b\" > PIPE.LST")  # a program that doesn't read its input
+    assert get("PIPE.LST") == b"<a|b>\r\n3 arguments\r\n", get("PIPE.LST")
+    assert do("VER | VER\\VER | CLONG LINES").count("TurboDOS") == 2
+    do("ls none | CLONG LINES", "ls: none: File not found\n", "0 lines")  # an error code ends nothing
+
+    # Mistakes, before anything runs.
+    put("KEEP.TXT", b"keep")
+    for line, error in {
+        "VER |": "| <-- Command missing",
+        "| VER": "| <-- Command missing",
+        "DELETE KEEP.TXT ;N | | VER": "| <-- Command missing",
+        "DELETE KEEP.TXT ;N | NOSUCH | VER": "NOSUCH <-- Command not found",
+        "DELETE KEEP.TXT ;N | VER < LINES.TXT": "VER < LINES.TXT <-- A pipe and a file at once",
+        "DELETE KEEP.TXT ;N > KEEP.TXT | VER": "<-- A pipe and a file at once",
+        "DELETE KEEP.TXT ;N | VER >": "> <-- Filename missing",
+        "DELETE KEEP.TXT ;N | B:": "B: <-- Invalid command",
+    }.items():
+        out = do(line + "\\VER", error)
+        assert "TurboDOS" not in out and get("KEEP.TXT") == b"keep", (line, out)
+    out = do("CLONG AGAIN < LINES.TXT | VER\\VER", "it wants more input than there is")
+    assert "TurboDOS" not in out, out
+
+    # A program that never ends: until the memory is full (PIPEMB = 1), or Ctrl-S Ctrl-C.
+    for _ in range(3):
+        out = do("CLONG FILL | VER\\VER", "its output is too large for the pipe (PIPEMB)")
+        assert "TurboDOS" not in out, out
+
+    s.proc.stdin.write(b"SPIN | VER\\VER\r")
+    time.sleep(1)
+    s.proc.stdin.write(b"\x13\x03")
+    out = s.wait_for(b"0A}")
+    assert b"^C" in out and b"TurboDOS" not in out and b"SPINNING" not in out, out
+
+    # MORE: a page, a line, and the end.
+    rows = lambda a, b: "".join(f"{i:05} this is a line of a longer text\n" for i in range(a, b))
+    s.proc.stdin.write(b"TYPE BIG.TXT | more\r")
+    first = s.wait_for(b"--More--").decode().replace("\r", "")
+    assert first.endswith(rows(0, 23) + "--More--") and "00023" not in first, first
+    for key, a, b in ((b" ", 23, 46), (b"\r", 46, 47), (b" ", 47, 70)):
+        s.proc.stdin.write(key)
+        out = s.wait_for(b"--More--").decode().replace("\r", "")
+        assert out == " " * 8 + rows(a, b) + "--More--", out
+    s.proc.stdin.write(b"q")
+    out = s.wait_for(b"0A}")
+    assert b"this" not in out, out
+    keys("more BIG.TXT\\VER", (b"--More--", b"q"))
+    assert b"TurboDOS" in s.wait_for(b"0A}")
+    assert do("more LINES.TXT") == "one\ntwo\nthree\n\nlast\n"
+    do("more NONE.TXT", "more: NONE.TXT: File not found")
+    do("more", "Usage: more")
+    quiet("more < BIG.TXT > PIPE.LST")
+    assert get("PIPE.LST") == BIG
+    # Ctrl-C at its question ends it, and Ctrl-S Ctrl-C the whole line.
+    keys("TYPE BIG.TXT | more", (b"--More--", b"\x03"))
+    s.wait_for(b"0A}")
+    keys("TYPE BIG.TXT | more\\VER", (b"--More--", b"\x13\x03"))
+    out = s.wait_for(b"0A}")
+    assert b"^C" in out and b"TurboDOS" not in out, out
+    # The key comes from the keyboard, also in a do-file, whose next line stays a command.
+    put("PAGE.DO", b"TYPE BIG.TXT | more\r\nVER\r\n")
+    keys("DO PAGE", (b"--More--", b"q"), (b"TurboDOS", b""))
+    time.sleep(1)
+    os.read(s.proc.stdout.fileno(), 4096)
+    s.buf.clear()
+    if label == "X64":
+        do("T386 HELLO | CLONG LINES", "1=")
+        do("TYPE LINES.TXT | T386 HELLO")
+    for name in ("KEEP.TXT", "PIPE.LST", "PAGE.DO"):
+        do(f"DELETE {name}")
 
 
 def run_arch(tmp: str, label: str) -> None:
@@ -32,7 +121,7 @@ def run_arch(tmp: str, label: str) -> None:
         "X64": ("ARCH_X86_64", "PLAT_PC", "tdos-x64.elf", "X64", ["qemu-system-x86_64", "-no-reboot", *EXTRA_X64], 16),
     }[label]
     elf, bin_dir = build_fat_bundle(tmp, f"{label}RDR", arch, platform, elf_name, "0x80,(0x0101), 0x00,(0x0000), 0x01,(0x0000)",
-                                    tpamb=tpamb, modules="CONRDR\n" + ("LOD386\n" if label == "X64" else ""))
+                                    tpamb=tpamb, modules="CONRDR\n" + ("LOD386\n" if label == "X64" else ""), par="PIPEMB = 1\n")
     a = os.path.join(tmp, f"{label}_a")
     os.mkdir(a)
 
@@ -214,6 +303,8 @@ def run_arch(tmp: str, label: str) -> None:
             s.wait_for(b"0A}")
             assert do(f"TYPE {drive}:SPIN.LST") != "", drive
             assert "not" not in do(f"DELETE {drive}:SPIN.LST", "SPIN.LST")
+
+        pipes(s, do, quiet, put, get, label)
 
         # A full disk ends the line, and the disk is all right.
         quiet("TYPE C:OUT.TXT > C:AGAIN.TXT")

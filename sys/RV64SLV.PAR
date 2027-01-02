@@ -21,4 +21,5 @@ QUEAST = 0x80,(0x0101)	; A: = remote queue 0 on 0x0101
 COMAST = 0,(COMDRA)	; comm channel 0 = first port of a PCI card
 	 1,(COMDRA)	; comm channel 1 = second one
 TPAMB = 1024		; a program may use up to 1024 MB, and takes only what it touches
+; PIPEMB = 64		; the pipes of a command line take at most 64 MB (CONRDR)
 ; SVCFN = 0,"SERVICES","SYS"	; starts the services in SERVICES.SYS (docs/TURBODOS_ZIG_SERVICES.md)

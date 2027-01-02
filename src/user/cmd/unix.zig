@@ -1,4 +1,4 @@
-//! What `LS`, `CP` and `RM` share: options with `-`, names, and messages.
+//! What `LS`, `CP`, `RM` and `MORE` share: options with `-`, names, and messages.
 
 const std = @import("std");
 const tdos = @import("libtdos");

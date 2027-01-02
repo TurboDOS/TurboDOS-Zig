@@ -1,4 +1,5 @@
-//! Redirection of the console: `DIR > LIST.TXT`, `>>` and `<`. Module `CONRDR`.
+//! Redirection of the console: `DIR > LIST.TXT`, `>>` and `<`, and pipes: `DIR | more`. Module
+//! `CONRDR`.
 //!
 //! `cmdint` takes the files off the command line and opens them when the program is loaded.
 //! From then on the console calls of the program (`osntry`) come here first. So it works
@@ -7,6 +8,9 @@
 //!
 //! The files belong to the session and not to the program, which can't close them: see
 //! `isOwn`. They need handles, so a CP/M disk or a server without long names won't do.
+//!
+//! The programs of a pipe run one after the other. What the first one writes waits in memory
+//! until the second one reads it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -17,6 +21,7 @@ const conmgr = if (builtin.is_test) TestKernel else @import("conmgr.zig");
 const filecall = if (builtin.is_test) TestKernel else @import("filecall.zig");
 const memmgr = if (builtin.is_test) TestKernel else @import("memmgr.zig");
 const session = if (builtin.is_test) TestKernel else @import("session.zig");
+const sysgen_par = if (builtin.is_test) TestKernel else @import("sysgen_par.zig");
 const vfs = if (builtin.is_test) TestKernel else @import("vfs.zig");
 
 pub const enabled = build_options.has_conrdr and vfs.has_handles;
@@ -43,25 +48,94 @@ pub const Names = struct {
     input: []const u8 = "",
     output: []const u8 = "",
     append: bool = false,
-
-    pub fn any(self: Names) bool {
-        return self.input.len + self.output.len != 0;
-    }
+    /// From the program before, and to the one after.
+    pipe_in: bool = false,
+    pipe_out: bool = false,
 };
 
-const Problem = struct { what: enum { input, output, no_more }, text: []const u8 };
+const Problem = struct { what: enum { input, output, ended }, text: []const u8 };
 
 /// In the session. The rest is there only while it is needed.
 pub const State = struct {
     page: ?*Page = null,
 };
 
+const End = union(enum) {
+    console,
+    file: u32,
+    pipe,
+};
+
+/// Text in pages, which go back as it is read.
+const Pipe = struct {
+    first: ?*Chunk = null,
+    last: ?*Chunk = null,
+    /// What is read of the first one.
+    pos: usize = 0,
+
+    const Chunk = struct {
+        next: ?*Chunk,
+        len: usize,
+        data: [memmgr.PAGE_SIZE - 2 * @sizeOf(usize)]u8,
+    };
+
+    fn write(self: *Pipe, room: *usize, text: []const u8) error{ TooLarge, OutOfMemory }!void {
+        var rest = text;
+        while (rest.len != 0) {
+            const chunk = blk: {
+                if (self.last) |last| if (last.len < last.data.len) break :blk last;
+                if (room.* == 0) return error.TooLarge;
+                const new: *Chunk = @ptrCast(memmgr.allocUserPages(1) orelse return error.OutOfMemory); // zeros
+                room.* -= 1;
+                if (self.last) |last| last.next = new else self.first = new;
+                self.last = new;
+                break :blk new;
+            };
+            const n = @min(rest.len, chunk.data.len - chunk.len);
+            @memcpy(chunk.data[chunk.len..][0..n], rest[0..n]);
+            chunk.len += n;
+            rest = rest[n..];
+        }
+    }
+
+    /// 0: the end.
+    fn read(self: *Pipe, room: *usize, out: []u8) usize {
+        const chunk = self.first orelse return 0;
+        const n = @min(out.len, chunk.len - self.pos);
+        @memcpy(out[0..n], chunk.data[self.pos..][0..n]);
+        self.pos += n;
+        if (self.pos == chunk.len) self.drop(room);
+        return n;
+    }
+
+    fn drop(self: *Pipe, room: *usize) void {
+        const chunk = self.first.?;
+        self.first = chunk.next;
+        if (self.first == null) self.last = null;
+        self.pos = 0;
+        memmgr.freePages(@ptrCast(@alignCast(chunk)), 1);
+        room.* += 1;
+    }
+
+    fn empty(self: *Pipe, room: *usize) void {
+        while (self.first != null) self.drop(room);
+    }
+};
+
 const Page = struct {
+    /// The whole command, because a program can send another line in the place of this one.
+    line: [MAX_LINE]u8,
     /// The arguments without the names of the files.
     args: [MAX_LINE]u8,
     names: Names,
-    input: ?u32,
-    output: ?u32,
+    input: End,
+    output: End,
+    from: Pipe,
+    to: Pipe,
+    /// How many more pages the pipes may have.
+    room: usize,
+    /// The command ends here.
+    failed: bool,
     problem: ?Problem,
     ended: bool,
     /// How often the program got the end.
@@ -76,8 +150,10 @@ const Page = struct {
 };
 
 comptime {
-    if (!builtin.is_test and @sizeOf(Page) > memmgr.PAGE_SIZE) @compileError("conrdr.Page is too large");
+    if (!builtin.is_test and @sizeOf(Page) > PAGES * memmgr.PAGE_SIZE) @compileError("conrdr.Page is too large");
 }
+
+const PAGES = 2;
 
 const Error = error{ Aborted, ServerAbort };
 
@@ -86,17 +162,22 @@ fn current() ?*Page {
     return s.redirect.page;
 }
 
-/// Room for the arguments. Null: there is no memory. Afterwards comes `end`.
-pub fn begin() ?*[MAX_LINE]u8 {
+/// Keeps `line`, and has room for arguments. Null: there is no memory. Afterwards comes `end`.
+pub fn begin(line: []const u8) ?struct { line: []const u8, args: *[MAX_LINE]u8 } {
     const s = session.current() orelse return null;
-    const mem = memmgr.allocPages(1) orelse return null; // zeros
+    const mem = memmgr.allocPages(PAGES) orelse return null; // zeros
     const p: *Page = @ptrCast(mem);
+    const config = sysgen_par.readConfig();
+    p.room = config.pipeMb() * (1024 * 1024 / memmgr.PAGE_SIZE);
     p.names = .{};
-    p.input = null;
-    p.output = null;
+    p.input = .console;
+    p.output = .console;
+    p.from = .{};
+    p.to = .{};
     p.problem = null;
+    @memcpy(p.line[0..line.len], line);
     s.redirect.page = p;
-    return &p.args;
+    return .{ .line = p.line[0..line.len], .args = &p.args };
 }
 
 pub fn end() void {
@@ -104,12 +185,29 @@ pub fn end() void {
     close();
     const p = s.redirect.page orelse return;
     s.redirect.page = null;
-    memmgr.freePages(@ptrCast(@alignCast(p)), 1);
+    p.from.empty(&p.room);
+    p.to.empty(&p.room);
+    memmgr.freePages(@ptrCast(@alignCast(p)), PAGES);
 }
 
-/// What `open` is going to open.
+/// What `open` is going to open, for the next program of the line.
 pub fn want(names: Names) void {
-    if (current()) |p| p.names = names;
+    const p = current() orelse return;
+    p.names = names;
+    p.ended = false;
+    p.ends = 0;
+    p.after_cr = false;
+    p.in_pos = 0;
+    p.in_len = 0;
+}
+
+/// A program of this line was ended or couldn't be started.
+pub fn fail() void {
+    if (current()) |p| p.failed = true;
+}
+
+pub fn hasFailed() bool {
+    return if (current()) |p| p.failed else false;
 }
 
 /// Opens the files of this command, if there are any. False: it can't, and the user knows why.
@@ -124,11 +222,13 @@ pub fn open() Error!bool {
 
 fn openBoth(p: *Page) (Error || error{Told})!void {
     const names = p.names;
-    if (names.input.len != 0) p.input = try openOne(p, names.input, READ, .{});
+    if (names.pipe_in) p.input = .pipe;
+    if (names.pipe_out) p.output = .pipe;
+    if (names.input.len != 0) p.input = .{ .file = try openOne(p, names.input, READ, .{}) };
     if (names.output.len == 0) return;
     // With an input it is emptied only when it is another file.
-    const h = try openOne(p, names.output, WRITE | DENY_WRITE, .{ .create = true, .truncate = !names.append and p.input == null });
-    p.output = h;
+    const h = try openOne(p, names.output, WRITE | DENY_WRITE, .{ .create = true, .truncate = !names.append and p.input != .file });
+    p.output = .{ .file = h };
     prepare(p, h) catch |err| {
         // Nothing may be written at `close`.
         try tell(names.output, err);
@@ -137,8 +237,8 @@ fn openBoth(p: *Page) (Error || error{Told})!void {
 }
 
 fn prepare(p: *Page, h: u32) (vfs.PathError || error{SameFile})!void {
-    if (p.input) |in| {
-        if (try isSame(p, in, h)) return error.SameFile;
+    if (p.input == .file) {
+        if (try isSame(p, p.input.file, h)) return error.SameFile;
         if (!p.names.append) while (!try vfs.setHandleLength(h, 0)) {};
     }
     if (p.names.append) _ = try vfs.seekHandle(h, 0, .end);
@@ -232,21 +332,27 @@ fn plainPath(typed: []const u8, buf: []u8) error{ InvalidUser, NameTooLong }!Pla
 /// Whether a program may not use this handle.
 pub fn isOwn(handle: u32) bool {
     const p = current() orelse return false;
-    return p.input == handle or p.output == handle;
+    for ([_]End{ p.input, p.output }) |e| if (e == .file and e.file == handle) return true;
+    return false;
 }
 
 /// The program has ended: writes the rest, and closes the files.
 pub fn close() void {
     const p = current() orelse return;
-    if (p.output) |h| {
-        flush(p) catch |err| note(p, .output, err);
-        vfs.closeHandle(h) catch |err| note(p, .output, err);
-        p.output = null;
+    if (p.output != .console) flush(p) catch |err| note(p, .output, err);
+    switch (p.output) {
+        .console => {},
+        .file => |h| vfs.closeHandle(h) catch |err| note(p, .output, err),
+        .pipe => {
+            // What the program hasn't read of its own input isn't wanted.
+            p.from.empty(&p.room);
+            p.from = p.to;
+            p.to = .{};
+        },
     }
-    if (p.input) |h| {
-        vfs.closeHandle(h) catch {};
-        p.input = null;
-    }
+    p.output = .console;
+    if (p.input == .file) vfs.closeHandle(p.input.file) catch {};
+    p.input = .console;
 }
 
 /// After `close`: says what went wrong, and answers whether something did.
@@ -256,7 +362,7 @@ pub fn tellProblem() bool {
     conmgr.writeStr(switch (problem.what) {
         .input => "\r\nThe input can't be read: ",
         .output => "\r\nThe output is not complete: ",
-        .no_more => "",
+        .ended => "\r\nProgram ended: ",
     });
     conmgr.writeStr(problem.text);
     conmgr.writeStr("\r\n");
@@ -270,27 +376,35 @@ fn note(p: *Page, what: @FieldType(Problem, "what"), err: anyerror) void {
 
 pub fn flags() u8 {
     const p = current() orelse return 0;
-    return (if (p.input != null) @as(u8, INPUT) else 0) | (if (p.output != null) @as(u8, OUTPUT) else 0) |
-        (if (p.input != null and p.ended) @as(u8, INPUT_ENDED) else 0);
+    return (if (p.input != .console) @as(u8, INPUT) else 0) | (if (p.output != .console) @as(u8, OUTPUT) else 0) |
+        (if (p.input != .console and p.ended) @as(u8, INPUT_ENDED) else 0);
 }
 
 /// False: the output goes to the screen.
 pub fn write(ch: u8) Error!bool {
     const p = current() orelse return false;
-    if (p.output == null) return false;
+    if (p.output == .console) return false;
     p.out_buf[p.out_len] = ch;
     p.out_len += 1;
     if (p.out_len == p.out_buf.len) try flush(p);
     return true;
 }
 
-/// After an error the program runs on, and the rest of its output is lost.
+/// After an error with a file the program runs on, and the rest of its output is lost. A program
+/// that fills the memory is ended.
 fn flush(p: *Page) Error!void {
     defer p.out_len = 0;
+    if (p.output == .pipe) return p.to.write(&p.room, p.out_buf[0..p.out_len]) catch |err| {
+        if (p.problem == null) p.problem = .{ .what = .ended, .text = switch (err) {
+            error.TooLarge => "its output is too large for the pipe (PIPEMB)",
+            error.OutOfMemory => "not enough memory for the pipe",
+        } };
+        return error.Aborted;
+    };
     if (p.problem != null and p.problem.?.what == .output) return;
     var done: usize = 0;
     while (done < p.out_len) {
-        done += vfs.writeHandle(p.output.?, p.out_buf[done..p.out_len]) catch |err| {
+        done += vfs.writeHandle(p.output.file, p.out_buf[done..p.out_len]) catch |err| {
             note(p, .output, err);
             return if (err == error.ServerAbort) error.ServerAbort;
         };
@@ -304,7 +418,7 @@ fn next(p: *Page) Error!?u8 {
         if (p.in_pos == p.in_len) {
             p.in_pos = 0;
             p.in_len = 0;
-            p.in_len = @intCast(vfs.readHandle(p.input.?, &p.in_buf) catch |err| blk: {
+            p.in_len = if (p.input == .pipe) @intCast(p.from.read(&p.room, &p.in_buf)) else @intCast(vfs.readHandle(p.input.file, &p.in_buf) catch |err| blk: {
                 note(p, .input, err);
                 if (err == error.ServerAbort) return error.ServerAbort;
                 break :blk 0;
@@ -326,7 +440,7 @@ fn next(p: *Page) Error!?u8 {
 fn countEnd(p: *Page) Error!void {
     p.ends += 1;
     if (p.ends <= MAX_ENDS) return;
-    if (p.problem == null) p.problem = .{ .what = .no_more, .text = "\r\nProgram ended: it wants more input than there is" };
+    if (p.problem == null) p.problem = .{ .what = .ended, .text = "it wants more input than there is" };
     return error.Aborted;
 }
 
@@ -369,7 +483,7 @@ pub fn readLine(buf: []u8) Error!?usize {
 
 fn inputPage() ?*Page {
     const p = current() orelse return null;
-    return if (p.input != null) p else null;
+    return if (p.input != .console) p else null;
 }
 
 // --- Host unit tests ---
@@ -386,21 +500,30 @@ const TestKernel = struct {
     const Asker = struct { user: u8 };
 
     var ctx: struct { redirect: State = .{} } = .{};
-    var page: [PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
-    var pages: usize = 0;
+    var memory: [8 * PAGE_SIZE]u8 align(PAGE_SIZE) = undefined;
+    var used: [8]bool = @splat(false);
     var screen: std.ArrayList(u8) = .empty;
     var in_text: []const u8 = "";
     var out_text: std.ArrayList(u8) = .empty;
     var room: usize = 0;
     var opened: [2]bool = @splat(false);
     var missing = false;
+    /// For pipes.
+    const Config = struct {
+        fn pipeMb(_: Config) usize {
+            return 1;
+        }
+    };
+    fn readConfig() Config {
+        return .{};
+    }
 
     fn start(text: []const u8, space: usize) !void {
         in_text = text;
         room = space;
         screen.clearRetainingCapacity();
         out_text.clearRetainingCapacity();
-        _ = begin().?;
+        _ = begin("").?;
         want(.{ .input = "IN", .output = "OUT", .append = true });
         try std.testing.expect(try open());
     }
@@ -412,7 +535,7 @@ const TestKernel = struct {
 
     fn finish() !void {
         end();
-        try std.testing.expectEqual(0, pages);
+        for (used) |is| try std.testing.expect(!is);
         try std.testing.expectEqual([2]bool{ false, false }, opened);
         in_text = "";
     }
@@ -420,13 +543,22 @@ const TestKernel = struct {
     fn current() ?*@TypeOf(ctx) {
         return &ctx;
     }
-    fn allocPages(_: usize) ?[*]align(PAGE_SIZE) u8 {
-        pages += 1;
-        page = @splat(0);
-        return &page;
+    fn allocPages(count: usize) ?[*]align(PAGE_SIZE) u8 {
+        for (0..used.len + 1 - count) |i| {
+            if (std.mem.indexOfScalar(bool, used[i..][0..count], true) != null) continue;
+            @memset(used[i..][0..count], true);
+            @memset(memory[i * PAGE_SIZE ..][0 .. count * PAGE_SIZE], 0);
+            return @alignCast(memory[i * PAGE_SIZE ..].ptr);
+        }
+        return null;
     }
-    fn freePages(_: [*]align(PAGE_SIZE) u8, _: usize) void {
-        pages -= 1;
+    const allocUserPages = allocPages;
+    fn freePages(ptr: [*]align(PAGE_SIZE) u8, count: usize) void {
+        const i = (@intFromPtr(ptr) - @intFromPtr(&memory)) / PAGE_SIZE;
+        for (used[i..][0..count]) |*is| {
+            std.debug.assert(is.*);
+            is.* = false;
+        }
     }
     fn writeStr(s: []const u8) void {
         screen.appendSlice(std.testing.allocator, s) catch unreachable;
@@ -524,11 +656,54 @@ test "output: all of it, a full disk, and a missing directory" {
 
     TestKernel.missing = true;
     defer TestKernel.missing = false;
-    _ = begin().?;
+    _ = begin("").?;
     want(.{ .output = "NO/OUT" });
     TestKernel.screen.clearRetainingCapacity();
     try t.expect(!try open());
     try t.expectEqualStrings("NO/OUT <-- Directory not found\r\n", TestKernel.screen.items);
+    try TestKernel.finish();
+}
+
+test "pipes: two programs, one that leaves its input, and no room" {
+    defer TestKernel.reset();
+    const kept = begin("A | B").?;
+    try t.expectEqualStrings("A | B", kept.line);
+    const room = current().?.room;
+    try t.expectEqual(1024 * 1024 / 4096, room);
+    want(.{ .pipe_out = true });
+    try t.expect(try open());
+    try t.expectEqual(OUTPUT, flags());
+    for (0..10_000) |i| _ = try write('a' + @as(u8, @intCast(i % 26)));
+    close();
+    try t.expect(!tellProblem() and !hasFailed());
+    want(.{ .pipe_in = true, .pipe_out = true });
+    try t.expect(try open());
+    for (0..10_000) |i| {
+        const ch = (try read()).?;
+        try t.expectEqual('a' + @as(u8, @intCast(i % 26)), ch);
+        _ = try write(ch);
+        _ = try write(ch);
+    }
+    try t.expectEqual(CTRL_Z, (try read()).?);
+    close();
+    want(.{ .pipe_in = true, .pipe_out = true });
+    try t.expect(try open());
+    for (0..3) |_| _ = try read();
+    _ = try write('x');
+    close();
+    try t.expectEqual(room - 1, current().?.room);
+    want(.{ .pipe_in = true });
+    try t.expect(try open());
+    for ("x\x1A") |ch| try t.expectEqual(ch, (try read()).?);
+    try t.expectEqual(room, current().?.room);
+    close();
+    want(.{ .pipe_out = true });
+    try t.expect(try open());
+    current().?.room = 1;
+    while (true) _ = write('x') catch break;
+    close();
+    try t.expect(tellProblem());
+    try t.expectEqualStrings("\r\nProgram ended: its output is too large for the pipe (PIPEMB)\r\n", TestKernel.screen.items);
     try TestKernel.finish();
 }
 

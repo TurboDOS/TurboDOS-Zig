@@ -776,6 +776,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "LS", .src = "src/user/cmd/ls.zig" },
             .{ .name = "CP", .src = "src/user/cmd/cp.zig" },
             .{ .name = "RM", .src = "src/user/cmd/rm.zig" },
+            .{ .name = "MORE", .src = "src/user/cmd/more.zig" },
             .{ .name = "SET", .src = "src/user/cmd/set.zig" },
             .{ .name = "SHOW", .src = "src/user/cmd/show.zig" },
             .{ .name = "DUMP", .src = "src/user/cmd/dump.zig" },
@@ -1424,6 +1425,13 @@ pub fn build(b: *std.Build) void {
     });
     rm_test_mod.addImport("libtdos", libtdos_host_mod);
     const rm_tests = b.addTest(.{ .root_module = rm_test_mod });
+    const more_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/more.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    more_test_mod.addImport("libtdos", libtdos_host_mod);
+    const more_tests = b.addTest(.{ .root_module = more_test_mod });
     const set_test_mod = b.createModule(.{
         .root_source_file = b.path("src/user/cmd/set.zig"),
         .target = b.graph.host,
@@ -1549,6 +1557,7 @@ pub fn build(b: *std.Build) void {
     const run_ls_tests = b.addRunArtifact(ls_tests);
     const run_cp_tests = b.addRunArtifact(cp_tests);
     const run_rm_tests = b.addRunArtifact(rm_tests);
+    const run_more_tests = b.addRunArtifact(more_tests);
     const run_set_tests = b.addRunArtifact(set_tests);
     const run_show_tests = b.addRunArtifact(show_tests);
     const run_label_tests = b.addRunArtifact(label_tests);
@@ -1666,6 +1675,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_ls_tests.step);
     test_step.dependOn(&run_cp_tests.step);
     test_step.dependOn(&run_rm_tests.step);
+    test_step.dependOn(&run_more_tests.step);
     test_step.dependOn(&run_set_tests.step);
     test_step.dependOn(&run_show_tests.step);
     test_step.dependOn(&run_label_tests.step);

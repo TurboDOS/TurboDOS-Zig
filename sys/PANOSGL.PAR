@@ -9,3 +9,4 @@ DSKAST = 0x00,(0)	; A: = first FAT volume of the first USB stick, with the syste
 COMAST = 0,(COMDRA)	; comm channel 0 = first USB serial adapter
 	 1,(COMDRA)	; comm channel 1 = second one
 TPAMB = 64		; a program may use up to 64 MB, and takes only what it touches
+; PIPEMB = 4		; the pipes of a command line take at most 4 MB (CONRDR)

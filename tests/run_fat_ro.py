@@ -139,6 +139,7 @@ def build_fat_bundle(
     dskast_lines: str,
     tpamb: int = 16,
     modules: str = "",
+    par: str = "",
 ) -> tuple[str, str]:
     gen_path = os.path.join(tmp, f"{name}.GEN")
     par_path = os.path.join(tmp, f"{name}.PAR")
@@ -148,7 +149,7 @@ def build_fat_bundle(
             f"{arch_mod}\n{plat_mod}\nSTDSLAVE\nCONUART\nCKTVIO\nDISK_VIRTIO\nVFS_FAT32\n{modules}\n"
         )
     with open(par_path, "w") as f:
-        f.write(make_par(dskast_lines, tpamb=tpamb))
+        f.write(make_par(dskast_lines, tpamb=tpamb) + par)
     subprocess.run(
         [ZIG, "build", f"-Dgen={gen_path}", "-p", prefix],
         cwd=ROOT,

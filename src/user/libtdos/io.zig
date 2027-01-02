@@ -24,13 +24,33 @@ pub fn writeFmt(comptime fmt: []const u8, args: anytype) void {
 
 var redirected: ?bool = null;
 
-/// Whether `writeStr` goes to a file (`>` in the command line) and not to the screen.
+/// Whether `writeStr` goes to a file or a pipe (`>` or `|` in the command line) and not to the screen.
 pub fn isRedirected() bool {
     if (redirected) |known| return known;
-    var status: tdos.ConCtlStatus = .{};
-    const is = tdos.conctlGetStatus(&status) == 0 and status.redirected & tdos.REDIRECTED_OUTPUT != 0;
+    const is = consoleStatus().redirected & tdos.REDIRECTED_OUTPUT != 0;
     if (!builtin.is_test) redirected = is;
     return is;
+}
+
+/// Whether the input comes from a file or a pipe and not from the keyboard.
+pub fn isInputRedirected() bool {
+    return consoleStatus().redirected & tdos.REDIRECTED_INPUT != 0;
+}
+
+pub fn consoleStatus() tdos.ConCtlStatus {
+    var status: tdos.ConCtlStatus = .{};
+    if (tdos.conctlGetStatus(&status) != 0) status = .{};
+    return status;
+}
+
+/// Waits for the next character of the input. Ctrl-Z is the end of a file or a pipe.
+pub fn readInput() u8 {
+    return @truncate(sys.ecall(6, 0xFD, 0, 0));
+}
+
+/// Waits for a key, also when the input comes from a file. Null: the kernel can't.
+pub fn readKey() ?u8 {
+    return tdos.conctlReadKey();
 }
 
 /// For errors and questions: always to the screen.

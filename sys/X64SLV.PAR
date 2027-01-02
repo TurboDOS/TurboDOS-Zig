@@ -23,4 +23,5 @@ COMAST = 0,(COMDRA)	; comm channel 0 = COM2
 	 2,(COMDRA)	; comm channel 2 = COM4
 	 3,(COMDRA)	; comm channel 3 = first port of a PCI card
 TPAMB = 1024		; a program may use up to 1024 MB, and takes only what it touches
+; PIPEMB = 64		; the pipes of a command line take at most 64 MB (CONRDR)
 ; SVCFN = 0,"SERVICES","SYS"	; starts the services in SERVICES.SYS (docs/TURBODOS_ZIG_SERVICES.md)

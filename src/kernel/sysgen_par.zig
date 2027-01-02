@@ -130,6 +130,9 @@ pub const SysConfig = extern struct {
     /// Where driver files are (`LODDRV`): the drive, 1 is A and 0 the system disk, and
     /// the path of the directory with zeros after it. No path: no driver is loaded.
     drvdir: [24]u8,
+    /// What the pipes of one command line may take, in MB (`CONRDR`). 0: by the CPU, see `pipeMb`.
+    pipemb: u8,
+    reserved: u8 = 0,
 
     pub fn defaultConfig() SysConfig {
         return .{
@@ -156,7 +159,13 @@ pub const SysConfig = extern struct {
             .comast = @splat(0),
             .usbcom = @splat(0),
             .drvdir = ("\x00DRIVERS" ++ @as([16]u8, @splat(0))).*,
+            .pipemb = 0,
         };
+    }
+
+    pub fn pipeMb(self: *const SysConfig) usize {
+        if (self.pipemb != 0) return self.pipemb;
+        return if (@sizeOf(usize) == 4) 4 else 64;
     }
 
     pub fn isValid(self: *const SysConfig) bool {
@@ -187,7 +196,7 @@ comptime {
     if (@offsetOf(DevAstEntry, "reserved") != 1) @compileError("DevAstEntry.reserved offset");
     if (@offsetOf(DevAstEntry, "target") != 2) @compileError("DevAstEntry.target offset");
 
-    if (@sizeOf(SysConfig) != 308) @compileError("SysConfig size mismatch");
+    if (@sizeOf(SysConfig) != 310) @compileError("SysConfig size mismatch");
     if (@offsetOf(SysConfig, "magic") != 0) @compileError("SysConfig.magic offset");
     if (@offsetOf(SysConfig, "version") != 4) @compileError("SysConfig.version offset");
     if (@offsetOf(SysConfig, "struct_size") != 6) @compileError("SysConfig.struct_size offset");
@@ -252,6 +261,7 @@ pub const ParKey = enum {
     USBCOM,
     DRVDIR,
     PICMB,
+    PIPEMB,
 };
 
 pub const ParseError = error{
@@ -561,22 +571,24 @@ pub fn parsePar(
                     cfg.tpamb = @intCast(mb);
                     scalar_count += 1;
                 },
-                .PICMB => {
+                .PICMB, .PIPEMB => {
                     if (scalar_count > 0) {
-                        setDiag(diag, line_no, tok, "PICMB takes a single integer");
+                        setDiag(diag, line_no, tok, "PICMB and PIPEMB take a single integer");
                         return error.TooManyEntries;
                     }
                     const mb = switch (val) {
                         .number => |n| n,
                         else => {
-                            setDiag(diag, line_no, tok, "PICMB takes a number");
+                            setDiag(diag, line_no, tok, "PICMB and PIPEMB take a number");
                             return error.InvalidNumber;
                         },
                     };
-                    cfg.picmb = std.math.cast(u8, mb) orelse {
-                        setDiag(diag, line_no, tok, "PICMB is at most 255");
+                    const value = std.math.cast(u8, mb) orelse 0;
+                    if (value != mb or (mb == 0 and key == .PIPEMB)) {
+                        setDiag(diag, line_no, tok, "PICMB is 0 to 255, and PIPEMB 1 to 255");
                         return error.ValueOutOfRange;
-                    };
+                    }
+                    (if (key == .PICMB) &cfg.picmb else &cfg.pipemb).* = value;
                     scalar_count += 1;
                 },
                 .LDCOLD, .LDWARM => {
@@ -908,6 +920,21 @@ test "PICMB is a number of MB up to 255" {
     try std.testing.expectEqual(@as(u8, 0), (try parsePar(ckt ++ "PICMB = 0\n", binds, null)).picmb);
     try std.testing.expectError(error.ValueOutOfRange, parsePar(ckt ++ "PICMB = 256\n", binds, null));
     try std.testing.expectError(error.TooManyEntries, parsePar(ckt ++ "PICMB = 1,2\n", binds, null));
+}
+
+test "PIPEMB is a number of MB from 1 to 255" {
+    const ckt = "CKTAST = (0x0100),(CKTDRA)\n";
+    const binds: GenDriverBindings = .{ .cktdra = .cktvio };
+    const plain = try parsePar(ckt, binds, null);
+    try std.testing.expectEqual(@as(usize, if (@sizeOf(usize) == 4) 4 else 64), plain.pipeMb());
+    const set = try parsePar(ckt ++ "PIPEMB = 7\n", binds, null);
+    try std.testing.expectEqual(@as(usize, 7), set.pipeMb());
+    try std.testing.expectEqual(plain.picmb, set.picmb);
+    for ([_][]const u8{ "PIPEMB = 0\n", "PIPEMB = 256\n" }) |line| {
+        var buf: [100]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{s}{s}", .{ ckt, line });
+        try std.testing.expectError(error.ValueOutOfRange, parsePar(text, binds, null));
+    }
 }
 
 test "TPAMB is limited by the CPU" {

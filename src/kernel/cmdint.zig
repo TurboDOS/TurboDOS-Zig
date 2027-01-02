@@ -292,6 +292,8 @@ pub fn parseFcb(raw_spec: []const u8) FcbParseError!ParsedFcb {
 pub const SplitCmd = struct {
     cmd: []const u8,
     args: []const u8,
+    /// All of it, as it was typed.
+    text: []const u8 = "",
 };
 
 /// Where the first of `stops` is that isn't between quotes, or the end.
@@ -314,10 +316,10 @@ fn unquote(tok: []const u8) []const u8 {
 pub fn splitCommandLine(line: []const u8) ?SplitCmd {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len == 0) return null;
-    const i = endOfToken(trimmed, if (conrdr.enabled) " \t<>" else " \t"); // `DIR>LIST.TXT`
+    const i = endOfToken(trimmed, if (conrdr.enabled) " \t<>|" else " \t"); // `DIR>LIST.TXT`
     const cmd = unquote(trimmed[0..i]);
     const args = std.mem.trim(u8, trimmed[i..], " \t");
-    return .{ .cmd = cmd, .args = args };
+    return .{ .cmd = cmd, .args = args, .text = trimmed };
 }
 
 const RedirectError = error{ NoName, Twice };
@@ -348,6 +350,26 @@ fn takeFiles(args: []const u8, names: *conrdr.Names, out: *[MAX_LINE_LEN]u8) Red
     if (names.input.len + names.output.len == 0) return null;
     return std.mem.trim(u8, out[0..n], " \t");
 }
+
+/// The commands between the `|` of a pipe.
+const Parts = struct {
+    rest: ?[]const u8,
+    count: usize = 0,
+
+    fn next(self: *Parts) ?[]const u8 {
+        const text = self.rest orelse return null;
+        const at = endOfToken(text, "|");
+        self.rest = if (at == text.len) null else text[at + 1 ..];
+        self.count += 1;
+        return text[0..at];
+    }
+
+    /// Whether another one follows, or before the first `next` whether there is a pipe at all.
+    fn more(self: Parts) bool {
+        const rest = self.rest orelse return false;
+        return self.count != 0 or endOfToken(rest, "|") != rest.len;
+    }
+};
 
 /// `AUTOLOAD` and `BATCH` get their whole line: it has commands for later.
 fn takesCommands(cmd: []const u8) bool {
@@ -582,6 +604,7 @@ fn tryOpenOnDriveWithRootFallback(fcb: *[36]u8, target_drv: u8, cur_drv: u8, try
 /// A command failed: cancels the do-files and the rest of the command line.
 fn commandFailed(reason: svctab.Reason) void {
     session.noteEnd(reason, 0);
+    if (conrdr.enabled) conrdr.fail();
     cancelDoAndLines();
 }
 
@@ -637,23 +660,20 @@ fn searchDrive(number: u8) ?u8 {
     };
 }
 
-noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
-    var parsed = parseFcb(cmd) catch {
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Invalid command\r\n");
-        commandFailed(.not_found);
-        return;
-    };
-    if (!parsed.has_name or parsed.has_wild) {
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Invalid command\r\n");
-        commandFailed(.not_found);
-        return;
-    }
+const Program = struct {
+    /// The open file.
+    fcb: [36]u8,
+    is_386: bool,
+    /// A `.CMD` file, which EMU86 is to open, or zeros.
+    cmd_name: [12]u8,
+};
 
-    const saved_user = osntry.currentUser() catch 0;
+/// False: it can't run, and the user has been told.
+noinline fn openProgram(program: *Program, cmd: []const u8, args: []const u8) !bool {
+    var parsed = parseFcb(cmd) catch return refuse(cmd, "Invalid command", .not_found);
+    if (!parsed.has_name or parsed.has_wild) return refuse(cmd, "Invalid command", .not_found);
+
     const cur_drv = osntry.currentDrive() catch 0;
-    const cfg = sysgen_par.readConfig();
     const srhdrv = if (netreq.currentSession()) |log| log.srhdrv else |_| 0;
 
     var types: []const [3]u8 = &default_types;
@@ -664,21 +684,13 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         if (searchDrive(srhdrv)) |drv| open_rc = try openCommandFile(&parsed.fcb, types, drv, cur_drv);
     }
 
-    if (open_rc != 0) {
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Command not found\r\n");
-        commandFailed(.not_found);
-        return;
-    }
+    if (open_rc != 0) return refuse(cmd, "Command not found", .not_found);
 
     const is_386 = lod386.enabled and isType(&parsed.fcb, "386");
     const is_cmd = emu86.enabled and isType(&parsed.fcb, "CMD");
     if ((is_386 or is_cmd) and args.len > MAX_SHORT_TAIL) {
         _ = osntry.fClose(&parsed.fcb) catch {};
-        conmgr.writeStr(cmd);
-        conmgr.writeStr(" <-- Command line too long for this program\r\n");
-        commandFailed(.load_error);
-        return;
+        return refuse(cmd, "Command line too long for this program", .load_error);
     }
 
     // A `.CMD` file is run by the program EMU86, which opens it again.
@@ -694,13 +706,28 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         if (open_rc != 0) {
             if (searchDrive(srhdrv)) |drv| open_rc = try openCommandFile(&parsed.fcb, default_types[0..1], drv, cur_drv);
         }
-        if (open_rc != 0) {
-            conmgr.writeStr(cmd);
-            conmgr.writeStr(" <-- EMU86" ++ hal.arch_ext ++ " not found\r\n");
-            commandFailed(.not_found);
-            return;
-        }
+        if (open_rc != 0) return refuse(cmd, "EMU86" ++ hal.arch_ext ++ " not found", .not_found);
     }
+    program.* = .{ .fcb = parsed.fcb, .is_386 = is_386, .cmd_name = cmd_name };
+    return true;
+}
+
+fn refuse(cmd: []const u8, text: []const u8, reason: svctab.Reason) bool {
+    conmgr.writeStr(cmd);
+    conmgr.writeStr(" <-- ");
+    conmgr.writeStr(text);
+    conmgr.writeStr("\r\n");
+    commandFailed(reason);
+    return false;
+}
+
+noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
+    const saved_user = osntry.currentUser() catch 0;
+    const cfg = sysgen_par.readConfig();
+    var program: Program = undefined;
+    if (!try openProgram(&program, cmd, args)) return;
+    const is_386 = lod386.enabled and program.is_386;
+    const cmd_name = program.cmd_name;
 
     // Save current user (USRSAV in CMDINT.A) and restore on every exit path,
     // while preserving any drive change made via C-14.
@@ -719,7 +746,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
         @min(std.math.mul(usize, tpa_mb, 1024 * 1024) catch std.math.maxInt(usize), hal.mmuMaxTpaSize());
 
     var ummu = hal.mmuCreateUser(tpa_size) catch |err| {
-        _ = osntry.fClose(&parsed.fcb) catch {};
+        _ = osntry.fClose(&program.fcb) catch {};
         osntry.endProgramCleanup();
         if (err == error.OutOfMemory) conmgr.writeStr("Not enough memory\r\n") else writeFmt("Program load error: {s}\r\n", .{@errorName(err)});
         commandFailed(.no_memory);
@@ -733,9 +760,9 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     defer osntry.endProgramCleanup();
 
     const loaded = if (is_386)
-        lod386.loadFromOpenFcb(&parsed.fcb)
+        lod386.loadFromOpenFcb(&program.fcb)
     else
-        elf_load.loadFromOpenFcb(&parsed.fcb, tpa_size);
+        elf_load.loadFromOpenFcb(&program.fcb, tpa_size);
     const entry = loaded catch |err| {
         if (err == error.Aborted) return error.Aborted;
         if (hal.takeUserOutOfMemory()) {
@@ -810,21 +837,58 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     }
 }
 
-fn executeSingleCommand(split: SplitCmd) !void {
-    if (!conrdr.enabled or std.mem.indexOfAny(u8, split.args, "<>") == null or takesCommands(split.cmd)) return executePlain(split);
-    const buf = conrdr.begin() orelse {
+noinline fn executeSingleCommand(split: SplitCmd) !void {
+    if (!conrdr.enabled or std.mem.indexOfAny(u8, split.text, "<>|") == null or takesCommands(split.cmd)) return executePlain(split);
+    const kept = conrdr.begin(split.text) orelse {
         conmgr.writeStr("Not enough memory\r\n");
         return commandFailed(.no_memory);
     };
     defer conrdr.end();
-    var names: conrdr.Names = undefined;
-    const args = takeFiles(split.args, &names, buf) catch |err| {
-        conmgr.writeStr(split.args);
-        conmgr.writeStr(if (err == error.NoName) " <-- Filename missing\r\n" else " <-- Only one file for the output and one for the input\r\n");
-        return commandFailed(.other_error);
+    var parts: Parts = .{ .rest = kept.line };
+    if (parts.more()) {
+        // A mistake in the last command is found before the first one runs.
+        while (parts.next()) |text| {
+            const part = takePart(text, parts, kept.args) orelse return;
+            var program: Program = undefined;
+            if (!try openProgram(&program, part.cmd, part.args)) return;
+            _ = try osntry.fClose(&program.fcb);
+        }
+        parts = .{ .rest = kept.line };
+    }
+    while (parts.next()) |text| {
+        const part = takePart(text, parts, kept.args) orelse return;
+        conrdr.want(part.names);
+        if (part.names.pipe_in or part.names.pipe_out) {
+            try tryRunProgram(part.cmd, part.args);
+        } else {
+            try executePlain(.{ .cmd = part.cmd, .args = part.args });
+        }
+        if (conrdr.hasFailed()) return;
+    }
+}
+
+const Part = struct { cmd: []const u8, args: []const u8, names: conrdr.Names };
+
+/// Null: there is a mistake in it, and the user has been told.
+fn takePart(text: []const u8, parts: Parts, buf: *[MAX_LINE_LEN]u8) ?Part {
+    var names: conrdr.Names = .{};
+    const error_text = blk: {
+        const split = splitCommandLine(text) orelse break :blk "| <-- Command missing\r\n";
+        const args = takeFiles(split.args, &names, buf) catch |err| {
+            conmgr.writeStr(split.args);
+            break :blk if (err == error.NoName) " <-- Filename missing\r\n" else " <-- Only one file for the output and one for the input\r\n";
+        };
+        names.pipe_in = parts.count > 1;
+        names.pipe_out = parts.more();
+        if ((names.pipe_in and names.input.len != 0) or (names.pipe_out and names.output.len != 0)) {
+            conmgr.writeStr(split.text);
+            break :blk " <-- A pipe and a file at once\r\n";
+        }
+        return .{ .cmd = split.cmd, .args = args orelse split.args, .names = names };
     };
-    conrdr.want(names);
-    try executePlain(.{ .cmd = split.cmd, .args = args orelse split.args });
+    conmgr.writeStr(error_text);
+    commandFailed(.other_error);
+    return null;
 }
 
 fn executePlain(split: SplitCmd) !void {
@@ -1154,6 +1218,16 @@ test "takeFiles" {
     try std.testing.expectEqual(null, try takeFiles("\"a>b\" \"<", &names, &buf));
     for ([_][]const u8{ ">", "a >  ", "> > b", ">>> b", "<<b", "< > b" }) |line| try std.testing.expectError(error.NoName, takeFiles(line, &names, &buf));
     for ([_][]const u8{ "> a >> b", "<a <b" }) |line| try std.testing.expectError(error.Twice, takeFiles(line, &names, &buf));
+    try std.testing.expectEqualStrings("DIR", splitCommandLine("DIR|more").?.cmd);
+    var parts: Parts = .{ .rest = "DIR \"a|b\"|| more" };
+    for ([_][]const u8{ "DIR \"a|b\"", "", " more" }, 1..) |want, i| {
+        try std.testing.expect(parts.more());
+        try std.testing.expectEqualStrings(want, parts.next().?);
+        try std.testing.expectEqual(i, parts.count);
+    }
+    try std.testing.expect(parts.next() == null and !parts.more());
+    parts = .{ .rest = "DIR \"|\"" };
+    try std.testing.expect(!parts.more());
     try std.testing.expect(takesCommands("b:autoload.r64") and takesCommands("BATCH") and !takesCommands("DIR"));
 }
 

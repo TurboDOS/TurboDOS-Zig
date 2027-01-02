@@ -48,6 +48,11 @@ next_found: usize = 0,
 dma: *[128]u8 = undefined,
 /// What the user answers to all questions.
 answer: u8 = 'Y',
+/// As with `<` in the command line, and then the keys for `io.readKey`.
+input: ?[]const u8 = null,
+keys: []const u8 = "",
+rows: u16 = 24,
+cols: u16 = 80,
 out: std.ArrayList(u8) = .empty,
 /// As with `>` in the command line: `out` is the file, and `screen` has what goes to the screen.
 redirected: bool = false,
@@ -113,7 +118,12 @@ fn handle(self: *Fake, func: usize, a0: usize, a1: usize) !usize {
         0 => @panic("Ctrl-C"),
         2 => try self.out.append(gpa, @truncate(a0)),
         5 => try self.printed.append(gpa, @truncate(a0)),
-        6 => return self.answer,
+        6 => {
+            const input = self.input orelse return self.answer;
+            if (input.len == 0) return 0x1A;
+            self.input = input[1..];
+            return input[0];
+        },
         14 => self.drive = @truncate(a0),
         24 => return self.login,
         25 => return self.drive,
@@ -224,12 +234,21 @@ pub fn allClosed(self: *const Fake) bool {
 
 /// T-function 41: the module `CONCTL`.
 fn console(self: *Fake, req: *sys.TdosUserFunc) !void {
-    const record: *[128]u8 = @ptrFromInt(req.buf_ptr);
+    var none: [128]u8 = @splat(0);
+    const record: *[128]u8 = if (req.buf_ptr == 0) &none else @ptrFromInt(req.buf_ptr);
     req.ax_out = 0;
     switch (req.func_bl) {
         0 => req.ax_out = if (std.mem.eql(u8, record[0..8], "CONCTL  ")) CONCTL else 0,
-        CONCTL => @memcpy(record, std.mem.asBytes(&tdos.ConCtlStatus{ .redirected = if (self.redirected) tdos.REDIRECTED_OUTPUT else 0 })),
+        CONCTL => @memcpy(record, std.mem.asBytes(&tdos.ConCtlStatus{
+            .redirected = (if (self.redirected) @as(u8, tdos.REDIRECTED_OUTPUT) else 0) | (if (self.input != null) @as(u8, tdos.REDIRECTED_INPUT) else 0),
+            .rows = self.rows,
+            .cols = self.cols,
+        })),
         CONCTL + 4 => try self.screen.appendSlice(gpa, record[0..req.dx]),
+        CONCTL + 5 => {
+            req.ax_out = self.keys[0];
+            self.keys = self.keys[1..];
+        },
         else => req.ax_out = 0xFF,
     }
 }

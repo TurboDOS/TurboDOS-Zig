@@ -298,9 +298,9 @@ rm [-r] [-i] [-f] name ...
 - `*` is every file on all drives, also on those with 8.3 names, where `DELETE *` takes only names
   without an extension. It leaves out hidden files, as in Unix.
 - All is well if nothing is shown. An error starts with the command, and the program then ends with 1.
-- `>`, `>>` and `<` are for every command, see `TURBODOS_ZIG_REDIRECTION.md`. `ls > X.TXT` writes one
-  name per line. `|` is refused outside of quotes, until there are pipes; so are all three in a system
-  without `CONRDR`. `;` is refused because the options start with `-`.
+- `>`, `>>`, `<` and `|` are for every command, see `TURBODOS_ZIG_REDIRECTION.md`. `ls > X.TXT` writes
+  one name per line. A system without `CONRDR` refuses them outside of
+  quotes. `;` is refused because the options start with `-`.
 - On a `tdfsd` drive a symbolic link looks like the directory it leads to, so `rm -r` deletes what is
   in that one. The directories of the user areas 1 to 31 are left out; `1A:` leads to them.
 
