@@ -240,7 +240,8 @@ Not there yet: locks by handle, and a rename that replaces the old file.
 show long names on FAT drives and on those of a `tdfsd` that has them, and short ones elsewhere.
 
 - Quotes around a name with spaces: `COPY "B:My Letters/Old one.txt" C:`, `CD B:"My Letters"`.
-- `*` is any number of characters, `?` is one, and `*.*` is every file. Only the long name counts.
+- `*` is any number of characters, `?` is one, and `*.*` is every file. `S*.*` also
+  finds `SUB`, which has no extension. Only the long name counts.
   `RENAME *.txt *.old` changes what is behind the last period.
 - The short name still finds a file or a directory: `TYPE LETTER~1.TXT`.
 - `0B:` asks for the rights of user area 0, and on a FAT drive `1B:` to `31B:` are an error ("Invalid user
