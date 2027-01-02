@@ -128,7 +128,7 @@ class Checks:
             data = bytes(i * 7 & 0xFF for i in range(300_000))
             with open(os.path.join(m.drive, "BIG.DAT"), "wb") as f:
                 f.write(data)
-            m.run("copy big.dat new.dat", 60)
+            m.run("copy big.dat NEW.DAT", 60)
             with open(os.path.join(m.drive, "NEW.DAT"), "rb") as f:
                 assert f.read(len(data)) == data, "the copy differs"
             for command, wanted in expected:
@@ -261,7 +261,7 @@ class Checks:
                 with open(os.path.join(m.drive, "BIG.DAT"), "wb") as f:
                     f.write(data)
                 for _ in range(2):
-                    m.run("copy big.dat new.dat;n", 60)
+                    m.run("copy big.dat NEW.DAT;n", 60)
                     with open(os.path.join(m.drive, "NEW.DAT"), "rb") as f:
                         assert f.read(len(data)) == data, "the copy differs"
                     # The second time with an error on each pipe.
