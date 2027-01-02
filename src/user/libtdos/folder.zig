@@ -781,7 +781,7 @@ pub fn measure(self: *const Folder, name: []const u8) ?u64 {
 /// same one, as after `MOUNT`, and then deleting the old file before a copy would lose the
 /// source. `buf` has room for two records or more.
 pub fn maybeSameFile(a: *const Folder, a_item: *const Item, b: *const Folder, b_item: *const Item, buf: []u8) bool {
-    if (a.drive == b.drive or (a.kind == .long) != (b.kind == .long)) return false;
+    if (a.drive == b.drive or a.fat != b.fat or (a.kind == .long) != (b.kind == .long)) return false;
     if (a_item.size != null and b_item.size != null and a_item.size.? != b_item.size.?) return false;
     var one = a.openFile(a_item.name) catch return false;
     defer one.close() catch {};
