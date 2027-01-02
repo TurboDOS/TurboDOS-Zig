@@ -789,6 +789,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
             .{ .name = "SERIALD", .src = "src/user/cmd/seriald.zig" },
             .{ .name = "MEX", .src = "src/user/cmd/mex/mex.zig" },
+            .{ .name = "RZ", .src = "src/user/cmd/mex/rz.zig" },
+            .{ .name = "SZ", .src = "src/user/cmd/mex/sz.zig" },
+            .{ .name = "RX", .src = "src/user/cmd/mex/rx.zig" },
+            .{ .name = "SX", .src = "src/user/cmd/mex/sx.zig" },
+            .{ .name = "RB", .src = "src/user/cmd/mex/rb.zig" },
+            .{ .name = "SB", .src = "src/user/cmd/mex/sb.zig" },
         };
 
         // The commands that are one C source for the Z80, the 8086 and here (src/user/cmds/README.md).

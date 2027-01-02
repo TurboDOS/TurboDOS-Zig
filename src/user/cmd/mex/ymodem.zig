@@ -183,6 +183,11 @@ fn sendOne(spec: []const u8) bool {
 }
 
 pub fn sendBatch(spec: []const u8) bool {
+    const one = [_][]const u8{spec};
+    return sendNamed(&one);
+}
+
+pub fn sendNamed(specs: []const []const u8) bool {
     const Ctx = struct {
         ok: bool = true,
         fn one(self: *@This(), name: []const u8) bool {
@@ -191,7 +196,10 @@ pub fn sendBatch(spec: []const u8) bool {
         }
     };
     var ctx = Ctx{};
-    disk.forEach(if (spec.len == 0) "*.*" else spec, &ctx, Ctx.one);
+    for (specs) |spec| {
+        disk.forEach(if (spec.len == 0) "*.*" else spec, &ctx, Ctx.one);
+        if (!ctx.ok) break;
+    }
     if (!waitCrcStart()) return false;
     const empty: [128]u8 = @splat(0);
     if (!xmodem.sendBlock(0, &empty, true, true)) return false;
@@ -212,6 +220,7 @@ fn recvBlock0(rec: *[128]u8) bool {
         if (ch != SOH) continue;
         if (xmodem.recvBlock(0, rec, true) != .new) {
             modem.settle();
+            modem.write(NAK);
             continue;
         }
         return true;
@@ -223,7 +232,7 @@ fn recvBlock0(rec: *[128]u8) bool {
 
 fn collideName(spec: []const u8, out: *[16]u8) []const u8 {
     if (!disk.exists(spec)) return spec;
-    if (bakfile) return spec;
+    if (bakfile or !disk.replace) return spec;
     var stem: [8]u8 = @splat(' ');
     var ext: [3]u8 = @splat(' ');
     var i: usize = 0;

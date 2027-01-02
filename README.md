@@ -198,9 +198,12 @@ The service `SERIALD` gives channels sessions, which begin with `LOGON`. See `do
 
 `MEX` is the Modem Executive for those channels: terminal mode, Hayes dialling, XMODEM, YMODEM, ZMODEM, Kermit, CIS, a phone library and READ files. `CALL` to an address is TCP, and port 23 is Telnet. The user's manual is `docs/TURBODOS_ZIG_MEX.md`.
 
+`RZ`, `SZ`, `RX`, `SX`, `RB` and `SB` send and receive files on the session console, as the programs of GNU lrzsz do. The user's manual is `docs/TURBODOS_ZIG_LRZSZ.md`.
+
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_serial.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_mex.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_lrzsz.py
 ```
 
 USB adapters:

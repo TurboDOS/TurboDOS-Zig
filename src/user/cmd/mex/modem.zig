@@ -11,13 +11,24 @@ const sys = tdos.sys;
 pub var channel: u8 = 0;
 pub var claimed: bool = false;
 pub var baud_code: u8 = 14; // 9600 in this system's T-37 table
+/// The session console is the line, as `rz` and `sz` use stdin and stdout.
+pub var console_line: bool = false;
 
 pub fn uartPresent() bool {
     return comm.rate(channel) != null;
 }
 
 pub fn present() bool {
-    return net.active() or uartPresent();
+    return console_line or net.active() or uartPresent();
+}
+
+fn consoleHas() bool {
+    return sys.cRawIo(0xFE) != 0;
+}
+
+fn consoleRead() ?u8 {
+    if (!consoleHas()) return null;
+    return sys.cRawIo(0xFD);
 }
 
 pub fn onTcp() bool {
@@ -48,6 +59,7 @@ pub fn unread(ch: u8) void {
 
 pub fn hasInput() bool {
     if (has_pending) return true;
+    if (console_line) return consoleHas();
     if (net.active()) return net.hasInput();
     if (!uartPresent()) return false;
     if (claimed) {
@@ -66,6 +78,7 @@ pub fn read() ?u8 {
         has_pending = false;
         return pending;
     }
+    if (console_line) return consoleRead();
     if (net.active()) return net.read();
     if (!hasInput()) return null;
     if (has_pending) {
@@ -76,6 +89,10 @@ pub fn read() ?u8 {
 }
 
 pub fn write(ch: u8) void {
+    if (console_line) {
+        sys.cRawWrite(ch);
+        return;
+    }
     if (net.active()) {
         net.write(ch);
         return;
@@ -150,7 +167,7 @@ pub fn dtrOn() void {
 
 /// Wait up to `ticks` of 20 ms for a modem character.
 pub fn waitChar(ticks: u16) ?u8 {
-    if (net.active()) return net.waitChar(ticks);
+    if (net.active() and !console_line) return net.waitChar(ticks);
     var left = ticks;
     while (left > 0) : (left -= 1) {
         if (read()) |ch| return ch;
@@ -161,11 +178,14 @@ pub fn waitChar(ticks: u16) ?u8 {
 }
 
 pub fn consoleCtrlC() bool {
+    if (console_line) return false;
     return stop.hit();
 }
 
 /// A transfer has to end: Ctrl-C, or the TCP connection is gone.
+/// On the console the protocol bytes are the line, so Ctrl-C is not taken from them.
 pub fn ended() bool {
+    if (console_line) return false;
     return stop.hit() or (net.active() and !net.carrier() and !hasInput());
 }
 

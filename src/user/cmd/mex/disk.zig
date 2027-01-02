@@ -7,6 +7,8 @@ const tdos = @import("libtdos");
 const sys = tdos.sys;
 
 pub var dma: [128]u8 = @splat(0);
+/// When false, a complete receive leaves an older file of that name.
+pub var replace: bool = true;
 
 pub const File = struct {
     fcb: [36]u8 = @splat(0),
@@ -238,7 +240,13 @@ pub fn keepTemp(spec: []const u8, dest: []const u8, file: *File, bak: bool) bool
     var buf: [80]u8 = undefined;
     const temp = withType(spec, ".$$$", &buf);
     if (std.ascii.eqlIgnoreCase(temp, dest)) return true;
-    if (bak) makeBak(dest) else if (exists(dest)) _ = delete(dest);
+    if (bak) makeBak(dest) else if (exists(dest)) {
+        if (!replace) {
+            _ = delete(temp);
+            return true;
+        }
+        _ = delete(dest);
+    }
     if (rename(temp, dest)) return true;
     tdos.io.writeFmt("Can't replace {s}, the new file is {s}\r\n", .{ dest, temp });
     return false;

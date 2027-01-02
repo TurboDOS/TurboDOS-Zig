@@ -539,6 +539,11 @@ fn sendFile(spec: []const u8, crc32_on: bool) bool {
 }
 
 pub fn sendBatch(spec: []const u8) bool {
+    const one = [_][]const u8{spec};
+    return sendNamed(&one);
+}
+
+pub fn sendNamed(specs: []const []const u8) bool {
     modem.writeStr("rz\r");
     var tries: u8 = 0;
     var crc32_on = false;
@@ -566,7 +571,10 @@ pub fn sendBatch(spec: []const u8) bool {
         }
     };
     var ctx = Ctx{ .crc32_on = crc32_on };
-    disk.forEach(if (spec.len == 0) "*.*" else spec, &ctx, Ctx.one);
+    for (specs) |spec| {
+        disk.forEach(if (spec.len == 0) "*.*" else spec, &ctx, Ctx.one);
+        if (!ctx.ok) break;
+    }
 
     tries = 0;
     while (tries < 10 and !modem.ended()) : (tries += 1) {
