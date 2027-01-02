@@ -66,7 +66,7 @@ def build_t86(tmp: str) -> bytes:
 def build_kernel(tmp: str, modules: str, elf: str, tpamb: int) -> tuple[str, str]:
     gen, par, prefix = (os.path.join(tmp, n) for n in ("CMD.GEN", "CMD.PAR", "out"))
     with open(gen, "w") as f:
-        f.write(f"{modules} STDSLAVE CONUART CKTVIO DISK_VIRTIO VFS_FAT32 EMU86\n")
+        f.write(f"{modules} STDSLAVE CONUART CKTVIO DISK_VIRTIO VFS_FAT32 EMU86 CONRDR\n")
     with open(par, "w") as f:
         f.write(make_par("0x80,(0x0101), 0x00,(0x0000)", tpamb=tpamb))
     subprocess.run([ZIG, "build", f"-Dgen={gen}", "-p", prefix], cwd=ROOT, check=True)
@@ -96,6 +96,17 @@ def test_programs(sess: QemuSession) -> None:
     out = sess.run_cmd("T86 USER ".ljust(3 + 1 + 126, "x") + "\\VER")
     assert "Command line too long for this program" in out and "DONE" not in out and "TurboDOS-Zig" not in out, out
     print("base page, functions, memory, files on A: and B: PASS")
+
+
+def test_redirection(sess: QemuSession, drive_a: str) -> None:
+    shown = check(sess.run_cmd("T86 USER"), "USER")
+    out = sess.run_cmd("T86 USER > T86.LST")
+    assert "USER AND" not in out, out
+    with open(os.path.join(drive_a, "T86.LST"), "rb") as f:
+        text = f.read().decode()
+    assert "USER AND DRIVE 0000" in text and text in shown, (shown, text)
+    os.unlink(os.path.join(drive_a, "T86.LST"))
+    print("redirection PASS")
 
 
 def test_ends(sess: QemuSession) -> None:
@@ -233,6 +244,7 @@ def run(arch: str, emu86_dir: str, cmd_dir: str) -> None:
         try:
             sess.wait_for(PROMPT)
             test_programs(sess)
+            test_redirection(sess, drive_a)
             test_ends(sess)
             test_lookup(sess, ext)
             test_damaged(sess)
