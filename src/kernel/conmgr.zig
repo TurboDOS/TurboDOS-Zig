@@ -36,6 +36,8 @@ const RX_MASK: usize = RX_CAP - 1;
 const TX_CAP: usize = 512;
 const TX_MASK: usize = TX_CAP - 1;
 const LINE_CAP: usize = 160;
+/// Those of the sessions here, and of a second core.
+const MAX_SCREENS = 8;
 /// How often a process that waits for the holder of its terminal looks if it
 /// should end, in ticks.
 const LOOK_TICKS: u64 = 50;
@@ -152,6 +154,8 @@ pub const ConsoleState = struct {
     atn_held: bool = false,
     /// The last attention key came from the holder, and not from the UART.
     atn_key_held: bool = false,
+    /// A console of the second core (`cpucon`) has no process that reads `rx_sem`.
+    on_input: ?*const fn () void = null,
     rx_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
     atn_sem: dspchr.Semaphore = dspchr.Semaphore.init(0),
 };
@@ -169,7 +173,7 @@ var attention_sem: dspchr.Semaphore = dspchr.Semaphore.init(0);
 /// process has done it, the keys typed since wait in the UART's ring, as they are
 /// for that session.
 var session_key: ?u8 = null;
-var screen_consoles: [4]?*ConsoleState = @splat(null);
+var screen_consoles: [MAX_SCREENS]?*ConsoleState = @splat(null);
 
 pub const ConsoleProvider = *const fn () ?*ConsoleState;
 var console_provider: ?ConsoleProvider = null;
@@ -208,7 +212,7 @@ fn pushRxLocked(con: *ConsoleState, ch: u8) bool {
     }
     con.rx_buf[con.rx_head] = ch;
     con.rx_head = next;
-    con.rx_sem.signal();
+    if (con.on_input) |f| f() else con.rx_sem.signal();
     return true;
 }
 
@@ -319,6 +323,11 @@ noinline fn waitForHolder(con: *ConsoleState) void {
     }
 }
 
+/// On a second core the screens are reached through its console's output queue.
+fn waitForScreens() void {
+    while (!hal.screensReady()) hal.consoleWaitTx();
+}
+
 /// The output of a console that isn't in front goes to its own screen at once.
 fn drawBehindLocked(con: *const ConsoleState, ch: u8) void {
     if (hal.has_screens) if (con.screen) |n| hal.screens.writeTo(n, &.{ch});
@@ -341,6 +350,7 @@ pub fn giveScreen(con: *ConsoleState, n: u8) void {
     screen_consoles[n] = con;
     hal.screens.backReply = onBackReply;
     if (hal.screens.front != n) hal.screens.clear(n);
+    hal.screens.setInUse(n, true);
 }
 
 /// The session is over, and its pictures may take much memory. The screen in front
@@ -349,7 +359,50 @@ pub fn emptyScreen(con: *const ConsoleState) void {
     if (!hal.has_screens) return;
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
-    if (con.screen) |n| if (hal.screens.front != n) hal.screens.clear(n);
+    const n = con.screen orelse return;
+    if (hal.screens.front != n) hal.screens.clear(n);
+    hal.screens.setInUse(n, false);
+}
+
+/// A console of the second core: no session here, and no attention character. It is for
+/// the system there.
+pub fn initFar(con: *ConsoleState, number: usize, screen: usize, on_input: *const fn () void) void {
+    con.* = .{ .on_input = on_input };
+    con.vterm = .{ .session_id = @intCast(number), .atn_char = 0, .transport_kind = .pty, .cols = hal.console_size.cols, .rows = hal.console_size.rows };
+    giveScreen(con, @intCast(screen));
+    setFarInUse(con, false);
+}
+
+pub fn setFarInUse(con: *const ConsoleState, on: bool) void {
+    if (hal.has_screens) if (con.screen) |n| hal.screens.setInUse(n, on);
+}
+
+/// As `writeConsoleBytes`, from the process of `cpucon`.
+pub fn writeFar(con: *ConsoleState, bytes: []const u8) void {
+    writeConsoleBytes(con, bytes);
+}
+
+/// Another session or system begins on it, with an empty screen.
+pub fn clearFar(con: *ConsoleState) void {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    con.line = .{};
+    con.code = .{};
+    con.cut = false;
+    con.on_screen = false;
+    con.unclosed = false;
+    con.tx_tail = con.tx_head;
+    con.tx_code = .{};
+    con.tx_lost = false;
+    if (hal.has_screens) if (con.screen) |n| hal.screens.clear(n);
+}
+
+pub fn takeFarKey(con: *ConsoleState) ?u8 {
+    const irq = hal.disableInterrupts();
+    defer hal.restoreInterrupts(irq);
+    const key = popRxLocked(con);
+    drainHardwareRxLocked(con);
+    return key;
 }
 
 const Source = enum {
@@ -404,12 +457,13 @@ noinline fn writeConsoleBytes(con: *ConsoleState, bytes: []const u8) void {
         // belongs to the session's buffer, not on the other session's screen.
         if (writeUartByte(con, ch, .session)) break;
         waitForHolder(con);
+        waitForScreens();
         const irq = hal.disableInterrupts();
         defer hal.restoreInterrupts(irq);
         makeRoomLocked(con);
         // Each wait can bring the UART, with a replay that this byte is not part
         // of, or the end of the code that it belongs to.
-        if (isUartConsole(con) or con.cut or mustWait(con)) continue;
+        if (isUartConsole(con) or con.cut or mustWait(con) or !hal.screensReady()) continue;
         const was_open = con.code.open();
         con.code.note(ch);
         if (!pushTxLocked(con, ch, true) and (was_open or con.code.open())) {
@@ -440,6 +494,7 @@ noinline fn dropByte(con: *ConsoleState, ch: u8) void {
 
 /// To the session's own screen, in front or not.
 noinline fn drawOwn(con: *const ConsoleState, ch: u8) void {
+    waitForScreens();
     const irq = hal.disableInterrupts();
     defer hal.restoreInterrupts(irq);
     drawBehindLocked(con, ch);
@@ -496,6 +551,7 @@ noinline fn beQuiet(con: *ConsoleState) void {
 noinline fn writeBetween(con: *ConsoleState, bytes: []const u8) void {
     for (bytes) |ch| {
         if (writeUartByte(con, ch, .other)) continue;
+        waitForScreens();
         const irq = hal.disableInterrupts();
         if (!pushTxLocked(con, ch, false) and con.cut) con.unclosed = true;
         drawBehindLocked(con, ch);

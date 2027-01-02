@@ -178,6 +178,8 @@ After the attention character (`ATNCHR`, Ctrl-S) the program is suspended and th
 
 - **Numbers:** a new session gets the lowest free number, so one digit always reaches it.
 - **Alt-F1 to Alt-F4** (John, 2027-01-01) go to sessions 1 to 4 on a keyboard that the kernel reads itself (`KBDPS2`, `KBDUSB`): a PC or a Pano. They are keys of their own, not characters, so they also work in raw 8-bit mode, after `SETATTN OFF`, and while a Ctrl-S waits for its key. What is typed after one goes to the new session. The own session's key does nothing; the other answers are those of the digits. F1 to F4 alone are for the program. On a serial console or in `tdattach` a terminal sends characters for Alt-F1, and those go to the program.
+- **Alt-F5 to Alt-F8** (John, 2027-01-02) go to sessions 1 to 4 of a Pano's second core. Alt-F5 starts that core if it is stopped. There is `[No session n on CPU 2]` for a session that doesn't exist. The same keys lead there from each session of both cores.
+- **The last line of a Pano's screen** names the sessions of both cores with their keys, after `CONVC.A` of PC SMP. The one in front is highlighted and stands at the right too, `*` marks new output. Programs have the 29 lines above it.
 - **Ctrl still down:** a 2 then comes as the code 0 from a PC's keyboard, and counts as the 2. (John, 2027-01-01: the number after the list must work without a Ctrl-C.)
 - **At any time:** a kernel process of its own (`session.attentionProc`) answers the attention keys, not the session's process. So the keys also work while a program computes, loads, or waits for a disk or a server.
 - **Typed-ahead input** stays with the session it was typed in. If more is typed ahead than the session's buffer holds (255 bytes), a digit doesn't switch.
