@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import pty
+import random
 import select
 import shutil
 import subprocess
@@ -213,9 +214,66 @@ def test_xmodem(m: run_tcpip.Machine) -> None:
         assert got[: len(PAYLOAD)] == PAYLOAD, got[:20]
 
 
+def quiet(h: Host, seconds: float = 1.0) -> bytes:
+    """What the console shows while nobody types."""
+    deadline = time.monotonic() + seconds
+    fd = h.sess.proc.stdout.fileno()
+    while (left := deadline - time.monotonic()) > 0:
+        if select.select([fd], [], [], left)[0]:
+            h.sess.buf.extend(os.read(fd, 4096))
+    out = bytes(h.sess.buf)
+    h.sess.buf.clear()
+    return out
+
+
+def test_ends(m: run_tcpip.Machine) -> None:
+    """Nothing of a transfer is left for the command line, and Ctrl-X ends one without a partner."""
+    cwd = os.path.join(m.tmp, f"host{m.runs + 1}")
+    os.makedirs(cwd)
+    big = random.Random(7).randbytes(50001)
+    with Host(m, {"BIG.BIN": big, "OUT.BIN": PAYLOAD}) as h:
+        run_pair(h, "SZ BIG.BIN OUT.BIN", ["rz", "-b", "-y"], cwd)
+        assert host_file(cwd, "BIG.BIN") == big and host_file(cwd, "OUT.BIN") == PAYLOAD
+        assert (left := quiet(h)) == b"", left
+        for cmd in ("RZ", "SZ OUT.BIN", "RB", "SB OUT.BIN", "RX NEW.BIN", "SX OUT.BIN"):
+            h.sess.proc.stdin.write(cmd.encode() + b"\r")
+            h.sess.wait_for(b"ready\r\n")
+            time.sleep(0.5)
+            h.sess.proc.stdin.write(b"\x18" * 8)
+            out = h.sess.wait_for(b"0A}", timeout=8)
+            assert b"failed" in out, out
+            assert (left := quiet(h, 0.3)) == b"", left
+        assert not [x for x in os.listdir(h.drive) if "$" in x or x == "NEW.BIN"]
+
+
+def test_names(m: run_tcpip.Machine) -> None:
+    """Without -y an older file stays, and the command says so. A name that isn't there is an error."""
+    cwd = os.path.join(m.tmp, f"host{m.runs + 1}")
+    os.makedirs(cwd)
+    for name in ("old.bin", "new.bin"):
+        with open(os.path.join(cwd, name), "wb") as f:
+            f.write(PAYLOAD)
+    sent = [os.path.join(cwd, "old.bin"), os.path.join(cwd, "new.bin")]
+    with Host(m, {"OLD.BIN": b"older"}) as h:
+        for cmd, host in (("RZ", "sz"), ("RB", "sb")):
+            out = run_pair(h, cmd, [host, "-b", *sent], cwd)
+            assert b"Not replaced: " in out, out
+            assert h.read_drive("OLD.BIN") == b"older"
+            assert h.read_drive("NEW.BIN") == PAYLOAD
+            os.unlink(os.path.join(h.drive, "NEW.BIN"))
+        for cmd, answer in (
+            ("RX OLD.BIN", "OLD.BIN is there already"),
+            ("SZ NO.BIN", "File NO.BIN not found"),
+            ("SB NO.BIN", "File NO.BIN not found"),
+            ("SX NO.BIN", "File NO.BIN not found"),
+        ):
+            out = h.sess.run_cmd(cmd)
+            assert answer in out, out
+
+
 TESTS = [
     t
-    for t in (test_zmodem, test_ymodem, test_xmodem)
+    for t in (test_zmodem, test_ymodem, test_xmodem, test_ends, test_names)
     if os.environ.get("ONLY", "") in t.__name__
 ]
 

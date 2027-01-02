@@ -498,7 +498,7 @@ fn sendFile(spec: []const u8, crc32_on: bool) bool {
     while (tries < 10 and !modem.ended()) : (tries += 1) {
         sendBin(flagsHdr(ZFILE, ZCBIN, 0, 0, 0), crc32_on);
         sendData(info[0..info_len], ZCRCW, crc32_on);
-        const reply = getHdr(waitTicks() *| 20) orelse continue;
+        const reply = replyPast(ZRINIT) orelse continue;
         if (reply.typ == ZSKIP) return true;
         if (reply.typ == ZRPOS) {
             offset = hdrPos(reply);
@@ -538,6 +538,17 @@ fn sendFile(spec: []const u8, crc32_on: bool) bool {
     }
 }
 
+/// The next header after those of the type `stale`. A receiver sends ZRINIT when it
+/// starts and again for our ZRQINIT: an answer to each of them would double all that follows.
+fn replyPast(stale: u8) ?Hdr {
+    var ticks = waitTicks() *| 20;
+    while (getHdr(ticks)) |h| {
+        if (h.typ != stale) return h;
+        ticks = waitTicks() *| 2;
+    }
+    return null;
+}
+
 pub fn sendBatch(spec: []const u8) bool {
     const one = [_][]const u8{spec};
     return sendNamed(&one);
@@ -557,6 +568,7 @@ pub fn sendNamed(specs: []const []const u8) bool {
         if (h.typ == ZCHALLENGE) {
             sendHex(.{ .typ = ZACK, .b = h.b }, false);
         }
+        if (h.typ == ZCAN or h.typ == ZABORT) return false;
     } else {
         io.writeLine("No ZRINIT");
         return false;
@@ -573,20 +585,24 @@ pub fn sendNamed(specs: []const []const u8) bool {
     var ctx = Ctx{ .crc32_on = crc32_on };
     for (specs) |spec| {
         disk.forEach(if (spec.len == 0) "*.*" else spec, &ctx, Ctx.one);
-        if (!ctx.ok) break;
+        if (!ctx.ok) {
+            cancel();
+            return false;
+        }
     }
 
     tries = 0;
     while (tries < 10 and !modem.ended()) : (tries += 1) {
         sendHex(flagsHdr(ZFIN, 0, 0, 0, 0), false);
-        const h = getHdr(waitTicks() *| 10) orelse continue;
+        const h = replyPast(ZRINIT) orelse continue;
         if (h.typ == ZFIN) {
             modem.write('O');
             modem.write('O');
-            return ctx.ok;
+            return true;
         }
+        if (h.typ == ZCAN) break;
     }
-    return ctx.ok;
+    return true;
 }
 
 fn recvZrinit() void {
@@ -638,6 +654,11 @@ pub fn recvBatch() bool {
         var name_buf: [16]u8 = undefined;
         const parsed = parseInfo(info[0..got.n], &name_buf);
         if (parsed.name.len == 0) {
+            sendHex(flagsHdr(ZSKIP, 0, 0, 0, 0), true);
+            continue;
+        }
+        if (!disk.replace and disk.exists(parsed.name)) {
+            disk.left_out += 1;
             sendHex(flagsHdr(ZSKIP, 0, 0, 0, 0), true);
             continue;
         }

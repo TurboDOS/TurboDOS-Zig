@@ -57,8 +57,9 @@ commands do not need (`-b`, `-c`, `-e`, `-v`) are accepted and ignored.
 | `-k` | 1K packets (`SX`; `SB` already uses 1K) |
 | `-h` | the usage line |
 
-Without `-y`, a complete receive leaves an older file of that name. A file
-that is still coming in has the type `.$$$`. If the transfer fails, that
+Without `-y`, an older file of that name stays. `RX` ends at once and says
+so. `RZ` passes over the file, `RB` throws the new one away, and both say at the
+end how many there were. A file that is still coming in has the type `.$$$`. If the transfer fails, that
 `.$$$` file goes and the older file stays.
 
 ## The console
@@ -69,7 +70,8 @@ C-function 4, so a byte of the protocol is not taken as a command or as
 Ctrl-C. When the command ends, the console mode of the session comes back.
 
 Ctrl-C on this console is a protocol byte, so it does not end the transfer.
-The other end can cancel with the protocol (CAN, or ZMODEM cancel). Attention
+The other end can cancel with the protocol, and so can you: eight times Ctrl-X
+ends every one of the six, also before the other end has started. Attention
 still works if the session has it on; the command turns it off for the
 transfer.
 
@@ -78,7 +80,8 @@ transfer.
 `python3 tests/run_lrzsz.py`, on all three CPUs, against the host programs
 `rz`, `sz`, `rx`, `sx`, `rb` and `sb` (Debian package `lrzsz`). Each transfer
 is a file whose length is not a multiple of 128, with a 0 and a Ctrl-Z in
-the middle.
+the middle. It also checks that nothing of a transfer is left for the command
+line, that Ctrl-X ends each command, and what happens to an older file.
 
 ## The source
 

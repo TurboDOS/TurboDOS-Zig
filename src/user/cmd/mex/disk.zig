@@ -9,6 +9,8 @@ const sys = tdos.sys;
 pub var dma: [128]u8 = @splat(0);
 /// When false, a complete receive leaves an older file of that name.
 pub var replace: bool = true;
+/// Received files that gave way to an older one, because `replace` is off.
+pub var left_out: u32 = 0;
 
 pub const File = struct {
     fcb: [36]u8 = @splat(0),
@@ -243,6 +245,7 @@ pub fn keepTemp(spec: []const u8, dest: []const u8, file: *File, bak: bool) bool
     if (bak) makeBak(dest) else if (exists(dest)) {
         if (!replace) {
             _ = delete(temp);
+            left_out += 1;
             return true;
         }
         _ = delete(dest);
@@ -427,6 +430,20 @@ pub fn forEach(spec_in: []const u8, ctx: anytype, comptime visit: fn (@TypeOf(ct
         setDma();
         code = sys.fSearchNext(&fcb);
     }
+}
+
+/// Is there a file of that name, or one that fits the wildcards?
+pub fn any(spec: []const u8) bool {
+    const Ctx = struct {
+        found: bool = false,
+        fn one(self: *@This(), _: []const u8) bool {
+            self.found = true;
+            return false;
+        }
+    };
+    var ctx = Ctx{};
+    forEach(spec, &ctx, Ctx.one);
+    return ctx.found;
 }
 
 pub fn readLine(file: *File, buf: []u8) ?[]const u8 {

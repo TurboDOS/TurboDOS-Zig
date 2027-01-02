@@ -57,9 +57,12 @@ pub fn run(kind: Kind) usize {
             io.writeLine("Too many names");
             return 1;
         }
-        const n = @min(plain.len, name_bufs[name_n].len);
-        @memcpy(name_bufs[name_n][0..n], plain[0..n]);
-        names[name_n] = name_bufs[name_n][0..n];
+        if (plain.len > name_bufs[name_n].len) {
+            io.writeLine("The name is too long");
+            return 1;
+        }
+        std.mem.copyForwards(u8, name_bufs[name_n][0..plain.len], plain);
+        names[name_n] = name_bufs[name_n][0..plain.len];
         name_n += 1;
     }
 
@@ -67,6 +70,18 @@ pub fn run(kind: Kind) usize {
         usage(kind);
         return 1;
     }
+
+    for (names[0..name_n]) |name| switch (kind) {
+        .sz, .sb, .sx => if (!disk.any(name)) {
+            io.writeFmt("File {s} not found\r\n", .{name});
+            return 1;
+        },
+        .rx => if (!overwrite and disk.exists(name)) {
+            io.writeFmt("{s} is there already. -y replaces it.\r\n", .{name});
+            return 1;
+        },
+        else => {},
+    };
 
     disk.replace = overwrite;
     xmodem.bakfile = false;
@@ -96,8 +111,11 @@ pub fn run(kind: Kind) usize {
         .sx => sendXmodem(names[0..name_n]),
     };
 
+    // What the other end still sends must not reach the command line.
+    modem.settle();
     _ = tdos.tdos.conctlClearProgramMode();
     modem.console_line = false;
+    if (disk.left_out != 0) io.writeFmt("Not replaced: {d} file(s) there already. -y replaces them.\r\n", .{disk.left_out});
     if (!quiet) io.writeFmt("{s} {s}\r\n", .{ label(kind), if (ok) "done" else "failed" });
     return if (ok) 0 else 1;
 }

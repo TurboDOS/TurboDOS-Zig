@@ -198,12 +198,12 @@ pub fn sendNamed(specs: []const []const u8) bool {
     var ctx = Ctx{};
     for (specs) |spec| {
         disk.forEach(if (spec.len == 0) "*.*" else spec, &ctx, Ctx.one);
-        if (!ctx.ok) break;
+        if (!ctx.ok) return false;
     }
     if (!waitCrcStart()) return false;
     const empty: [128]u8 = @splat(0);
-    if (!xmodem.sendBlock(0, &empty, true, true)) return false;
-    return ctx.ok;
+    // All files have arrived. A receiver that ends at once can lose its last answer.
+    return xmodem.tryBlock(0, &empty, true, true, 2) != .cancelled;
 }
 
 fn recvBlock0(rec: *[128]u8) bool {
