@@ -2,6 +2,7 @@
 
    CLONG ARGS ...   shows its arguments, each between < and >
    CLONG FILES d:   files and directories with long names on a FAT drive
+   CLONG SERVER d:  the same on a server drive, which has user areas
    CLONG SHORT d:   a drive that has names of 8.3 characters only */
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 
 static char drive;
+static int server;
 static int step;
 
 static void check(int ok, const char *what) {
@@ -113,7 +115,7 @@ static void files(void) {
     fails(rename(on("another file"), on("A LARGE file.data")), EEXIST, "rename doesn't replace");
     check(rename(on("another file"), on("Letters to others/Moved here.txt")) == 0, "rename into a directory");
     expect(on("Letters to others/Moved here.txt"), "1");
-    fails(rename(on("A large file.data"), "A:/X"), EXDEV, "rename to another drive");
+    fails(rename(on("A large file.data"), drive == 'A' ? "B:/X" : "A:/X"), EXDEV, "rename to another drive");
     fails(open(on("What?"), O_RDWR | O_CREAT, 0666), EINVAL, "a bad name");
     fails(open(on("nothing here"), O_RDONLY), ENOENT, "no such file");
     fails(open(on("nothing/here"), O_RDWR | O_CREAT, 0666), ENOENT, "no such directory");
@@ -133,7 +135,14 @@ static void files(void) {
     fd = open(name, O_RDONLY);
     check(fd >= 3 && close(fd) == 0, "user area 0");
     name[0] = '1';
-    fails(open(name, O_RDONLY), EINVAL, "user area 1");
+    fails(open(name, O_RDONLY), server ? ENOENT : EINVAL, "user area 1");
+    if (server) {
+        snprintf(name, sizeof(name), "1%c:Of user 1, by C.txt", drive);
+        put(name, "w", "one");
+        expect(name, "one");
+        fails(open(on("Of user 1, by C.txt"), O_RDONLY), ENOENT, "not in user area 0");
+        check(unlink(name) == 0, "unlink in user area 1");
+    }
 
     check(unlink(on("A large file.data")) == 0, "unlink");
     check(unlink(on("Letters to others/Moved here.txt")) == 0, "unlink");
@@ -159,7 +168,8 @@ int main(int argc, char **argv) {
     }
     if (argc != 3) return 1;
     drive = argv[2][0];
-    if (strcmp(argv[1], "FILES") == 0) files();
+    server = strcmp(argv[1], "SERVER") == 0;
+    if (server || strcmp(argv[1], "FILES") == 0) files();
     else short_names();
     printf("ALL RIGHT\n");
     return 0;

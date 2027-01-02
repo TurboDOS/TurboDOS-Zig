@@ -2,6 +2,7 @@
 //!
 //! As in Windows: `*` stands for any characters, also none and also periods, and `?` for one.
 //! Capitals don't matter. `*.*` means all files, and `*.` those without a period.
+//! A name without a period also fits `S*.*` and `S*.???`.
 //! Only the long name counts: `*.HTM` doesn't match `index.html`, whose short name is
 //! `INDEX~1.HTM`.
 
@@ -15,8 +16,12 @@ pub fn isPattern(name: []const u8) bool {
 /// Both are UTF-8, as `files.Entry` has the name.
 pub fn matches(pattern: []const u8, name: []const u8) bool {
     if (std.mem.eql(u8, pattern, "*.*")) return true;
-    if (pattern.len > 1 and isPattern(pattern) and pattern[pattern.len - 1] == '.') {
-        return std.mem.indexOfScalar(u8, name, '.') == null and matches(pattern[0 .. pattern.len - 1], name);
+    if (std.mem.lastIndexOfScalar(u8, pattern, '.')) |dot| {
+        const only_wild = std.mem.trimStart(u8, pattern[dot + 1 ..], "*?").len == 0;
+        if (dot > 0 and only_wild and isPattern(pattern) and std.mem.indexOfScalar(u8, name, '.') == null) {
+            return matches(pattern[0..dot], name);
+        }
+        if (dot > 0 and dot + 1 == pattern.len and isPattern(pattern)) return false;
     }
     // Behind the last `*`, and how far that one reaches at the moment.
     var star: ?struct { pattern: usize, name: usize } = null;
@@ -105,11 +110,12 @@ test "wildcards in long names" {
         .{ "?rüße*", "GRÜSSE GRÜßE" },  .{ "b?d", "bäd" },             .{ "b?d", "b😀d" },
         .{ "ПРИ*", "Привет.txt" },      .{ "*.", "Makefile" },         .{ "a**", "a" },
         .{ "plain.txt", "Plain.TXT" },  .{ "*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab" }, .{ "", "" },
+        .{ "S*.*", "SUB" },             .{ "a.*", "a" },              .{ "s??.???", "SUB" },
     }, 0..) |case, i| if (matches(case[0], case[1]) != (i != 5)) return t.expectEqualStrings(case[0], case[1]);
     for ([_][2][]const u8{
         .{ "*.htm", "index.html" }, .{ "?", "" },           .{ "?", "ab" },    .{ "*.", "a.b" }, .{ "a*b", "abc" },
-        .{ "a.*", "a" },            .{ "b??d", "b😀d" },    .{ "", "a" },      .{ "\xff", "\xfe" },
-        .{ "*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+        .{ "a.b", "a" },            .{ "b??d", "b😀d" },    .{ "", "a" },      .{ "\xff", "\xfe" },
+        .{ "*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, .{ "s?.*", "SUB" }, .{ "*.?", "a.html" },
     }) |case| if (matches(case[0], case[1])) return t.expectEqualStrings(case[0], case[1]);
 }
 

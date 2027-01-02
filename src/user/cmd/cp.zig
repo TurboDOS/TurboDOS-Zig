@@ -22,7 +22,7 @@ fn copyItem(job: Job, from: *const Folder, item: *const Folder.Item, to: *const 
     defer job.memory.end_index = before;
     if (item.attr.fifo) return complain(from, item.name, "FIFO file, not copied");
     if (item.directory and !job.line.has('r')) return complain(from, item.name, "is a directory, not copied");
-    if (item.directory and to.kind == .flat) return complain(from, item.name, "not copied, the other drive has no directories");
+    if (item.directory and !to.hasDirectories()) return complain(from, item.name, "not copied, the other drive has no directories");
     const buf = job.memory.allocator().create([Folder.MAX_NAME]u8) catch return complain(from, item.name, "Insufficient memory");
     const wanted = to.targetName(item, buf) catch |err| return switch (err) {
         error.ShortNamesOnly => complain(from, item.name, "not copied, the other drive has only names of 8 and 3 characters"),

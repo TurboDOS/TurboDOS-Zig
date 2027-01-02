@@ -1,5 +1,5 @@
 /* longdir.h - what dir.c needs for long file names: the calls into longdir.zig, and the list with one line per
-   file. It is for drives with directories, also those of TDFSD, which still have short names here:
+   file. It is for drives with directories, and a TDFSD without long names has short ones here:
 
      2027-01-01  12:05    <DIR>          My Letters
      2026-12-28  09:14          18,204   Quarterly Report.txt
@@ -11,10 +11,11 @@ const char *longtail(char **arg, u8 *d, u8 *l);
 const char *longdrive(u8 drive, u8 *yes);
 /* The files that are wanted, sorted. leaf is "" afterwards if it was a directory */
 const char *longread(u8 drive, const char *path, const char **leaf, struct file ***ptr, u16 *count, u16 *dirs);
-/* The directory of longread, or 0 */
+/* The directory of longread, "" in a user area without directories, or 0 */
 const char *longcwd(void);
 
 #define CWD (longcwd() ? longcwd() : cwd)
+#define AREA (!tree || !*CWD)
 
 static void longline(const struct file *f)
 {

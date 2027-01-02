@@ -20,7 +20,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_services  # noqa: E402
 from run_services import ARCHS, expect, shutdown  # noqa: E402
-from run_sessions import ENV_WITH_SBIN, ROOT, ZIG, QemuSession, make_par  # noqa: E402
+from run_sessions import ENV_WITH_SBIN, ROOT, ZIG, QemuSession, has_longname, make_par  # noqa: E402
 
 run_services.PROGRAMS = ["DRVTST", "SESSION", "SHUTDOWN", "VER", "USER", "TYPE", "DIR", "CD", "DO", "MOUNT"]
 ASK = b"USER? "
@@ -183,22 +183,31 @@ def test_list(m: Machine, sess: QemuSession) -> None:
     expect(sess.run_cmd("DIR C:MANY/F007.X ;D"), f"{shown}           3,000   F007.X", "1 FILE 4K, ")
     os.chmod(os.path.join(many, "F008.X"), 0o444)
     expect(sess.run_cmd("DIR C:MANY/F008.X"), "               1 R F008.X")
-    # A user area has no directories, and the columns of a CP/M drive
-    expect(sess.run_cmd("DIR 3A:"), "Directory of A: user 3 ", "WHO     .TXT    2K")
+    # A user area has no directories. Its files are shown one a line too, but with an older tdfsd,
+    # which tells no dates of them, in the columns of a CP/M drive
+    long = has_longname()
+    expect(sess.run_cmd("DIR 3A:"), "Directory of A: user 3 ", "   WHO.TXT" if long else "WHO     .TXT    2K")
     area = os.path.join(m.tmp, "other", "4")
     os.mkdir(area)
     for i in range(150):
         with open(os.path.join(area, f"F{i:03}.X"), "wb") as f:
             f.write(b"x" * (3000 if i == 7 else 1))
+    os.utime(os.path.join(area, "F007.X"), (1766000000, 1766000000))
     first = sess.run_cmd("DIR 4C:", more)
     lines = first.replace("\r", "").split("\n")
-    at = next(i for i, line in enumerate(lines) if line.startswith("F000"))
-    expect(lines[at], "F000    .X      2K  F019    .X      2K  F038    .X      2K  F057    .X      2K")
-    expect(lines[at + 7], "F007    .X      4K")
-    assert len(lines) == at + 20, first
-    sess.proc.stdin.write(b"\r")
-    sess.proc.stdin.flush()
-    expect(sess.wait_for(b"0A}").decode("latin1"), "F149    .X  ", "150 FILES 302K, ")
+    at = next(i for i, line in enumerate(lines) if "F000" in line)
+    if long:
+        assert lines[at + 7] == f"{shown}           3,000   F007.X", lines[at + 7]
+    else:
+        expect(lines[at], "F000    .X      2K  F019    .X      2K  F038    .X      2K  F057    .X      2K")
+        expect(lines[at + 7], "F007    .X      4K")
+        assert len(lines) == at + 20, first
+    rest = first
+    for page in range(7 if long else 1):
+        sess.proc.stdin.write(b"\r")
+        sess.proc.stdin.flush()
+        rest = sess.wait_for(more if long and page < 6 else b"0A}").decode("latin1")
+    expect(rest, "  F149.X" if long else "F149    .X  ", "150 FILES 302K, ")
     expect(sess.run_cmd("DIR A:3"), "No file")
     expect(sess.run_cmd("DIR 40A:"), "Invalid user number")
     # 3 is a user area and not listed; the others only look like one. A file of 1,000K or more keeps its blank

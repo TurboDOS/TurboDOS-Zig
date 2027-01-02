@@ -72,7 +72,7 @@ fn option(text: []const u8, d: *u8, l: *u8) ?[*:0]const u8 {
 export fn longdrive(drive: u8, yes: *u8) ?[*:0]const u8 {
     const can = files.testDrive(drive) catch 0;
     yes.* = @intFromBool(can & files.LONG_NAMES != 0);
-    if (yes.* != 0) return if (user orelse 0 == 0) null else Folder.message(error.InvalidUser);
+    if (yes.* != 0) return if (user orelse 0 == 0 or can & files.USER_AREAS != 0) null else Folder.message(error.InvalidUser);
     // These calls have a record of 128 bytes for a path.
     if (line_len > 125) return Folder.message(error.InvalidFilename);
     for (line[0..line_len]) |*ch| ch.* = std.ascii.toUpper(ch.*);
@@ -105,7 +105,8 @@ fn read(gpa: std.mem.Allocator, drive: u8, path: []const u8, leaf: *[*:0]const u
         dirs.* += @intFromBool(item.directory);
     }
     std.mem.sortUnstable(*File, order, {}, before);
-    folder_dir = try gpa.dupeSentinel(u8, folder.dir, 0);
+    // `dir.c` looks at the second character.
+    folder_dir = if (folder.dir.len == 0) "\x00" else try gpa.dupeSentinel(u8, folder.dir, 0);
     ptr.* = order.ptr;
     count.* = std.math.cast(u16, items.len) orelse return error.OutOfMemory;
 }

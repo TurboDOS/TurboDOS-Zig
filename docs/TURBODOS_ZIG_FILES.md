@@ -1,9 +1,10 @@
 # Files and directories by path, with long names
 
 Functions 256 to 261 open files and directories by their path, such as
-`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3, 4,
-6 and 7 of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`); `tdfsd`
-drives come in a later step. The commands use them, and C programs through the C library: see below.
+`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3 to 7
+of the plan for long file names. **They work on FAT drives** (`VFS_FAT32`), **and on the drives of a
+`tdfsd`** that has the module `LONGNAME` (from January 2027 on): see "Drives of a server". On other
+drives they answer -95. The commands use them, and C programs through the C library: see below.
 
 Programs in Zig use `files` in `libtdos` (`src/user/libtdos/files.zig`):
 
@@ -96,7 +97,7 @@ label. Function 259 with offset 0 from the start begins again; other positions a
 - **Rename** never replaces a file (-17). It moves within a drive; to another drive it is -18,
   and the program copies. Changing capitals only is fine. A file that only this session has
   open can be renamed, and stays open.
-- **The length** of a file is at most 4 GB, less one byte. What lies between the old end and a
+- **The length** of a file on a FAT drive is at most 4 GB, less one byte. What lies between the old end and a
   position behind it, or a greater length, is filled with zeros. A long gap takes time, and
   Ctrl-C ends it.
 - **The disk is right** after a close, a flush and each operation that changes a name. If the
@@ -116,14 +117,15 @@ label. Function 259 with offset 0 from the start begins again; other positions a
 | 11 | 5 | 0 |
 
 FAT drives have no user areas: 1 to 31 are an error. With 0, a user who may go to user area 0
-gets the rights of it, as `COPY` does with `0B:`.
+gets the rights of it, as `COPY` does with `0B:`. On a server drive it is the user area, and -13
+if this user may not go there.
 
 ### An entry, 840 bytes
 
 | Offset | Size | |
 |---|---|---|
 | 0 | 8 | size in bytes |
-| 8 | 1 | attributes: 1 read-only, 2 hidden, 4 system (Global), 0x10 directory, 0x20 archive |
+| 8 | 1 | attributes: 1 read-only, 2 hidden, 4 system (Global), 0x10 directory, 0x20 archive; on a server drive also 0x40 FIFO and 0x80 `f2`, a directory of TurboDOS/PC |
 | 9 | 1 | length of the short name |
 | 10 | 2 | length of the name |
 | 12 | 2, 2 | date and time of the last change, as FAT has them |
@@ -141,7 +143,7 @@ two bits of the entry (`readme.txt`) is in the long name only.
 | Offset | Size | |
 |---|---|---|
 | 0 | 1 | which of the others count: 1 attributes, 2 last change, 4 creation, 8 last access |
-| 1 | 1 | attributes: 1 read-only, 2 hidden, 4 system (Global), 0x20 archive |
+| 1 | 1 | attributes: 1 read-only, 2 hidden, 4 system (Global), 0x20 archive; on a server drive also 0x40 and 0x80 |
 | 2 | 2, 2 | date and time of the last change, as FAT has them |
 | 6 | 2, 2 | date and time of creation |
 | 10 | 2 | date of the last access |
@@ -168,6 +170,7 @@ two bits of the entry (`readme.txt`) is in the long name only.
 | -30 | the disk or the drive is read-only |
 | -36 | the path or a name is too long |
 | -39 | the directory isn't empty |
+| -76 | on a server drive: the name fits two files that differ in capitals only |
 | -95 | not on this drive |
 
 ## Together with the older calls
@@ -181,7 +184,31 @@ two bits of the entry (`readme.txt`) is in the long name only.
   seconds, the file gets its long name back, as on Windows. The last four names are kept.
 - A directory that somebody reads can't be removed, and its drive can't be locked.
 - Handles belong to the session, aren't reused quickly, and are closed when the program ends.
-- There are 64 open files on all FAT drives together, FCBs and handles (before: 32).
+- There are 64 open files on all FAT drives together, FCBs and handles (before: 32). Server drives
+  have 64 handles more.
+
+## Drives of a server
+
+The answer of operation 0 has the bit 0x10 there: the drive has user areas. What is different from
+a FAT drive:
+
+- **User area 0 has directories, 1 to 31 have none.** The path `X.TXT` of user area 3 is a file
+  of that user. A file that isn't there is looked for in user area 0, to read it if it is Global.
+  A user without the rights of user area 0 can't make or remove directories. The directories 1
+  to 31, in which `tdfsd` keeps the user areas, aren't shown in the root.
+- **Capitals count on Linux.** A file is found as the name is written, and then without regard to
+  capitals. If that fits two files, the answer is -76.
+- **Short names** are calculated by `tdfsd`, such as `TH~71T37.TXT`, and are never stored. A path may
+  have them. Programs with FCBs find such files only if the drive has `long` in the settings of `tdfsd`.
+- A file can be larger than 4 GB. Dates of creation and of the last access are 0, and a date of
+  creation can't be set.
+- Archive (0x20) is set for a file that is **not** archived, as on a FAT drive. In an FCB it is the
+  other way round.
+- After a restart of the server open files and directories that are being read go on.
+- A listing shows the directory as it was when it was opened.
+- When the server doesn't answer, the system asks the user ("Not Ready"), as with an FCB.
+
+`src/kernel/fs/longname.zig` sends the messages, which `docs/link-protocol.md` of `tdfsd` describes.
 
 ## Long names on the disk
 
@@ -210,13 +237,17 @@ Not there yet: locks by handle, and a rename that replaces the old file.
 ## The commands
 
 `DIR`, `COPY`, `DELETE`, `RENAME`, `SET`, `SHOW`, `TYPE`, `DUMP`, `CD`, `MKDIR` and `RMDIR` take and
-show long names on FAT drives, and short ones elsewhere.
+show long names on FAT drives and on those of a `tdfsd` that has them, and short ones elsewhere.
 
 - Quotes around a name with spaces: `COPY "B:My Letters/Old one.txt" C:`, `CD B:"My Letters"`.
-- `*` is any number of characters, `?` is one, and `*.*` is every file. Only the long name counts.
+- `*` is any number of characters, `?` is one, and `*.*` is every file. `S*.*` also
+  finds `SUB`, which has no extension. Only the long name counts.
   `RENAME *.txt *.old` changes what is behind the last period.
 - The short name still finds a file or a directory: `TYPE LETTER~1.TXT`.
-- `0B:` asks for the rights of user area 0, and `1B:` to `31B:` are an error ("Invalid user number").
+- `0B:` asks for the rights of user area 0, and on a FAT drive `1B:` to `31B:` are an error ("Invalid user
+  number"). On a server drive they are the user areas: `COPY "My letter.txt" 3A:`.
+- "Name fits two files: use the same capitals" comes from a server drive with, for example, `Notes.txt`
+  and `notes.txt`. In a pattern both count.
 - A new file gets its name as typed, or as the source has it, with its capitals.
 - No command shortens a name. `COPY` to a drive with short names reports "My long one.txt not copied,
   drive A has only names of 8 and 3 characters", and goes on with the other files. Give a name then:
@@ -294,14 +325,15 @@ Folder.goHome(); // the current user area and directories, before waiting for th
 `open`, `fopen`, `rename`, `unlink`, `mkdir`, `rmdir`, `chdir` and `getcwd` take and give long
 names on drives that have these calls. On other drives they use FCBs and short names, as before.
 
-- `0B:/X.TXT` is drive B with the rights of user area 0. 1 to 31 are an error: FAT drives have no
-  user areas, and the FCBs of this library don't take one. In a path `\` counts as `/`.
+- `0B:/X.TXT` is drive B with the rights of user area 0. 1 to 31 are an error on FAT drives,
+  which have no user areas, and where the library uses FCBs. On a server drive with long names they
+  are the user areas. In a path `\` counts as `/`.
 - A file opened for writing can't be written by another session at the same time.
 - `rename` never replaces a file, other than in Unix (`EEXIST`).
 - `main` gets the whole command line. Quotes keep spaces in an argument: `"My file"`, `B:"My file"`.
 - There is no `opendir`, `readdir` or `stat` yet.
 
-`src/kernel/fs/fat_names.zig` has the names, `src/kernel/fs/fat_fs.zig` the files,
+`src/kernel/fs/fat_names.zig` has the names, `src/kernel/fs/fat_fs.zig` the files of FAT drives,
 `src/kernel/filecall.zig` the calls. The tables for capitals are those of Zig's standard
 library (`std.os.windows.nls`).
 
@@ -309,8 +341,10 @@ library (`std.os.windows.nls`).
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py            # needs mtools and dosfstools
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_server_files.py     # the same on a server drive
 ```
 
 It makes FAT32, FAT16 and FAT12 disks with long names, damages some, and runs `FILETST` on
 them. Then it writes on all three, the commands work there with long names, and mtools and `fsck.fat` check the disks. `CLONG` does the same
-through the C library, also on a `tdfsd` drive.
+through the C library, also on a `tdfsd` drive. `run_server_files.py` does it on a drive of the server,
+with user areas and a restart, and with OLD_TDFSD_BIN on an old server too.

@@ -418,7 +418,7 @@ def check(name, image, tmp):
         with open(os.path.join(m.drive, "BIG.DAT"), "wb") as f:
             f.write(data)
         t = time.monotonic()
-        m.run("copy big.dat new.dat", 60)
+        m.run("copy big.dat NEW.DAT", 60)
         took = time.monotonic() - t
         with open(os.path.join(m.drive, "NEW.DAT"), "rb") as f:
             assert f.read(len(data)) == data, "the copy differs"

@@ -135,15 +135,28 @@ fn expectError(wanted: anyerror, result: anytype, what: []const u8) !void {
     try expect(false, what);
 }
 
+/// The name that old programs see, for an FCB. It is calculated another way on each kind of drive.
+fn setShortName(name: *[11]u8, path: []const u8) !void {
+    try files.stat(path, null, &entry);
+    var short = std.mem.splitScalar(u8, entry.shortName(), '.');
+    name.* = @splat(' ');
+    for ([_][]u8{ name[0..8], name[8..] }) |part| {
+        const text = short.next() orelse "";
+        @memcpy(part[0..text.len], text);
+    }
+}
+
 fn setRecord(fcb: *[36]u8, record: u8) void {
     fcb[33..36].* = .{ record, 0, 0 };
 }
 
+/// For `tests/run_server_files.py` also on a server drive.
 /// The drive has `Long name for the test.txt` with the text below, in 300 bytes.
 fn tryOut(letter: u8) !void {
     const File = files.File;
     var buf: [64]u8 = undefined;
     const root = try std.fmt.bufPrint(&buf, "{c}:/", .{letter});
+    const server = try files.testDrive(letter - 'A') & files.USER_AREAS != 0;
     var buf2: [64]u8 = undefined;
     const long = try std.fmt.bufPrint(&buf2, "{s}Long name for the test.txt", .{root});
 
@@ -159,13 +172,14 @@ fn tryOut(letter: u8) !void {
     // What isn't allowed.
     const p = try std.fmt.bufPrint(big[100..], "{s}no such file", .{root});
     try expectError(error.NotFound, File.open(p, null, 0), "no such file");
-    try expectError(error.Invalid, File.open(long, 1, 0), "user 1 on a FAT drive");
+    try expectError(if (server) error.NotFound else error.Invalid, File.open(long, 1, 0), "user 1");
     try (try File.open(long, 0, 0)).close();
     try expectError(error.IsDirectory, File.open(root, null, 0), "the root as a file");
     try expectError(error.NotDirectory, files.Directory.open(long, null), "a file as a directory");
     try expectError(error.BadAddress, f.read(@as([*]u8, @ptrFromInt(0x10))[0..4]), "a bad address");
     try expectError(error.BadHandle, (File{ .handle = 77 }).read(&big), "a bad handle");
-    try expectError(error.NotSupported, File.open("A:/HELLO", null, 0), "a drive without these calls");
+    const wanted: anyerror = if (files.testDrive(0)) |_| error.NotFound else |_| error.NotSupported;
+    try expectError(wanted, File.open("A:/HELLO", null, 0), "drive A, without these calls on an old server");
     try expect(@as(isize, @bitCast(sys.ecall(256, 1, 0, 0))) < 0, "the test for long names of older programs");
     @memset(big[0..2000], 'x');
     @memcpy(big[0..root.len], root);
@@ -223,7 +237,9 @@ fn tryOut(letter: u8) !void {
     try expect(n == 63, "63 more files");
     fcb[1..12].* = "MIXED   BIN".*;
     fcb[12..].* = @splat(0);
-    try expect(sys.fOpen(&fcb) == 0xFF, "no room for an FCB");
+    // On a FAT drive FCBs have their place in the same table.
+    try expect((sys.fOpen(&fcb) == 0) == server, "room for an FCB");
+    if (server) try expect(sys.fClose(&fcb) == 0, "close it");
     for (open[0..n]) |o| try o.close();
     try expect(sys.fOpen(&fcb) == 0, "room again");
     _ = sys.fClose(&fcb);
@@ -266,9 +282,12 @@ fn expectContent(path: []const u8, wanted: []const u8, what: []const u8) !void {
 }
 
 var data: [20_000]u8 = undefined;
+/// The short name of "Inside it.txt" on a server, always.
+const SERVER_NAME = "IN~7CSN3.TXT";
 
 fn tryWriting(letter: u8) !void {
     const File = files.File;
+    const server = try files.testDrive(letter - 'A') & files.USER_AREAS != 0;
     const names = [_][]const u8{ "/Written by handle.txt", "/Another name for it.text", "/Made for the test", "/Made for the test/Inside it.txt", "/short.txt", "/Made for the test/SHORT.TXT", "/Made for the test/itself" };
     var bufs: [names.len][64]u8 = undefined;
     var paths: [names.len][]const u8 = undefined;
@@ -308,8 +327,16 @@ fn tryWriting(letter: u8) !void {
     try f.setLength(7000);
     @memset(data[5..7000], 0);
     _ = try f.seek((1 << 32) - 1, .start);
-    try expectError(error.TooBig, f.write("x"), "4 GB");
-    try expectError(error.TooBig, f.setLength(1 << 32), "a length of 4 GB");
+    if (server) {
+        try f.write("xy");
+        try f.setLength((1 << 32) + 9);
+        try expect(try f.seek(-10, .end) == (1 << 32) - 1, "9 bytes over 4 GB");
+        try expect(try f.read(big[0..20]) == 10 and std.mem.eql(u8, big[0..3], "xy\x00"), "behind 4 GB");
+        try f.setLength(7000);
+    } else {
+        try expectError(error.TooBig, f.write("x"), "4 GB");
+        try expectError(error.TooBig, f.setLength(1 << 32), "a length of 4 GB");
+    }
     try expectError(error.BadAddress, f.write(@as([*]const u8, @ptrFromInt(0x10))[0..4]), "a bad address");
     try f.close();
     try expectContent(file, data[0..7000], "longer again");
@@ -339,7 +366,7 @@ fn tryWriting(letter: u8) !void {
     try expectError(error.IsDirectory, files.delete(dir, null), "delete a directory");
     const d = try files.Directory.open(dir, null);
     try expect(try d.next(&entry) and std.mem.eql(u8, entry.longName(), "Inside it.txt"), "the long name");
-    try expect(std.mem.eql(u8, entry.shortName(), "INSIDE~1.TXT"), "the short name");
+    try expect(std.mem.eql(u8, entry.shortName(), if (server) SERVER_NAME else "INSIDE~1.TXT"), "the short name");
     try expect(!try d.next(&entry), "one file");
     try d.close();
     try expectError(error.Invalid, files.rename(dir, itself, null), "a directory into itself");
@@ -354,8 +381,8 @@ fn tryWriting(letter: u8) !void {
     // Attributes and dates.
     try files.changeEntry(short, null, .{ .what = 15, .attr = 0x21, .write_date = 0x3C21, .write_time = 0x6000, .create_date = 0x3C22, .create_time = 0x6001, .access_date = 0x3C23 });
     try files.stat(short, null, &entry);
-    try expect(entry.attr == 0x21 and entry.write_date == 0x3C21 and entry.write_time == 0x6000 and
-        entry.create_date == 0x3C22 and entry.create_time == 0x6001 and entry.access_date == 0x3C23, "attributes and dates");
+    try expect(entry.attr == 0x21 and entry.write_date == 0x3C21 and entry.write_time == 0x6000, "attributes and date");
+    try expect(server or entry.create_date == 0x3C22 and entry.create_time == 0x6001 and entry.access_date == 0x3C23, "the other dates");
     try expectError(error.NoAccess, File.openToWrite(short, null, 0, .no), "write a read-only file");
     try expectError(error.NoAccess, files.delete(short, null), "delete a read-only file");
     try expectError(error.Invalid, files.changeEntry(short, null, .{ .what = 1, .attr = 0x10 }), "make a directory of it");
@@ -370,32 +397,34 @@ fn tryWriting(letter: u8) !void {
     // An editor with FCBs saves a file: the long name comes back.
     f = try File.openToWrite(file, null, 0, .new);
     try f.close();
+    var name: [11]u8 = undefined;
+    try setShortName(&name, file);
     var fcb: [36]u8 = @splat(0);
     fcb[0] = letter - 'A' + 1;
-    fcb[1..12].* = "WRITTE~1$$$".*;
+    fcb[1..12].* = name[0..8].* ++ "$$$".*;
     var dma: [128]u8 = @splat('e');
     _ = sys.fDmaOff(&dma);
     try expect(sys.fMake(&fcb) == 0 and sys.fWriteSeq(&fcb) == 0 and sys.fClose(&fcb) == 0, "the new file");
     fcb[12..].* = @splat(0);
-    fcb[1..12].* = "WRITTE~1TXT".*;
-    fcb[17..28].* = "WRITTE~1BAK".*;
+    fcb[1..12].* = name;
+    fcb[17..28].* = name[0..8].* ++ "BAK".*;
     try expect(sys.fRename(&fcb) == 0, "to .BAK");
-    fcb[1..12].* = "WRITTE~1$$$".*;
-    fcb[17..28].* = "WRITTE~1TXT".*;
+    fcb[1..12].* = name[0..8].* ++ "$$$".*;
+    fcb[17..28].* = name;
     try expect(sys.fRename(&fcb) == 0, "to .TXT");
     try expectContent(file, &dma, "saved with the long name");
     try files.stat(file, null, &entry);
     try expect(std.mem.eql(u8, entry.longName(), "Written by handle.txt"), "its long name");
     // The same with a delete and a new file.
     fcb[12..].* = @splat(0);
-    fcb[1..12].* = "WRITTE~1TXT".*;
+    fcb[1..12].* = name;
     try expect(sys.fDelete(&fcb) == 0, "delete");
     fcb[12..].* = @splat(0);
     try expect(sys.fMake(&fcb) == 0 and sys.fClose(&fcb) == 0, "and new");
     try files.stat(file, null, &entry);
     try expect(std.mem.eql(u8, entry.longName(), "Written by handle.txt"), "the long name again");
     try files.delete(file, null);
-    fcb[1..12].* = "WRITTE~1BAK".*;
+    fcb[1..12].* = name[0..8].* ++ "BAK".*;
     try expect(sys.fDelete(&fcb) == 0, "the .BAK file");
 
     // Left open with text in it: the end of the program writes it.

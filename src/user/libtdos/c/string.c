@@ -216,6 +216,7 @@ char *strerror(int errnum) {
     case ENOSYS:       return (char *)"Function not implemented";
     case ENAMETOOLONG: return (char *)"File name too long";
     case ENOTEMPTY:    return (char *)"Directory not empty";
+    case ENOTUNIQ:     return (char *)"Name fits two files";
     case ENOTSUP:      return (char *)"Not supported";
     default:           return (char *)"Unknown error";
     }

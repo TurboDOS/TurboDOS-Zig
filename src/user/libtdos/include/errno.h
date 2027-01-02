@@ -38,6 +38,7 @@ extern int errno;
 #define ENAMETOOLONG 36
 #define ENOSYS       38
 #define ENOTEMPTY    39
+#define ENOTUNIQ     76
 #define ENOTSUP      95
 
 #endif /* _ERRNO_H */

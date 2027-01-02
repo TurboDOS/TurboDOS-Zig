@@ -6,7 +6,7 @@ entries are then damaged on purpose. FILETST lists the directories, reads the fi
 tries the rest, also next to an FCB, on B:. C: and D: must not have changed then.
 
 CLONG is a C program: it shows its arguments, and uses files with long names on all three
-and with short ones on A:.
+and with short ones on A:, where a `tdfsd` without the module LONGNAME has no others.
 
 After that FILETST writes on all three, and saves a file the way an old program does. Then the
 commands work with long names there, and between the drives, and LS, CP and RM do. mtools has to find
@@ -215,8 +215,8 @@ def encoded(path: str) -> str:
     return "".join(c if "!" <= c <= "~" and c not in "%;\\|" else "".join(f"%{b:02X}" for b in c.encode()) for c in path)
 
 
-def check_writing(m: Machine, d: str) -> dict[str, bytes | None]:
-    """Changes the disk, and returns what there is in "/New here" then."""
+def check_writing(m: Machine, d: str, server: bool = False) -> dict[str, bytes | None]:
+    """Changes the disk, and returns what there is in "/New here" then. `server`: for `run_server_files.py`."""
     for _ in range(2):
         assert m.run(f"W {d}:")[-1] == "ALL RIGHT"
 
@@ -244,7 +244,7 @@ def check_writing(m: Machine, d: str) -> dict[str, bytes | None]:
         m.fails("N " + encoded(f"{top}/{path}"), error)
     short = {n: e[4] for n, e in m.entries(encoded(top)).items()}
     assert short["PLAIN.TXT"] == "PLAIN.TXT" and short["small.txt"] == "SMALL.TXT" and short["Mixed.Txt"] == "MIXED.TXT", short
-    assert short[shown("Number 0 of many.txt")] == "NUMBER~1.TXT" and short[shown("Number 9 of many.txt")] == "NUMBE~10.TXT", short
+    assert server or short[shown("Number 0 of many.txt")] == "NUMBER~1.TXT" and short[shown("Number 9 of many.txt")] == "NUMBE~10.TXT", short
 
     rename("Number 3 of many.txt", "Number three has a name that needs more room.txt")
     rename("small.txt", "Small.txt")
@@ -258,24 +258,28 @@ def check_writing(m: Machine, d: str) -> dict[str, bytes | None]:
     del there["Number 5 of many.txt"]
 
     # An old program saves: the old file becomes .BAK, and the new one gets its name.
-    for command in (f"CD {d}:/NEWHER~1", f"COPY {d}:MIXED.TXT {d}:NEW.$$$", f"FILETST J {d}:NUMBER~2.TXT|NUMBER~2.BAK",
-                    f"FILETST J {d}:NEW.$$$|NUMBER~2.TXT", f"CD {d}:/"):
+    old = short[shown("Number 1 of many.txt")]
+    bak = old[:-3] + "BAK"
+    here = m.run(f"S {encoded(top)}")[0].split("|")[5]
+    for command in (f"CD {d}:/{here}", f"COPY {d}:MIXED.TXT {d}:NEW.$$$", f"FILETST J {d}:{old}|{bak}",
+                    f"FILETST J {d}:NEW.$$$|{old}", f"CD {d}:/"):
         out = m.s.run_cmd(command)
         assert "ERROR" not in out and "not" not in out, out
-    there["NUMBER~2.BAK"] = there["Number 1 of many.txt"]
+    there[bak] = there["Number 1 of many.txt"]
     there["Number 1 of many.txt"] = there["Mixed.Txt"]
 
-    # Another user may look at Global files, and change nothing.
-    m.s.run_cmd("3:", expect_prompt=b"3A}")
-    for command in (f"N {d}:/x", f"U {encoded(top)}/Mixed.Txt", f"R {encoded(top)}|{d}:/x", f"M {d}:/x", f"K {encoded(top)}"):
-        out = m.s.run_cmd("FILETST " + command, expect_prompt=b"3A}")
-        assert "ERROR NoAccess" in out, out
-    m.s.run_cmd("0:", expect_prompt=b"0A}")
-    check_commands(m.s, d, there)
+    if not server:
+        # Another user may look at Global files, and change nothing.
+        m.s.run_cmd("3:", expect_prompt=b"3A}")
+        for command in (f"N {d}:/x", f"U {encoded(top)}/Mixed.Txt", f"R {encoded(top)}|{d}:/x", f"M {d}:/x", f"K {encoded(top)}"):
+            out = m.s.run_cmd("FILETST " + command, expect_prompt=b"3A}")
+            assert "ERROR NoAccess" in out, out
+        m.s.run_cmd("0:", expect_prompt=b"0A}")
+    check_commands(m.s, d, there, short[shown("Number 0 of many.txt")], server)
     return there
 
 
-def check_commands(s: QemuSession, d: str, there: dict[str, bytes | None]) -> None:
+def check_commands(s: QemuSession, d: str, there: dict[str, bytes | None], number0: str, server: bool) -> None:
     """The commands with long names, in "/New here". Names are shown as they are on the disk."""
     top = f"{d}:/New here"
 
@@ -309,7 +313,7 @@ def check_commands(s: QemuSession, d: str, there: dict[str, bytes | None]) -> No
     do(f'DIR "{top}/mixed.TXT"', "Mixed.Txt", "1 FILE ")
     do(f'DIR "{top}/no such"', "No file")
     do(f'DIR "{d}:/no such/x"', "Directory not found")
-    do(f"DIR 1{d}:", "Invalid user number")
+    do(f"DIR 1{d}:", "No file" if server else "Invalid user number")
     do(f'DIR "{top}', "Invalid filename")
 
     # The current directory.
@@ -334,15 +338,18 @@ def check_commands(s: QemuSession, d: str, there: dict[str, bytes | None]) -> No
     assert out.count("copied") == 2, out
     do(f'COPY {d}:Mixed.Txt "{d}:Made by MKDIR/Number 10 of many.old" ;N', "already exists, deleted", "copied")
     there[one + "Number 10 of many.old"] = there["Mixed.Txt"]
-    do(f'COPY "{d}:Number 0 of many.txt" {d}:NUMBER~1.TXT', "copy to same filename")
-    do(f'COPY "{d}:Number 0 of many.txt" A:', "not copied, drive A has only names of 8 and 3 characters")
+    do(f'COPY "{d}:Number 0 of many.txt" {d}:{number0}', "copy to same filename")
+    if "DRIVE 31" in s.run_cmd("FILETST D A:"):
+        do(f'COPY "{d}:Number 0 of many.txt" A: ;N', "copied")
+    else:
+        do(f'COPY "{d}:Number 0 of many.txt" A:', "not copied, drive A has only names of 8 and 3 characters")
     do(f'COPY "{d}:Number 0 of many.txt" A:SHORT.TXT ;N', "copied to 0A:SHORT.TXT")
     do(f'COPY A:SHORT.TXT "{d}:Made by MKDIR/Back again.text"', "copied")
     there[one + "Back again.text"] = there["Number 0 of many.txt"]
     do(f'TYPE "{d}:Made by MKDIR/Back again.text"', f"{top}/Number 0 of many.txt")
     do(f'DUMP "{d}:Made by MKDIR/back AGAIN.text"', "0000: ")
     do(f'COPY "{d}:no such.txt" A:', "File not found")
-    do(f"COPY 1{d}:*.* A:", "Invalid user number")
+    do(f"COPY 1{d}:*.* A:", "File not found" if server else "Invalid user number")
 
     # RENAME, and to another directory. It never replaces a file.
     do(f'RENAME "{d}:Made by MKDIR/back again.text" "{d}:Made by MKDIR/BACK again.text"', "renamed")
@@ -373,7 +380,7 @@ def check_commands(s: QemuSession, d: str, there: dict[str, bytes | None]) -> No
     quiet(f"CD {d}:/")
 
 
-def check_lines(s: QemuSession, drive_a: str) -> None:
+def check_lines(s: QemuSession, drive_a: str, long_a: bool) -> None:
     """Quotes, and command lines of up to 1,023 characters."""
     def args(line: str, wanted: list[str]) -> None:
         out = s.run_cmd(line).replace("\r", "")
@@ -396,7 +403,7 @@ def check_lines(s: QemuSession, drive_a: str) -> None:
     assert "<My file><" + "z" * 900 + ">" in out and "<last>" in out, out
 
     for line, answer in (('TYPE "B:README.TXT"', "upper case"), ('TYPE "B:README.TXT', "Invalid"), (f'TYPE "B:{LONG}"', "0123456789"),
-                         ('DELETE ""', "Invalid"), ('DELETE "B:README.TXT x"', "File not found"), ("MOUNT " + "x" * 126, "too long"), ("DIR A:" + "x" * 126, "Invalid filename"), ("DIR B:" + "x" * 200, "No file"), ("DIR B:" + "x" * 300, "Invalid filename")):
+                         ('DELETE ""', "Invalid"), ('DELETE "B:README.TXT x"', "File not found"), ("MOUNT " + "x" * 126, "too long"), ("DIR A:" + "x" * 126, "No file" if long_a else "Invalid filename"), ("DIR B:" + "x" * 200, "No file"), ("DIR B:" + "x" * 300, "Invalid filename")):
         out = s.run_cmd(line)
         assert answer in out, out
 
@@ -433,7 +440,7 @@ def check_short_paths(s: QemuSession, drive_a: str) -> None:
     assert sorted(os.listdir(os.path.join(drive_a, above))) == ["DIRECT07", "KEEP.TXT"]
 
 
-def check_unix(s: QemuSession, drive_a: str) -> None:
+def check_unix(s: QemuSession, drive_a: str, long_a: bool) -> None:
     """LS, CP and RM between FAT, tdfsd and a user area."""
     def do(command: str, *wanted: str) -> None:
         out = s.run_cmd(command)
@@ -459,21 +466,21 @@ def check_unix(s: QemuSession, drive_a: str) -> None:
     do('cp -r "B:Copy of it/" C:"Second one"')
     do('ls C:"second one/Inner" "C:Second one/*.txt"',
        "C:second one/Inner:", "A long name.txt  DEEPER/  TWO.DAT", "", "ONE.TXT")
-    do('cp -r "C:Second one" NEW',
-       "cp: C:/Second one/INNER/A long name.txt: not copied, the other drive has only names of 8 and 3 characters")
-    assert on_a("NEW") == files, on_a("NEW").keys()
+    refused = [] if long_a else ["cp: C:/Second one/INNER/A long name.txt: not copied, the other drive has only names of 8 and 3 characters"]
+    do('cp -r "C:Second one" NEW', *refused)
+    with_long = files | ({"INNER/A long name.txt": b"one"} if long_a else {})
+    assert on_a("NEW") == with_long, on_a("NEW").keys()
     do('cp "C:Second one/INNER/A long name.txt" NEW/LONG.TXT')
-    assert on_a("NEW") == files | {"LONG.TXT": b"one"}
+    assert on_a("NEW") == with_long | {"LONG.TXT": b"one"}
     do('cp -r UNIX "B:Copy of it"')
     do('ls "B:Copy of it"', "INNER/  ONE.TXT  UNIX/")
 
     # A user area has no directories.
     do('cp C:"Second one/INNER/*" 7A:',
-       "cp: C:/Second one/INNER/DEEPER: is a directory, not copied",
-       "cp: C:/Second one/INNER/A long name.txt: not copied, the other drive has only names of 8 and 3 characters")
+       "cp: C:/Second one/INNER/DEEPER: is a directory, not copied", *refused)
     do('cp -r UNIX 7A:', "cp: A:/UNIX: not copied, the other drive has no directories")
-    assert on_a("7") == {"TWO.DAT": BIG}
-    do("ls 7A:", "TWO.DAT")
+    assert on_a("7") == {"TWO.DAT": BIG} | ({"A long name.txt": b"one"} if long_a else {})
+    do("ls 7A:", "A long name.txt  TWO.DAT" if long_a else "TWO.DAT")
     out = s.run_cmd("ls -l 7A: UNIX")
     assert re.search(r"-rw +50123  \S.{15}  TWO.DAT", out), out
     assert re.search(r"-rw +3  20\d\d-\d\d-\d\d \d\d:\d\d  ONE.TXT", out), out
@@ -552,10 +559,12 @@ def run_arch(tmp: str, label: str) -> None:
         m = Machine(s)
         for d in "BCD":
             check_disk(m, d)
-        m.fails("D A:", "NotSupported")
+        long_a = "DRIVE 31" in s.run_cmd("FILETST D A:")
+        if not long_a:
+            m.fails("D A:", "NotSupported")
         m.fails("D P:", "NoDrive")
 
-        check_lines(s, drive_a)
+        check_lines(s, drive_a, long_a)
         check_short_paths(s, drive_a)
 
         # Three times, so that nothing stays open.
@@ -584,7 +593,7 @@ def run_arch(tmp: str, label: str) -> None:
         assert "(FAT)" in out, out
         assert before == [sha256_file(d) for d in disks[1:]], "reading has changed a disk"
 
-        for args in ("FILES B:", "FILES C:", "FILES D:", "SHORT A:"):
+        for args in ("FILES B:", "FILES C:", "FILES D:", "SERVER A:" if long_a else "SHORT A:"):
             out = s.run_cmd("CLONG " + args)
             assert "ALL RIGHT" in out and "WRONG" not in out, out
         # Also from the drive itself, where getcwd shows the long names.
@@ -595,7 +604,7 @@ def run_arch(tmp: str, label: str) -> None:
         s.run_cmd("A:", expect_prompt=b"0A}")
 
         written = [check_writing(m, d) for d in "BCD"]
-        check_unix(s, drive_a)
+        check_unix(s, drive_a, long_a)
         s.run_cmd("SET C: ;+R")
         out = s.run_cmd("cp ONCE.TXT C:")
         assert "cp: C:: the drive is read-only" in out, out
