@@ -251,6 +251,14 @@ show long names on FAT drives and on those of a `tdfsd` that has them, and short
 - No command shortens a name. `COPY` to a drive with short names reports "My long one.txt not copied,
   drive A has only names of 8 and 3 characters", and goes on with the other files. Give a name then:
   `COPY "My long one.txt" A:LONGONE.TXT`.
+- After `MOUNT`, two drive letters can be the same drive. `COPY` between two drives of the same kind
+  therefore leaves a file alone that has the same contents already, and says so: deleting the old
+  file first could delete the source. `;E` doesn't delete the source then.
+- Two such letters have one current directory too. `folder.zig` therefore enters the directory again
+  each time a command goes from one drive to the other.
+- On drives with short names, the commands that change or read files refuse a directory whose path
+  has 63 characters or more ("The path of the directory is too long"): `FATDIR` gives such a path
+  without its end.
 - `RENAME` never replaces a file. It changes only the capitals, too. A new name without a directory is
   one in the current directory, so `RENAME B:/Letters/a.txt b.txt` also moves the file.
 - `DIR` has one line per file on drives with directories, also those of `tdfsd`, and an `R` in front
@@ -264,6 +272,35 @@ Directory of B:/Letters   FAT    local
 2026-12-20  16:40           1,024 R README.TXT
 1 SUBDIRECTORY, 2 FILES 19K, 2,345K free
 ```
+
+### `ls`, `cp` and `rm`
+
+They work as in Unix, on every kind of drive and next to the commands above.
+
+```
+ls [-l] [-a] [name ...]
+cp [-r] [-i] name ... name-or-directory
+rm [-r] [-i] [-f] name ...
+```
+
+- `ls` shows the names in columns, a directory with a `/` behind it. `-l` shows one file per line with
+  its size in bytes, date and time, and `-a` the hidden files too. A file is hidden if its name starts
+  with a period or if it has the FAT attribute.
+- Neither `cp` nor `rm` asks. With `-i` they do, before a file is replaced or deleted. `DELETE` and
+  `COPY` ask as before.
+- `-r` takes directories with all that is in them. Without it a directory is refused.
+- `rm` leaves read-only files alone; `-f` deletes them too, and doesn't mind a name that isn't there.
+  `rm` refuses a whole drive, `.` and `..`. Use `rm -r B:*` for what is on a drive.
+- `cp` doesn't replace a read-only file, and doesn't copy a directory into itself. It says nothing
+  about a file that has the same contents already. A copy has the present date and no attributes.
+- Options can be together (`-rf`) and anywhere in the line; `--` ends them, for a name such as `-x`.
+- `*` is every file on all drives, also on those with 8.3 names, where `DELETE *` takes only names
+  without an extension. It leaves out hidden files, as in Unix.
+- All is well if nothing is shown. An error starts with the command, and the program then ends with 1.
+- `>`, `<` and `|` are refused outside of quotes, until there are redirection and pipes. So is `;`,
+  because the options start with `-`.
+- On a `tdfsd` drive a symbolic link looks like the directory it leads to, so `rm -r` deletes what is
+  in that one. The directories of the user areas 1 to 31 are left out; `1A:` leads to them.
 
 The prompt still shows the short names of directories. `DO` takes short names only, and so does a
 program name at the prompt. A line typed at the `*` of `COPY`, `DELETE` and the others has up to 127

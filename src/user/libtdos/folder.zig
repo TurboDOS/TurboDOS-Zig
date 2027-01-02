@@ -49,7 +49,7 @@ pub const Kind = enum {
     flat,
 };
 
-pub const OpenError = error{ InvalidDrive, InvalidUser, InvalidFilename, NoDirectories, DirectoryNotFound };
+pub const OpenError = error{ InvalidDrive, InvalidUser, InvalidFilename, NoDirectories, DirectoryNotFound, PathTooLong };
 
 /// What a command says about an error of `open` or `list`.
 pub fn message(err: (OpenError || ListError)) [:0]const u8 {
@@ -59,6 +59,7 @@ pub fn message(err: (OpenError || ListError)) [:0]const u8 {
         error.InvalidFilename => "Invalid filename",
         error.NoDirectories => "No directories on this drive",
         error.DirectoryNotFound => "Directory not found",
+        error.PathTooLong => "The path of the directory is too long",
         error.OutOfMemory => "Insufficient memory",
         error.ReadError => "Unable to read the directory",
         error.NotUnique => "Name fits two files: use the same capitals",
@@ -128,16 +129,27 @@ fn openLong(self: *Folder, user: ?u8, use: Use, user_areas: bool) OpenError!void
     defer if (changed) files.changeDirectory(home) catch {};
     var buf: [MAX_PATH + 2]u8 = undefined;
     if (self.typed.len != 0) {
-        files.changeDirectory(onDrive(self.drive, self.typed, &buf)) catch return error.DirectoryNotFound;
+        files.changeDirectory(onDrive(self.drive, self.typed, &buf)) catch |err| return noDirectory(err);
         changed = true;
     }
     if (use == .target and self.leaf.len != 0 and !wildcard.isPattern(self.leaf)) {
         if (files.changeDirectory(onDrive(self.drive, self.leaf, &buf))) |_| {
             changed = true;
             self.leaf = "";
-        } else |_| {}
+        } else |err| if (err == error.NameTooLong) {
+            // A directory that can't be the current one, or only a name that is too long.
+            var e: files.Entry = .{};
+            if (files.stat(onDrive(self.drive, self.leaf, &buf), self.rights, &e)) |_| {
+                if (e.isDirectory()) return error.PathTooLong;
+            } else |_| {}
+        }
     }
     self.dir = files.currentDirectory(self.drive, &self.dir_buf) catch return error.DirectoryNotFound;
+}
+
+/// A directory can be there, and have a path that is too long to be the current one.
+fn noDirectory(err: files.Error) OpenError {
+    return if (err == error.NameTooLong) error.PathTooLong else error.DirectoryNotFound;
 }
 
 fn onDrive(drive: u8, rest: []const u8, buf: *[MAX_PATH + 2]u8) []const u8 {
@@ -148,18 +160,34 @@ fn onDrive(drive: u8, rest: []const u8, buf: *[MAX_PATH + 2]u8) []const u8 {
 }
 
 fn findShort(self: *Folder, use: Use) OpenError!void {
-    remember(self.drive, self.user);
+    // What was typed counts from the user's directories, and another letter may be this drive too.
+    goHome();
+    if (!useUser(self.user)) return error.InvalidUser;
+    try remember(self.drive, self.user);
+    last = self.drive;
     if (self.typed.len != 0 and tdos.fatdirChdir(self.drive, self.typed) != 0) return error.DirectoryNotFound;
     if (use == .target and self.leaf.len != 0 and !wildcard.isPattern(self.leaf) and tdos.fatdirChdir(self.drive, self.leaf) == 0) {
         self.leaf = "";
     }
     self.dir = tdos.SavedCwd.capture(self.drive, self.dir_buf[0..124]);
+    if (self.dir.len >= CUT) {
+        entered[self.drive] = "";
+        return error.PathTooLong;
+    }
     entered[self.drive] = self.dir;
 }
+
+/// `FATDIR` gives a longer path without its end, and that is another directory.
+const CUT = 63;
 
 /// Whether the leaf stands for more than one file.
 pub fn isPattern(self: *const Folder) bool {
     return self.leaf.len == 0 or wildcard.isPattern(self.leaf);
+}
+
+/// Without: a CP/M drive, and the user areas 1 to 31 of a server.
+pub fn hasDirectories(self: *const Folder) bool {
+    return self.kind != .flat and (self.fat or self.user == 0);
 }
 
 pub fn same(a: *const Folder, b: *const Folder) bool {
@@ -173,6 +201,8 @@ var user_now: u8 = 0;
 var homes: [16]?Home = @splat(null);
 /// Where the FCBs of a drive lead at the moment, if that isn't where they led at first.
 var entered: [16]?[]const u8 = @splat(null);
+/// The drive whose directory was changed last.
+var last: ?u8 = null;
 
 const Home = struct { user: u8, buf: [124]u8, len: usize };
 
@@ -193,24 +223,27 @@ fn useUser(user: u8) bool {
     return user_now == user;
 }
 
-fn remember(drive: u8, user: u8) void {
-    if (homes[drive] != null) {
-        entered[drive] = null;
-        const home = &homes[drive].?;
-        _ = tdos.fatdirChdir(drive, home.buf[0..home.len]);
-        return;
-    }
+fn remember(drive: u8, user: u8) error{PathTooLong}!void {
+    if (homes[drive] != null) return;
     homes[drive] = .{ .user = user, .buf = undefined, .len = 0 };
     const home = &homes[drive].?;
     home.len = tdos.SavedCwd.capture(drive, &home.buf).len;
+    if (home.len >= CUT) {
+        homes[drive] = null;
+        return error.PathTooLong;
+    }
 }
 
 /// For a call with an FCB that has the name in this folder.
-fn enter(self: *const Folder) void {
-    _ = useUser(self.user);
+fn enter(self: *const Folder) error{Gone}!void {
+    if (!useUser(self.user)) return error.Gone;
     if (self.kind != .short) return;
-    if (entered[self.drive]) |now| if (std.mem.eql(u8, now, self.dir)) return;
-    _ = tdos.fatdirChdir(self.drive, self.dir);
+    // Two letters can be one drive, as after `MOUNT`, with one current directory. So what is known
+    // about it holds only until another drive has been used.
+    if (last == self.drive) if (entered[self.drive]) |now| if (std.mem.eql(u8, now, self.dir)) return;
+    last = self.drive;
+    // Somebody may have removed it. Then the current directory is still another one.
+    if (tdos.fatdirChdir(self.drive, self.dir) != 0) return error.Gone;
     entered[self.drive] = self.dir;
 }
 
@@ -231,6 +264,7 @@ pub fn forget() void {
     home_user = null;
     homes = @splat(null);
     entered = @splat(null);
+    last = null;
 }
 
 // --- Names ---
@@ -282,11 +316,11 @@ pub fn list(self: *const Folder, gpa: std.mem.Allocator, want: Want) ListError![
     return self.listShort(gpa, want, parsed.fcb[1..12]);
 }
 
-fn listShort(self: *const Folder, gpa: std.mem.Allocator, want: Want, pattern: *const [11]u8) error{OutOfMemory}![]Item {
+fn listShort(self: *const Folder, gpa: std.mem.Allocator, want: Want, pattern: *const [11]u8) error{ OutOfMemory, ReadError }![]Item {
     var items: std.ArrayList(Item) = .empty;
     var seen: std.AutoHashMapUnmanaged([11]u8, usize) = .empty;
     defer seen.deinit(gpa);
-    self.enter();
+    self.enter() catch return error.ReadError;
     const by_entry = self.kind == .short and (self.fat or want == .all);
     if (by_entry) {
         var pos: u16 = 0;
@@ -472,9 +506,56 @@ pub fn delete(self: *const Folder, name: []const u8) error{NotDeleted}!void {
         const p = self.longPath(name, &buf) catch return error.NotDeleted;
         return files.delete(p, self.rights) catch error.NotDeleted;
     }
-    self.enter();
+    self.enter() catch return error.NotDeleted;
     var fcb = self.fcbFor(name);
     if (sys.fDelete(&fcb) != 0) return error.NotDeleted;
+}
+
+/// Makes a directory in this one.
+pub fn makeDirectory(self: *const Folder, name: []const u8) error{NotMade}!void {
+    switch (self.kind) {
+        .long => {
+            var buf: PathBuffer = undefined;
+            const p = self.longPath(name, &buf) catch return error.NotMade;
+            files.makeDirectory(p, self.rights) catch return error.NotMade;
+        },
+        .short => {
+            self.enter() catch return error.NotMade;
+            if (tdos.fatdirMkdir(self.drive, name) != 0) return error.NotMade;
+        },
+        .flat => return error.NotMade,
+    }
+}
+
+/// Removes an empty directory of this one.
+pub fn removeDirectory(self: *const Folder, name: []const u8) error{NotRemoved}!void {
+    switch (self.kind) {
+        .long => {
+            var buf: PathBuffer = undefined;
+            const p = self.longPath(name, &buf) catch return error.NotRemoved;
+            files.removeDirectory(p, self.rights) catch return error.NotRemoved;
+        },
+        .short => {
+            self.enter() catch return error.NotRemoved;
+            if (tdos.fatdirRmdir(self.drive, name) != 0) return error.NotRemoved;
+        },
+        .flat => return error.NotRemoved,
+    }
+}
+
+/// Opens the directory `name` of this one. The memory from `gpa` has to stay as long as `sub` is used;
+/// call `goHome` before it goes.
+pub fn openSub(self: *const Folder, gpa: std.mem.Allocator, name: []const u8, sub: *Folder) (OpenError || error{OutOfMemory})!void {
+    if (!self.hasDirectories()) return error.NoDirectories;
+    const dir = try std.mem.concat(gpa, u8, &.{ self.dir, if (self.dir.len <= 1) "" else "/", name });
+    try sub.openSplit(.{
+        .drive = self.drive,
+        .user = if (self.kind == .long) self.rights else self.user,
+        .dir_path = dir,
+        .leaf = "",
+    }, .files);
+    // Nothing may be changed in another directory, whatever the drive has made of the path.
+    if (!std.ascii.eqlIgnoreCase(sub.dir, dir)) return error.DirectoryNotFound;
 }
 
 /// Gives a file, or with directories also a directory, a new name in `to`, a folder of the
@@ -488,7 +569,7 @@ pub fn rename(self: *const Folder, item: *const Item, to: *const Folder, name: [
         return files.rename(from, onto, self.rights) catch error.NotRenamed;
     }
     if (self.same(to) and !item.directory) {
-        self.enter();
+        self.enter() catch return error.NotRenamed;
         var fcb = self.fcbFor(item.name);
         fcb[17..28].* = pack11(name);
         if (sys.fRename(&fcb) == 0) return;
@@ -530,14 +611,14 @@ pub fn setAttributes(self: *const Folder, item: *Item, attr: Attributes) error{N
             const p = self.longPath(item.name, &buf) catch return error.NotSet;
             files.changeEntry(p, self.rights, .{ .what = files.Change.ATTRIBUTES, .attr = dos & 0x27 }) catch return error.NotSet;
         } else {
-            self.enter();
+            self.enter() catch return error.NotSet;
             if (tdos.fatdirAttr(self.drive, &pack11(item.name), true, dos, null) != 0) return error.NotSet;
         }
         item.dos = dos;
         item.attr = fromDos(dos);
         return;
     }
-    self.enter();
+    self.enter() catch return error.NotSet;
     // The other attribute bits stay as they are.
     var name11 = item.name11.?;
     for ([_]struct { usize, bool }{
@@ -632,7 +713,7 @@ pub fn openFile(self: *const Folder, name: []const u8) error{ NotOpened, NotUniq
         const h = files.File.open(p, self.rights, files.Sharing.ALLOW_ALL) catch |err| return if (err == error.NotUnique) error.NotUnique else error.NotOpened;
         return .{ .how = .{ .handle = h }, .user = self.user, .length = null };
     }
-    self.enter();
+    self.enter() catch return error.NotOpened;
     var fcb = self.fcbFor(name);
     fcb[32] = 1; // for reading only
     if (sys.tdosOpenLen(&fcb) == 0) {
@@ -655,7 +736,7 @@ fn createFile(self: *const Folder, name: []const u8) error{NotCreated}!File {
         const h = files.File.openToWrite(p, self.rights, files.Sharing.DENY_WRITE, .new) catch return error.NotCreated;
         return .{ .how = .{ .handle = h }, .user = self.user, .length = 0 };
     }
-    self.enter();
+    self.enter() catch return error.NotCreated;
     var fcb = self.fcbFor(name);
     if (sys.tdosMakeLen(&fcb) == 0) return .{ .how = .{ .fcb = fcb }, .user = self.user, .length = 0 };
     fcb = self.fcbFor(name);
@@ -682,5 +763,35 @@ fn copyAll(from: *File, to: *File, buf: []u8) CopyError!void {
         const n = try from.read(buf);
         try to.write(buf[0..n]);
         if (n < buf.len) return;
+    }
+}
+
+/// The length of a file that `list` didn't know: in bytes if the drive can say that, else in full records.
+pub fn measure(self: *const Folder, name: []const u8) ?u64 {
+    var file = self.openFile(name) catch return null;
+    defer file.close() catch {};
+    if (file.length) |length| return length;
+    if (file.how != .fcb) return null;
+    var fcb = self.fcbFor(name);
+    if (sys.fSize(&fcb) != 0) return null;
+    return @as(u64, std.mem.readInt(u24, fcb[33..36], .little)) * 128;
+}
+
+/// Whether files on two drives may be one file: they have the same contents. Two drives can be the
+/// same one, as after `MOUNT`, and then deleting the old file before a copy would lose the
+/// source. `buf` has room for two records or more.
+pub fn maybeSameFile(a: *const Folder, a_item: *const Item, b: *const Folder, b_item: *const Item, buf: []u8) bool {
+    if (a.drive == b.drive or (a.kind == .long) != (b.kind == .long)) return false;
+    if (a_item.size != null and b_item.size != null and a_item.size.? != b_item.size.?) return false;
+    var one = a.openFile(a_item.name) catch return false;
+    defer one.close() catch {};
+    var two = b.openFile(b_item.name) catch return false;
+    defer two.close() catch {};
+    const half = buf.len / 256 * 128;
+    while (true) {
+        const n = one.read(buf[0..half]) catch return false;
+        const m = two.read(buf[half..][0..half]) catch return false;
+        if (!std.mem.eql(u8, buf[0..n], buf[half..][0..m])) return false;
+        if (n < half) return true;
     }
 }
