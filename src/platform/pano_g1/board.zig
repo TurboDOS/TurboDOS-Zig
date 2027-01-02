@@ -411,6 +411,10 @@ pub fn consoleTryRead() ?u8 {
     return uart.tryReadLocked();
 }
 
+pub fn consoleQuiet() bool {
+    return uart.isQuiet();
+}
+
 pub fn setAttentionChar(ch: ?u8) void {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);

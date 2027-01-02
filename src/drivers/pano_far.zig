@@ -124,10 +124,11 @@ const Fake = struct {
     var sent: [64]u8 = undefined;
     var len: usize = 0;
     var key: u8 = 0;
+    var busy: bool = false;
     var answered: [2]u8 = undefined;
 
     fn read(_: usize, offset: usize) u8 {
-        return if (offset == 5) 0x20 else 0; // room, and no input
+        return if (offset == 5 and !busy) 0x20 else 0; // room, and no input
     }
     fn write(_: usize, offset: usize, val: u8) void {
         if (offset != 0) return;
@@ -188,6 +189,8 @@ test "a process waits before the room for codes is used" {
     uart.init(1, .{ .read = Fake.read, .write = Fake.write });
     Fake.len = 0;
     init();
+    Fake.busy = true; // all that is written waits
+    defer Fake.busy = false;
     var n: usize = 0;
     while (tryWrite('x')) n += 1;
     try std.testing.expect(n > 256 and !ready());

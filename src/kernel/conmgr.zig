@@ -1141,6 +1141,8 @@ pub noinline fn checkAttention() Error!void {
 }
 
 noinline fn checkAttentionOf(con: *ConsoleState, end_code: bool) Error!void {
+    // Nearly always. Each system call comes here more than once.
+    if (!con.atn_pending and !con.abort_requested and (!isUartConsole(con) or hal.consoleQuiet()) and !isExiting()) return;
     while (true) {
         const irq = hal.disableInterrupts();
         drainHardwareRxLocked(con);

@@ -173,6 +173,12 @@ pub const console_size: struct { cols: u16, rows: u16 } = if (@hasDecl(impl, "co
 else
     .{ .cols = 80, .rows = 24 };
 
+/// The console has no input and no attention request that the kernel hasn't taken yet. False
+/// only means that it has to look.
+pub fn consoleQuiet() bool {
+    return impl.consoleQuiet();
+}
+
 pub fn setAttentionChar(ch: ?u8) void {
     impl.setAttentionChar(ch);
 }
