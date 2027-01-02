@@ -1814,7 +1814,7 @@ export fn main() callconv(.c) usize {
     modem.tryClaim();
     modem.dtrOn();
     banner();
-    if (initfile and disk.exists("INI.MEX")) doRead("INI.MEX");
+    if (initfile and disk.exists("MEX.INI")) doRead("MEX.INI");
     if (cmd_len != 0) _ = doLine(cmd_tail[0..cmd_len]);
 
     var line_buf: [130]u8 = undefined;

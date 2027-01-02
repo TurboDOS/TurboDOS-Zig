@@ -27,7 +27,7 @@ built in. See `docs/TURBODOS_ZIG_SERIAL.md` for the ports.
 Without a number, `MEX` uses channel 0. A number after `MEX` is the channel. Words after
 that run as MEX commands, then the prompt comes.
 
-`INI.MEX` on the current drive runs at the start, as in MEX+, unless `STAT INITFILE OFF`.
+`MEX.INI` on the current drive runs at the start, unless `STAT INITFILE OFF`.
 `MEX.HLP` or `HELP.MEX` is the help file for `HELP`. `FONE.PHN` is the usual phone library.
 
 ## What the user sees
@@ -201,7 +201,7 @@ sets one.
 | `DEBUG` | hex dump in terminal mode |
 | `SILENT` | READ without echoing the commands |
 | `EXTEND` | an unknown command is a READ file |
-| `INITFILE` | run `INI.MEX` at the start |
+| `INITFILE` | run `MEX.INI` at the start |
 | `BELL` | bell after a late connect |
 | `HEX` / `DECIMAL` | radix of `STAT` numbers |
 | `ESC` | terminal escape, default Ctrl-J |
