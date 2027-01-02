@@ -83,7 +83,7 @@ pub fn find(vendor: u16, product: u16, config: []const u8) ?struct { *const Chip
             else => null,
         },
         0x1A86 => switch (product) {
-            // CH340, CH341. The CH343 and CH9102 are CDC-ACM.
+            // CH340, CH341. The newer ones (CH342 to CH344, CH9101 to CH9104) are CDC-ACM.
             0x7523, 0x7522, 0x5523 => &ch341,
             else => null,
         },
@@ -395,6 +395,26 @@ test "the ports of a CDC-ACM device and of an FTDI chip" {
     try std.testing.expectEqual(Endpoints{ .interface = 0, .in = 1, .in_packet = 64, .out = 2, .out_packet = 64 }, e2);
     // Not a serial adapter.
     try std.testing.expectEqual(null, find(0x1234, 0x5678, &two));
+}
+
+test "a CDC-ACM device with two ports, as WCH's CH342" {
+    const config = comptime blk: {
+        var c: []const u8 = &.{ 9, 2, 141, 0, 4, 1, 0, 0x80, 50 };
+        for (0..2) |p| {
+            const i = p * 2;
+            const e = p * 3;
+            c = c ++ [_]u8{ 8, 11, i, 2, 2, 2, 1, 0 } ++ [_]u8{ 9, 4, i, 0, 1, 2, 2, 1, 0 } ++
+                [_]u8{ 5, 0x24, 0, 0x10, 1, 5, 0x24, 1, 0, i + 1, 4, 0x24, 2, 2, 5, 0x24, 6, i, i + 1 } ++
+                [_]u8{ 7, 5, 0x83 + e, 3, 16, 0, 1 } ++ [_]u8{ 9, 4, i + 1, 0, 2, 10, 0, 0, 0 } ++
+                [_]u8{ 7, 5, 2 + e, 2, 64, 0, 0 } ++ [_]u8{ 7, 5, 0x81 + e, 2, 64, 0, 0 };
+        }
+        break :blk c[0..c.len].*;
+    };
+    try std.testing.expectEqual(config[2], config.len);
+    try std.testing.expect(config.len <= usb.MAX_CONTROL);
+    const chip, const e = find(0x1A86, 0x55D2, &config).?;
+    try std.testing.expectEqual(&cdc, chip);
+    try std.testing.expectEqual(Endpoints{ .interface = 0, .in = 1, .in_packet = 64, .out = 2, .out_packet = 64, .status = 3, .status_packet = 16, .status_interval = 1 }, e);
 }
 
 test "FTDI divisors" {

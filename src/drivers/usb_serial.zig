@@ -372,6 +372,9 @@ const Loop = struct {
     /// Vendor and product.
     var product: [4]u8 = .{ 0x03, 4, 1, 0x60 };
     var controls: u16 = 0;
+    /// Of a PL2303 type G: flow control, and how often it refused an old request.
+    var flow: u16 = 0;
+    var refused: usize = 0;
     var halts: usize = 0;
     var slots: usize = 0;
     var wakes: usize = 0;
@@ -394,6 +397,14 @@ const Loop = struct {
             return data.len;
         }
         if (s[0] == 0x02) halts += 1;
+        if (product[0] == 0x7B) {
+            if (s[0] & 0x7F == 0x40 and s[1] == 1) {
+                refused += 1;
+                return error.Stalled;
+            }
+            if (s[0] == 0x40 and s[1] == 0x80 and value == 0x0A) flow = std.mem.readInt(u16, s[4..6], .little);
+            return data.len;
+        }
         if (s[0] == 0x40 and s[1] == 3) divisor = value;
         if (s[0] == 0x40 and s[1] == 1) controls = controls & ~(value >> 8) | (value >> 8 & value);
         return 0;
@@ -561,6 +572,21 @@ test "an adapter that can't do something doesn't change what was asked for" {
     Loop.product = .{ 0x03, 4, 1, 0x60 };
     try std.testing.expect(try attach(6, .{ .addr = 7, .speed = .full, .max_packet = 8 }, &Loop.config));
     try std.testing.expectEqual(0x60 | 15, state(0).rate);
+}
+
+test "a PL2303 of the type G gets none of the old requests but the one that tells it" {
+    try Loop.setUp();
+    detach(3);
+    Loop.product = .{ 0x7B, 0x06, 0xA3, 0x23 };
+    defer Loop.product = .{ 0x03, 4, 1, 0x60 };
+    Loop.refused = 0;
+    try std.testing.expect(try attach(5, .{ .addr = 6, .speed = .full, .max_packet = 64 }, &Loop.config));
+    try std.testing.expectEqual(0xFF, Loop.flow);
+    setRate(0, 0x40 | 3); // 134.5 baud, CTS handshake
+    look();
+    try std.testing.expectEqual(0x40 | 3, state(0).rate);
+    try std.testing.expectEqual(0xFA, Loop.flow);
+    try std.testing.expectEqual(1, Loop.refused);
 }
 
 test "each adapter gets the channel of its place" {
