@@ -187,7 +187,7 @@ Programs use serial ports through T-functions 34 to 40 (8086 Programmer's Guide,
 
 The service `SERIALD` gives channels sessions, which begin with `LOGON`. See `docs/TURBODOS_ZIG_SERIAL.md`, also for `COMAST` and the chips.
 
-`MEX` is the Modem Executive for those channels: terminal mode, Hayes dialling, XMODEM, Kermit, CIS, a phone library and READ files. See `docs/TURBODOS_ZIG_MEX.md`.
+`MEX` is the Modem Executive for those channels: terminal mode, Hayes dialling, XMODEM, YMODEM, ZMODEM, Kermit, CIS, a phone library and READ files. The user's manual is `docs/TURBODOS_ZIG_MEX.md`.
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_serial.py
