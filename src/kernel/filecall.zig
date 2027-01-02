@@ -10,6 +10,10 @@
 //! What goes to or comes from the program is copied here, when the file system isn't locked.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const conrdr = if (builtin.is_test) struct {
+    const enabled = false;
+} else @import("conrdr.zig");
 const logon = @import("logon.zig");
 const netreq = @import("netreq.zig");
 const osntry = @import("osntry.zig");
@@ -181,8 +185,10 @@ pub fn call(func: usize, a0: usize, a1: usize, a2: usize, mem: osntry.UserMem) e
 
 const CallError = vfs.PathError || error{ Fault, Aborted, OtherDrive };
 
+/// Null also for a file of the command line (`conrdr`).
 fn handleNumber(value: usize) ?u32 {
-    return std.math.cast(u32, value);
+    const h = std.math.cast(u32, value) orelse return null;
+    return if (conrdr.enabled and conrdr.isOwn(h)) null else h;
 }
 
 const PathBuffer = [MAX_PATH]u8;
@@ -197,20 +203,25 @@ fn getPath(address: usize, buf: *PathBuffer, mem: osntry.UserMem) CallError!stru
     if (path.len == 0) return error.InvalidArgument;
     if (!mem.copyFromUser(path, from)) return error.Fault;
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidArgument;
+    return .{ try askerFor(if (p.user == CURRENT_USER) null else p.user, path), path };
+}
+
+/// With whose rights a path is used. `area`: the user area that it names, if any.
+pub fn askerFor(area: ?u8, path: []const u8) vfs.PathError!vfs.Asker {
     const s = try netreq.currentSession();
     var asker: vfs.Asker = .{ .user = s.user, .compat = s.compat };
-    if (p.user == CURRENT_USER) return .{ asker, path };
-    if (p.user > 31) return error.InvalidArgument;
+    const user = area orelse return asker;
+    if (user > 31) return error.InvalidArgument;
     if (try vfs.hasUserAreas(path)) {
-        if (p.user != s.user and !s.mayUseArea(p.user)) return error.NoAccess;
-        asker.user = p.user;
-    } else if (p.user != 0) {
+        if (user != s.user and !s.mayUseArea(user)) return error.NoAccess;
+        asker.user = user;
+    } else if (user != 0) {
         return error.InvalidArgument;
     } else if (s.mayUseArea(0)) {
         // As `COPY` with `0B:`, for those who may go to user 0. Others keep their own rights.
         asker.user = 0;
     }
-    return .{ asker, path };
+    return asker;
 }
 
 noinline fn open(a0: usize, flags: usize, mem: osntry.UserMem) CallError!isize {

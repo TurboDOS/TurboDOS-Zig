@@ -5,3 +5,4 @@ STDSLAVE
 CONUART		; its console, which is a serial port of the first core (CPU2 shows it)
 CKTPAN		; its own Ethernet buffers and address
 EMU86		; runs .CMD programs through EMU86.R32
+CONRDR		; > >> and < in a command line, for every program

@@ -35,7 +35,8 @@ pub const ConCtlStatus = extern struct {
     has_program_override: u8 = 0,
     atn_char: u8 = 0x13,
     transport_kind: u8 = 0,
-    rsvd0: u8 = 0,
+    /// Flags of `conrdr`: 1 the input comes from a file, 2 the output goes to one, 4 the input is at its end.
+    redirected: u8 = 0,
     session_id: u16 align(1) = 1,
     cols: u16 align(1) = 80,
     rows: u16 align(1) = 24,
@@ -99,7 +100,6 @@ pub const VTerm = struct {
             .has_program_override = if (self.program_mode != null) 1 else 0,
             .atn_char = self.atn_char,
             .transport_kind = @backingInt(self.transport_kind),
-            .rsvd0 = 0,
             .session_id = self.session_id,
             .cols = self.cols,
             .rows = self.rows,

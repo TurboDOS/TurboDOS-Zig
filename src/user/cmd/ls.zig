@@ -30,7 +30,8 @@ fn writeName(item: *const Folder.Item) void {
 /// In as many columns as fit, downwards.
 fn showColumns(items: []const Folder.Item) void {
     if (items.len == 0) return;
-    var rows: usize = 1;
+    // One per line for a file, which a program can read.
+    var rows: usize = if (io.isRedirected()) items.len else 1;
     while (rows < items.len) : (rows += 1) {
         var total: usize = 0;
         var at: usize = 0;
@@ -148,8 +149,15 @@ test "ls" {
     try fake.expectOut("B:/:\r\ndrw            -  ----------        SUB/\r\n-rw            5  ----------        ZEBRA.TXT\r\n" ++
         "\r\nA::\r\n-r-          130  ----------        CPM.TXT\r\n");
     try t.expectEqual(1, ls("> LIST.TXT"));
-    try fake.expectOut("ls: > < and | are not available yet\r\n");
+    try fake.expectOut("ls: this system has no > < and |\r\n");
     try t.expect(fake.allClosed());
+
+    // Into a file: a name per line, and the errors are on the screen.
+    fake.redirected = true;
+    try t.expectEqual(1, ls("-a B:/ none"));
+    try fake.expectOut("B:/:\r\nHIDDEN.SYS\r\nSUB/\r\nZEBRA.TXT\r\n\r\n");
+    try t.expectEqualStrings("ls: none: File not found\r\n", fake.screen.items);
+    fake.redirected = false;
 
     // Columns go downwards.
     for (0..20) |i| {

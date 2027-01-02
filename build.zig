@@ -46,6 +46,7 @@ const GenConfig = struct {
     has_socmgr: bool = false,
     has_ptymgr: bool = false,
     has_rndmgr: bool = false,
+    has_conrdr: bool = false,
     has_usrsup: bool = false,
     bindings: sysgen_par.GenDriverBindings = .{},
 };
@@ -214,6 +215,8 @@ fn parseGen(source: []const u8, gen_path: []const u8) GenConfig {
                 cfg.has_ptymgr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "RNDMGR")) {
                 cfg.has_rndmgr = true;
+            } else if (std.ascii.eqlIgnoreCase(tok, "CONRDR")) {
+                cfg.has_conrdr = true;
             } else if (std.ascii.eqlIgnoreCase(tok, "USRSUP")) {
                 cfg.has_usrsup = true;
             } else if (isPlannedUnbuilt(tok)) {
@@ -531,6 +534,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "has_socmgr", gen_cfg.has_socmgr);
     opts.addOption(bool, "has_ptymgr", gen_cfg.has_ptymgr);
     opts.addOption(bool, "has_rndmgr", gen_cfg.has_rndmgr);
+    opts.addOption(bool, "has_conrdr", gen_cfg.has_conrdr);
     opts.addOption(bool, "has_usrsup", gen_cfg.has_usrsup);
     opts.addOption(bool, "test_dspchr", test_dspchr);
     opts.addOption(bool, "trace_usb", trace_usb);
@@ -1242,6 +1246,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .Debug,
         }),
     });
+    const conrdr_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kernel/conrdr.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
     const random_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/kernel/random.zig"),
@@ -1622,6 +1633,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(user_logon_tests).step);
     test_step.dependOn(&b.addRunArtifact(lazy_user_tests).step);
     test_step.dependOn(&b.addRunArtifact(netfrm_tests).step);
+    test_step.dependOn(&b.addRunArtifact(conrdr_tests).step);
     test_step.dependOn(&b.addRunArtifact(random_tests).step);
     test_step.dependOn(&b.addRunArtifact(usrsup_tests).step);
     test_step.dependOn(&b.addRunArtifact(socmgr_tests).step);

@@ -22,8 +22,8 @@ pub const Line = struct {
 /// Options can also come behind the names, and `--` ends them. Of `-i` and `-f` the last one counts.
 pub fn parse(gpa: std.mem.Allocator, command: []const u8, usage: []const u8, allowed: []const u8, tail: []const u8) ?Line {
     return parseLine(gpa, allowed, tail) catch |err| {
-        io.writeFmt("{s}: {s}\r\n", .{ command, switch (err) {
-            error.Redirection => "> < and | are not available yet",
+        io.screenFmt("{s}: {s}\r\n", .{ command, switch (err) {
+            error.Redirection => "this system has no > < and |",
             error.Semicolon => "options start with - and not with ;",
             error.Option => usage,
             error.UnclosedQuote => "a quote is missing",
@@ -120,23 +120,23 @@ fn isUserArea(folder: *const Folder, item: *const Folder.Item) bool {
     return user >= 1 and user <= 31 and item.name[0] != '0';
 }
 
-/// `B:/Letters/To the bank.txt`, or `7C:DATA.TXT`.
+/// `B:/Letters/To the bank.txt`, or `7C:DATA.TXT`, to the screen.
 pub fn writePath(folder: *const Folder, name: []const u8) void {
-    if (folder.user != 0) io.writeFmt("{d}", .{folder.user});
-    io.writeFmt("{c}:{s}{s}{s}", .{ 'A' + folder.drive, folder.dir, if (folder.dir.len <= 1) "" else "/", name });
+    if (folder.user != 0) io.screenFmt("{d}", .{folder.user});
+    io.screenFmt("{c}:{s}{s}{s}", .{ 'A' + folder.drive, folder.dir, if (folder.dir.len <= 1) "" else "/", name });
 }
 
 /// `rm: B:/Letters: is a directory`. Always false.
 pub fn complain(command: []const u8, folder: *const Folder, name: []const u8, text: []const u8) bool {
-    io.writeFmt("{s}: ", .{command});
+    io.screenFmt("{s}: ", .{command});
     writePath(folder, name);
-    io.writeFmt(": {s}\r\n", .{text});
+    io.screenFmt(": {s}\r\n", .{text});
     return false;
 }
 
 /// The same with a name as the user typed it.
 pub fn complainOf(command: []const u8, typed: []const u8, text: []const u8) bool {
-    io.writeFmt("{s}: {s}: {s}\r\n", .{ command, typed, text });
+    io.screenFmt("{s}: {s}: {s}\r\n", .{ command, typed, text });
     return false;
 }
 

@@ -524,7 +524,7 @@ def check_unix(s: QemuSession, drive_a: str, long_a: bool) -> None:
     do("rm UNIX", "rm: A:/UNIX: is a directory, not deleted")
     do("rm -rf B: .. UNIX/.", "rm: B:: not deleted, name what is in it", "rm: ..: not deleted, name what is in it",
        "rm: UNIX/.: not deleted, name what is in it")
-    do("ls > LIST.TXT", "ls: > < and | are not available yet")
+    do("ls > LIST.TXT", "ls: this system has no > < and |")
     s.run_cmd("rm -i UNIX/ONE.TXT", expect_prompt=b"A:/UNIX/ONE.TXT delete (y/n)? ")
     s.proc.stdin.write(b"N")
     s.proc.stdin.flush()

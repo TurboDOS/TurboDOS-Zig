@@ -28,6 +28,10 @@ const session = if (builtin.is_test) struct {} else @import("session.zig");
 const logon = if (builtin.is_test) struct {} else @import("logon.zig");
 const svcmgr = if (builtin.is_test) struct {} else @import("svcmgr.zig");
 const svctab = @import("svctab.zig");
+const conrdr = if (builtin.is_test) struct {
+    const enabled = true;
+    const Names = struct { input: []const u8 = "", output: []const u8 = "", append: bool = false };
+} else @import("conrdr.zig");
 const sysdsk = if (builtin.is_test) struct {} else @import("sysdsk.zig");
 const autlod = if (builtin.is_test) struct {} else @import("autlod.zig");
 
@@ -310,10 +314,45 @@ fn unquote(tok: []const u8) []const u8 {
 pub fn splitCommandLine(line: []const u8) ?SplitCmd {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     if (trimmed.len == 0) return null;
-    const i = endOfToken(trimmed, " \t");
+    const i = endOfToken(trimmed, if (conrdr.enabled) " \t<>" else " \t"); // `DIR>LIST.TXT`
     const cmd = unquote(trimmed[0..i]);
     const args = std.mem.trim(u8, trimmed[i..], " \t");
     return .{ .cmd = cmd, .args = args };
+}
+
+const RedirectError = error{ NoName, Twice };
+
+/// Takes `> file`, `>> file` and `< file` off the arguments; the rest goes to `out`.
+/// Null: there are none.
+fn takeFiles(args: []const u8, names: *conrdr.Names, out: *[MAX_LINE_LEN]u8) RedirectError!?[]const u8 {
+    names.* = .{};
+    var n: usize = 0;
+    var i: usize = 0;
+    while (true) {
+        const at = i + endOfToken(args[i..], "<>");
+        @memcpy(out[n..][0 .. at - i], args[i..at]);
+        n += at - i;
+        if (at == args.len) break;
+        const input = args[at] == '<';
+        const append = !input and at + 1 < args.len and args[at + 1] == '>';
+        const rest = args[at + 1 + @intFromBool(append) ..];
+        const name = std.mem.trimStart(u8, rest, " \t");
+        const len = endOfToken(name, " \t<>");
+        if (len == 0) return error.NoName;
+        const to = if (input) &names.input else &names.output;
+        if (to.len != 0) return error.Twice;
+        to.* = name[0..len];
+        names.append = names.append or append;
+        i = args.len - name.len + len;
+    }
+    if (names.input.len + names.output.len == 0) return null;
+    return std.mem.trim(u8, out[0..n], " \t");
+}
+
+/// `AUTOLOAD` and `BATCH` get their whole line: it has commands for later.
+fn takesCommands(cmd: []const u8) bool {
+    const parsed = parseFcb(cmd) catch return false;
+    return std.mem.eql(u8, parsed.fcb[1..9], "AUTOLOAD") or std.mem.eql(u8, parsed.fcb[1..9], "BATCH   ");
 }
 
 pub fn nextToken(rest: *[]const u8) ?[]const u8 {
@@ -729,6 +768,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     osntry.resetProgramState();
     // Ctrl-S Ctrl-C while the program was loading: don't start it.
     try conmgr.checkAttention();
+    if (conrdr.enabled and !try conrdr.open()) return commandFailed(.other_error);
 
     const fp_ptr = session.currentFpState();
     if (fp_ptr) |fp| fp.initialized = false;
@@ -740,10 +780,12 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
     } else hal.enterUser(entry, elf_load.TPA_BASE + tpa_size);
     dspchr.setCurrentUserMode(false, null);
     conmgr.closeCode();
+    if (conrdr.enabled) conrdr.close();
     switch (exit) {
         .exited => |code| {
             osntry.setReturnCode(code);
             session.noteEnd(.exited, code);
+            if (conrdr.enabled and conrdr.tellProblem()) commandFailed(.other_error);
         },
         .fault => |f| {
             const n = hal.fault_names;
@@ -759,7 +801,7 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
             commandFailed(.no_memory);
         },
         .aborted => {
-            if (!session.isCurrentExiting()) {
+            if (!session.isCurrentExiting() and !(conrdr.enabled and conrdr.tellProblem())) {
                 conmgr.writeStr("\r\n^C\r\n");
             }
             commandFailed(if (conmgr.takeWantedKeyboard()) .keyboard else .aborted);
@@ -769,6 +811,23 @@ noinline fn tryRunProgram(cmd: []const u8, args: []const u8) !void {
 }
 
 fn executeSingleCommand(split: SplitCmd) !void {
+    if (!conrdr.enabled or std.mem.indexOfAny(u8, split.args, "<>") == null or takesCommands(split.cmd)) return executePlain(split);
+    const buf = conrdr.begin() orelse {
+        conmgr.writeStr("Not enough memory\r\n");
+        return commandFailed(.no_memory);
+    };
+    defer conrdr.end();
+    var names: conrdr.Names = undefined;
+    const args = takeFiles(split.args, &names, buf) catch |err| {
+        conmgr.writeStr(split.args);
+        conmgr.writeStr(if (err == error.NoName) " <-- Filename missing\r\n" else " <-- Only one file for the output and one for the input\r\n");
+        return commandFailed(.other_error);
+    };
+    conrdr.want(names);
+    try executePlain(.{ .cmd = split.cmd, .args = args orelse split.args });
+}
+
+fn executePlain(split: SplitCmd) !void {
     const cmd = split.cmd;
 
     if (split.args.len == 0) {
@@ -1073,6 +1132,24 @@ test "splitCommandLine and nextToken split commands and arguments" {
     const s3 = splitCommandLine("CD /").?;
     try std.testing.expectEqualStrings("CD", s3.cmd);
     try std.testing.expectEqualStrings("/", s3.args);
+}
+
+test "takeFiles" {
+    var buf: [MAX_LINE_LEN]u8 = undefined;
+    var names: conrdr.Names = undefined;
+    const s = splitCommandLine("DIR>>\"B:My > list.txt\"").?;
+    try std.testing.expectEqualStrings("DIR", s.cmd);
+    try std.testing.expectEqualStrings("", (try takeFiles(s.args, &names, &buf)).?);
+    try std.testing.expectEqualStrings("\"B:My > list.txt\"", names.output);
+    try std.testing.expect(names.append);
+    try std.testing.expectEqualStrings("a  \"<b>\" c", (try takeFiles("a < IN \"<b>\" c> B:\"x y\"/z", &names, &buf)).?);
+    try std.testing.expectEqualStrings("IN", names.input);
+    try std.testing.expectEqualStrings("B:\"x y\"/z", names.output);
+    try std.testing.expect(!names.append);
+    try std.testing.expectEqual(null, try takeFiles("\"a>b\" \"<", &names, &buf));
+    for ([_][]const u8{ ">", "a >  ", "> > b", ">>> b", "<<b", "< > b" }) |line| try std.testing.expectError(error.NoName, takeFiles(line, &names, &buf));
+    for ([_][]const u8{ "> a >> b", "<a <b" }) |line| try std.testing.expectError(error.Twice, takeFiles(line, &names, &buf));
+    try std.testing.expect(takesCommands("b:autoload.r64") and takesCommands("BATCH") and !takesCommands("DIR"));
 }
 
 test "formatPromptWithDir translates \\ to / for CP/M, FAT (DH=0xFA), and tdfsd prompts" {

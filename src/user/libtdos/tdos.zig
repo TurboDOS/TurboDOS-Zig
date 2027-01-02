@@ -54,13 +54,19 @@ pub const ConsoleMode = packed struct(u32) {
     }
 };
 
+/// In `ConCtlStatus.redirected`: `<` and `>` in the command line, and whether the input is at its end.
+pub const REDIRECTED_INPUT = 1;
+pub const REDIRECTED_OUTPUT = 2;
+pub const INPUT_ENDED = 4;
+
 pub const ConCtlStatus = extern struct {
     effective_mode: u32 align(1) = 0,
     session_mode: u32 align(1) = 0,
     has_program_override: u8 = 0,
     atn_char: u8 = 0x13,
     transport_kind: u8 = 0,
-    rsvd0: u8 = 0,
+    /// See `REDIRECTED_INPUT` and the others.
+    redirected: u8 = 0,
     session_id: u16 align(1) = 1,
     cols: u16 align(1) = 80,
     rows: u16 align(1) = 24,
@@ -434,6 +440,25 @@ pub fn conctlSetAttentionChar(ch: u8) u8 {
     const rc = sys.tdosUserFunc(&req);
     if (rc >= 0xFFFF) return 0xFF;
     return @truncate(req.ax_out);
+}
+
+/// Writes to the screen, also when the output of the program goes to a file. False: the kernel can't.
+pub fn conctlWriteScreen(text: []const u8) bool {
+    const base = conctlLookup() orelse return false;
+    var rest = text;
+    while (rest.len > 0) {
+        var buf: [128]u8 = undefined;
+        const n = @min(rest.len, buf.len);
+        @memcpy(buf[0..n], rest[0..n]);
+        var req: TdosUserFunc = .{
+            .func_bl = base +% 4,
+            .dx = @intCast(n),
+            .buf_ptr = @intFromPtr(&buf),
+        };
+        if (sys.tdosUserFunc(&req) >= 0xFF) return false;
+        rest = rest[n..];
+    }
+    return true;
 }
 
 var sesctl_base_cache: u8 = 0;

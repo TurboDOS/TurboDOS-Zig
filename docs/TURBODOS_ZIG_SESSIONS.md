@@ -155,11 +155,11 @@ Rather than inventing ad-hoc syscalls outside `ROADMAP.md` §3.3, expose per-ses
 
 | `BL = base +` | Function | Input | Output |
 |---|---|---|---|
-| `0` | **Get status / mode** | — | 128B record: `{ effective_mode, session_mode, has_program_override, atn_char, session_id, transport_kind, cols, rows }` |
+| `0` | **Get status / mode** | — | 128B record: `{ effective_mode, session_mode, has_program_override, atn_char, session_id, transport_kind, cols, rows, redirected }`. `redirected` (byte 11): `01h` input from a file, `02h` output to a file, `04h` the input has ended |
 | `1` | **Set program mode** *(auto-restored on exit)* | `flags` in record (`atn_enable`, `raw_8bit`, `ff_translate`) | `AL = 0` ok |
 | `2` | **Set session mode** *(persists across commands, for `SETATTN`)* | `flags` in record | `AL = 0` ok |
 | `3` | **Set attention char** *(persists at session scope after program exit)* | `DL = new atn_char` (`0` = disabled) | `AL = 0` ok |
-| `4` | **Bulk raw console read / write** *(optional speedup for ZMODEM/Kermit)* | `buf_ptr`, `len`, `timeout_ticks` | bytes transferred |
+| `4` | **Write to the screen**, also when the output goes to a file (`TURBODOS_ZIG_REDIRECTION.md`) | `DX` = length, up to 128; the text in the record | `AL = 0` ok |
 
 *(Note: we can also alias `"CONMDM  "` subfunctions `+5`/`+6` onto the same `VTerm` flags if legacy MJW tools ever run under `EMU86`/`TZ80` in Phase 3!)*
 

@@ -138,13 +138,14 @@ def build_fat_bundle(
     elf_name: str,
     dskast_lines: str,
     tpamb: int = 16,
+    modules: str = "",
 ) -> tuple[str, str]:
     gen_path = os.path.join(tmp, f"{name}.GEN")
     par_path = os.path.join(tmp, f"{name}.PAR")
     prefix = os.path.join(tmp, f"out_{name}")
     with open(gen_path, "w") as f:
         f.write(
-            f"{arch_mod}\n{plat_mod}\nSTDSLAVE\nCONUART\nCKTVIO\nDISK_VIRTIO\nVFS_FAT32\n"
+            f"{arch_mod}\n{plat_mod}\nSTDSLAVE\nCONUART\nCKTVIO\nDISK_VIRTIO\nVFS_FAT32\n{modules}\n"
         )
     with open(par_path, "w") as f:
         f.write(make_par(dskast_lines, tpamb=tpamb))

@@ -16,3 +16,4 @@ COMUART		; its console, as comm channel 2
 FLSPAN		; flash with the FPGA's design, for FPGAUPD
 EMU86		; runs .CMD programs through EMU86.R32
 SVCMGR		; starts the services named in the file of SVCFN
+CONRDR		; > >> and < in a command line, for every program

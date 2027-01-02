@@ -1,9 +1,11 @@
-/* For tests/run_files.py: the C library with long names.
+/* For tests/run_files.py and tests/run_redirect.py: the C library.
 
    CLONG ARGS ...   shows its arguments, each between < and >
    CLONG FILES d:   files and directories with long names on a FAT drive
    CLONG SERVER d:  the same on a server drive, which has user areas
-   CLONG SHORT d:   a drive that has names of 8.3 characters only */
+   CLONG SHORT d:   a drive that has names of 8.3 characters only
+   CLONG LINES      numbers the lines of its input, and tells on stderr what it knows of both
+   CLONG AGAIN      reads on for ever after the end of its input */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -160,7 +162,23 @@ static void short_names(void) {
     fails(open(on("CLONG.TMP"), O_RDONLY), ENOENT, "it is gone");
 }
 
+static void lines(void) {
+    char line[40];
+    int n = 0;
+    while (fgets(line, sizeof(line), stdin)) printf("%d=%s", ++n, line);
+    fprintf(stderr, "%d lines, in %d out %d err %d\n", n, isatty(0), isatty(1), isatty(2));
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "LINES") == 0) {
+        lines();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "AGAIN") == 0) {
+        char c;
+        printf("begin\n");
+        for (;;) (void)read(0, &c, 1);
+    }
     if (argc > 1 && strcmp(argv[1], "ARGS") == 0) {
         for (int i = 2; i < argc; i++) printf("<%s>", argv[i]);
         printf("\n%d arguments\n", argc);

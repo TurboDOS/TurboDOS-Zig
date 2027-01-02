@@ -119,3 +119,7 @@ fn before(_: void, a: *File, b: *File) bool {
 export fn longcwd() ?[*:0]const u8 {
     return if (folder_dir) |dir| dir.ptr else null;
 }
+
+export fn longrows() u16 {
+    return if (tdos.io.isRedirected()) std.math.maxInt(u16) else 19;
+}

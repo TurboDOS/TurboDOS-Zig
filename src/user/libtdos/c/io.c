@@ -59,6 +59,59 @@ static intptr_t file_call(uintptr_t func, uintptr_t a0, uintptr_t a1, uintptr_t 
     return -1;
 }
 
+/* T-41 to the module CONCTL. `record` has 128 bytes. 0: done. */
+static int conctl(uint8_t function, uint16_t dx, void *record) {
+    static uint8_t base;
+    if (!base) {
+        uint8_t name[128] = "CONCTL  ";
+        tdos_usrfn_t find = { .buf_ptr = (uintptr_t)name };
+        uintptr_t rc = tdos_ecall(TDOS_USER_FUNC, (uintptr_t)&find, 0U, 0U);
+        if (rc == 0U || rc >= 0xFFU) return -1;
+        base = (uint8_t)rc;
+    }
+    tdos_usrfn_t req = { .func_bl = (uint8_t)(base + function), .dx = dx, .buf_ptr = (uintptr_t)record };
+    return tdos_ecall(TDOS_USER_FUNC, (uintptr_t)&req, 0U, 0U) == 0U ? 0 : -1;
+}
+
+/* TDOS_REDIRECTED_INPUT and _OUTPUT: < and > in the command line. */
+static unsigned redirected(void) {
+    static int known = -1;
+    if (known < 0) {
+        uint8_t status[128] = {0};
+        known = conctl(TDOS_CONCTL_STATUS, 0U, status) == 0 ? status[TDOS_CONCTL_REDIRECTED] : 0;
+    }
+    return (unsigned)known;
+}
+
+int isatty(int fd) {
+    if (fd < 0 || fd >= MAX_FDS || !g_fds[fd].used) {
+        errno = EBADF;
+        return 0;
+    }
+    if (g_fds[fd].is_con && !(fd == STDIN_FILENO && (redirected() & TDOS_REDIRECTED_INPUT)) &&
+        !(fd == STDOUT_FILENO && (redirected() & TDOS_REDIRECTED_OUTPUT))) return 1;
+    errno = ENOTTY;
+    return 0;
+}
+
+/* stderr when the output goes to a file: to the screen. */
+static ssize_t write_screen(const uint8_t *src, size_t count) {
+    uint8_t record[128];
+    uint16_t n = 0U;
+    for (size_t i = 0U; i < count; i++) {
+        if (src[i] == '\n') record[n++] = '\r';
+        record[n++] = src[i];
+        if (n >= sizeof(record) - 1U || i + 1U == count) {
+            if (conctl(TDOS_CONCTL_WRITE, n, record) != 0) {
+                errno = EIO;
+                return -1;
+            }
+            n = 0U;
+        }
+    }
+    return (ssize_t)count;
+}
+
 typedef struct {
     tdos_path_t path;
     char text[1024];
@@ -593,7 +646,7 @@ ssize_t read(int fd, void *buf, size_t count) {
                 break;
             }
             if (ch == '\r') {
-                (void)tdos_bdos(BDOS_C_WRITE, (uintptr_t)'\n');
+                if (!(redirected() & TDOS_REDIRECTED_INPUT)) (void)tdos_bdos(BDOS_C_WRITE, (uintptr_t)'\n');
                 dst[done++] = '\n';
                 break;
             }
@@ -688,6 +741,7 @@ ssize_t write(int fd, const void *buf, size_t count) {
     const uint8_t *src = (const uint8_t *)buf;
 
     if (slot->is_con) {
+        if (fd == STDERR_FILENO && (redirected() & TDOS_REDIRECTED_OUTPUT)) return write_screen(src, count);
         for (size_t i = 0; i < count; i++) {
             uint8_t c = src[i];
             if (c == '\n') {

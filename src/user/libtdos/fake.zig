@@ -12,6 +12,7 @@ const Fake = @This();
 
 const gpa = std.testing.allocator;
 const FATDIR = 8;
+const CONCTL = 16;
 
 pub const File = struct {
     drive: u8,
@@ -48,6 +49,9 @@ dma: *[128]u8 = undefined,
 /// What the user answers to all questions.
 answer: u8 = 'Y',
 out: std.ArrayList(u8) = .empty,
+/// As with `>` in the command line: `out` is the file, and `screen` has what goes to the screen.
+redirected: bool = false,
+screen: std.ArrayList(u8) = .empty,
 printed: std.ArrayList(u8) = .empty,
 
 var now: *Fake = undefined;
@@ -63,6 +67,7 @@ pub fn deinit(self: *Fake) void {
     self.files.deinit(gpa);
     self.found.deinit(gpa);
     self.out.deinit(gpa);
+    self.screen.deinit(gpa);
     self.printed.deinit(gpa);
 }
 
@@ -122,7 +127,7 @@ fn handle(self: *Fake, func: usize, a0: usize, a1: usize) !usize {
         37 => self.read_only &= ~@as(u16, @truncate(a0)),
         241 => {
             const req: *sys.TdosUserFunc = @ptrFromInt(a0);
-            self.userFunction(req);
+            if (req.route_ch == 0) try self.console(req) else self.userFunction(req);
             return req.ax_out;
         },
         261 => return @bitCast(@as(isize, -95)),
@@ -215,6 +220,18 @@ fn openIt(self: *Fake, fcb: *[36]u8, drive: u8) usize {
 pub fn allClosed(self: *const Fake) bool {
     for (self.opened) |o| if (o != null) return false;
     return true;
+}
+
+/// T-function 41: the module `CONCTL`.
+fn console(self: *Fake, req: *sys.TdosUserFunc) !void {
+    const record: *[128]u8 = @ptrFromInt(req.buf_ptr);
+    req.ax_out = 0;
+    switch (req.func_bl) {
+        0 => req.ax_out = if (std.mem.eql(u8, record[0..8], "CONCTL  ")) CONCTL else 0,
+        CONCTL => @memcpy(record, std.mem.asBytes(&tdos.ConCtlStatus{ .redirected = if (self.redirected) tdos.REDIRECTED_OUTPUT else 0 })),
+        CONCTL + 4 => try self.screen.appendSlice(gpa, record[0..req.dx]),
+        else => req.ax_out = 0xFF,
+    }
 }
 
 /// T-function 41: the module `FATDIR` with the directories `/` and `/SUB`, and

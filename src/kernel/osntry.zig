@@ -26,6 +26,9 @@ const netreq = @import("netreq.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const vfs = @import("vfs.zig");
 const filecall = @import("filecall.zig");
+const conrdr = if (builtin.is_test) struct {
+    pub const enabled = false;
+} else @import("conrdr.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
 const drvtbl = @import("drvtbl.zig");
 const flsmgr = if (@import("builtin").is_test) struct {
@@ -60,6 +63,7 @@ const conmgr = if (builtin.is_test) struct {
         return false;
     }
     pub fn writeByte(_: u8) void {}
+    pub fn writeStr(_: []const u8) void {}
     pub fn writeRawByte(_: u8) void {}
     pub fn readLine(_: []u8) Self.Error!usize {
         return 0;
@@ -437,6 +441,7 @@ pub fn checkAbort() Error!void {
 /// Section 4.7 program end / abort cleanup: restores per-program `VTerm`
 /// mode, closes program handles, flushes disks, and runs `T-28` + `T-0`.
 pub fn endProgramCleanup() void {
+    if (conrdr.enabled) conrdr.close(); // T-0 closes the files on a server
     if (socmgr.enabled) socmgr.endProgram();
     if (ptymgr.enabled) ptymgr.endProgram();
     if (usrsup.enabled) usrsup.endProgram();
@@ -457,6 +462,7 @@ pub fn endProgramCleanup() void {
 
 pub fn cRead() Error!u8 {
     try checkAbort();
+    if (conrdr.enabled) if (try conrdr.read()) |ch| return ch;
     const ch = try conmgr.readChar();
     if (ch >= 0x20 or ch == '\r' or ch == '\n' or ch == '\t' or ch == 0x08) {
         conmgr.writeByte(ch);
@@ -466,21 +472,30 @@ pub fn cRead() Error!u8 {
 
 pub fn cWrite(ch: u8) Error!void {
     try checkAbort();
+    if (conrdr.enabled and try conrdr.write(ch)) return;
     conmgr.writeByte(ch);
 }
 
 pub fn cRawRead() Error!u8 {
     try checkAbort();
+    if (conrdr.enabled) if (try conrdr.read()) |ch| return ch;
     return try conmgr.readRawByte();
 }
 
 pub fn cRawWrite(ch: u8) Error!void {
     try checkAbort();
+    if (conrdr.enabled and try conrdr.write(ch)) return;
     conmgr.writeRawByte(ch);
 }
 
 pub fn cRawIo(dl: u8) Error!u8 {
     try checkAbort();
+    if (conrdr.enabled) switch (dl) {
+        0xFF => if (try conrdr.tryRead()) |ch| return ch,
+        0xFE => if (conrdr.ready()) |is| return if (is) 0xFF else 0,
+        0xFD => if (try conrdr.read()) |ch| return ch,
+        else => if (try conrdr.write(dl)) return 0,
+    };
     return switch (dl) {
         0xFF => conmgr.tryReadChar() orelse 0,
         0xFE => if (conmgr.hasInput()) 0xFF else 0,
@@ -493,23 +508,23 @@ pub fn cRawIo(dl: u8) Error!u8 {
 }
 
 pub fn cWriteStr(s: []const u8) Error!void {
-    try checkAbort();
     const delim = activeState().string_delim;
     for (s) |ch| {
         if (ch == delim) break;
-        try checkAbort();
-        conmgr.writeByte(ch);
+        try cWrite(ch);
     }
 }
 
 pub fn cReadStr(buf: []u8) Error!usize {
     try checkAbort();
+    if (conrdr.enabled) if (try conrdr.readLine(buf)) |n| return n;
     return try conmgr.readLine(buf);
 }
 
 pub fn cStat() Error!u8 {
     try checkAbort();
-    return if (conmgr.hasInput()) 0xFF else 0x00;
+    const is = if (conrdr.enabled) conrdr.ready() else null;
+    return if (is orelse conmgr.hasInput()) 0xFF else 0x00;
 }
 
 // --- System & Drive syscalls (12..14, 24..26, 32, 46, 104, 105, 108, 141, 142, 163) ---
@@ -1190,7 +1205,8 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                     req.ax_out = 0xFF;
                     return 0xFF;
                 };
-                const st = conmgr.getStatus();
+                var st = conmgr.getStatus();
+                if (conrdr.enabled) st.redirected = conrdr.flags();
                 @memcpy(b, std.mem.asBytes(&st));
                 req.ax_out = 0;
                 return 0;
@@ -1219,6 +1235,15 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
             },
             19 => {
                 conmgr.setAttentionChar(@truncate(req.dx));
+                req.ax_out = 0;
+                return 0;
+            },
+            20 => {
+                // To the screen, also when the output of the program goes to a file.
+                req.ax_out = 0xFF;
+                const b = buf orelse return 0xFF;
+                if (req.dx > b.len) return 0xFF;
+                conmgr.writeStr(b[0..req.dx]);
                 req.ax_out = 0;
                 return 0;
             },
@@ -1700,8 +1725,7 @@ pub noinline fn dispatchSyscall(func: usize, a0: usize, a1: usize, a2: usize, me
                 var b: [1]u8 = undefined;
                 if (!mem.copyFromUser(&b, addr)) break :blk .{ .ok = 0xFFFF };
                 if (b[0] == delim) break;
-                conmgr.checkAttention() catch return abortWithCleanup();
-                conmgr.writeByte(b[0]);
+                cWrite(b[0]) catch return abortWithCleanup();
             }
             break :blk .{ .ok = 0 };
         },
