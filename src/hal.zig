@@ -111,6 +111,15 @@ const impl = switch (build_options.platform) {
 /// What the boot loader describes the hardware with, for the sign-on.
 pub const hw_info_name: []const u8 = if (@hasDecl(impl, "hw_info_name")) impl.hw_info_name else "DTB";
 
+/// The sign-on is for a screen that people look at: a few lines, without addresses. Null:
+/// with all that is known about the machine.
+pub fn startScreen() ?StartScreen {
+    return if (@hasDecl(impl, "startScreen")) impl.startScreen() else null;
+}
+pub const has_start_screen: bool = @hasDecl(impl, "startScreen");
+
+pub const StartScreen = struct { machine: []const u8, cpu: u8, cpus: u8 };
+
 /// This CPU's names for the three fields of `FaultInfo`.
 pub const fault_names: [3][]const u8 = if (@hasDecl(impl, "fault_names"))
     impl.fault_names
@@ -136,9 +145,16 @@ pub const DriverProcess = *const fn (delay: DelayFn) void;
 pub const driver_process: ?DriverProcess = if (@hasDecl(impl, "driver_process")) impl.driver_process else null;
 
 /// The console is on a display of the machine, with a screen for each of the first
-/// sessions: `vt100.Screens`. If not, `screens` must not be used.
+/// sessions: `vt100.Screens`. The next four are for those of a second core (`cpucon.zig`).
+/// If not, `screens` must not be used.
 pub const has_screens: bool = if (@hasDecl(impl, "has_screens")) impl.has_screens else false;
 pub const screens = if (has_screens) impl.screens else struct {};
+
+/// If not, a process waits with `consoleWaitTx` before it writes to a screen that isn't in
+/// front: that goes the same way as the console's output.
+pub fn screensReady() bool {
+    return if (@hasDecl(impl, "screensReady")) impl.screensReady() else true;
+}
 
 /// The display can show pictures: where their memory comes from, and how many pages
 /// those of one screen may take.
@@ -411,6 +427,11 @@ pub const flash = if (has_flash) impl.flash else struct {
 /// A second core with a system of its own: see `drivers/pano_cpu2.zig`.
 pub const has_second_cpu: bool = @hasDecl(impl, "second_cpu") and build_options.has_cpupan;
 pub const second_cpu = if (has_second_cpu) impl.second_cpu else struct {};
+/// For the line that names the sessions.
+pub fn showSecondCpu(now: enum { off, on }) void {
+    if (has_second_cpu) impl.showSecondCpu(now == .on);
+}
+/// That port is for `cpucon.zig`, and no comm channel.
 pub fn isSecondCpuConsole(comm_port: u8) bool {
     return has_second_cpu and second_cpu.isAvailable() and comm_port == second_cpu.CONSOLE_PORT;
 }

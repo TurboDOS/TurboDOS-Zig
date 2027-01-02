@@ -514,6 +514,8 @@ pub fn Vt100(comptime Dev: type) type {
 ///
 ///   isOn()          there is a display
 ///   paint()         shows all cells of the front screen
+///   status()        optional: draws the line that names the screens, from
+///                   `in_use`, `front` and `news`
 ///
 /// Callers hold interrupts disabled.
 pub fn Screens(comptime Dev: type, comptime count: u8) type {
@@ -521,6 +523,10 @@ pub fn Screens(comptime Dev: type, comptime count: u8) type {
         var terminals: [count]Vt100(Dev) = @splat(.{});
         pub var front: u8 = 0;
         pub var selected: u8 = 0;
+        /// A session has this screen.
+        pub var in_use: [count]bool = @splat(false);
+        /// Something was written there since it was last in front.
+        pub var news: [count]bool = @splat(false);
         /// Gets what a screen that isn't in front answers to its program.
         pub var backReply: ?*const fn (screen: u8, bytes: []const u8) void = null;
 
@@ -534,6 +540,10 @@ pub fn Screens(comptime Dev: type, comptime count: u8) type {
             selected = screen;
             terminals[screen].write(bytes);
             selected = front;
+            if (screen != front and !news[screen]) {
+                news[screen] = true;
+                showStatus();
+            }
         }
 
         /// Empty, and as after power-on.
@@ -548,8 +558,20 @@ pub fn Screens(comptime Dev: type, comptime count: u8) type {
             if (!Dev.isOn() or screen == front) return;
             front = screen;
             selected = screen;
+            news[screen] = false;
             Dev.paint();
             terminals[screen].showCursor();
+            showStatus();
+        }
+
+        pub fn setInUse(screen: u8, on: bool) void {
+            in_use[screen] = on;
+            news[screen] = false;
+            showStatus();
+        }
+
+        pub fn showStatus() void {
+            if (@hasDecl(Dev, "status") and Dev.isOn()) Dev.status();
         }
 
         /// True if the answer was for a screen that isn't in front.

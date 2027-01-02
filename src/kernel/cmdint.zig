@@ -995,7 +995,12 @@ pub fn shellProc(_: usize) callconv(.c) void {
         activeLineState().setLine(def.command());
         session.noteEnd(.exited, 0); // unless a command of the line fails
     } else if (sid <= 1) {
-        if (comptime !netreq.has_network) conmgr.writeStr("Single-user system\r\n") else writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
+        if (comptime hal.has_start_screen) {
+            if (comptime !netreq.has_network) conmgr.writeStr("Network     none (single-user system)\r\n\r\n") else writeFmt("Network     node {x:0>4}, server {x:0>4}\r\n\r\n", .{
+                link_v3.myNode(),
+                link_v3.peerNode(),
+            });
+        } else if (comptime !netreq.has_network) conmgr.writeStr("Single-user system\r\n") else writeFmt("Link up: node=0x{x:0>4}, peer=0x{x:0>4}\r\n", .{
             link_v3.myNode(),
             link_v3.peerNode(),
         });

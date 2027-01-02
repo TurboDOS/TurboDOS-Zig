@@ -18,6 +18,7 @@ const osntry = @import("osntry.zig");
 const cmdint = @import("cmdint.zig");
 const session = @import("session.zig");
 const svcmgr = @import("svcmgr.zig");
+const cpucon = @import("cpucon.zig");
 const autlod = @import("autlod.zig");
 const netfrm = @import("netfrm.zig");
 const usrsup = @import("usrsup.zig");
@@ -118,14 +119,7 @@ fn onUserTick() bool {
     return true;
 }
 
-export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
-    hal.init(boot_cpu_id, boot_hw_info);
-
-    const cfg = sysgen_par.readConfig();
-    if (!cfg.isValid()) {
-        @panic("invalid .tdos_par configuration block");
-    }
-
+fn printSignOn(cfg: *const sysgen_par.SysConfig) void {
     const dtb = hal.dtbRange();
     const ram_start: u64 = hal.ramPhysStart();
     const ram_size: u64 = hal.ramSize();
@@ -133,6 +127,12 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
     const ram_mb: u64 = hal.ramInstalled() / (1024 * 1024);
 
     hal.consoleWrite("\r\n");
+    if (hal.startScreen()) |on| {
+        printFmt("TurboDOS-Zig 0.1 on the {s}\r\n\r\nCPU         {d} of {d}, RISC-V ({s})\r\nMemory      {d} MB\r\n", .{
+            on.machine, on.cpu, on.cpus, hal.arch_name, ram_mb,
+        });
+        return;
+    }
     printFmt("TurboDOS-Zig 0.1 ({s}, ext={s}, platform={s})\r\n", .{
         hal.arch_name,
         hal.arch_ext,
@@ -157,6 +157,17 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         @tagName(cfg.cktast[0].driver),
         cfg.autusr,
     });
+}
+
+export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
+    hal.init(boot_cpu_id, boot_hw_info);
+
+    const cfg = sysgen_par.readConfig();
+    if (!cfg.isValid()) {
+        @panic("invalid .tdos_par configuration block");
+    }
+
+    printSignOn(&cfg);
 
     memmgr.init();
     hal.mmuSetPageAllocator(memmgr.allocUserPages, memmgr.freePages);
@@ -207,6 +218,7 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         autlod.watchForSkip();
         conmgr.init(cfg.atnchr);
         session.init();
+        if (cpucon.enabled) cpucon.init();
         const s1 = session.create() catch @panic("failed to create primary session");
         conmgr.attachUart(&s1.console, cfg.atnchr);
         const proc = dspchr.createProcess("cmdint", cmdint.shellProc, 0) catch
@@ -214,6 +226,10 @@ export fn kmain(boot_cpu_id: usize, boot_hw_info: usize) callconv(.c) noreturn {
         session.attachProcess(s1, proc);
         _ = dspchr.createProcess("attend", session.attentionProc, 0) catch
             @panic("failed to create attention process");
+        if (cpucon.enabled and hal.second_cpu.isAvailable()) {
+            _ = dspchr.createProcess("cpu2", cpucon.proc, 0) catch
+                @panic("failed to create process for the second core's console");
+        }
         if (svcmgr.enabled) svcmgr.start();
     } else {
         _ = dspchr.createProcess("console", consoleEchoProc, 0) catch
