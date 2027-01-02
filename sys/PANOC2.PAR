@@ -1,0 +1,21 @@
+; PANOC2.PAR - TurboDOS-Zig parameters for the second core of the Pano Logic G1
+AUTUSR = 0x80		; no logon, user 0, privileged
+COMPAT = 0x80		; permissive file sharing (FIFO mode)
+SRHDRV = 0xFF		; search system drive for commands
+ATNCHR = 0x13		; attention character (CTRL-S)
+DEFDID = (0x0101)	; default destination ID (master)
+NMBCKT = 1		; 1 network circuit
+CKTAST = (0x0100),(CKTDRA)	; circuit 1, dynamic node assignment via CKTPAN
+DSKAST = 0x80,(0x0101)	; A: = remote drive 0 on 0x0101
+	 0x81,(0x0101)	; B: = remote drive 1 on 0x0101
+	 0x82,(0x0101)	; C: = remote drive 2 on 0x0101
+	 0x83,(0x0101)	; D: = remote drive 3 on 0x0101
+	 0x84,(0x0101)	; E: = remote drive 4 on 0x0101
+	 0x85,(0x0101)	; F: = remote drive 5 on 0x0101
+	 0x86,(0x0101)	; G: = remote drive 6 on 0x0101
+	 0x87,(0x0101)	; H: = remote drive 7 on 0x0101
+	 0x88,(0x0101)	; I: = remote drive 8 on 0x0101
+	 0x89,(0x0101)	; J: = remote drive 9 on 0x0101
+PTRAST = 0x80,(0x0101)	; A: = remote printer 0 on 0x0101
+QUEAST = 0x80,(0x0101)	; A: = remote queue 0 on 0x0101
+TPAMB = 64		; a program may use up to 64 MB, and takes only what it touches

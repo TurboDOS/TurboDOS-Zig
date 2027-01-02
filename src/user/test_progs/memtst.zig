@@ -42,6 +42,20 @@ fn check(start: usize, len: usize) bool {
     return true;
 }
 
+/// Every word gets a value of its own, another one in each pass. Returns how many came back wrong.
+fn words(start: usize, len: usize, pass: usize) usize {
+    const flip: usize = if (pass & 1 == 0) 0 else std.math.maxInt(usize);
+    const all = @as([*]volatile usize, @ptrFromInt(start))[0 .. len / @sizeOf(usize)];
+    for (all, 0..) |*p, i| p.* = value(i, pass) ^ flip;
+    var wrong: usize = 0;
+    for (all, 0..) |*p, i| wrong += @intFromBool(p.* != value(i, pass) ^ flip);
+    return wrong;
+}
+
+fn value(i: usize, pass: usize) usize {
+    return (i +% pass *% 977) *% 0x9E3779B1;
+}
+
 export fn main() callconv(.c) usize {
     var tail_buf: tdos.args.TailBuffer = undefined;
     var rest = tdos.args.readTail(&tail_buf);
@@ -54,6 +68,15 @@ export fn main() callconv(.c) usize {
     if (std.mem.eql(u8, mode, "FILL")) {
         if (!fill(a.start, mb * MB)) return 1;
         io.writeFmt("FILLED {d} MB\r\n", .{mb});
+    }
+    // Writes every word of `mb` MB and reads it back, as often as the third number says.
+    if (std.mem.eql(u8, mode, "WORDS")) {
+        const passes: usize = if (tdos.args.nextToken(&rest)) |t| std.fmt.parseInt(usize, t, 10) catch 1 else 1;
+        if (mb * MB > a.len) return 1;
+        var wrong: usize = 0;
+        for (0..passes) |pass| wrong += words(a.start, mb * MB, pass);
+        io.writeFmt("{d} PASSES, {d} WRONG WORDS\r\n", .{ passes, wrong });
+        if (wrong != 0) return 1;
     }
     // The same, then waits for a key and checks again.
     if (std.mem.eql(u8, mode, "HOLD")) {

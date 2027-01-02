@@ -33,6 +33,11 @@ const flsmgr = if (@import("builtin").is_test) struct {
     const NAME = "FLASHIO ";
     const MODULE_BASE: u8 = 80;
 } else @import("flsmgr.zig");
+const cpumgr = if (@import("builtin").is_test) struct {
+    const enabled = false;
+    const MODULE_BASE: u8 = 88;
+    const NAME = "SECCPU  ";
+} else @import("cpumgr.zig");
 const vterm = @import("vterm.zig");
 const conmgr = if (builtin.is_test) struct {
     const Self = @This();
@@ -1114,6 +1119,10 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                     req.ax_out = flsmgr.MODULE_BASE;
                     return flsmgr.MODULE_BASE;
                 }
+                if (cpumgr.enabled and std.mem.eql(u8, b[0..8], cpumgr.NAME)) {
+                    req.ax_out = cpumgr.MODULE_BASE;
+                    return cpumgr.MODULE_BASE;
+                }
                 if (svcmgr.enabled and std.mem.eql(u8, b[0..8], "SVCCTL  ")) {
                     req.ax_out = svcmgr.MODULE_BASE;
                     return svcmgr.MODULE_BASE;
@@ -1134,6 +1143,13 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 }
                 return req.ax_out;
             },
+            cpumgr.MODULE_BASE...cpumgr.MODULE_BASE + 2 => |bl| {
+                req.ax_out = 0xFF;
+                if (comptime cpumgr.enabled) {
+                    if (buf) |b| req.ax_out = try cpumgr.call(bl - cpumgr.MODULE_BASE, b);
+                }
+                return req.ax_out;
+            },
             1 => {
                 req.ax_out = 0;
                 return 0;
@@ -1146,6 +1162,7 @@ noinline fn tdosUserFuncWithMem(req: *TdosUserFunc, buf: ?*[128]u8, user_mem: ?U
                 if (svcmgr.enabled) svcmgr.stopAll();
                 session.shutdownAll();
                 if (comptime flsmgr.enabled) flsmgr.stop();
+                if (comptime cpumgr.enabled) cpumgr.stop();
                 hal.shutdown();
             },
             16 => {

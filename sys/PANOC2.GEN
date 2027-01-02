@@ -1,0 +1,7 @@
+; PANOC2.GEN - TurboDOS-Zig for the second core of the Pano Logic G1 (OSSLAVEI.SYS)
+ARCH_RV32
+PLAT_PANO_G1
+STDSLAVE
+CONUART		; its console, which is a serial port of the first core (CPU2 shows it)
+CKTPAN		; its own Ethernet buffers and address
+EMU86		; runs .CMD programs through EMU86.R32
