@@ -106,6 +106,8 @@ def test_redirection(sess: QemuSession, drive_a: str) -> None:
         text = f.read().decode()
     assert "USER AND DRIVE 0000" in text and text in shown, (shown, text)
     os.unlink(os.path.join(drive_a, "T86.LST"))
+    out = sess.run_cmd("T86 USER | more")
+    assert text in out, out
     print("redirection PASS")
 
 
@@ -213,6 +215,8 @@ def run(arch: str, emu86_dir: str, cmd_dir: str) -> None:
         with open(os.path.join(emu86_dir, f"EMU86.{ext}"), "rb") as f:
             put(drive_a, f"EMU86.{ext}", f.read())
         put(drive_a, "T86.CMD", prog)
+        with open(os.path.join(bin_dir, f"MORE.{ext}"), "rb") as f:
+            put(drive_a, f"MORE.{ext}", f.read())
         put(drive_a, "BOTH.CMD", prog)
         with open(os.path.join(drive_a, f"VER.{ext}"), "rb") as f:
             put(drive_a, f"BOTH.{ext}", f.read())
