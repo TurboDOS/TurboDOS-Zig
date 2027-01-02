@@ -97,7 +97,7 @@ def drives(name, work, controller):
         assert "Port 3.1" in usb and "Keyboard" in usb, usb
         m.run("copy big.dat l:", 60)
         m.run("copy l:big.dat l:two.dat", 60)
-        m.run("copy l:two.dat a:back.dat", 60)
+        m.run("copy l:two.dat a:BACK.DAT", 60)
         with open(os.path.join(m.drive, "BACK.DAT"), "rb") as f:
             assert f.read(len(BIG)) == BIG, "the copy differs"
         m.run("session new")
