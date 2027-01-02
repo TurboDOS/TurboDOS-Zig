@@ -101,6 +101,8 @@ fn copyOneFile(gpa: std.mem.Allocator, both: Both, item: *Folder.Item) error{Out
         });
         return false;
     };
+    from.findDate(item);
+    to.keepDate(name, item);
     is_open = false;
     file.close() catch {
         io.writeLine("Unable to close source file");

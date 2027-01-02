@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import zlib
 
@@ -440,6 +441,31 @@ def check_short_paths(s: QemuSession, drive_a: str) -> None:
     assert sorted(os.listdir(os.path.join(drive_a, above))) == ["DIRECT07", "KEEP.TXT"]
 
 
+def check_dates(s: QemuSession, drive_a: str, long_a: bool) -> None:
+    """COPY keeps the date, also over a file, where both drives can have one."""
+    def shown_date(path: str) -> str:
+        return re.findall(r"^(20\d\d-\d\d-\d\d  \d\d:\d\d) ", s.run_cmd(f'DIR "{path}"'), re.M)[-1]
+
+    def copy(source: str, target: str) -> None:
+        out = s.run_cmd(f'COPY "{source}" "{target}" ;N')
+        assert " copied to " in out, out
+
+    when = time.mktime((2011, 7, 8, 9, 10, 12, 0, 0, -1))
+    for text in ("first", "and another"):
+        with open(os.path.join(drive_a, "DATED.TXT"), "w") as f:
+            f.write(text)
+        os.utime(f.name, (when, when))
+        copy("A:DATED.TXT", "B:With a date.txt")
+        copy("B:With a date.txt", "C:With a date.txt")
+        copy("C:With a date.txt", "A:DATED2.TXT")
+        for d in "BC":
+            assert shown_date(f"{d}:With a date.txt") == "2011-07-08  09:10", d
+        back = os.stat(os.path.join(drive_a, "DATED2.TXT")).st_mtime
+        # An older tdfsd can't be told a date.
+        assert back == when if long_a else back > when, back
+    s.run_cmd('rm "B:With a date.txt" "C:With a date.txt" A:DATED2.TXT')
+
+
 def check_unix(s: QemuSession, drive_a: str, long_a: bool) -> None:
     """LS, CP and RM between FAT, tdfsd and a user area."""
     def do(command: str, *wanted: str) -> None:
@@ -604,6 +630,7 @@ def run_arch(tmp: str, label: str) -> None:
         s.run_cmd("A:", expect_prompt=b"0A}")
 
         written = [check_writing(m, d) for d in "BCD"]
+        check_dates(s, drive_a, long_a)
         check_unix(s, drive_a, long_a)
         s.run_cmd("SET C: ;+R")
         out = s.run_cmd("cp ONCE.TXT C:")

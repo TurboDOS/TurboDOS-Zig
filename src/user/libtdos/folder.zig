@@ -766,6 +766,26 @@ fn copyAll(from: *File, to: *File, buf: []u8) CopyError!void {
     }
 }
 
+/// Looks up the date of a file where `list` didn't get one: on a drive of an older `tdfsd`.
+pub fn findDate(self: *const Folder, item: *Item) void {
+    if (self.kind != .short or item.date != 0) return;
+    self.enter() catch return;
+    var e: tdos.FatDirEntry = .{};
+    if (tdos.fatdirAttr(self.drive, &pack11(item.name), false, 0, &e) != 0) return;
+    item.date = e.fdate;
+    item.time = e.ftime;
+}
+
+/// Gives the copy `name` the date and time of `item`, where both drives have them. `FATDIR` and the
+/// calls with an FCB can't set one. Closing a file that was written sets its date, so this comes last.
+pub fn keepDate(self: *const Folder, name: []const u8, item: *const Item) void {
+    if (self.kind != .long or item.date == 0) return;
+    var buf: PathBuffer = undefined;
+    const p = self.longPath(name, &buf) catch return;
+    // The copy is complete without it.
+    files.changeEntry(p, self.rights, .{ .what = files.Change.WRITTEN, .write_date = item.date, .write_time = item.time }) catch {};
+}
+
 /// The length of a file that `list` didn't know: in bytes if the drive can say that, else in full records.
 pub fn measure(self: *const Folder, name: []const u8) ?u64 {
     var file = self.openFile(name) catch return null;

@@ -305,7 +305,12 @@ rm [-r] [-i] [-f] name ...
 
 The prompt still shows the short names of directories. `DO` takes short names only, and so does a
 program name at the prompt. A line typed at the `*` of `COPY`, `DELETE` and the others has up to 127
-characters. A copy gets the present date, as before.
+characters.
+
+`COPY` gives the copy the date and time of the file, where both drives have them. The present date
+stays on a CP/M drive's file, which has none, and on a drive of an older `tdfsd` or of another
+system, where a program can't set it. The time is kept in steps of two seconds, as on FAT. `cp` gives
+the present date, as in Unix.
 
 `Folder` in `libtdos` (`src/user/libtdos/folder.zig`) is what the commands share: the files of a
 directory or a user area on any kind of drive, with these calls where the drive has them and FCBs
