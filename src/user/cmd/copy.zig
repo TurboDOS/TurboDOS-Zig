@@ -357,6 +357,29 @@ test "COPY: one file with two paths stays" {
     try t.expect(fake.allClosed());
 }
 
+test "COPY: two letters of one drive have one current directory" {
+    var fake: tdos.Fake = .{ .alias = 1 };
+    defer fake.deinit();
+    fake.kinds[0] = .tdfsd;
+    fake.kinds[1] = .tdfsd;
+    fake.start();
+    for ([_][]const u8{ "ONE.TXT", "TWO.TXT" }) |name| {
+        _ = try fake.add(0, 0, "/", name, name);
+        _ = try fake.add(0, 0, "/SUB", name, "old");
+    }
+    try t.expectEqual(0, copyIn(&fake, "A:*.TXT", "B:SUB", .{ .opt_n = true }));
+    for ([_][]const u8{ "ONE.TXT", "TWO.TXT" }) |name| {
+        try t.expectEqualStrings(name, fake.get(0, 0, "/", name).?.data.items);
+        try t.expectEqualStrings(name, fake.get(0, 0, "/SUB", name).?.data.items);
+    }
+    try t.expectEqualStrings("/", fake.dirs[0]);
+    fake.dirs[0] = "/SUB";
+    Folder.forget();
+    try t.expectEqual(0, copyIn(&fake, "A:/ONE.TXT", "B:NEW.TXT", .{ .opt_n = true }));
+    try t.expect(fake.get(0, 0, "/SUB", "NEW.TXT") != null);
+    try t.expectEqualStrings("/SUB", fake.dirs[0]);
+}
+
 test "COPY refuses a directory whose path FATDIR cuts" {
     var fake: tdos.Fake = .{};
     defer fake.deinit();

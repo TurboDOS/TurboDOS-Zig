@@ -417,6 +417,16 @@ def check_short_paths(s: QemuSession, drive_a: str) -> None:
     for option in ("N", "NE"):
         out = s.run_cmd("COPY A:ONCE.TXT E: ;" + option)
         assert "0E:ONCE.TXT has the same contents, not copied" in out, out
+    # Both letters have one current directory.
+    names = [f"TWICE{i}.TXT" for i in range(3)]
+    os.mkdir(os.path.join(drive_a, "TWICE"))
+    for name in names:
+        for where, data in (("", b"new " + name.encode()), ("TWICE", b"old")):
+            with open(os.path.join(drive_a, where, name), "wb") as f:
+                f.write(data)
+    out = s.run_cmd("COPY A:TWICE?.TXT E:TWICE ;N")
+    assert out.count("copied to") == 3, out
+    files |= {os.path.join(where, name): b"new " + name.encode() for name in names for where in ("", "TWICE")}
     for name, data in files.items():
         with open(os.path.join(drive_a, name), "rb") as f:
             assert f.read() == data, name

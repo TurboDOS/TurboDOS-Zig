@@ -224,6 +224,8 @@ show long names on FAT drives, and short ones elsewhere.
 - After `MOUNT`, two drive letters can be the same drive. `COPY` between two drives of the same kind
   therefore leaves a file alone that has the same contents already, and says so: deleting the old
   file first could delete the source. `;E` doesn't delete the source then.
+- Two such letters have one current directory too. `folder.zig` therefore enters the directory again
+  each time a command goes from one drive to the other.
 - On drives with short names, the commands that change or read files refuse a directory whose path
   has 63 characters or more ("The path of the directory is too long"): `FATDIR` gives such a path
   without its end.

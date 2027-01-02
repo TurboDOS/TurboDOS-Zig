@@ -220,7 +220,7 @@ pub fn allClosed(self: *const Fake) bool {
 /// T-function 41: the module `FATDIR` with the directories `/` and `/SUB`, and
 /// `/DEEP`, whose path has more than 63 characters and comes back without its end.
 fn userFunction(self: *Fake, req: *sys.TdosUserFunc) void {
-    const drive = req.route_ch & 0x0F;
+    const drive = self.real(@truncate(req.route_ch & 0x0F));
     const record: *[128]u8 = @ptrFromInt(req.buf_ptr);
     req.ax_out = 0;
     switch (req.func_bl) {

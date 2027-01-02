@@ -141,7 +141,11 @@ fn onDrive(drive: u8, rest: []const u8, buf: *[MAX_PATH + 2]u8) []const u8 {
 }
 
 fn findShort(self: *Folder, use: Use) OpenError!void {
+    // What was typed counts from the user's directories, and another letter may be this drive too.
+    goHome();
+    if (!useUser(self.user)) return error.InvalidUser;
     try remember(self.drive, self.user);
+    last = self.drive;
     if (self.typed.len != 0 and tdos.fatdirChdir(self.drive, self.typed) != 0) return error.DirectoryNotFound;
     if (use == .target and self.leaf.len != 0 and !wildcard.isPattern(self.leaf) and tdos.fatdirChdir(self.drive, self.leaf) == 0) {
         self.leaf = "";
@@ -173,6 +177,8 @@ var user_now: u8 = 0;
 var homes: [16]?Home = @splat(null);
 /// Where the FCBs of a drive lead at the moment, if that isn't where they led at first.
 var entered: [16]?[]const u8 = @splat(null);
+/// The drive whose directory was changed last.
+var last: ?u8 = null;
 
 const Home = struct { user: u8, buf: [124]u8, len: usize };
 
@@ -194,12 +200,7 @@ fn useUser(user: u8) bool {
 }
 
 fn remember(drive: u8, user: u8) error{PathTooLong}!void {
-    if (homes[drive] != null) {
-        entered[drive] = null;
-        const home = &homes[drive].?;
-        _ = tdos.fatdirChdir(drive, home.buf[0..home.len]);
-        return;
-    }
+    if (homes[drive] != null) return;
     homes[drive] = .{ .user = user, .buf = undefined, .len = 0 };
     const home = &homes[drive].?;
     home.len = tdos.SavedCwd.capture(drive, &home.buf).len;
@@ -213,7 +214,10 @@ fn remember(drive: u8, user: u8) error{PathTooLong}!void {
 fn enter(self: *const Folder) error{Gone}!void {
     if (!useUser(self.user)) return error.Gone;
     if (self.kind != .short) return;
-    if (entered[self.drive]) |now| if (std.mem.eql(u8, now, self.dir)) return;
+    // Two letters can be one drive, as after `MOUNT`, with one current directory. So what is known
+    // about it holds only until another drive has been used.
+    if (last == self.drive) if (entered[self.drive]) |now| if (std.mem.eql(u8, now, self.dir)) return;
+    last = self.drive;
     // Somebody may have removed it. Then the current directory is still another one.
     if (tdos.fatdirChdir(self.drive, self.dir) != 0) return error.Gone;
     entered[self.drive] = self.dir;
@@ -236,6 +240,7 @@ pub fn forget() void {
     home_user = null;
     homes = @splat(null);
     entered = @splat(null);
+    last = null;
 }
 
 // --- Names ---
