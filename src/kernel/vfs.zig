@@ -8,13 +8,16 @@
 //! - `0xFF` -> unassigned (`error.InvalidDrive`)
 //!
 //! The calls with paths and handles (functions 256 to 261, `filecall.zig`) work on FAT
-//! drives. On others they give `error.NotSupported`, and never shorten a name.
+//! drives, and on those of a `tdfsd` that has the module `LONGNAME`. On others they give
+//! `error.NotSupported`, and never shorten a name.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const sysgen_par = @import("sysgen_par.zig");
 const netreq = @import("netreq.zig");
 const tdfsd_fs = @import("fs/tdfsd_fs.zig");
+const longname = @import("fs/longname.zig");
+pub const paths = @import("fs/paths.zig");
 
 pub const has_disk: bool = if (builtin.is_test)
     true
@@ -97,7 +100,7 @@ pub const Error = error{
 
 pub const AllocInfo = tdfsd_fs.AllocInfo;
 pub const GetcwdInfo = tdfsd_fs.GetcwdInfo;
-pub const DosDateTime = if (has_vfs_fat32) fat_fs.DosDateTime else struct { date: u16, time: u16 };
+pub const DosDateTime = paths.DosDateTime;
 pub const ClockFn = *const fn () DosDateTime;
 
 pub const LocalDriveGeom = if (has_vfs_fat32) fat_fs.LocalDriveGeom else struct {
@@ -205,19 +208,37 @@ pub fn clearRoMask(mask: u16) void {
 
 // --- Files by path and handle (`filecall.zig`) ---
 
-pub const has_handles = has_vfs_fat32;
-pub const PathError = Error || if (has_handles) fat_fs.PathError else error{};
+pub const has_handles = has_vfs_fat32 or netreq.has_network;
+pub const PathError = Error || paths.PathError;
 
-/// Who asks: the user number and the compatibility flags.
-pub const Asker = struct { user: u8, compat: u8 };
+/// Who asks: the user number, or the user area that the path names, and the compatibility flags.
+pub const Asker = longname.Asker;
 
-const LocalPath = struct { drv: u8, rel_path: []const u8 };
+/// Where a path is. Drives of a server that can't do this give `error.NotSupported` there.
+const Place = struct { drv: u8, rel_path: []const u8, remote: bool };
 
-/// A path on a drive with handles, or `error.NotSupported`.
-fn localPath(path: []const u8) Error!LocalPath {
-    const resolved = try checkPathDrive(path, (try netreq.currentSession()).current_drive);
-    if (driveOf(resolved.drv) != .local) return error.NotSupported;
-    return .{ .drv = resolved.drv, .rel_path = resolved.rel_path };
+fn isRemote(drv: u8) bool {
+    return driveOf(drv) == .remote;
+}
+
+fn placeOf(path: []const u8) Error!Place {
+    const p = try checkPathDrive(path, (try netreq.currentSession()).current_drive);
+    return switch (driveOf(p.drv)) {
+        .local => .{ .drv = p.drv, .rel_path = p.rel_path, .remote = false },
+        .remote => .{ .drv = p.drv, .rel_path = if (p.rel_path.len == 0) "." else p.rel_path, .remote = true },
+        .unassigned => error.InvalidDrive,
+    };
+}
+
+/// Whether the drive of a path can have user areas.
+pub fn hasUserAreas(path: []const u8) Error!bool {
+    return (try placeOf(path)).remote;
+}
+
+/// A path of something that is going to change.
+fn pathToChange(path: []const u8) PathError!Place {
+    const p = try placeOf(path);
+    return if (isDriveRo(p.drv)) error.ReadOnlyDisk else p;
 }
 
 /// The session can have taken the drive offline since it opened the file.
@@ -225,18 +246,25 @@ fn checkHandleDrive(number: u32) PathError!void {
     if (driveOf(try fat_fs.handleDrive(number)) != .local) return error.InvalidDrive;
 }
 
-/// Whether the calls work on this drive. Mounts it.
-pub fn testHandles(drv_idx: u8) Error!void {
+/// Whether the calls work on this drive, and if it has user areas. Mounts a FAT drive.
+pub fn testHandles(drv_idx: u8) Error!struct { user_areas: bool } {
     const drv = try resolveDriveIndex(drv_idx);
-    if (driveOf(drv) != .local) return error.NotSupported;
+    if (isRemote(drv)) {
+        try longname.testDrive(drv);
+        return .{ .user_areas = true };
+    }
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     _ = try fat_fs.fatdirTest(drv, 0, null);
+    return .{ .user_areas = false };
 }
 
-pub fn openPath(asker: Asker, path: []const u8, sharing: u8, options: fat_fs.OpenOptions) PathError!u31 {
-    const p = try localPath(path);
+pub fn openPath(asker: Asker, path: []const u8, sharing: u8, options: paths.OpenOptions) PathError!u31 {
+    const p = try placeOf(path);
     if (isDriveRo(p.drv) and (options.create or sharing & SHARING_WRITE != 0)) return error.ReadOnlyDisk;
+    if (p.remote) return longname.openPath(p.drv, asker, p.rel_path, sharing, options);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.openPath(p.drv, asker.user, asker.compat, p.rel_path, sharing, options);
@@ -245,24 +273,22 @@ pub fn openPath(asker: Asker, path: []const u8, sharing: u8, options: fat_fs.Ope
 /// In a sharing vector: the program wants to write.
 const SHARING_WRITE = 0x04;
 
-/// A path of something that is going to change.
-fn pathToChange(path: []const u8) PathError!LocalPath {
-    const p = try localPath(path);
-    return if (isDriveRo(p.drv)) error.ReadOnlyDisk else p;
-}
-
 pub fn deletePath(asker: Asker, path: []const u8) PathError!void {
     const p = try pathToChange(path);
+    if (p.remote) return longname.deletePath(p.drv, asker.user, p.rel_path);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.deletePath(p.drv, asker.user, p.rel_path);
 }
 
 /// Both users need the right to change names, but on FAT drives there is only user 0.
-pub fn renamePath(asker: Asker, old: []const u8, new: []const u8) (PathError || error{OtherDrive})!void {
+pub fn renamePath(asker: Asker, old: []const u8, new_asker: Asker, new: []const u8) (PathError || error{OtherDrive})!void {
     const from = try pathToChange(old);
     const to = try pathToChange(new);
     if (from.drv != to.drv) return error.OtherDrive;
+    if (from.remote) return longname.renamePath(from.drv, asker.user, from.rel_path, new_asker.user, to.rel_path);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.renamePath(from.drv, asker.user, from.rel_path, to.rel_path);
@@ -270,6 +296,8 @@ pub fn renamePath(asker: Asker, old: []const u8, new: []const u8) (PathError || 
 
 pub fn makeDirectoryPath(asker: Asker, path: []const u8) PathError!void {
     const p = try pathToChange(path);
+    if (p.remote) return longname.makeDirectory(p.drv, asker.user, p.rel_path);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.makeDirectory(p.drv, asker.user, p.rel_path);
@@ -277,20 +305,27 @@ pub fn makeDirectoryPath(asker: Asker, path: []const u8) PathError!void {
 
 pub fn deleteDirectoryPath(asker: Asker, path: []const u8) PathError!void {
     const p = try pathToChange(path);
+    if (p.remote) return longname.deleteDirectory(p.drv, asker.user, p.rel_path);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.deleteDirectory(p.drv, asker.user, p.rel_path);
 }
 
-pub fn changePath(asker: Asker, path: []const u8, change: fat_fs.Change) PathError!void {
+pub fn changePath(asker: Asker, path: []const u8, change: paths.Change) PathError!void {
     const p = try pathToChange(path);
+    if (p.remote) return longname.changePath(p.drv, asker.user, p.rel_path, change);
+    if ((change.attr orelse 0) & (paths.FIFO | paths.PC_DIRECTORY) != 0) return error.InvalidArgument;
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.changePath(p.drv, asker.user, p.rel_path, change);
 }
 
 pub fn changeDirectoryPath(path: []const u8) PathError!void {
-    const p = try localPath(path);
+    const p = try placeOf(path);
+    if (p.remote) return longname.changeDirectory(p.drv, p.rel_path);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.changeDirectory(p.drv, p.rel_path);
@@ -299,20 +334,26 @@ pub fn changeDirectoryPath(path: []const u8) PathError!void {
 /// Without the drive.
 pub fn currentDirectoryPath(drv_idx: u8, out: []u8) PathError![]const u8 {
     const drv = try resolveDriveIndex(drv_idx);
-    if (driveOf(drv) != .local) return error.NotSupported;
+    if (isRemote(drv)) return longname.currentDirectory(drv, out);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.currentDirectory(drv, out);
 }
 
-pub fn stat(asker: Asker, path: []const u8, buf: fat_fs.NameBuffer) PathError!fat_fs.PathEntry {
-    const p = try localPath(path);
+pub fn stat(asker: Asker, path: []const u8, buf: paths.NameBuffer) PathError!paths.PathEntry {
+    const p = try placeOf(path);
+    if (p.remote) return longname.stat(p.drv, asker, p.rel_path, buf);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.stat(p.drv, asker.user, asker.compat, p.rel_path, buf);
 }
 
+/// 0: the end of the file.
 pub fn readHandle(number: u32, out: []u8) PathError!usize {
+    if (longname.isRemote(number)) return longname.readHandle(number, out);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     try checkHandleDrive(number);
@@ -326,6 +367,11 @@ fn checkHandleToWrite(number: u32) PathError!void {
 
 /// 0: a gap before the position is being filled, and the caller goes on.
 pub fn writeHandle(number: u32, data: []const u8) PathError!usize {
+    if (longname.isRemote(number)) {
+        if (isDriveRo(try longname.handleDrive(number))) return error.ReadOnlyDisk;
+        return longname.writeHandle(number, data);
+    }
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     try checkHandleToWrite(number);
@@ -334,6 +380,12 @@ pub fn writeHandle(number: u32, data: []const u8) PathError!usize {
 
 /// False: the file isn't long enough yet, and the caller goes on.
 pub fn setHandleLength(number: u32, length: u64) PathError!bool {
+    if (longname.isRemote(number)) {
+        if (isDriveRo(try longname.handleDrive(number))) return error.ReadOnlyDisk;
+        try longname.setHandleLength(number, length);
+        return true;
+    }
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     try checkHandleToWrite(number);
@@ -341,25 +393,33 @@ pub fn setHandleLength(number: u32, length: u64) PathError!bool {
 }
 
 pub fn flushHandle(number: u32) PathError!void {
+    if (longname.isRemote(number)) return longname.flushHandle(number);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.flushHandle(number);
 }
 
-pub fn seekHandle(number: u32, offset: i64, from: fat_fs.SeekFrom) PathError!?u63 {
+pub fn seekHandle(number: u32, offset: i64, from: paths.SeekFrom) PathError!?u63 {
+    if (longname.isRemote(number)) return longname.seekHandle(number, offset, from);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.seekHandle(number, offset, from);
 }
 
-pub fn statHandle(number: u32, buf: fat_fs.NameBuffer) PathError!fat_fs.PathEntry {
+pub fn statHandle(number: u32, buf: paths.NameBuffer) PathError!paths.PathEntry {
+    if (longname.isRemote(number)) return longname.statHandle(number, buf);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     try checkHandleDrive(number);
     return fat_fs.statHandle(number, buf);
 }
 
-pub fn readDirectory(number: u32, buf: fat_fs.NameBuffer) PathError!?fat_fs.PathEntry {
+pub fn readDirectory(number: u32, buf: paths.NameBuffer) PathError!?paths.PathEntry {
+    if (longname.isRemote(number)) return longname.readDirectory(number, buf);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     try checkHandleDrive(number);
@@ -367,6 +427,8 @@ pub fn readDirectory(number: u32, buf: fat_fs.NameBuffer) PathError!?fat_fs.Path
 }
 
 pub fn closeHandle(number: u32) PathError!void {
+    if (longname.isRemote(number)) return longname.closeHandle(number);
+    if (comptime !has_vfs_fat32) return error.NotSupported;
     lockFatFs();
     defer unlockFatFs();
     return fat_fs.closeHandle(number);
@@ -1173,8 +1235,8 @@ test "vfs drive table population from DSKAST" {
     try std.testing.expect(isLocalDrive(1));
     try std.testing.expect(!isLocalDrive(0));
     try std.testing.expectError(error.InvalidDrive, resolveDriveIndex(2));
-    try std.testing.expectError(error.NotSupported, testHandles(0));
-    try std.testing.expectError(error.NotSupported, openPath(.{ .user = 0, .compat = 0 }, "A:/LONG NAME.TXT", 0, .{}));
+    try std.testing.expect(try hasUserAreas("a:/LONG NAME.TXT"));
+    try std.testing.expect(!try hasUserAreas("B:/LONG NAME.TXT"));
     try std.testing.expectError(error.InvalidDrive, openPath(.{ .user = 0, .compat = 0 }, "C:/X", 0, .{}));
 
     const long_path: [128]u8 = @splat('A');

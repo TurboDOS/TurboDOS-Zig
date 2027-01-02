@@ -174,6 +174,7 @@ Adding `DISK_VIRTIO` (or `DSKUSB` for USB sticks, see above) and `VFS_FAT32` to 
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_server_files.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 ```
 
@@ -198,11 +199,11 @@ USB adapters:
 
 | Adapter | Rates (T-37) | CTS handshake |
 |---|---|---|
-| CDC-ACM (modems, many microcontroller boards, CH343, CH9102) | what the device takes | no; CTS always reads as on |
+| CDC-ACM (modems, many microcontroller boards, WCH CH342, CH343, CH344, CH9101 to CH9104) | what the device takes | no; CTS always reads as on |
 | FTDI FT232, FT2232, FT4232H, FT230X | 300 to 115200 | yes |
 | Silicon Labs CP210x | what the chip takes | yes |
 | WCH CH340, CH341 | all | no |
-| Prolific PL2303 | 150 to 115200, not 2000; the types with a G all | yes |
+| Prolific PL2303 | 150 to 115200, not 2000; the types with a G (GC, GB, GT, GL, GE, GS) all | yes |
 
 A line has 8 data bits, no parity and 1 stop bit, and 9600 baud, RTS and DTR on until a program changes them. The rate codes are those of the Programmer's Guide, except for the first three, which are faster rates here: 0 is 38400 (was 50), 1 is 57600 (was 75) and 2 is 115200 (was 110). The three slow rates are not available, and a program that asks for one of them gets the fast one. A channel of the server goes by the server's own table. If an adapter can't do a rate or the handshake, T-38 shows what is in force. The first port of an adapter with several is used. A change of the rate, RTS or DTR waits until the characters before it are on the line; as most chips don't tell, that is reckoned from the rate. Rate, handshake and signals stay when an adapter is unplugged, and the next one on the channel gets them. A program that waits for input (T-35) then gets 0. Attention detection (bit 7 of the rate) is only kept.
 

@@ -27,6 +27,7 @@ const hal = if (builtin.is_test) TestHal else @import("hal");
 const dspchr = if (builtin.is_test) TestDspchr else @import("dspchr.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const netdir = @import("netdir.zig");
+const longname = @import("fs/longname.zig");
 const link_v3 = if (builtin.is_test) TestLink else @import("link_v3.zig");
 const msgfmt = @import("msgfmt.zig");
 const netmgr = if (builtin.is_test) TestNetMgr else @import("netmgr.zig");
@@ -624,6 +625,8 @@ fn exchange(
 
 /// `FATDIR` has base 1 on every server.
 const FATDIR_CHDIR = 1;
+/// The `CHDIR` of `LONGNAME`, which has base 0x10. `BH` = 1: the path begins with `/`.
+pub const LONGNAME_CHDIR = 0x1D;
 
 /// Marks the start and the end of a program's system call (`Session.in_program_call`).
 pub fn setInProgramCall(on: bool) void {
@@ -832,13 +835,15 @@ pub fn callTFunctionEpoch(
             try sendTFunction(regs, fcb, dma_in, dma_out, null);
             return epoch;
         };
-        const chdir = regs.cl == 41 and regs.bl == FATDIR_CHDIR;
-        const ready = if (chdir and netdir.isAbsolute(dma_in orelse "")) {} else restoreDirectory(session, drv, epoch);
+        const fatdir = regs.bl == FATDIR_CHDIR;
+        const chdir = regs.cl == 41 and (fatdir or regs.bl == LONGNAME_CHDIR);
+        const from_root = if (fatdir) netdir.isAbsolute(dma_in orelse "") else regs.bh == 1;
+        const ready = if (chdir and from_root) {} else restoreDirectory(session, drv, epoch);
         const res = if (ready) |_| sendTFunction(regs, fcb, dma_in, dma_out, epoch) else |err| err;
         res catch |err| {
             // `DH` = 1: for this process only
             if (chdir and regs.dh == 1) switch (err) {
-                error.LinkDown, error.PeerCrashed, error.PeerRestarted, error.TxFailed => netdir.unsure(session.pid, drv, session.drives[drv].target, dma_in orelse ""),
+                error.LinkDown, error.PeerCrashed, error.PeerRestarted, error.TxFailed => netdir.unsure(session.pid, drv, session.drives[drv].target, if (fatdir) dma_in orelse "" else ""),
                 else => {},
             };
             try askAboutServer(session, drv, err);
@@ -981,6 +986,7 @@ fn sendTFunction(
 pub fn resetSessionFor(session: *Session) Error!void {
     session.search.active = false;
     if (comptime !has_network) return;
+    longname.forgetHandles(session.pid);
     const local_node = link_v3.myNode();
 
     var first_err: ?Error = null;

@@ -52,6 +52,7 @@ pub fn probeDrive(drv: u8) DriveCaps {
         .has_dos_attrs = true,
         .has_timestamps = true,
         .has_users = true,
+        .has_lfn = hasLongNames(drv),
         .fatdir_base = base,
     };
 }

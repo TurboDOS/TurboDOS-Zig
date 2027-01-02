@@ -19,15 +19,15 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from run_sessions import QemuSession, TDFSD_BIN, free_port  # noqa: E402
+from run_sessions import QemuSession, free_port, has_longname  # noqa: E402
 import run_services  # noqa: E402
 
 run_services.PROGRAMS = ["DIR", "COPY", "DELETE", "CD", "USER", "VER"]
 QUESTION = b"[Retry, Abort] "
 
-C_SEARCH_NEXT = ("C", 18, None)
-C_DELETE = ("C", 19, None)
-FAT_FIND = ("T", 41, 6)  # the FATDIR module has base 1
+# T-41 with the function: the module LONGNAME has base 0x10, and FATDIR, for an older tdfsd, 1
+NEXT, DELETE = ("T", 41, 0x13), ("T", 41, 0x18)
+OLD_NEXT, OLD_SEARCH, OLD_DELETE = ("T", 41, 6), ("C", 18, None), ("C", 19, None)
 
 
 class Wire:
@@ -166,18 +166,19 @@ def check_files(out: str, count: int) -> None:
 
 
 def run_all(m: Machine) -> None:
+    listing, search, delete = (NEXT, NEXT, DELETE) if has_longname() else (OLD_NEXT, OLD_SEARCH, OLD_DELETE)
     sess = m.boot()
     try:
         type_keys(sess, b"DIR\r")
         check_files(dir_output(sess), 60)
         for restart in (False, True):
-            cut_during(m, sess, "DIR", FAT_FIND, 20, restart)
+            cut_during(m, sess, "DIR", listing, 20, restart)
             type_keys(sess, b"R")
             check_files(dir_output(sess), 60)
         print(f"{m.arch}: DIR: PASS", flush=True)
 
         # Abort ends the command, and the next one works.
-        cut_during(m, sess, "DIR", FAT_FIND, 20, False)
+        cut_during(m, sess, "DIR", listing, 20, False)
         type_keys(sess, b"A")
         out = sess.wait_for(b"0A}").decode()
         assert "^C" in out and "K free" not in out, out
@@ -185,8 +186,8 @@ def run_all(m: Machine) -> None:
         check_files(dir_output(sess), 60)
         print(f"{m.arch}: Abort: PASS", flush=True)
 
-        # User areas: C-17 and C-18, which a server answers with its next match.
-        cut_during(m, sess, "COPY 1A:*.TXT 2A: ;N", C_SEARCH_NEXT, 30, True)
+        # User areas: with an older server C-17 and C-18, which it answers with its next match
+        cut_during(m, sess, "COPY 1A:*.TXT 2A: ;N", search, 30, True)
         type_keys(sess, b"R")
         sess.wait_for(b"0A}", timeout=60)
         assert m.names("2") == m.names("1") and len(m.names("1")) == 50, m.names("2")
@@ -195,10 +196,10 @@ def run_all(m: Machine) -> None:
         # In a directory: the server has forgotten it.
         inside = b"0A/SUB}"
         sess.run_cmd("CD SUB", inside)
-        cut_during(m, sess, "DIR", FAT_FIND, 20, True)
+        cut_during(m, sess, "DIR", listing, 20, True)
         type_keys(sess, b"R")
         check_files(dir_output(sess, inside), 40)
-        cut_during(m, sess, "DELETE F00*.TXT ;N", C_DELETE, 4, True)
+        cut_during(m, sess, "DELETE F00*.TXT ;N", delete, 4, True)
         type_keys(sess, b"R")
         out = sess.wait_for(inside).decode()
         assert len(m.names("SUB")) == 30 and len(m.names("")) == 60, out
@@ -214,7 +215,7 @@ def run_all(m: Machine) -> None:
         print(f"{m.arch}: restart between commands: PASS", flush=True)
 
         # The directory has gone: the program ends and deletes nothing in the root.
-        m.wire.cut_on(C_DELETE, 4)
+        m.wire.cut_on(delete, 4)
         type_keys(sess, b"DELETE F*.TXT ;N\r")
         sess.wait_for(QUESTION, timeout=30)
         sess.tdfsd.kill()

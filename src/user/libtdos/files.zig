@@ -1,5 +1,5 @@
 //! Functions 256 to 261: files and directories by path, with long names, on FAT
-//! drives. See `docs/TURBODOS_ZIG_FILES.md`.
+//! drives and those of a `tdfsd` that knows them. See `docs/TURBODOS_ZIG_FILES.md`.
 //!
 //! A path is UTF-8, such as `B:/Letters/To the bank.txt`, with `/` only. What a program
 //! leaves open is closed when it ends.
@@ -33,6 +33,8 @@ pub const Error = error{
     ReadOnlyDisk,
     NameTooLong,
     NotEmpty,
+    /// On a server drive: the name fits two files that differ in capitals only.
+    NotUnique,
     /// This drive doesn't have these calls: use the ones with an FCB, and short names.
     NotSupported,
 };
@@ -59,6 +61,7 @@ fn check(answer: usize) Error!usize {
         30 => error.ReadOnlyDisk,
         36 => error.NameTooLong,
         39 => error.NotEmpty,
+        76 => error.NotUnique,
         95 => error.NotSupported,
         else => error.Invalid,
     };
@@ -80,6 +83,7 @@ const Path = extern struct {
 /// `Entry` in `src/kernel/filecall.zig`.
 pub const Entry = extern struct {
     size: u64 = 0,
+    /// As FAT has them, and on a server drive `FIFO` and `PC_DIRECTORY`.
     attr: u8 = 0,
     short_len: u8 = 0,
     name_len: u16 = 0,
@@ -91,6 +95,9 @@ pub const Entry = extern struct {
     reserved: [10]u8 = @splat(0),
     short: [40]u8 = @splat(0),
     name: [768]u8 = @splat(0),
+
+    pub const FIFO: u8 = 0x40;
+    pub const PC_DIRECTORY: u8 = 0x80;
 
     /// Empty for a root directory.
     pub fn longName(self: *const Entry) []const u8 {
@@ -111,6 +118,8 @@ pub const LONG_NAMES: usize = 0x01;
 pub const DIRECTORIES: usize = 0x02;
 pub const DOS_ATTRIBUTES: usize = 0x04;
 pub const WRITING: usize = 0x08;
+/// The users 1 to 31 have files of their own, and no directories.
+pub const USER_AREAS: usize = 0x10;
 
 /// What these calls can do on drive 0 (A) to 15, in the bits above.
 pub fn testDrive(drive: u8) Error!usize {

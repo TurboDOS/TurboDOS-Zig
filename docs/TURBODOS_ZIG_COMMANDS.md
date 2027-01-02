@@ -27,7 +27,7 @@
    - Commands never assume a drive is flat 8.3 CP/M. They probe drive capabilities through `libtdos` and adapt cleanly across:
      - **Level 0 — CP/M drives:** flat 8.3 FCBs, user areas `0..31`, no subdirectories, no timestamps.
      - **Level 1 — `FATDIR` drives (`FATMGR` FAT12/16 & `tdfsd` today):** 8.3 names with subdirectories (`T-41 FATDIR BL=0..7`), exact byte lengths (`T-44/45/48/49`), modification timestamps (`C-102` & `FATDIR BL=5`), FAT no-user-area mode (`DH = 0xFA` → `A}` prompt), and `tdfsd` hybrid mode (user areas `0..31` + user-0 subdirectories).
-     - **Level 2 — Native `VFS_*` drives (Phase 2 local FAT32 / exFAT & future `FT_MSG2`):** arbitrary-length UTF-8/LFN paths, 64-bit file sizes/offsets, handle-based bulk I/O (`ECALL 256..261`; works on FAT drives, see `TURBODOS_ZIG_FILES.md`). Per `PLAN_TURBODOS_ZIG.md`, `VFS_*` returns `-ENOTSUP` (`-95`) on drives without LFN support and **never** silently shortens long filenames.
+     - **Level 2 — Native `VFS_*` drives (Phase 2 local FAT32 / exFAT & `tdfsd` with `LONGNAME`):** arbitrary-length UTF-8/LFN paths, 64-bit file sizes/offsets, handle-based bulk I/O (`ECALL 256..261`; works on FAT drives and on a `tdfsd` with the module `LONGNAME`, see `TURBODOS_ZIG_FILES.md`). Per `PLAN_TURBODOS_ZIG.md`, `VFS_*` returns `-ENOTSUP` (`-95`) on drives without LFN support and **never** silently shortens long filenames.
 
 ---
 
@@ -155,7 +155,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 
 | Command | UG5 Syntax & Options | Behavior & FAT / LFN Support |
 |---|---|---|
-| **`COPY`** | `COPY {[u][d:][path/]src} {[u][d:][path/]dst} {;A ;B ;C ;E ;N ;R ;X ;Y}` | Exact UG5 options (`;A` unarchived only + mark archived, `;B` copy a large file in sections across multiple disks, `;C` change destination disk when full, `;E` erase source, `;N`/`;Y` prompts, `;R` replace existing only, `;X` skip existing; `;B` and `;C` deferred until removable multi-disk support) + `*` interactive prompt + user-prefixed drive specs (`0A:`, `7B:`). Preserves exact byte length via `T-44/45/48/49`; long names on FAT drives, and refuses to shorten one for a drive with 8.3 names. |
+| **`COPY`** | `COPY {[u][d:][path/]src} {[u][d:][path/]dst} {;A ;B ;C ;E ;N ;R ;X ;Y}` | Exact UG5 options (`;A` unarchived only + mark archived, `;B` copy a large file in sections across multiple disks, `;C` change destination disk when full, `;E` erase source, `;N`/`;Y` prompts, `;R` replace existing only, `;X` skip existing; `;B` and `;C` deferred until removable multi-disk support) + `*` interactive prompt + user-prefixed drive specs (`0A:`, `7B:`). Preserves exact byte length via `T-44/45/48/49`; long names on FAT and `tdfsd` drives, and refuses to shorten one for a drive with 8.3 names. |
 | **`LS`**, **`CP`**, **`RM`** *(additions)* | `ls [-l] [-a] [name ...]`, `cp [-r] [-i] name ... name-or-directory`, `rm [-r] [-i] [-f] name ...` | List, copy and delete as in Unix, on every kind of drive, without questions unless `-i` is given. See `TURBODOS_ZIG_FILES.md`, "`ls`, `cp` and `rm`". |
 | **`SET`** | `SET {[d:][path/]filespec} {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;+D ;-D ;N ;Y}` / `SET d: {;+R ;-R}` | Exact UG5 attribute options (`A` archived, `F` FIFO, `G` global, `R` read-only, 1.43 `;+D`/`;-D` directory, `;N`/`;Y`, `*` prompt) via `C-30` and `FATDIR BL=6`, plus read-only drive toggle. *(Optional FAT `;+S`/`+H` deferred as marked additions only if needed later.)* |
 | **`SHOW`** | `SHOW {[d:][path/]filespec} {;L ;N ;Y}` / `SHOW d:` | Counterpart to `SET` per UG5: displays file attributes (`A`, `F`, `G`, `R`), supports `;L` (print to list device), `;N`, `;Y`, or reports whether a drive is read-only. |
@@ -202,7 +202,7 @@ All names, syntax, options, prompts, and error messages follow **TurboDOS User's
 ## 6. Handling Cross-Drive & LFN Edge Cases
 
 1. **Path separator (`/` only):** Every command accepts `/` in paths; `\` always separates commands in `CMDINT` (no `FIXPTH`). `FATDIR` returns `\` internally, which `CMDINT` and `CD` convert to `/` on display.
-2. **No silent LFN truncation:** When `COPY` copies a long filename (`My Document.txt`) to a `tdfsd` or CP/M drive:
+2. **No silent LFN truncation:** When `COPY` copies a long filename (`My Document.txt`) to a CP/M drive, or one of a `tdfsd` without long names:
    - If the filename is a valid 8.3 name, it is used in capitals.
    - If not valid 8.3 and no explicit 8.3 destination name was given, the command prints a clear error (`My Document.txt not copied, drive A has only names of 8 and 3 characters`) without inventing a mangled `MYDOCU~1.TXT` name.
 3. **Mixed user areas, Global (`t2`) files, and FAT drives:**

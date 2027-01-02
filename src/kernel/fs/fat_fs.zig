@@ -22,6 +22,7 @@ const blkdev = @import("../blkdev.zig");
 const netreq = @import("../netreq.zig");
 const tdfsd_fs = @import("tdfsd_fs.zig");
 const names = @import("fat_names.zig");
+const paths = @import("paths.zig");
 
 pub const MAX_DRIVES: usize = 16;
 /// For all sessions together, with the directories that are being read.
@@ -61,10 +62,7 @@ pub const FatType = enum {
     fat32,
 };
 
-pub const DosDateTime = struct {
-    date: u16,
-    time: u16,
-};
+pub const DosDateTime = paths.DosDateTime;
 
 pub const ClockFn = *const fn () DosDateTime;
 pub const UptimeFn = *const fn () u64;
@@ -4304,47 +4302,11 @@ pub fn lockRange(drv: u8, fcb: *[36]u8, start: u32, len: u32, unlock: bool) u8 {
 // A file that is open here and with an FCB is one open file: `openEntry`, `shared_files` and
 // the sectors in memory are the same. Names go through `fat_names`.
 
-pub const PathError = error{
-    NotFound,
-    NotDirectory,
-    IsDirectory,
-    /// Another session has the file open, or has locked the drive.
-    InUse,
-    TooManyOpen,
-    BadHandle,
-    /// There is a file or directory with this name.
-    Exists,
-    NotEmpty,
-    /// A read-only file, or a user who may only read here.
-    NoAccess,
-    ReadOnlyDisk,
-    DiskFull,
-    TooBig,
-} || names.PathError;
-
-/// A file or a directory, as `stat`, `statHandle` and `readDirectory` give it.
-pub const PathEntry = struct {
-    size: u64 = 0,
-    attr: u8 = ATTR_DIRECTORY,
-    write_date: u16 = 0,
-    write_time: u16 = 0,
-    create_date: u16 = 0,
-    create_time: u16 = 0,
-    access_date: u16 = 0,
-    /// The lengths of the names, 0 for the root directory and where the path ends with
-    /// `.` or `..`.
-    short_len: usize = 0,
-    name_len: usize = 0,
-};
-
-pub const MAX_SHORT_UTF8 = names.MAX_SHORT_UTF8;
-pub const MAX_NAME_UTF8 = names.MAX_UTF8;
-
-/// Where the names of a `PathEntry` go.
-pub const NameBuffer = struct {
-    short: *[MAX_SHORT_UTF8]u8,
-    name: *[MAX_NAME_UTF8]u8,
-};
+pub const PathError = paths.PathError;
+pub const PathEntry = paths.PathEntry;
+pub const NameBuffer = paths.NameBuffer;
+const MAX_SHORT_UTF8 = paths.MAX_SHORT_UTF8;
+const MAX_NAME_UTF8 = paths.MAX_NAME_UTF8;
 
 /// The index of a directory itself among the open files: its entries are in it, and as an
 /// entry it has no index that `..` or the root could give.
@@ -4547,15 +4509,7 @@ pub fn currentDirectory(drv: u8, out: []u8) (Error || PathError)![]const u8 {
     return out[0..@max(n, 1)];
 }
 
-pub const OpenOptions = struct {
-    directory: bool = false,
-    /// Make the file if there is none.
-    create: bool = false,
-    /// With `create`: it is an error if there is one.
-    exclusive: bool = false,
-    /// Throw away what is in the file.
-    truncate: bool = false,
-};
+pub const OpenOptions = paths.OpenOptions;
 
 /// Opens a file or a directory. `sharing` is the sharing vector of T-44. Returns the number
 /// for the program.
@@ -4656,7 +4610,7 @@ pub fn readHandle(number: u32, out: []u8) (Error || PathError)!usize {
     return n;
 }
 
-pub const SeekFrom = enum { start, position, end };
+pub const SeekFrom = paths.SeekFrom;
 
 /// Moves the position, also past the end. With a directory only back to the start.
 pub fn seekHandle(number: u32, offset: i64, from: SeekFrom) PathError!?u63 {
@@ -5016,14 +4970,7 @@ pub fn deleteDirectory(drv: u8, current_user: u8, path: []const u8) (Error || Pa
     };
 }
 
-/// What `changePath` sets. Null: stays as it is.
-pub const Change = struct {
-    /// Read-only, hidden, system and archive.
-    attr: ?u8 = null,
-    written: ?DosDateTime = null,
-    created: ?DosDateTime = null,
-    accessed: ?u16 = null,
-};
+pub const Change = paths.Change;
 
 pub fn changePath(drv: u8, current_user: u8, path: []const u8, change: Change) (Error || PathError)!void {
     const vol = try volumeToChange(drv, current_user);

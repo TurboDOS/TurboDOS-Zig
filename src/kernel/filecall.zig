@@ -1,7 +1,7 @@
 //! Functions 256 to 261 for programs: files and directories by path, with long names.
 //!
-//! They work on FAT drives. On other drives they answer -95 (not supported), and a name is
-//! never shortened. `docs/TURBODOS_ZIG_FILES.md` describes them for programs,
+//! They work on FAT drives, and on those of a `tdfsd` that knows long names. On other drives
+//! they answer -95 (not supported), and a name is never shortened. `docs/TURBODOS_ZIG_FILES.md` describes them for programs,
 //! and `src/user/libtdos/files.zig` has the same structures.
 //!
 //! The rules are those of the calls with an FCB, because the same code applies them: who may
@@ -37,11 +37,12 @@ pub const FLUSH = 10;
 pub const CHANGE_DIRECTORY = 11;
 pub const CURRENT_DIRECTORY = 12;
 
-/// What `TEST_DRIVE` answers. User areas get a bit when they come.
+/// What `TEST_DRIVE` answers.
 pub const LONG_NAMES = 0x01;
 pub const DIRECTORIES = 0x02;
 pub const DOS_ATTRIBUTES = 0x04;
 pub const WRITING = 0x08;
+pub const USER_AREAS = 0x10;
 
 /// With the sharing vector of `OPEN`.
 pub const OPEN_DIRECTORY = 0x100;
@@ -66,6 +67,7 @@ pub const Path = extern struct {
 pub const Entry = extern struct {
     size: u64 = 0,
     /// As FAT has them: 1 read-only, 2 hidden, 4 system (Global), 0x10 directory, 0x20 archive.
+    /// Only on server drives: 0x40 FIFO, 0x80 a directory of TurboDOS/PC (`f2`).
     attr: u8 = 0,
     short_len: u8 = 0,
     name_len: u16 = 0,
@@ -94,8 +96,8 @@ pub const Change = extern struct {
     reserved: [4]u8,
 };
 
-/// Read-only, hidden, system and archive.
-const SETTABLE = 0x27;
+/// Read-only, hidden, system and archive, and two more that a FAT drive refuses.
+const SETTABLE = 0x27 | vfs.paths.FIFO | vfs.paths.PC_DIRECTORY;
 
 comptime {
     if (@sizeOf(Change) != 16 or @sizeOf(Path) != 16 or @sizeOf(Entry) != 840 or @offsetOf(Entry, "name") != 72)
@@ -122,6 +124,7 @@ const Errno = enum(i32) {
     read_only_disk = 30,
     name_too_long = 36,
     not_empty = 39,
+    not_unique = 76,
     not_supported = 95,
 
     fn answer(self: Errno) isize {
@@ -129,7 +132,8 @@ const Errno = enum(i32) {
     }
 };
 
-fn errnoOf(err: vfs.PathError) error{ServerAbort}!Errno {
+/// `ReadOnly` comes from the FAT code, if there is any.
+fn errnoOf(err: (vfs.PathError || error{ReadOnly})) error{ServerAbort}!Errno {
     return switch (err) {
         error.ServerAbort => error.ServerAbort,
         error.NotSupported, error.LocalDriveNotImplemented => .not_supported,
@@ -143,6 +147,7 @@ fn errnoOf(err: vfs.PathError) error{ServerAbort}!Errno {
         error.NameTooLong => .name_too_long,
         error.Exists => .exists,
         error.NotEmpty => .not_empty,
+        error.NotUnique => .not_unique,
         error.NoAccess => .access,
         error.ReadOnlyDisk, error.ReadOnly => .read_only_disk,
         error.DiskFull => .disk_full,
@@ -194,13 +199,16 @@ fn getPath(address: usize, buf: *PathBuffer, mem: osntry.UserMem) CallError!stru
     if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidArgument;
     const s = try netreq.currentSession();
     var asker: vfs.Asker = .{ .user = s.user, .compat = s.compat };
-    switch (p.user) {
-        CURRENT_USER => {},
+    if (p.user == CURRENT_USER) return .{ asker, path };
+    if (p.user > 31) return error.InvalidArgument;
+    if (try vfs.hasUserAreas(path)) {
+        if (p.user != s.user and !s.mayUseArea(p.user)) return error.NoAccess;
+        asker.user = p.user;
+    } else if (p.user != 0) {
+        return error.InvalidArgument;
+    } else if (s.mayUseArea(0)) {
         // As `COPY` with `0B:`, for those who may go to user 0. Others keep their own rights.
-        0 => if (s.mayUseArea(0)) {
-            asker.user = 0;
-        },
-        else => return error.InvalidArgument,
+        asker.user = 0;
     }
     return .{ asker, path };
 }
@@ -209,7 +217,7 @@ noinline fn open(a0: usize, flags: usize, mem: osntry.UserMem) CallError!isize {
     var buf: PathBuffer = undefined;
     const asker, const path = try getPath(a0, &buf, mem);
     if (flags & ~@as(usize, 0xFF | OPEN_DIRECTORY | OPEN_CREATE | OPEN_EXCLUSIVE | OPEN_TRUNCATE) != 0) return error.InvalidArgument;
-    const options: vfs.fat_fs.OpenOptions = .{
+    const options: vfs.paths.OpenOptions = .{
         .directory = flags & OPEN_DIRECTORY != 0,
         .create = flags & OPEN_CREATE != 0,
         .exclusive = flags & OPEN_EXCLUSIVE != 0,
@@ -274,8 +282,8 @@ fn seek(a0: usize, address: usize, from: usize, mem: osntry.UserMem) CallError!i
 noinline fn control(operation: usize, a1: usize, a2: usize, mem: osntry.UserMem) CallError!isize {
     switch (operation) {
         TEST_DRIVE => {
-            try vfs.testHandles(std.math.cast(u8, a1) orelse return error.InvalidDrive);
-            return LONG_NAMES | DIRECTORIES | DOS_ATTRIBUTES | WRITING;
+            const drive = try vfs.testHandles(std.math.cast(u8, a1) orelse return error.InvalidDrive);
+            return LONG_NAMES | DIRECTORIES | DOS_ATTRIBUTES | WRITING | @as(isize, if (drive.user_areas) USER_AREAS else 0);
         },
         DELETE, MAKE_DIRECTORY, REMOVE_DIRECTORY, CHANGE_ENTRY, CHANGE_DIRECTORY => try changeOne(operation, a1, a2, mem),
         RENAME => try rename(a1, a2, mem),
@@ -332,7 +340,7 @@ noinline fn changeOne(operation: usize, a1: usize, a2: usize, mem: osntry.UserMe
 }
 
 /// A date that FAT can have, or 0 for none.
-fn dateTime(date: u16, time: u16) error{InvalidArgument}!vfs.fat_fs.DosDateTime {
+fn dateTime(date: u16, time: u16) error{InvalidArgument}!vfs.paths.DosDateTime {
     const day = date & 0x1F;
     const month = date >> 5 & 0x0F;
     const date_ok = date == 0 or day >= 1 and month >= 1 and month <= 12;
@@ -344,14 +352,13 @@ noinline fn rename(a1: usize, a2: usize, mem: osntry.UserMem) CallError!void {
     var old_buf: PathBuffer = undefined;
     var new_buf: PathBuffer = undefined;
     const asker, const old = try getPath(a1, &old_buf, mem);
-    // The rights are those with which the old name is used.
-    _, const new = try getPath(a2, &new_buf, mem);
-    try vfs.renamePath(asker, old, new);
+    const new_asker, const new = try getPath(a2, &new_buf, mem);
+    try vfs.renamePath(asker, old, new_asker, new);
 }
 
 /// False: there are no more entries.
 noinline fn describe(operation: usize, a1: usize, out: *Entry, mem: osntry.UserMem) CallError!bool {
-    const names: vfs.fat_fs.NameBuffer = .{ .short = out.short[0..vfs.fat_fs.MAX_SHORT_UTF8], .name = out.name[0..vfs.fat_fs.MAX_NAME_UTF8] };
+    const names: vfs.paths.NameBuffer = .{ .short = out.short[0..vfs.paths.MAX_SHORT_UTF8], .name = out.name[0..vfs.paths.MAX_NAME_UTF8] };
     const e = if (operation == STAT)
         try statPath(a1, names, mem)
     else blk: {
@@ -371,7 +378,7 @@ noinline fn describe(operation: usize, a1: usize, out: *Entry, mem: osntry.UserM
     return true;
 }
 
-noinline fn statPath(address: usize, names: vfs.fat_fs.NameBuffer, mem: osntry.UserMem) CallError!vfs.fat_fs.PathEntry {
+noinline fn statPath(address: usize, names: vfs.paths.NameBuffer, mem: osntry.UserMem) CallError!vfs.paths.PathEntry {
     var buf: PathBuffer = undefined;
     const asker, const path = try getPath(address, &buf, mem);
     return try vfs.stat(asker, path, names);
