@@ -1,6 +1,8 @@
 //! TurboDOS comm-channel modem I/O, after the MXH-TD overlay: T-34 to T-40.
+//! When a TCP call is open, the same calls go to that connection.
 
 const tdos = @import("libtdos");
+const net = @import("net.zig");
 
 const comm = tdos.comm;
 const sys = tdos.sys;
@@ -9,8 +11,16 @@ pub var channel: u8 = 0;
 pub var claimed: bool = false;
 pub var baud_code: u8 = 14; // 9600 in this system's T-37 table
 
-pub fn present() bool {
+pub fn uartPresent() bool {
     return comm.rate(channel) != null;
+}
+
+pub fn present() bool {
+    return net.active() or uartPresent();
+}
+
+pub fn onTcp() bool {
+    return net.active();
 }
 
 pub fn tryClaim() void {
@@ -24,10 +34,21 @@ pub fn tryClaim() void {
 pub fn release() void {
     if (claimed) comm.release(channel);
     claimed = false;
+    net.disconnect();
+}
+
+var pending: u8 = 0;
+var has_pending: bool = false;
+
+pub fn unread(ch: u8) void {
+    pending = ch;
+    has_pending = true;
 }
 
 pub fn hasInput() bool {
-    if (!present()) return false;
+    if (has_pending) return true;
+    if (net.active()) return net.hasInput();
+    if (!uartPresent()) return false;
     if (claimed) {
         var b: [1]u8 = undefined;
         const n = comm.readBlock(channel, &b) catch return false;
@@ -39,19 +60,12 @@ pub fn hasInput() bool {
     return comm.hasInput(channel);
 }
 
-var pending: u8 = 0;
-var has_pending: bool = false;
-
-pub fn unread(ch: u8) void {
-    pending = ch;
-    has_pending = true;
-}
-
 pub fn read() ?u8 {
     if (has_pending) {
         has_pending = false;
         return pending;
     }
+    if (net.active()) return net.read();
     if (!hasInput()) return null;
     if (has_pending) {
         has_pending = false;
@@ -61,7 +75,11 @@ pub fn read() ?u8 {
 }
 
 pub fn write(ch: u8) void {
-    if (!present()) return;
+    if (net.active()) {
+        net.write(ch);
+        return;
+    }
+    if (!uartPresent()) return;
     if (claimed) {
         const b = [_]u8{ch};
         var sent: usize = 0;
@@ -79,6 +97,7 @@ pub fn writeStr(s: []const u8) void {
 }
 
 pub fn setBaudRate(bits_per_sec: u32) bool {
+    if (net.active()) return false;
     for (comm.bauds, 0..) |rate, i| {
         if (rate == bits_per_sec) {
             comm.setRate(channel, @intCast(i));
@@ -101,10 +120,15 @@ pub fn currentBaud() u32 {
 }
 
 pub fn carrier() bool {
+    if (net.active()) return net.carrier();
     return comm.signals(channel) & comm.DCD != 0;
 }
 
 pub fn hangup() void {
+    if (net.active()) {
+        net.disconnect();
+        return;
+    }
     // Hayes disconnect from MXM-SM15: pause, +++, ATH. Then drop DTR.
     _ = sys.pDelay(100);
     writeStr("+++");
@@ -116,11 +140,13 @@ pub fn hangup() void {
 }
 
 pub fn dtrOn() void {
+    if (net.active() or !uartPresent()) return;
     comm.setControls(channel, comm.RTS | comm.DTR);
 }
 
 /// Wait up to `ticks` of 20 ms for a modem character.
 pub fn waitChar(ticks: u16) ?u8 {
+    if (net.active()) return net.waitChar(ticks);
     var left = ticks;
     while (left > 0) : (left -= 1) {
         if (read()) |ch| return ch;
@@ -138,4 +164,8 @@ pub fn consoleCtrlC() bool {
 
 pub fn flushInput() void {
     while (read()) |_| {}
+}
+
+pub fn prepareTransfer() void {
+    net.prepareTransfer();
 }

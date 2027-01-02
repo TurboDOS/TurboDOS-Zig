@@ -8,6 +8,7 @@ const std = @import("std");
 const tdos = @import("libtdos");
 const disk = @import("disk.zig");
 const modem = @import("modem.zig");
+const net = @import("net.zig");
 const xmodem = @import("xmodem.zig");
 const ymodem = @import("ymodem.zig");
 const zmodem = @import("zmodem.zig");
@@ -161,7 +162,7 @@ fn err(msg: []const u8) void {
 
 fn needModem() bool {
     if (modem.present()) return true;
-    err("No modem (comm channel)");
+    err("No modem (comm channel or TCP call)");
     return false;
 }
 
@@ -360,7 +361,10 @@ fn openSearch(spec: []const u8, file: *disk.File) bool {
 }
 
 fn hayesDial(number: []const u8) bool {
-    if (!needModem()) return false;
+    if (!modem.uartPresent()) {
+        err("No modem (comm channel)");
+        return false;
+    }
     modem.dtrOn();
     modem.flushInput();
     modem.writeStr(dial_prefix[0..dial_prefix_len]);
@@ -421,6 +425,24 @@ fn resolveNumber(tok: []const u8) []const u8 {
     return tok;
 }
 
+fn stripComment(s: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, s, comment_ch)) |i| return s[0..i];
+    return s;
+}
+
+fn tcpDial(target: net.Target) bool {
+    if (modem.onTcp()) modem.hangup();
+    io.writeFmt("Calling {d}.{d}.{d}.{d}:{d}\r\n", .{
+        target.addr[0], target.addr[1], target.addr[2], target.addr[3], target.port,
+    });
+    net.connect(target) catch |e| {
+        net.sayError(e);
+        return false;
+    };
+    io.writeLine("CONNECT");
+    return true;
+}
+
 fn doCall(args: []const u8, then_term: bool) void {
     var names: [8][]const u8 = undefined;
     var nnames: usize = 0;
@@ -454,8 +476,9 @@ fn doCall(args: []const u8, then_term: bool) void {
         var i: usize = 0;
         while (i < nnames) : (i += 1) {
             dial_attempts += 1;
-            const number = resolveNumber(names[i]);
-            if (hayesDial(number)) {
+            const number = stripComment(resolveNumber(names[i]));
+            const ok = if (net.parseTarget(number)) |target| tcpDial(target) else hayesDial(number);
+            if (ok) {
                 ret_value = @intCast(i + 1);
                 if (dial_attempts > 1 and alert_cnt != 0 and bell_on) {
                     var b: u8 = 0;
@@ -845,9 +868,15 @@ fn showStat() void {
     io.writeFmt(" REPLY {d}  RETRY {d}  RTIME {d}  ALERT {d}  CLOCK {d}  SEARCH {d}  PAGE {d}\r\n", .{
         reply_sec, retry_cnt, xmodem.rtime_sec, alert_cnt, clock_val, search_mode, page_len,
     });
-    io.writeFmt(" WCHAR {d}  WLINE {d}  WECHO {d}  BAUD {d}  CHANNEL {d}\r\n", .{
-        wchar, wline, wecho_sec, modem.currentBaud(), modem.channel,
-    });
+    if (modem.onTcp()) {
+        io.writeFmt(" WCHAR {d}  WLINE {d}  WECHO {d}  PEER {s}  {s}\r\n", .{
+            wchar, wline, wecho_sec, net.peerText(), if (net.isTelnet()) "TELNET" else "TCP",
+        });
+    } else {
+        io.writeFmt(" WCHAR {d}  WLINE {d}  WECHO {d}  BAUD {d}  CHANNEL {d}\r\n", .{
+            wchar, wline, wecho_sec, modem.currentBaud(), modem.channel,
+        });
+    }
 }
 
 fn doStat(args: []const u8) void {
@@ -1240,6 +1269,7 @@ fn protoName() []const u8 {
 
 fn doSend(args: []const u8, force: ?Proto) void {
     if (!needModem()) return;
+    modem.prepareTransfer();
     const p = secondaryAndName(args);
     xmodem.quiet = hasOpt(p.opts, 'Q');
     kermit.quiet = xmodem.quiet;
@@ -1272,6 +1302,7 @@ fn doSend(args: []const u8, force: ?Proto) void {
 
 fn doRecv(args: []const u8, force: ?Proto) void {
     if (!needModem()) return;
+    modem.prepareTransfer();
     const p = secondaryAndName(args);
     xmodem.quiet = hasOpt(p.opts, 'Q');
     kermit.quiet = xmodem.quiet;
@@ -1573,8 +1604,9 @@ fn doCommand(line_in: []const u8) bool {
         return true;
     }
     if (eql(cmd, "DSC") or eql(cmd, "DISC")) {
+        const tcp = modem.onTcp();
         modem.hangup();
-        io.writeLine("Disconnecting...");
+        io.writeLine(if (tcp) "Disconnected" else "Disconnecting...");
         return true;
     }
     if (eql(cmd, "CLS")) {
@@ -1623,6 +1655,7 @@ fn doCommand(line_in: []const u8) bool {
         const name = token(&r);
         const dly = token(&r);
         if (!needModem()) return true;
+        modem.prepareTransfer();
         sendAscii(name, eql(dly, "S"));
         return true;
     }
@@ -1749,6 +1782,7 @@ fn doCommand(line_in: []const u8) bool {
     }
     if (eql(cmd, "KGET")) {
         if (!needModem()) return true;
+        modem.prepareTransfer();
         _ = kermit.getRemote(args);
         return true;
     }
@@ -1827,7 +1861,11 @@ fn doLine(line_in: []const u8) bool {
 fn banner() void {
     io.writeLine("MEX+ (Modem EXecutive) V1.65  TurboDOS-Zig");
     io.writeLine("NightOwl Software / Ron Fowler command set");
-    io.writeFmt("For TurboDOS, Comm Channel {d}, {d} baud\r\n", .{ modem.channel, modem.currentBaud() });
+    if (modem.uartPresent()) {
+        io.writeFmt("For TurboDOS, Comm Channel {d}, {d} baud\r\n", .{ modem.channel, modem.currentBaud() });
+    } else {
+        io.writeLine("For TurboDOS, TCP: CALL an address such as 10.0.0.1:23");
+    }
     io.writeLine("(for aid, type HELP or \"?\")");
 }
 

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""MEX file transfer, paths and capture, end to end in QEMU on RV64, RV32 and x86-64.
+"""MEX file transfer, paths, capture and TCP, end to end in QEMU on RV64, RV32 and x86-64.
 
     TDFSD_BIN=/path/to/tdfsd python3 tests/run_mex.py [rv64] [rv32] [x64]
 
-The host end of a serial port speaks XMODEM, YMODEM, ZMODEM or Kermit. ONLY=word
-runs the tests with that word in their name.
+The host end of a serial port speaks XMODEM, YMODEM, ZMODEM or Kermit. TCP tests
+call a host listener, as `run_sockets.py` does, and need `unshare`, `ip` and
+/dev/net/tun. ONLY=word runs the tests with that word in their name.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,7 +22,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_tcpip  # noqa: E402
 from run_serial import PORTS, Line  # noqa: E402
-from run_services import ARCHS, shutdown  # noqa: E402
+from run_services import ARCHS, shutdown, wait_state  # noqa: E402
 from run_sessions import QemuSession, rv32_bios_args, start_tdfsd  # noqa: E402
 
 run_tcpip.PROGRAMS += ["MEX", "TYPE", "SHUTDOWN"]
@@ -846,16 +848,256 @@ def test_capture(m) -> None:
         assert len(got) > 16384, len(got)
 
 
-TESTS = [
+HERE = "10.99.0.1"
+IAC, DO, WILL = 255, 253, 251
+TCP_CFG = {
+    "SERVICES.SYS": b"TCPIP,RESTART READY,TCPIP\r\n",
+    "TCPIP.CFG": b"; the test network\r\nADDRESS 10.99.0.2\r\nMASK 255.255.255.0\r\nGATEWAY 10.99.0.254\r\n",
+}
+
+
+class SockLine:
+    """The host end of a TCP call, with the same calls as `Line`."""
+
+    def __init__(self, s: socket.socket, telnet: bool = False):
+        self.s = s
+        self.buf = b""
+        self.raw = b""
+        self.telnet = telnet
+        self.parse = "data"
+        if telnet:
+            self.s.sendall(bytes([IAC, WILL, 0, IAC, DO, 0, IAC, WILL, 1, IAC, WILL, 3]))
+
+    def send(self, data: bytes) -> None:
+        if self.telnet:
+            data = data.replace(b"\xff", b"\xff\xff")
+        self.s.sendall(data)
+
+    def more(self, seconds: float) -> bytes:
+        self.s.settimeout(max(0.01, seconds))
+        try:
+            part = self.s.recv(65536)
+        except TimeoutError:
+            return b""
+        if not part:
+            return b""
+        if not self.telnet:
+            self.buf += part
+            return part
+        self.raw += part
+        out = b""
+        i = 0
+        while i < len(self.raw):
+            c = self.raw[i]
+            if self.parse == "data":
+                if c == IAC:
+                    self.parse = "command"
+                    i += 1
+                    continue
+                out += bytes([c])
+                i += 1
+            elif self.parse == "command":
+                if c == IAC:
+                    out += b"\xff"
+                    self.parse = "data"
+                    i += 1
+                elif c in (251, 252, 253, 254):
+                    self.parse = "option"
+                    self.verb = c
+                    i += 1
+                elif c == 250:
+                    self.parse = "sub"
+                    i += 1
+                else:
+                    self.parse = "data"
+                    i += 1
+            elif self.parse == "option":
+                if self.verb == DO and c == 0:
+                    self.s.sendall(bytes([IAC, WILL, 0]))
+                elif self.verb == WILL and c == 0:
+                    self.s.sendall(bytes([IAC, DO, 0]))
+                elif self.verb == DO:
+                    self.s.sendall(bytes([IAC, WONT, c]))
+                elif self.verb == WILL:
+                    self.s.sendall(bytes([IAC, DONT, c]))
+                self.parse = "data"
+                i += 1
+            elif self.parse == "sub":
+                if c == IAC:
+                    self.parse = "sub_command"
+                i += 1
+            else:
+                self.parse = "sub" if c == IAC else "data"
+                i += 1
+        self.raw = b""
+        self.buf += out
+        return out
+
+
+WONT, DONT = 252, 254
+
+
+def listen_once(port: int, handler) -> threading.Thread:
+    ready = threading.Event()
+    err: list[BaseException] = []
+
+    def loop() -> None:
+        try:
+            listener = socket.create_server((HERE, port))
+            listener.settimeout(120)
+            ready.set()
+            s, _ = listener.accept()
+            listener.close()
+            with s:
+                handler(s)
+        except BaseException as e:  # noqa: BLE001 - the test thread reports it
+            err.append(e)
+            ready.set()
+
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    assert ready.wait(5), "listener did not start"
+    if err:
+        raise err[0]
+    t.err = err  # type: ignore[attr-defined]
+    return t
+
+
+def finish_peer(t: threading.Thread) -> None:
+    t.join(40)
+    assert not t.is_alive(), "TCP peer still running"
+    err = getattr(t, "err", [])
+    if err:
+        raise err[0]
+
+
+def start_tcp(h: Host) -> None:
+    wait_state(h.sess, "TCPIP", "running", 15)
+    start_mex(h)
+
+
+def test_no_tcpip(m) -> None:
+    with Host(m, {}) as h:
+        start_mex(h)
+        h.mex("DIAL 10.99.0.1:2000")
+        out = h.prompt()
+        assert "TCPIP does not run" in out, out
+        leave_mex(h)
+
+
+def test_tcp_echo(m) -> None:
+    def echo(s: socket.socket) -> None:
+        while part := s.recv(65536):
+            s.sendall(part)
+
+    with Host(m, dict(TCP_CFG)) as h:
+        start_tcp(h)
+        t = listen_once(2000, echo)
+        h.mex("DIAL 10.99.0.1:2000")
+        out = h.prompt()
+        assert "CONNECT" in out, out
+        h.mex("STAT")
+        out = h.prompt()
+        assert "10.99.0.1:2000" in out and "TCP" in out, out
+        h.mex("T")
+        h.sess.wait_for(b"Terminal mode")
+        h.sess.proc.stdin.write(b"hello-tcp")
+        h.sess.proc.stdin.flush()
+        h.sess.wait_for(b"hello-tcp")
+        h.sess.proc.stdin.write(b"\nE")
+        h.sess.proc.stdin.flush()
+        h.prompt()
+        h.mex("DSC")
+        h.prompt()
+        leave_mex(h)
+    finish_peer(t)
+
+
+def test_tcp_xmodem(m) -> None:
+    got: list[bytes] = []
+
+    def recv_file(s: socket.socket) -> None:
+        got.append(xmodem_recv(SockLine(s)))
+
+    def send_file(s: socket.socket) -> None:
+        xmodem_send(SockLine(s), PAYLOAD)
+
+    with Host(m, {**TCP_CFG, "SEND.BIN": PAYLOAD}) as h:
+        start_tcp(h)
+        t = listen_once(2000, recv_file)
+        h.mex("DIAL 10.99.0.1:2000")
+        assert "CONNECT" in h.prompt()
+        h.mex("SQ SEND.BIN")
+        h.prompt()
+        finish_peer(t)
+        assert got[0][: len(PAYLOAD)] == PAYLOAD, got[0][:20]
+        h.mex("DSC")
+        h.prompt()
+        t = listen_once(2000, send_file)
+        h.mex("DIAL 10.99.0.1:2000")
+        assert "CONNECT" in h.prompt()
+        h.mex("RQ XIN.BIN")
+        h.prompt()
+        finish_peer(t)
+        leave_mex(h)
+        written = h.read_drive("XIN.BIN")
+        assert written[: len(PAYLOAD)] == PAYLOAD, written[:20]
+
+
+def test_telnet_xmodem(m) -> None:
+    got: list[bytes] = []
+
+    def recv_file(s: socket.socket) -> None:
+        got.append(xmodem_recv(SockLine(s, telnet=True)))
+
+    with Host(m, {**TCP_CFG, "SEND.BIN": PAYLOAD, "FONE.PHN": b"OFFICE = 10.99.0.1:23\r\n"}) as h:
+        start_tcp(h)
+        t = listen_once(23, recv_file)
+        h.mex("LOAD FONE.PHN")
+        h.prompt()
+        h.mex("DIAL OFFICE")
+        out = h.prompt()
+        assert "CONNECT" in out, out
+        h.mex("STAT")
+        out = h.prompt()
+        assert "TELNET" in out, out
+        h.mex("SQ SEND.BIN")
+        h.prompt()
+        finish_peer(t)
+        rec = got[0]
+        assert rec[: len(PAYLOAD)] == PAYLOAD, rec[:20]
+        h.mex("DSC")
+        h.prompt()
+        leave_mex(h)
+
+
+SERIAL_TESTS = [
     t
-    for t in (test_xmodem, test_ymodem, test_zmodem, test_kermit, test_path, test_capture)
+    for t in (test_xmodem, test_ymodem, test_zmodem, test_kermit, test_path, test_capture, test_no_tcpip)
+    if os.environ.get("ONLY", "") in t.__name__
+]
+TCP_TESTS = [
+    t
+    for t in (test_tcp_echo, test_tcp_xmodem, test_telnet_xmodem)
     if os.environ.get("ONLY", "") in t.__name__
 ]
 
 
 def run_arch(arch: str, tmp: str) -> int:
     m = run_tcpip.Machine(arch, tmp, netfrm="COMUART\n")
-    for test in TESTS:
+    for test in SERIAL_TESTS:
+        start = time.monotonic()
+        test(m)
+        print(f"{arch}: {test.__name__} passed ({time.monotonic() - start:.0f} s)", flush=True)
+    return 0
+
+
+def run_tcp_arch(arch: str, tmp: str) -> int:
+    import run_sockets  # noqa: E402  - TAP network, after unshare
+
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    m = run_tcpip.Machine(arch, tmp, netfrm="NETFRM\nSOCMGR\nCOMUART\n")
+    for test in TCP_TESTS:
         start = time.monotonic()
         test(m)
         print(f"{arch}: {test.__name__} passed ({time.monotonic() - start:.0f} s)", flush=True)
@@ -865,20 +1107,37 @@ def run_arch(arch: str, tmp: str) -> int:
 def main() -> int:
     if len(sys.argv) == 4 and sys.argv[1] == "--one":
         return run_arch(sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 4 and sys.argv[1] == "--tcp":
+        return run_tcp_arch(sys.argv[2], sys.argv[3])
     archs = [a.lower() for a in sys.argv[1:]] or list(ARCHS)
     for arch in archs:
         if arch not in ARCHS:
             raise SystemExit(f"Unknown architecture {arch!r} (rv64, rv32 or x64)")
+    failed: list[str] = []
     with tempfile.TemporaryDirectory(prefix="tdos-mex-") as tmp:
-        procs = []
-        for arch in archs:
-            os.makedirs(os.path.join(tmp, arch))
-            procs.append(
-                subprocess.Popen(
-                    [sys.executable, os.path.abspath(__file__), "--one", arch, os.path.join(tmp, arch)]
+        if SERIAL_TESTS:
+            procs = []
+            for arch in archs:
+                os.makedirs(os.path.join(tmp, arch), exist_ok=True)
+                procs.append(
+                    subprocess.Popen(
+                        [sys.executable, os.path.abspath(__file__), "--one", arch, os.path.join(tmp, arch)]
+                    )
                 )
-            )
-        failed = [a for a, p in zip(archs, procs) if p.wait() != 0]
+            failed += [a for a, p in zip(archs, procs) if p.wait() != 0]
+        if TCP_TESTS:
+            inside = ["unshare", "--user", "--map-root-user", "--net", "--kill-child"]
+            if not shutil.which("ip") or subprocess.run([*inside, "test", "-w", "/dev/net/tun"]).returncode != 0:
+                raise SystemExit("TCP tests need `unshare`, `ip`, /dev/net/tun and the right to make a user namespace")
+            procs = []
+            for arch in archs:
+                os.makedirs(os.path.join(tmp, f"{arch}-tcp"), exist_ok=True)
+                procs.append(
+                    subprocess.Popen(
+                        [*inside, sys.executable, os.path.abspath(__file__), "--tcp", arch, os.path.join(tmp, f"{arch}-tcp")]
+                    )
+                )
+            failed += [f"{a}-tcp" for a, p in zip(archs, procs) if p.wait() != 0]
     print("FAILED: " + ", ".join(failed) if failed else f"ALL MEX TESTS PASSED ({', '.join(archs)})")
     return 1 if failed else 0
 

@@ -1,22 +1,26 @@
 # MEX: the Modem Executive
 
-`MEX` is a terminal and file-transfer program for a comm channel. It follows the command
-set of Ron Fowler's MEX and MEX+ 1.65: terminal mode, Hayes dialling, a phone library,
-READ files, and the transfer protocols XMODEM, MODEM7, YMODEM, ZMODEM, Kermit and
-CompuServe B. The original 8080 sources of the main program were never released. This
-one is a native TurboDOS-Zig program (`.R32`, `.R64`, `.X64`).
+`MEX` is a terminal and file-transfer program for a comm channel or a TCP connection.
+It follows the command set of Ron Fowler's MEX and MEX+ 1.65: terminal mode, Hayes
+dialling, a phone library, READ files, and the transfer protocols XMODEM, MODEM7,
+YMODEM, ZMODEM, Kermit and CompuServe B. The original 8080 sources of the main program
+were never released. This one is a native TurboDOS-Zig program (`.R32`, `.R64`, `.X64`).
 
 Modem I/O is T-functions 34 to 40, the same calls the TurboDOS overlay `MXH-TD40` used.
 The 8080 overlays themselves are not loaded: the channel code and the Hayes dialler are
-built in. See `docs/TURBODOS_ZIG_SERIAL.md` for the ports.
+built in. See `docs/TURBODOS_ZIG_SERIAL.md` for the ports. A `CALL` to an address uses
+TCP through `TCPIP` (`docs/TURBODOS_ZIG_TCPIP.md`).
 
 ## Setting it up
 
-1. The `.GEN` file needs `COMUART` or `COMUSB`. The files in `sys/` have `COMUART`.
+1. The `.GEN` file needs `COMUART` or `COMUSB` for a modem, and `NETFRM` and `SOCMGR`
+   for TCP. The files in `sys/` have all of these.
 2. Put `MEX.R32`, `MEX.R64` or `MEX.X64` on a drive the session can reach.
 3. The channel must be free. `SERIALD` claims the ports it gives sessions, so stop that
    service, or use a channel `SERIALD` does not hold.
 4. Always 8 bits, no parity, 1 stop bit. That is what the comm-channel drivers provide.
+5. For TCP, `TCPIP` must run and have an address. There are no names: `CALL` takes
+   `a.b.c.d` or `a.b.c.d:port`.
 
 ```
 0A}MEX
@@ -85,18 +89,27 @@ TAB off the screen. `STAT DEBUG ON` shows each received byte in hex.
 
 `CALL` (or `CAL`) dials a Hayes modem and, after `CONNECT`, enters terminal mode. `DIAL`
 dials and stays at the prompt. `DSC` (or `DISC`) sends `+++` and `ATH`, then drops DTR.
+A TCP call is closed the same way.
 
 ```
 [MEX] A0>>SET BAUD 9600
 [MEX] A0>>CALL 5551234
 [MEX] A0>>CALL NITEOWL CIS #
 [MEX] A0>>DIAL NITEOWL
+[MEX] A0>>CALL 10.99.0.1:23
+[MEX] A0>>DIAL 10.99.0.1:2000
 [MEX] A0>>DSC
 ```
 
 The dial string is `ATDT` and the number. `SSET DIAL P` uses `ATDP`. `SSET INIT` sends a
 Hayes init string. Spaces, dashes and parentheses in the number are skipped. A `/` starts
 a comment.
+
+A number that is an IPv4 address is a TCP call, not a Hayes number. Without a port, the
+port is 23. Port 23 is Telnet: MEX asks for binary both ways, accepts the server's echo
+and suppress-go-ahead, and doubles 255. Any other port is raw bytes. `TCPIP` must run.
+A machine cannot call its own address. After `CONNECT`, `T`, `S` and `R` use the
+connection. A closed connection is a lost carrier. `STAT` shows the peer.
 
 A name from the phone library can stand in for the number. Several names on one `CALL`
 are tried in turn. `#` redials until a connection, or `# 5` for five rounds. Ctrl-C stops
@@ -110,6 +123,7 @@ A phone file has one entry a line:
 ```
 NITEOWL = 5551234/the board
 CIS = 5559876 1200
+OFFICE = 10.99.0.1:23
 ```
 
 The form is `NAME = NUMBER`, or `NAME NUMBER`, and an optional baud rate. `LOAD FONE.PHN`
@@ -213,7 +227,7 @@ sets one.
 | `PAGE` | `TYPE` page length |
 | `WCHAR` / `WLINE` | ASCII send delays |
 | `SEARCH` | where `READ` and `LOAD` look |
-| `CHANNEL` / `BAUD` | the comm channel |
+| `CHANNEL` / `BAUD` | the comm channel; after a TCP call, `STAT` shows the peer |
 
 `SET BAUD 9600` and `SET CHANNEL 1` change the rate and the channel. `SET ?` shows both.
 Rates are those of T-37, from 300 to 115200. `SSET` is the Hayes overlay: `INIT` and
@@ -246,6 +260,7 @@ clock. `BELL n` rings the console.
 ## Limits
 
 - One channel at a time. `SET CHANNEL` releases the old one and claims the new one.
+- One TCP call at a time. `DSC` closes it. SSH is later.
 - `VIEW` shows the last 16,384 bytes of the capture. The file itself has every byte.
 - Phone library: 36 entries. Keys: one string for each character.
 - File names are 8.3. A FAT or tdfsd drive can also take a `/` path.
@@ -255,14 +270,19 @@ clock. `BELL n` rings the console.
 
 `python3 tests/run_mex.py`, on all three CPUs: XMODEM, YMODEM, ZMODEM and Kermit
 against a host that speaks the same protocol, a file whose length is not a multiple of
-128, a `/` path, and capture written through to the file.
+128, a `/` path, capture written through to the file, and TCP and Telnet calls to a
+host listener. The TCP tests need `unshare`, `ip` and `/dev/net/tun`, as
+`tests/run_sockets.py` does.
 
 ## The source
 
-`src/user/cmd/mex/mex.zig` is the command loop. `modem.zig` is T-34 to T-40.
+`src/user/cmd/mex/mex.zig` is the command loop. `modem.zig` is T-34 to T-40, or the
+TCP call when one is open. `net.zig` is the socket. `telnet.zig` is the Telnet client.
 `xmodem.zig`, `ymodem.zig`, `zmodem.zig`, `kermit.zig` and `cis.zig` are the protocols.
 `disk.zig` is the files. YMODEM follows Chuck Forsberg's note and Michael J. Winter's
 `YM.COM` (`YM.DOC`, `YMSND.MAC`, `YMRCV.MAC`, `YMCMN.MAC`). ZMODEM follows Forsberg's
-public note. The manuals used are the 8086 Programmer's Guide, chapters 2, 3 and 5
+public note. Telnet follows RFC 854, 856 and 858. `telnet-zig` and ZTelnetLib were
+looked at and not used: one needs a hosted Zig and `std.Io`, the other is not an MIT
+licence. The manuals used are the 8086 Programmer's Guide, chapters 2, 3 and 5
 (file sharing and lengths, T-functions 34 to 40 and 44 to 49), the MEX1 User's Guide,
-and `MEX.HLP`.
+`MEX.HLP`, and `docs/TURBODOS_ZIG_TCPIP.md`.
