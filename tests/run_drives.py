@@ -138,7 +138,7 @@ def test_commands(m: Machine, sess: QemuSession) -> None:
     expect(sess.run_cmd("MOUNT DISPLAY"), "A: remote 0101 A:", "B: local", "C: remote 0101 B:", "D: offline", "P: offline")
     expect(sess.run_cmd("MOUNT D: AS B: ON B1"), "D: remote 0101 B:, TDFSD, ", "K free")
     expect(sess.run_cmd("TYPE D:WHO.TXT"), "SECOND DIRECTORY")
-    expect(sess.run_cmd("DIR D:SUB"), "Directory of D:/SUB       TDFSD  remote 0101 B:", "WHO     .TXT", "1 FILE 2K, ")
+    expect(sess.run_cmd("DIR D:SUB"), "Directory of D:/SUB       TDFSD  remote 0101 B:", " 18   WHO.TXT", "1 FILE 2K, ")
     expect(sess.run_cmd("DIR B:"), "Directory of B:/          FAT    local", "No file")
     expect(sess.run_cmd("MOUNT D: OFFLINE"), "D: offline")
     expect(sess.run_cmd("DIR D:"), "Invalid drive")
@@ -165,22 +165,40 @@ def test_list(m: Machine, sess: QemuSession) -> None:
     more = b"<CR> to Continue "
     first = sess.run_cmd("DIR C:MANY", more)
     lines = first.replace("\r", "").split("\n")
-    at = next(i for i, line in enumerate(lines) if line.startswith("ZDIR     <DIR>"))
-    expect(lines[at], "F018    .X      2K  F037    .X      2K  F056    .X      2K")
-    expect(lines[at + 8], "F007    .X      4K")
+    at = next(i for i, line in enumerate(lines) if line.endswith("    <DIR>          ZDIR"))
+    shown = time.strftime("%Y-%m-%d  %H:%M", time.localtime(1766000000))
+    assert lines[at + 8] == f"{shown}           3,000   F007.X", lines[at + 8]
     assert len(lines) == at + 20, first
-    sess.proc.stdin.write(b"\r")
-    sess.proc.stdin.flush()
-    rest = sess.wait_for(b"0A}").decode("latin1")
-    expect(rest, "F149    .X  ", "1 SUBDIRECTORY, 150 FILES 302K, ", "K free")
+    rest = first
+    for page in range(7):
+        sess.proc.stdin.write(b"\r")
+        sess.proc.stdin.flush()
+        rest = sess.wait_for(more if page < 6 else b"0A}").decode("latin1")
+    expect(rest, "  F149.X", "1 SUBDIRECTORY, 150 FILES 302K, ", "K free")
     sess.run_cmd("DIR C:MANY", more)
     sess.proc.stdin.write(b"\x03")
     sess.proc.stdin.flush()
     out = sess.wait_for(b"0A}").decode("latin1")
     assert "F149" not in out and " FILES " not in out, out
-    line = time.strftime("%Y-%m-%d %H:%M", time.localtime(1766000000))
-    expect(sess.run_cmd("DIR C:MANY/F007.X ;D"), f"        3,000       {line}  F007.X", "1 FILE 4K, ")
+    expect(sess.run_cmd("DIR C:MANY/F007.X ;D"), f"{shown}           3,000   F007.X", "1 FILE 4K, ")
+    os.chmod(os.path.join(many, "F008.X"), 0o444)
+    expect(sess.run_cmd("DIR C:MANY/F008.X"), "               1 R F008.X")
+    # A user area has no directories, and the columns of a CP/M drive
     expect(sess.run_cmd("DIR 3A:"), "Directory of A: user 3 ", "WHO     .TXT    2K")
+    area = os.path.join(m.tmp, "other", "4")
+    os.mkdir(area)
+    for i in range(150):
+        with open(os.path.join(area, f"F{i:03}.X"), "wb") as f:
+            f.write(b"x" * (3000 if i == 7 else 1))
+    first = sess.run_cmd("DIR 4C:", more)
+    lines = first.replace("\r", "").split("\n")
+    at = next(i for i, line in enumerate(lines) if line.startswith("F000"))
+    expect(lines[at], "F000    .X      2K  F019    .X      2K  F038    .X      2K  F057    .X      2K")
+    expect(lines[at + 7], "F007    .X      4K")
+    assert len(lines) == at + 20, first
+    sess.proc.stdin.write(b"\r")
+    sess.proc.stdin.flush()
+    expect(sess.wait_for(b"0A}").decode("latin1"), "F149    .X  ", "150 FILES 302K, ")
     expect(sess.run_cmd("DIR A:3"), "No file")
     expect(sess.run_cmd("DIR 40A:"), "Invalid user number")
     # 3 is a user area and not listed; the others only look like one. A file of 1,000K or more keeps its blank
@@ -191,8 +209,9 @@ def test_list(m: Machine, sess: QemuSession) -> None:
     with open(os.path.join(other, "BIG.DAT"), "wb") as f:
         f.truncate(1200 * 1024)
     out = sess.run_cmd("DIR C:")
-    expect(out, "01       <DIR>", "10.D     <DIR>", "3.TXT    <DIR>", "BIG     .DAT      1,200K")
-    assert " 3        <DIR>" not in out and "\n3        <DIR>" not in out, out
+    listed = [line[36:] for line in out.replace("\r", "").split("\n") if "<DIR>" in line]
+    assert {"01", "10.D", "3.TXT"} <= set(listed) and "3" not in listed, out
+    expect(out, "       1,228,800   BIG.DAT")
     for name in names:
         os.rmdir(os.path.join(other, name))
     os.remove(os.path.join(other, "BIG.DAT"))

@@ -118,11 +118,11 @@ def drives(name, work, controller):
         m.command("device_add", driver="usb-storage", drive="t", bus="x.0", port="4", id="third")
         time.sleep(2.5)
         m.run("dir l:")
-        assert any("THIRD " in l for l in m.screen()), m.screen()
+        assert any("THIRD.TXT" in l for l in m.screen()), m.screen()
         shutdown(m)
         part = check_fat(fat, 2048, work)
         listing = sh("mdir", "-b", "-i", part, "::")
-        assert "TWO.DAT" in listing and "BIG.DAT" not in listing, listing
+        assert "TWO.DAT" in listing.upper() and "BIG.DAT" not in listing.upper(), listing
         got = os.path.join(work, "two")
         sh("mcopy", "-i", part, "::TWO.DAT", got)
         with open(got, "rb") as f:

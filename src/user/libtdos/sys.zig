@@ -66,7 +66,11 @@ comptime {
     if (@offsetOf(TdosUserFunc, "buf_ptr") != 16) @compileError("TdosUserFunc.buf_ptr must be at offset 16");
 }
 
+/// Answers the calls in host tests (`fake.zig`).
+pub var test_kernel: if (builtin.is_test) *const fn (usize, usize, usize, usize) usize else void = undefined;
+
 pub inline fn ecall(func: usize, a0: usize, a1: usize, a2: usize) usize {
+    if (builtin.is_test) return test_kernel(func, a0, a1, a2);
     if (builtin.cpu.arch == .x86_64) {
         return asm volatile ("int $0x30"
             : [ret] "={rax}" (-> usize),

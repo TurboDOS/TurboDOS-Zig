@@ -634,7 +634,7 @@ def run_arch_suite(
         out = sess.run_cmd("TDFDISK ADD 1 1 AUTO ;N")
         assert "holds a FAT volume" in out, f"{label}: TDFDISK ADD on superfloppy not refused:\n{out}"
         out = sess.run_cmd("DIR D:")
-        assert "TEST12  .TXT" in out, f"{label}: D:TEST12.TXT missing after refused ADD:\n{out}"
+        assert "  TEST12.TXT" in out, f"{label}: D:TEST12.TXT missing after refused ADD:\n{out}"
 
         sess.proc.stdin.write(b"TDFDISK INIT 1\r")
         sess.proc.stdin.flush()
@@ -645,7 +645,7 @@ def run_arch_suite(
         out_cancel = sess.wait_for(b"0A}", timeout=15.0).decode("latin1", "replace")
         assert "Cancelled" in out_cancel, f"{label}: TDFDISK INIT 1 N did not cancel:\n{out_cancel}"
         out = sess.run_cmd("DIR D:")
-        assert "TEST12  .TXT" in out, f"{label}: D:TEST12.TXT missing after cancelled INIT:\n{out}"
+        assert "  TEST12.TXT" in out, f"{label}: D:TEST12.TXT missing after cancelled INIT:\n{out}"
 
         sess.proc.stdin.write(b"TDFDISK 1\r")
         sess.proc.stdin.flush()
@@ -662,7 +662,7 @@ def run_arch_suite(
         assert "Drive B: verified" in out, f"{label}: FORMAT B: ;V failed:\n{out}"
         assert "Verifying... 100%" in out, f"{label}: FORMAT B: ;V missing verify progress output:\n{out}"
         out = sess.run_cmd("DIR B:/SUB")
-        assert "TEST32  .TXT" in out, f"{label}: DIR B:/SUB missing TEST32.TXT after ;V:\n{out}"
+        assert "  TEST32.TXT" in out, f"{label}: DIR B:/SUB missing TEST32.TXT after ;V:\n{out}"
 
         # 5) Safety checks: GPT, hardware RO, missing disk, ;S safety, software RO, invalid FAT32 size, 2-session busy refusal
         out = sess.run_cmd("TDFDISK INIT 2 ;N")
@@ -785,7 +785,7 @@ def run_arch_suite(
             f"{label}: TDFDISK DEL 0 1 while B: T-25 locked not refused:\n{out}"
         )
         out = sess.run_cmd("DIR C:")
-        assert "AFTER   .TXT" in out, f"{label}: DIR C: (non-overlapping P2) failed while B: locked:\n{out}"
+        assert "  AFTER.TXT" in out, f"{label}: DIR C: (non-overlapping P2) failed while B: locked:\n{out}"
 
         # End Session WITHOUT sending 'Q' -> auto-unlocks T-25 drive lock
         out = sess.run_cmd(f"SESSION END {sid_lock}")
@@ -806,11 +806,13 @@ def run_arch_suite(
         p_conc = pty_wait(sess, sid_conc, "Verifying...", label, max_rounds=40, ticks=1)
         if "Drive C: formatted as FAT16" not in p_conc:
             out = sess.run_cmd("COPY A:SAMPLE.TXT C:RACE.TXT ;N", timeout=15.0)
-            if "Drive C: formatted as FAT16" not in pty_read_once(sess, sid_conc, ticks=1):
+            p_conc += pty_read_once(sess, sid_conc, ticks=1)
+            if "Drive C: formatted as FAT16" not in p_conc:
                 assert "copied to" not in out, (
                     f"{label}: concurrent COPY to C: succeeded while FORMAT C: held T-25 lock:\n{out}"
                 )
-        pty_wait(sess, sid_conc, "Drive C: formatted as FAT16", label, max_rounds=60, ticks=5)
+        if "Drive C: formatted as FAT16" not in p_conc:
+            pty_wait(sess, sid_conc, "Drive C: formatted as FAT16", label, max_rounds=60, ticks=5)
         out = sess.run_cmd(f"SESSION END {sid_conc}")
         assert f"Session {sid_conc} ended" in out, f"{label}: SESSION END {sid_conc} failed:\n{out}"
         out = sess.run_cmd("COPY A:SAMPLE.TXT C:FINAL16.TXT ;N", timeout=30.0)

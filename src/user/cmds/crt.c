@@ -11,13 +11,14 @@ __attribute__((section(".text.init"), used, noreturn)) void _start(void)
 #ifdef __x86_64__
     __asm__ volatile ("andq $-16, %rsp");
 #endif
+#ifndef LONGDIR
     /* These commands see 127 characters, as on the other systems. */
     if (*(volatile u16 *)TDOS_LONG_TAIL > 125) {
         tdos_bdos(BDOS_C_WRITESTR, (uintptr_t)"Command line too long\r\n$");
         tdos_bdos(BDOS_P_CODE, 1);
-    } else {
+    } else
+#endif
         tdos_bdos(BDOS_P_CODE, main());
-    }
     for (;;) tdos_bdos(BDOS_EXIT, 0);
 }
 u8 bdos(u16 fn, uptr arg) { return tdos_bdos(fn, arg); }
