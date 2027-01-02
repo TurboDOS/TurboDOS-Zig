@@ -474,6 +474,53 @@ pub fn delete(self: *const Folder, name: []const u8) error{NotDeleted}!void {
     if (sys.fDelete(&fcb) != 0) return error.NotDeleted;
 }
 
+/// Makes a directory in this one.
+pub fn makeDirectory(self: *const Folder, name: []const u8) error{NotMade}!void {
+    switch (self.kind) {
+        .long => {
+            var buf: PathBuffer = undefined;
+            const p = self.longPath(name, &buf) catch return error.NotMade;
+            files.makeDirectory(p, self.rights) catch return error.NotMade;
+        },
+        .short => {
+            self.enter() catch return error.NotMade;
+            if (tdos.fatdirMkdir(self.drive, name) != 0) return error.NotMade;
+        },
+        .flat => return error.NotMade,
+    }
+}
+
+/// Removes an empty directory of this one.
+pub fn removeDirectory(self: *const Folder, name: []const u8) error{NotRemoved}!void {
+    switch (self.kind) {
+        .long => {
+            var buf: PathBuffer = undefined;
+            const p = self.longPath(name, &buf) catch return error.NotRemoved;
+            files.removeDirectory(p, self.rights) catch return error.NotRemoved;
+        },
+        .short => {
+            self.enter() catch return error.NotRemoved;
+            if (tdos.fatdirRmdir(self.drive, name) != 0) return error.NotRemoved;
+        },
+        .flat => return error.NotRemoved,
+    }
+}
+
+/// Opens the directory `name` of this one. The memory from `gpa` has to stay as long as `sub` is used;
+/// call `goHome` before it goes.
+pub fn openSub(self: *const Folder, gpa: std.mem.Allocator, name: []const u8, sub: *Folder) (OpenError || error{OutOfMemory})!void {
+    const dir = try std.mem.concat(gpa, u8, &.{ self.dir, if (self.dir.len <= 1) "" else "/", name });
+    if (self.kind == .flat) return error.NoDirectories;
+    try sub.openSplit(.{
+        .drive = self.drive,
+        .user = if (self.kind == .long) self.rights else self.user,
+        .dir_path = dir,
+        .leaf = "",
+    }, .files);
+    // Nothing may be changed in another directory, whatever the drive has made of the path.
+    if (!std.ascii.eqlIgnoreCase(sub.dir, dir)) return error.DirectoryNotFound;
+}
+
 /// Gives a file, or with directories also a directory, a new name in `to`, a folder of the
 /// same drive and user area. Look first whether there is one: an FCB could replace it.
 pub fn rename(self: *const Folder, item: *const Item, to: *const Folder, name: []const u8) error{NotRenamed}!void {
@@ -666,6 +713,17 @@ fn copyAll(from: *File, to: *File, buf: []u8) CopyError!void {
         try to.write(buf[0..n]);
         if (n < buf.len) return;
     }
+}
+
+/// The length of a file that `list` didn't know: in bytes if the drive can say that, else in full records.
+pub fn measure(self: *const Folder, name: []const u8) ?u64 {
+    var file = self.openFile(name) catch return null;
+    defer file.close() catch {};
+    if (file.length) |length| return length;
+    if (file.how != .fcb) return null;
+    var fcb = self.fcbFor(name);
+    if (sys.fSize(&fcb) != 0) return null;
+    return @as(u64, std.mem.readInt(u24, fcb[33..36], .little)) * 128;
 }
 
 /// Whether files on two drives may be one file: they have the same contents. Two drives can be the

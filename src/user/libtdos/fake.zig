@@ -243,6 +243,21 @@ fn userFunction(self: *Fake, req: *sys.TdosUserFunc) void {
             if (std.mem.eql(u8, self.dirs[drive], "/DEEP")) @memset(record[1..63], 'D');
             req.dx_out = if (self.kinds[drive] == .fat) 0xFA00 else 0;
         },
+        FATDIR + 3 => {
+            const name = path.trimNul(record);
+            const f = self.add(drive, self.user, self.dirs[drive], name, "") catch @panic("out of memory");
+            f.dos = 0x10;
+        },
+        FATDIR + 4 => {
+            const name = path.trimNul(record);
+            const name11 = (path.parseFcb(name) catch unreachable).fcb[1..12].*;
+            req.ax_out = 0xFF;
+            const at = self.index(drive, self.user, self.dirs[drive], &name11) orelse return;
+            for (self.files.items) |*f| if (f.drive == drive and std.mem.eql(u8, f.dir[1..], name)) return;
+            var gone = self.files.orderedRemove(at);
+            gone.data.deinit(gpa);
+            req.ax_out = 0;
+        },
         FATDIR + 5 => {
             const from = @min(std.mem.readInt(u16, record[0..2], .little), self.files.items.len);
             for (self.files.items[from..], from..) |*f, i| {
