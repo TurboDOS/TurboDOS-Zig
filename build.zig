@@ -779,6 +779,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "TELNETD", .src = "src/user/cmd/telnetd/telnetd.zig" },
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
             .{ .name = "SERIALD", .src = "src/user/cmd/seriald.zig" },
+            .{ .name = "MEX", .src = "src/user/cmd/mex/mex.zig" },
         };
 
         // The commands that are one C source for the Z80, the 8086 and here (src/user/cmds/README.md).
