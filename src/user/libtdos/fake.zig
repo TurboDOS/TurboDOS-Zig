@@ -34,6 +34,8 @@ kinds: [16]enum { flat, tdfsd, fat } = @splat(.flat),
 /// The drives that know the length of a file in bytes.
 lengths: u16 = 0xFFFF,
 login: u16 = 0b11,
+/// This drive is drive A under a second letter.
+alias: ?u8 = null,
 read_only: u16 = 0,
 drive: u8 = 0,
 user: u8 = 0,
@@ -91,7 +93,7 @@ fn index(self: *Fake, drive: u8, user: u8, dir: []const u8, name: *const [11]u8)
 }
 
 fn indexFcb(self: *Fake, fcb: *const [36]u8) ?usize {
-    const drive = if (fcb[0] == 0) self.drive else fcb[0] - 1;
+    const drive = self.real(if (fcb[0] == 0) self.drive else fcb[0] - 1);
     var name = fcb[1..12].*;
     for (&name) |*c| c.* &= 0x7F;
     return self.index(drive, self.user, self.dirs[drive], &name);
@@ -128,7 +130,7 @@ fn handle(self: *Fake, func: usize, a0: usize, a1: usize) !usize {
         17, 18 => {
             if (func == 17) {
                 const fcb: *const [36]u8 = @ptrFromInt(a0);
-                const drive = fcb[0] - 1;
+                const drive = self.real(fcb[0] - 1);
                 self.found.clearRetainingCapacity();
                 self.next_found = 0;
                 for (self.files.items, 0..) |*f, i| {
@@ -149,9 +151,13 @@ fn handle(self: *Fake, func: usize, a0: usize, a1: usize) !usize {
     return 0;
 }
 
+fn real(self: *const Fake, drive: u8) u8 {
+    return if (self.alias == drive) 0 else drive;
+}
+
 fn withFcb(self: *Fake, func: usize, fcb: *[36]u8) !usize {
     const there = self.indexFcb(fcb);
-    const drive = fcb[0] - 1;
+    const drive = self.real(fcb[0] - 1);
     if (func >= 236 and self.lengths >> @intCast(drive) & 1 == 0) return 0xFFFF;
     switch (func) {
         15, 236 => {
@@ -211,16 +217,17 @@ pub fn allClosed(self: *const Fake) bool {
     return true;
 }
 
-/// T-function 41: the module `FATDIR` with the directories `/` and `/SUB`.
+/// T-function 41: the module `FATDIR` with the directories `/` and `/SUB`, and
+/// `/DEEP`, whose path has more than 63 characters and comes back without its end.
 fn userFunction(self: *Fake, req: *sys.TdosUserFunc) void {
-    const drive = req.route_ch & 0x0F;
+    const drive = self.real(@truncate(req.route_ch & 0x0F));
     const record: *[128]u8 = @ptrFromInt(req.buf_ptr);
     req.ax_out = 0;
     switch (req.func_bl) {
         0 => req.ax_out = FATDIR,
         FATDIR => {
             const to = path.trimNul(record);
-            const dir: ?[]const u8 = for ([_][]const u8{ "/", "/SUB" }) |d| {
+            const dir: ?[]const u8 = for ([_][]const u8{ "/", "/SUB", "/DEEP" }) |d| {
                 if (std.mem.eql(u8, to, d) or std.mem.eql(u8, to, d[1..])) break d;
             } else null;
             self.dirs[drive] = dir orelse {
@@ -233,6 +240,7 @@ fn userFunction(self: *Fake, req: *sys.TdosUserFunc) void {
             record.* = @splat(0);
             @memcpy(record[0..self.dirs[drive].len], self.dirs[drive]);
             record[0] = '\\';
+            if (std.mem.eql(u8, self.dirs[drive], "/DEEP")) @memset(record[1..63], 'D');
             req.dx_out = if (self.kinds[drive] == .fat) 0xFA00 else 0;
         },
         FATDIR + 5 => {
