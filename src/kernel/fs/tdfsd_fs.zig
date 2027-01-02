@@ -48,9 +48,11 @@ pub const GetcwdInfo = struct {
     is_fat: bool,
 };
 
-/// `base` holds for drive `unit` on node `did` only: each session has drives of its own.
-const FatdirBase = struct { base: u8 = 0, unit: u8 = 0, did: u16 = 0 };
-var fatdir_base_cache: [16]FatdirBase = @splat(.{});
+/// Where a module for `T-41` begins on the server of each drive. `base` holds for drive
+/// `unit` on node `did` only: each session has drives of its own.
+const ModuleBase = struct { base: u8 = 0, unit: u8 = 0, did: u16 = 0 };
+pub const ModuleBases = [16]ModuleBase;
+var fatdir_base_cache: ModuleBases = @splat(.{});
 
 pub fn resetCache() void {
     fatdir_base_cache = @splat(.{});
@@ -233,13 +235,18 @@ pub fn lockDrive(drv: u8, lock: bool) netreq.Error!u8 {
 
 /// Probes `"FATDIR  "` on remote drive `drv` via `T-41 BL=0` (caching base fn).
 pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
+    return lookupModule(&fatdir_base_cache, "FATDIR  ", drv);
+}
+
+/// Asks the server of drive `drv` for the module `name`, unless `cache` knows.
+pub fn lookupModule(cache: *ModuleBases, name: *const [8]u8, drv: u8) netreq.Error!u8 {
     const idx = drv & 0x0F;
     const entry = (try netreq.currentSession()).drives[idx];
-    const known = fatdir_base_cache[idx];
+    const known = cache[idx];
     if (known.base != 0 and known.unit == entry.flag and known.did == entry.target) return known.base;
 
     var dma_in: [128]u8 = @splat(0);
-    @memcpy(dma_in[0..8], "FATDIR  ");
+    @memcpy(dma_in[0..8], name);
     var dma_out: [128]u8 = @splat(0);
 
     var regs: netreq.Regs = .{
@@ -252,7 +259,7 @@ pub fn lookupFatdir(drv: u8) netreq.Error!u8 {
     if (regs.al == 0 or regs.al == 0xFF) {
         return error.NotRemoteFunction;
     }
-    fatdir_base_cache[idx] = .{ .base = regs.al, .unit = entry.flag, .did = entry.target };
+    cache[idx] = .{ .base = regs.al, .unit = entry.flag, .did = entry.target };
     return regs.al;
 }
 

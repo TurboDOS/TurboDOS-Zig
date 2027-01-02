@@ -32,7 +32,8 @@ fat: bool,
 dir: []const u8 = "",
 /// What is behind the last `/`: a name, a pattern, or nothing. In capitals on a drive with short names.
 leaf: []const u8 = "",
-/// For the calls of `files.zig`: 0 for `0B:`, which asks for the rights of user area 0.
+/// For the calls of `files.zig`: the user area, or on a drive without them 0 for `0B:`, which asks
+/// for the rights of user area 0.
 rights: ?u8 = null,
 /// The directory as the user typed it.
 typed: []const u8 = "",
@@ -60,6 +61,7 @@ pub fn message(err: (OpenError || ListError)) [:0]const u8 {
         error.DirectoryNotFound => "Directory not found",
         error.OutOfMemory => "Insufficient memory",
         error.ReadError => "Unable to read the directory",
+        error.NotUnique => "Name fits two files: use the same capitals",
     };
 }
 
@@ -85,7 +87,7 @@ pub fn openSplit(self: *Folder, s: path.SplitUserDriveDirLeaf, use: Use) OpenErr
     if (sys.drvLoginVec() >> @intCast(self.drive) & 1 == 0) return error.InvalidDrive;
 
     if (files.testDrive(self.drive)) |can| {
-        if (can & files.LONG_NAMES != 0) return self.openLong(s.user, use);
+        if (can & files.LONG_NAMES != 0) return self.openLong(s.user, use, can & files.USER_AREAS != 0);
     } else |_| {}
 
     self.user = s.user orelse homeUser();
@@ -106,13 +108,19 @@ pub fn openSplit(self: *Folder, s: path.SplitUserDriveDirLeaf, use: Use) OpenErr
     }
 }
 
-fn openLong(self: *Folder, user: ?u8, use: Use) OpenError!void {
-    // These drives have no user areas.
-    if (user orelse 0 != 0) return error.InvalidUser;
-    self.rights = user;
-    self.user = 0;
+fn openLong(self: *Folder, user: ?u8, use: Use, user_areas: bool) OpenError!void {
     self.kind = .long;
-    self.fat = true;
+    self.fat = !user_areas;
+    if (user_areas) {
+        self.user = user orelse homeUser();
+        if (!useUser(self.user)) return error.InvalidUser;
+        self.rights = self.user;
+        if (self.user != 0) return if (self.typed.len != 0) error.NoDirectories;
+    } else {
+        if (user orelse 0 != 0) return error.InvalidUser;
+        self.rights = user;
+        self.user = 0;
+    }
 
     var home_buf: [MAX_PATH + 2]u8 = undefined;
     const home = onDrive(self.drive, files.currentDirectory(self.drive, home_buf[2..]) catch return error.DirectoryNotFound, &home_buf);
@@ -259,7 +267,8 @@ pub const Want = enum {
     all,
 };
 
-pub const ListError = error{ OutOfMemory, InvalidFilename, ReadError };
+/// `NotUnique`: on a server drive, where only capitals can make the difference.
+pub const ListError = error{ OutOfMemory, InvalidFilename, ReadError, NotUnique };
 
 /// What the leaf stands for, in the order of the disk. The names are in memory from `gpa`.
 pub fn list(self: *const Folder, gpa: std.mem.Allocator, want: Want) ListError![]Item {
@@ -341,7 +350,7 @@ fn listLong(self: *const Folder, gpa: std.mem.Allocator, want: Want, items: *std
     var e: files.Entry = .{};
     while (dir.next(&e) catch return error.ReadError) {
         if (want == .files and e.isDirectory()) continue;
-        if (self.leaf.len == 0 or wildcard.matches(self.leaf, e.longName())) try items.append(gpa, try longItem(gpa, &e));
+        if (self.leaf.len == 0 or wildcard.matches(self.leaf, e.longName())) try items.append(gpa, try self.longItem(gpa, &e));
     }
 }
 
@@ -350,13 +359,13 @@ fn newItem(gpa: std.mem.Allocator, name11: *const [11]u8) !Item {
     return .{ .name = try gpa.dupe(u8, path.formatName83Trimmed(name11, &buf)), .name11 = name11.* };
 }
 
-fn longItem(gpa: std.mem.Allocator, e: *const files.Entry) !Item {
+fn longItem(self: *const Folder, gpa: std.mem.Allocator, e: *const files.Entry) !Item {
     const name = try gpa.dupe(u8, e.longName());
     const parsed: ?path.ParsedFcb = path.parseFcb(name) catch null;
     return .{
         .name = name,
         .directory = e.isDirectory(),
-        .attr = fromDos(e.attr),
+        .attr = self.fromLong(e.attr),
         .size = e.size,
         .date = e.write_date,
         .time = e.write_time,
@@ -369,6 +378,17 @@ fn fromDos(attr: u8) Attributes {
     return .{ .read_only = attr & 1 != 0, .global = attr & 4 != 0, .directory = attr & 0x10 != 0, .archived = attr & 0x20 != 0 };
 }
 
+/// The attributes as `Folder` has them on each kind of drive: on that of a server `archived` is
+/// the bit in an FCB, which is clear when FAT's is set.
+fn fromLong(self: *const Folder, attr: u8) Attributes {
+    var out = fromDos(attr);
+    if (self.fat) return out;
+    out.archived = attr & 0x30 == 0;
+    out.fifo = attr & files.Entry.FIFO != 0;
+    out.directory = out.directory or attr & files.Entry.PC_DIRECTORY != 0;
+    return out;
+}
+
 /// The file or directory with this name, also by its short name; null: there is none.
 pub fn find(self: *const Folder, gpa: std.mem.Allocator, name: []const u8) ListError!?Item {
     if (self.kind == .long) {
@@ -377,9 +397,10 @@ pub fn find(self: *const Folder, gpa: std.mem.Allocator, name: []const u8) ListE
         files.stat(self.longPath(name, &buf) catch return error.InvalidFilename, self.rights, &e) catch |err| return switch (err) {
             error.NotFound, error.NotDirectory => null,
             error.Invalid, error.NameTooLong => error.InvalidFilename,
+            error.NotUnique => error.NotUnique,
             else => error.ReadError,
         };
-        return if (e.name_len == 0) null else try longItem(gpa, &e);
+        return if (e.name_len == 0) null else try self.longItem(gpa, &e);
     }
     const found = try self.listShort(gpa, .all, &pack11(name));
     return if (found.len == 0) null else found[0];
@@ -485,6 +506,20 @@ pub fn rename(self: *const Folder, item: *const Item, to: *const Folder, name: [
 
 /// Sets the attributes of `item` to `attr`. `item.attr` are those that the drive could store.
 pub fn setAttributes(self: *const Folder, item: *Item, attr: Attributes) error{NotSet}!void {
+    if (self.kind == .long and !self.fat) {
+        var new = item.dos & 0x02;
+        if (attr.read_only) new |= 1;
+        if (attr.global) new |= 4;
+        if (!attr.archived) new |= 0x20;
+        if (attr.fifo) new |= files.Entry.FIFO;
+        if (attr.directory) new |= files.Entry.PC_DIRECTORY;
+        var buf: PathBuffer = undefined;
+        const p = self.longPath(item.name, &buf) catch return error.NotSet;
+        files.changeEntry(p, self.rights, .{ .what = files.Change.ATTRIBUTES, .attr = new }) catch return error.NotSet;
+        item.dos = new;
+        item.attr = attr;
+        return;
+    }
     if (self.fat) {
         var dos = item.dos & ~@as(u8, 0x25);
         if (attr.read_only) dos |= 1;
@@ -590,11 +625,11 @@ pub const File = struct {
 };
 
 /// Opens a file for reading. Others may write it at the same time.
-pub fn openFile(self: *const Folder, name: []const u8) error{NotOpened}!File {
+pub fn openFile(self: *const Folder, name: []const u8) error{ NotOpened, NotUnique }!File {
     if (self.kind == .long) {
         var buf: PathBuffer = undefined;
         const p = self.longPath(name, &buf) catch return error.NotOpened;
-        const h = files.File.open(p, self.rights, files.Sharing.ALLOW_ALL) catch return error.NotOpened;
+        const h = files.File.open(p, self.rights, files.Sharing.ALLOW_ALL) catch |err| return if (err == error.NotUnique) error.NotUnique else error.NotOpened;
         return .{ .how = .{ .handle = h }, .user = self.user, .length = null };
     }
     self.enter();

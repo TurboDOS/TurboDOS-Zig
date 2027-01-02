@@ -12,8 +12,8 @@
 
 #define MAX_FDS 16
 
-/* A file is opened by its path and has a handle where the drive has these calls (FAT, with
-   long names). On the others it has an FCB, and a name of 8.3 characters. */
+/* A file is opened by its path and has a handle where the drive has these calls (FAT, and
+   a tdfsd with long names). On the others it has an FCB, and a name of 8.3 characters. */
 typedef struct {
     uint8_t  used;
     uint8_t  is_con;

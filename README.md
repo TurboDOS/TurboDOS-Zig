@@ -174,6 +174,7 @@ Adding `DISK_VIRTIO` (or `DSKUSB` for USB sticks, see above) and `VFS_FAT32` to 
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_ro.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fat_rw.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_server_files.py
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_fdisk_format.py
 ```
 

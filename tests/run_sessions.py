@@ -44,6 +44,12 @@ FAT32_PART_LBA = 2048
 FAT32_PART_OFF = FAT32_PART_LBA * 512
 
 
+def has_longname() -> bool:
+    """tdfsd knows the requests for files with long names."""
+    with open(TDFSD_BIN, "rb") as f:
+        return b"LONGNAME" in f.read()
+
+
 def free_port(kind: int) -> int:
     with socket.socket(socket.AF_INET, kind) as s:
         s.bind(("127.0.0.1", 0))

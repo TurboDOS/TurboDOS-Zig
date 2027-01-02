@@ -27,8 +27,8 @@ export fn main() callconv(.c) usize {
         tdos.io.writeLine("Invalid filename");
         return 1;
     }
-    var file = folder.openFile(folder.leaf) catch {
-        tdos.io.writeLine("File not found");
+    var file = folder.openFile(folder.leaf) catch |err| {
+        tdos.io.writeLine(if (err == error.NotUnique) tdos.Folder.message(error.NotUnique) else "File not found");
         return 1;
     };
     defer file.close() catch {};
