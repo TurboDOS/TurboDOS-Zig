@@ -9,8 +9,8 @@ CLONG is a C program: it shows its arguments, and uses files with long names on 
 and with short ones on A:.
 
 After that FILETST writes on all three, and saves a file the way an old program does. Then the
-commands work with long names there, and between the drives. mtools has to find the same names and contents on the disks, and `fsck.fat`
-nothing wrong.
+commands work with long names there, and between the drives, and LS, CP and RM do. mtools has to find
+the same names and contents on the disks, and `fsck.fat` nothing wrong.
 
     python3 tests/run_files.py [RV64] [RV32] [X64]      (all three without a name)
 
@@ -433,6 +433,80 @@ def check_short_paths(s: QemuSession, drive_a: str) -> None:
     assert sorted(os.listdir(os.path.join(drive_a, above))) == ["DIRECT07", "KEEP.TXT"]
 
 
+def check_unix(s: QemuSession, drive_a: str) -> None:
+    """LS, CP and RM between FAT, tdfsd and a user area."""
+    def do(command: str, *wanted: str) -> None:
+        out = s.run_cmd(command)
+        lines = out.replace("\r", "").split("\n")[1:-1]
+        assert lines == list(wanted), (command, out)
+
+    def on_a(top: str) -> dict[str, bytes]:
+        found = {}
+        for where, _, names in os.walk(os.path.join(drive_a, top)):
+            for name in names:
+                with open(os.path.join(where, name), "rb") as f:
+                    found[os.path.relpath(os.path.join(where, name), os.path.join(drive_a, top))] = f.read()
+        return found
+
+    files = {"ONE.TXT": b"one", "INNER/TWO.DAT": BIG, "INNER/DEEPER/THREE.TXT": b"", "INNER/DEEPER/FOUR": b"4" * 128}
+    os.makedirs(os.path.join(drive_a, "UNIX/INNER/DEEPER"))
+    for name, data in files.items():
+        with open(os.path.join(drive_a, "UNIX", name), "wb") as f:
+            f.write(data)
+    do('cp -r UNIX "B:Copy of it"')
+    do('ls "B:Copy of it"', "INNER/  ONE.TXT")
+    do('cp UNIX/ONE.TXT "B:Copy of it/inner/A long name.txt"')
+    do('cp -r "B:Copy of it/" C:"Second one"')
+    do('ls C:"second one/Inner" "C:Second one/*.txt"',
+       "C:second one/Inner:", "A long name.txt  DEEPER/  TWO.DAT", "", "ONE.TXT")
+    do('cp -r "C:Second one" NEW',
+       "cp: C:/Second one/INNER/A long name.txt: not copied, the other drive has only names of 8 and 3 characters")
+    assert on_a("NEW") == files, on_a("NEW").keys()
+    do('cp "C:Second one/INNER/A long name.txt" NEW/LONG.TXT')
+    assert on_a("NEW") == files | {"LONG.TXT": b"one"}
+    do('cp -r UNIX "B:Copy of it"')
+    do('ls "B:Copy of it"', "INNER/  ONE.TXT  UNIX/")
+
+    # A user area has no directories.
+    do('cp C:"Second one/INNER/*" 7A:',
+       "cp: C:/Second one/INNER/DEEPER: is a directory, not copied",
+       "cp: C:/Second one/INNER/A long name.txt: not copied, the other drive has only names of 8 and 3 characters")
+    do('cp -r UNIX 7A:', "cp: A:/UNIX: not copied, the other drive has no directories")
+    assert on_a("7") == {"TWO.DAT": BIG}
+    do("ls 7A:", "TWO.DAT")
+    out = s.run_cmd("ls -l 7A: UNIX")
+    assert re.search(r"-rw +50123  \S.{15}  TWO.DAT", out), out
+    assert re.search(r"-rw +3  20\d\d-\d\d-\d\d \d\d:\d\d  ONE.TXT", out), out
+    assert re.search(r"drw +-  \S.{15}  INNER/", out), out
+
+    do('mkdir "B:Copy of it/many"')
+    do('cp "B:Many files/*" "B:Copy of it/many"')
+    out = s.run_cmd('ls "B:Copy of it/many"')
+    assert sorted(re.findall(r"Number \d+ of the many files.txt", out)) == sorted(f"Number {i} of the many files.txt" for i in range(MANY)), out
+
+    # What has to stay.
+    do("cp -r UNIX UNIX/INNER/NEW", "cp: A:/UNIX: can't be copied into itself")
+    do("cp UNIX/ONE.TXT UNIX", "cp: A:/UNIX/ONE.TXT: is the same file")
+    do("cp UNIX/ONE.TXT E:UNIX")
+    do("rm UNIX", "rm: A:/UNIX: is a directory, not deleted")
+    do("rm -rf B: .. UNIX/.", "rm: B:: not deleted, name what is in it", "rm: ..: not deleted, name what is in it",
+       "rm: UNIX/.: not deleted, name what is in it")
+    do("ls > LIST.TXT", "ls: > < and | are not available yet")
+    s.run_cmd("rm -i UNIX/ONE.TXT", expect_prompt=b"A:/UNIX/ONE.TXT delete (y/n)? ")
+    s.proc.stdin.write(b"N")
+    s.proc.stdin.flush()
+    s.wait_for(b"0A}")
+    assert on_a("UNIX") == files
+
+    s.run_cmd('SET "B:Copy of it/ONE.TXT" ;+R')
+    do('rm -r "B:Copy of it"', "rm: B:/Copy of it/ONE.TXT: read-only, not deleted")
+    do('ls "B:Copy of it"', "ONE.TXT")
+    do('rm -rf "B:Copy of it" "C:Second one" NEW UNIX 7A:* none')
+    do('ls "B:Copy of it"', "ls: B:Copy of it: File not found")
+    assert not os.path.exists(os.path.join(drive_a, "NEW")) and not os.path.exists(os.path.join(drive_a, "UNIX"))
+    assert on_a("7") == {}
+
+
 def check_written(disk: str, offset: int, wanted: dict[str, bytes | None], stage: str) -> None:
     os.mkdir(stage)
     run_tool(["mcopy", "-s", "-i", mtools_spec(disk, offset), "::New here", stage])
@@ -457,7 +531,7 @@ def run_arch(tmp: str, label: str) -> None:
                                     "0x80,(0x0101), 0x00,(0x0000), 0x01,(0x0000), 0x02,(0x0000), 0x80,(0x0101)", tpamb=tpamb)
     drive_a = os.path.join(tmp, f"{label}_a")
     os.mkdir(drive_a)
-    for name in ("FILETST", "CD", "RMDIR", "MKDIR", "DRIVE", "TYPE", "USER", "COPY", "RENAME", "SET", "SHUTDOWN", "CLONG", "DO", "VER", "DELETE", "DIR", "MOUNT", "SHOW", "DUMP"):
+    for name in ("FILETST", "CD", "RMDIR", "MKDIR", "DRIVE", "TYPE", "USER", "COPY", "RENAME", "SET", "SHUTDOWN", "CLONG", "DO", "VER", "DELETE", "DIR", "MOUNT", "SHOW", "DUMP", "LS", "CP", "RM"):
         shutil.copy(os.path.join(bin_dir, f"{name}.{ext}"), drive_a)
         os.setxattr(os.path.join(drive_a, f"{name}.{ext}"), "user.turbodos.attr", b"\x10")
     disks = make_disks(tmp, label)
@@ -521,7 +595,10 @@ def run_arch(tmp: str, label: str) -> None:
         s.run_cmd("A:", expect_prompt=b"0A}")
 
         written = [check_writing(m, d) for d in "BCD"]
+        check_unix(s, drive_a)
         s.run_cmd("SET C: ;+R")
+        out = s.run_cmd("cp ONCE.TXT C:")
+        assert "cp: C:: the drive is read-only" in out, out
         for command in ("N C:/x", "U C:/README.TXT", "R C:/README.TXT|C:/x", "M C:/x"):
             m.fails(command, "ReadOnlyDisk")
         s.run_cmd("SET C: ;-R")

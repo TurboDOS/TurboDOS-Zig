@@ -243,6 +243,35 @@ Directory of B:/Letters   FAT    local
 1 SUBDIRECTORY, 2 FILES 19K, 2,345K free
 ```
 
+### `ls`, `cp` and `rm`
+
+They work as in Unix, on every kind of drive and next to the commands above.
+
+```
+ls [-l] [-a] [name ...]
+cp [-r] [-i] name ... name-or-directory
+rm [-r] [-i] [-f] name ...
+```
+
+- `ls` shows the names in columns, a directory with a `/` behind it. `-l` shows one file per line with
+  its size in bytes, date and time, and `-a` the hidden files too. A file is hidden if its name starts
+  with a period or if it has the FAT attribute.
+- Neither `cp` nor `rm` asks. With `-i` they do, before a file is replaced or deleted. `DELETE` and
+  `COPY` ask as before.
+- `-r` takes directories with all that is in them. Without it a directory is refused.
+- `rm` leaves read-only files alone; `-f` deletes them too, and doesn't mind a name that isn't there.
+  `rm` refuses a whole drive, `.` and `..`. Use `rm -r B:*` for what is on a drive.
+- `cp` doesn't replace a read-only file, and doesn't copy a directory into itself. It says nothing
+  about a file that has the same contents already. A copy has the present date and no attributes.
+- Options can be together (`-rf`) and anywhere in the line; `--` ends them, for a name such as `-x`.
+- `*` is every file on all drives, also on those with 8.3 names, where `DELETE *` takes only names
+  without an extension. It leaves out hidden files, as in Unix.
+- All is well if nothing is shown. An error starts with the command, and the program then ends with 1.
+- `>`, `<` and `|` are refused outside of quotes, until there are redirection and pipes. So is `;`,
+  because the options start with `-`.
+- On a `tdfsd` drive a symbolic link looks like the directory it leads to, so `rm -r` deletes what is
+  in that one. The directories of the user areas 1 to 31 are left out; `1A:` leads to them.
+
 The prompt still shows the short names of directories. `DO` takes short names only, and so does a
 program name at the prompt. A line typed at the `*` of `COPY`, `DELETE` and the others has up to 127
 characters. A copy gets the present date, as before.

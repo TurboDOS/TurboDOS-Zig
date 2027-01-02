@@ -759,6 +759,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "DELETE", .src = "src/user/cmd/delete.zig" },
             .{ .name = "RENAME", .src = "src/user/cmd/rename.zig" },
             .{ .name = "COPY", .src = "src/user/cmd/copy.zig" },
+            .{ .name = "LS", .src = "src/user/cmd/ls.zig" },
+            .{ .name = "CP", .src = "src/user/cmd/cp.zig" },
+            .{ .name = "RM", .src = "src/user/cmd/rm.zig" },
             .{ .name = "SET", .src = "src/user/cmd/set.zig" },
             .{ .name = "SHOW", .src = "src/user/cmd/show.zig" },
             .{ .name = "DUMP", .src = "src/user/cmd/dump.zig" },
@@ -1343,6 +1346,30 @@ pub fn build(b: *std.Build) void {
     });
     copy_test_mod.addImport("libtdos", libtdos_host_mod);
     const copy_tests = b.addTest(.{ .root_module = copy_test_mod });
+
+    const ls_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/ls.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    ls_test_mod.addImport("libtdos", libtdos_host_mod);
+    const ls_tests = b.addTest(.{ .root_module = ls_test_mod });
+
+    const cp_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/cp.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    cp_test_mod.addImport("libtdos", libtdos_host_mod);
+    const cp_tests = b.addTest(.{ .root_module = cp_test_mod });
+
+    const rm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/rm.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    rm_test_mod.addImport("libtdos", libtdos_host_mod);
+    const rm_tests = b.addTest(.{ .root_module = rm_test_mod });
     const set_test_mod = b.createModule(.{
         .root_source_file = b.path("src/user/cmd/set.zig"),
         .target = b.graph.host,
@@ -1430,6 +1457,9 @@ pub fn build(b: *std.Build) void {
     const run_delete_tests = b.addRunArtifact(delete_tests);
     const run_rename_tests = b.addRunArtifact(rename_tests);
     const run_copy_tests = b.addRunArtifact(copy_tests);
+    const run_ls_tests = b.addRunArtifact(ls_tests);
+    const run_cp_tests = b.addRunArtifact(cp_tests);
+    const run_rm_tests = b.addRunArtifact(rm_tests);
     const run_set_tests = b.addRunArtifact(set_tests);
     const run_show_tests = b.addRunArtifact(show_tests);
     const run_label_tests = b.addRunArtifact(label_tests);
@@ -1536,6 +1566,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_delete_tests.step);
     test_step.dependOn(&run_rename_tests.step);
     test_step.dependOn(&run_copy_tests.step);
+    test_step.dependOn(&run_ls_tests.step);
+    test_step.dependOn(&run_cp_tests.step);
+    test_step.dependOn(&run_rm_tests.step);
     test_step.dependOn(&run_set_tests.step);
     test_step.dependOn(&run_show_tests.step);
     test_step.dependOn(&run_label_tests.step);
