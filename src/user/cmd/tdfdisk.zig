@@ -10,17 +10,17 @@ const TypeSpec = union(enum) {
 };
 
 fn printUsage() void {
-    tdos.io.writeLine("Usage:");
-    tdos.io.writeLine("  TDFDISK                         Interactive MBR partition manager");
-    tdos.io.writeLine("  TDFDISK <dev>                   Interactive mode on disk <dev>");
-    tdos.io.writeLine("  TDFDISK LIST                    List local block devices");
-    tdos.io.writeLine("  TDFDISK PRINT <dev>             Print MBR partition table");
-    tdos.io.writeLine("  TDFDISK INIT <dev> [;N]         Write empty Microsoft MBR");
-    tdos.io.writeLine("  TDFDISK ADD <dev> <slot> <type> [size_mb] [;N]");
-    tdos.io.writeLine("  TDFDISK DEL <dev> <slot> [;N]   Delete partition slot 1..4");
-    tdos.io.writeLine("  TDFDISK TYPE <dev> <slot> <type> [;N]");
-    tdos.io.writeLine("  TDFDISK ACTIVE <dev> <slot> [;N]");
-    tdos.io.writeLine("Types: FAT12, FAT16, FAT32, AUTO, or 2-digit hex (01..FF, except EE)");
+    tdos.io.screenLine("Usage:");
+    tdos.io.screenLine("  TDFDISK                         Interactive MBR partition manager");
+    tdos.io.screenLine("  TDFDISK <dev>                   Interactive mode on disk <dev>");
+    tdos.io.screenLine("  TDFDISK LIST                    List local block devices");
+    tdos.io.screenLine("  TDFDISK PRINT <dev>             Print MBR partition table");
+    tdos.io.screenLine("  TDFDISK INIT <dev> [;N]         Write empty Microsoft MBR");
+    tdos.io.screenLine("  TDFDISK ADD <dev> <slot> <type> [size_mb] [;N]");
+    tdos.io.screenLine("  TDFDISK DEL <dev> <slot> [;N]   Delete partition slot 1..4");
+    tdos.io.screenLine("  TDFDISK TYPE <dev> <slot> <type> [;N]");
+    tdos.io.screenLine("  TDFDISK ACTIVE <dev> <slot> [;N]");
+    tdos.io.screenLine("Types: FAT12, FAT16, FAT32, AUTO, or 2-digit hex (01..FF, except EE)");
 }
 
 fn hasPrivilege() bool {
@@ -30,33 +30,33 @@ fn hasPrivilege() bool {
 
 fn printDiskIoErr(rc: u8) void {
     switch (rc) {
-        tdos.tdos.DISKIO_BUSY => tdos.io.writeLine("Disk is in use by an open file"),
-        tdos.tdos.DISKIO_RO => tdos.io.writeLine("Disk is read-only"),
-        tdos.tdos.DISKIO_NOPERM => tdos.io.writeLine("Privileged logon required"),
-        tdos.tdos.DISKIO_IOERR => tdos.io.writeLine("Disk I/O error"),
-        else => tdos.io.writeLine("Disk operation failed"),
+        tdos.tdos.DISKIO_BUSY => tdos.io.screenLine("Disk is in use by an open file"),
+        tdos.tdos.DISKIO_RO => tdos.io.screenLine("Disk is read-only"),
+        tdos.tdos.DISKIO_NOPERM => tdos.io.screenLine("Privileged logon required"),
+        tdos.tdos.DISKIO_IOERR => tdos.io.screenLine("Disk I/O error"),
+        else => tdos.io.screenLine("Disk operation failed"),
     }
 }
 
 fn promptConfirm(msg: []const u8, skip_confirm: bool) bool {
     if (skip_confirm) return true;
-    tdos.io.writeStr(msg);
+    tdos.io.writeScreen(msg);
     while (true) {
         const ch: u8 = @truncate(tdos.sys.ecall(6, 0xFD, 0, 0));
         switch (ch) {
             'Y', 'y' => {
-                tdos.io.writeStr("Y\r\n");
+                tdos.io.writeScreen("Y\r\n");
                 return true;
             },
             'N', 'n', '\r', '\n' => {
-                tdos.io.writeStr("N\r\n");
+                tdos.io.writeScreen("N\r\n");
                 return false;
             },
             0x03 => {
-                tdos.io.writeStr("^C\r\n");
+                tdos.io.writeScreen("^C\r\n");
                 tdos.sys.exit();
             },
-            else => tdos.io.writeByte(0x07),
+            else => tdos.io.writeScreen("\x07"),
         }
     }
 }
@@ -128,7 +128,7 @@ fn cmdList() usize {
     var count: u16 = 0;
     const rc0 = tdos.tdos.diskioDevInfo(0, &dinfo, &count);
     if (count == 0 or rc0 != tdos.tdos.DISKIO_OK) {
-        tdos.io.writeLine("No local disk devices found");
+        tdos.io.screenLine("No local disk devices found");
         return 0;
     }
     const max_devs: usize = @min(@as(usize, count), 32);
@@ -144,11 +144,11 @@ fn loadDeviceInfo(dev: u8, info: *tdos.tdos.DiskDevInfo) bool {
     var count: u16 = 0;
     const rc = tdos.tdos.diskioDevInfo(dev, info, &count);
     if (rc != tdos.tdos.DISKIO_OK) {
-        tdos.io.writeFmt("Disk {d} not found\r\n", .{dev});
+        tdos.io.screenFmt("Disk {d} not found\r\n", .{dev});
         return false;
     }
     if (info.sector_size != 512 or info.sector_count == 0) {
-        tdos.io.writeFmt("Disk {d}: unsupported geometry\r\n", .{dev});
+        tdos.io.screenFmt("Disk {d}: unsupported geometry\r\n", .{dev});
         return false;
     }
     return true;
@@ -156,11 +156,11 @@ fn loadDeviceInfo(dev: u8, info: *tdos.tdos.DiskDevInfo) bool {
 
 fn checkWritable(info: *const tdos.tdos.DiskDevInfo) bool {
     if (info.read_only != 0) {
-        tdos.io.writeLine("Disk is read-only");
+        tdos.io.screenLine("Disk is read-only");
         return false;
     }
     if (info.busy != 0) {
-        tdos.io.writeLine("Disk is in use by an open file");
+        tdos.io.screenLine("Disk is in use by an open file");
         return false;
     }
     return true;
@@ -256,7 +256,7 @@ fn writeAndFlushMbr(
 ) bool {
     var mask: u16 = 0;
     if (!lockAllDeviceDrives(dev, &mask)) {
-        tdos.io.writeLine("Disk is in use or locked by another session");
+        tdos.io.screenLine("Disk is in use or locked by another session");
         return false;
     }
     defer unlockDriveMask(mask);
@@ -277,17 +277,17 @@ fn writeAndFlushMbr(
 
 fn printValidateError(err: mbr.ValidateError) void {
     switch (err) {
-        error.TooManyActive => tdos.io.writeLine("Error: multiple active partitions"),
-        error.InvalidStatus => tdos.io.writeLine("Error: invalid partition status byte"),
-        error.GptNotSupported => tdos.io.writeLine("GPT protective MBR (type 0xEE) not supported"),
-        error.InvalidBounds => tdos.io.writeLine("Error: partition exceeds disk bounds"),
-        error.OverlappingPartitions => tdos.io.writeLine("Error: partitions overlap"),
+        error.TooManyActive => tdos.io.screenLine("Error: multiple active partitions"),
+        error.InvalidStatus => tdos.io.screenLine("Error: invalid partition status byte"),
+        error.GptNotSupported => tdos.io.screenLine("GPT protective MBR (type 0xEE) not supported"),
+        error.InvalidBounds => tdos.io.screenLine("Error: partition exceeds disk bounds"),
+        error.OverlappingPartitions => tdos.io.screenLine("Error: partitions overlap"),
     }
 }
 
 fn cmdInit(dev: u8, opt_n: bool) usize {
     if (!hasPrivilege()) {
-        tdos.io.writeLine("TDFDISK requires privileged logon");
+        tdos.io.screenLine("TDFDISK requires privileged logon");
         return 1;
     }
     var dinfo: tdos.tdos.DiskDevInfo = .{};
@@ -301,18 +301,18 @@ fn cmdInit(dev: u8, opt_n: bool) usize {
         return 1;
     }
     if (mbr.isGptProtective(&sec)) {
-        tdos.io.writeLine("GPT protective MBR (type 0xEE) detected; refusing to overwrite");
+        tdos.io.screenLine("GPT protective MBR (type 0xEE) detected; refusing to overwrite");
         return 1;
     }
 
     if (!opt_n and mbr.looksLikeFatVbr(&sec)) {
-        tdos.io.writeFmt("WARNING: Disk {d} holds a FAT volume; all its files will be lost!\r\n", .{dev});
+        tdos.io.screenFmt("WARNING: Disk {d} holds a FAT volume; all its files will be lost!\r\n", .{dev});
     }
 
     var msg_buf: [80]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, "Initialize empty MBR on Disk {d} (y/N)? ", .{dev}) catch "Initialize MBR (y/N)? ";
     if (!promptConfirm(msg, opt_n)) {
-        tdos.io.writeLine("Cancelled");
+        tdos.io.screenLine("Cancelled");
         return 1;
     }
 
@@ -325,7 +325,7 @@ fn cmdInit(dev: u8, opt_n: bool) usize {
 
 fn cmdAdd(dev: u8, slot: usize, spec: TypeSpec, size_mb: u64, opt_n: bool) usize {
     if (!hasPrivilege()) {
-        tdos.io.writeLine("TDFDISK requires privileged logon");
+        tdos.io.screenLine("TDFDISK requires privileged logon");
         return 1;
     }
     var dinfo: tdos.tdos.DiskDevInfo = .{};
@@ -339,11 +339,11 @@ fn cmdAdd(dev: u8, slot: usize, spec: TypeSpec, size_mb: u64, opt_n: bool) usize
         return 1;
     }
     if (mbr.isGptProtective(&sec)) {
-        tdos.io.writeLine("GPT protective MBR (type 0xEE) detected; refusing to modify");
+        tdos.io.screenLine("GPT protective MBR (type 0xEE) detected; refusing to modify");
         return 1;
     }
     if (mbr.looksLikeFatVbr(&sec)) {
-        tdos.io.writeFmt(
+        tdos.io.screenFmt(
             "Disk {d} holds a FAT volume without a partition table. Run TDFDISK INIT {d} first to erase it.\r\n",
             .{ dev, dev },
         );
@@ -361,16 +361,16 @@ fn cmdAdd(dev: u8, slot: usize, spec: TypeSpec, size_mb: u64, opt_n: bool) usize
     }
 
     if (entries[slot].part_type != mbr.TYPE_EMPTY) {
-        tdos.io.writeFmt("Partition slot {d} is already in use\r\n", .{slot + 1});
+        tdos.io.screenFmt("Partition slot {d} is already in use\r\n", .{slot + 1});
         return 1;
     }
 
     const req_sectors: u64 = std.math.mul(u64, size_mb, 2048) catch {
-        tdos.io.writeLine("Requested size too large");
+        tdos.io.screenLine("Requested size too large");
         return 1;
     };
     const gap = mbr.findFreeGap(&entries, dinfo.sector_count, req_sectors) orelse {
-        tdos.io.writeLine("No contiguous free space available");
+        tdos.io.screenLine("No contiguous free space available");
         return 1;
     };
 
@@ -395,7 +395,7 @@ fn cmdAdd(dev: u8, slot: usize, spec: TypeSpec, size_mb: u64, opt_n: bool) usize
         .{ slot + 1, ptype, mbr.typeName(ptype), mb, gap.start_lba, dev },
     ) catch "Add partition (y/N)? ";
     if (!promptConfirm(msg, opt_n)) {
-        tdos.io.writeLine("Cancelled");
+        tdos.io.screenLine("Cancelled");
         return 1;
     }
 
@@ -414,11 +414,11 @@ fn loadValidMbrForEdit(dev: u8, dinfo: *tdos.tdos.DiskDevInfo, sec: *[512]u8, en
         return false;
     }
     if (mbr.isGptProtective(sec)) {
-        tdos.io.writeLine("GPT protective MBR (type 0xEE) detected; refusing to modify");
+        tdos.io.screenLine("GPT protective MBR (type 0xEE) detected; refusing to modify");
         return false;
     }
     if (!mbr.isValidMbr(sec)) {
-        tdos.io.writeLine("No valid MBR partition table on disk");
+        tdos.io.screenLine("No valid MBR partition table on disk");
         return false;
     }
     entries.* = mbr.parseEntries(sec);
@@ -429,7 +429,7 @@ fn loadValidMbrForEdit(dev: u8, dinfo: *tdos.tdos.DiskDevInfo, sec: *[512]u8, en
 
 fn cmdDel(dev: u8, slot: usize, opt_n: bool) usize {
     if (!hasPrivilege()) {
-        tdos.io.writeLine("TDFDISK requires privileged logon");
+        tdos.io.screenLine("TDFDISK requires privileged logon");
         return 1;
     }
     var dinfo: tdos.tdos.DiskDevInfo = .{};
@@ -439,14 +439,14 @@ fn cmdDel(dev: u8, slot: usize, opt_n: bool) usize {
     if (!loadValidMbrForEdit(dev, &dinfo, &sec, &entries, &sig)) return 1;
 
     if (entries[slot].part_type == mbr.TYPE_EMPTY) {
-        tdos.io.writeFmt("Partition slot {d} is already empty\r\n", .{slot + 1});
+        tdos.io.screenFmt("Partition slot {d} is already empty\r\n", .{slot + 1});
         return 1;
     }
 
     var msg_buf: [80]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, "Delete partition {d} on Disk {d} (y/N)? ", .{ slot + 1, dev }) catch "Delete partition (y/N)? ";
     if (!promptConfirm(msg, opt_n)) {
-        tdos.io.writeLine("Cancelled");
+        tdos.io.screenLine("Cancelled");
         return 1;
     }
 
@@ -458,7 +458,7 @@ fn cmdDel(dev: u8, slot: usize, opt_n: bool) usize {
 
 fn cmdType(dev: u8, slot: usize, spec: TypeSpec, opt_n: bool) usize {
     if (!hasPrivilege()) {
-        tdos.io.writeLine("TDFDISK requires privileged logon");
+        tdos.io.screenLine("TDFDISK requires privileged logon");
         return 1;
     }
     var dinfo: tdos.tdos.DiskDevInfo = .{};
@@ -468,7 +468,7 @@ fn cmdType(dev: u8, slot: usize, spec: TypeSpec, opt_n: bool) usize {
     if (!loadValidMbrForEdit(dev, &dinfo, &sec, &entries, &sig)) return 1;
 
     if (entries[slot].part_type == mbr.TYPE_EMPTY) {
-        tdos.io.writeFmt("Partition slot {d} is empty\r\n", .{slot + 1});
+        tdos.io.screenFmt("Partition slot {d} is empty\r\n", .{slot + 1});
         return 1;
     }
 
@@ -480,7 +480,7 @@ fn cmdType(dev: u8, slot: usize, spec: TypeSpec, opt_n: bool) usize {
         .{ slot + 1, new_type, mbr.typeName(new_type), dev },
     ) catch "Change partition type (y/N)? ";
     if (!promptConfirm(msg, opt_n)) {
-        tdos.io.writeLine("Cancelled");
+        tdos.io.screenLine("Cancelled");
         return 1;
     }
 
@@ -496,7 +496,7 @@ fn cmdType(dev: u8, slot: usize, spec: TypeSpec, opt_n: bool) usize {
 
 fn cmdActive(dev: u8, slot: usize, opt_n: bool) usize {
     if (!hasPrivilege()) {
-        tdos.io.writeLine("TDFDISK requires privileged logon");
+        tdos.io.screenLine("TDFDISK requires privileged logon");
         return 1;
     }
     var dinfo: tdos.tdos.DiskDevInfo = .{};
@@ -506,14 +506,14 @@ fn cmdActive(dev: u8, slot: usize, opt_n: bool) usize {
     if (!loadValidMbrForEdit(dev, &dinfo, &sec, &entries, &sig)) return 1;
 
     if (!mbr.setActive(&entries, slot)) {
-        tdos.io.writeFmt("Partition slot {d} is empty\r\n", .{slot + 1});
+        tdos.io.screenFmt("Partition slot {d} is empty\r\n", .{slot + 1});
         return 1;
     }
 
     var msg_buf: [80]u8 = undefined;
     const msg = std.fmt.bufPrint(&msg_buf, "Set partition {d} active on Disk {d} (y/N)? ", .{ slot + 1, dev }) catch "Set active (y/N)? ";
     if (!promptConfirm(msg, opt_n)) {
-        tdos.io.writeLine("Cancelled");
+        tdos.io.screenLine("Cancelled");
         return 1;
     }
 
@@ -546,7 +546,7 @@ fn loadInteractiveDisk(dev: u8, st: *InteractiveState) bool {
         return false;
     }
     if (mbr.isGptProtective(&sec)) {
-        tdos.io.writeLine("GPT protective MBR (type 0xEE) detected; refusing to edit");
+        tdos.io.screenLine("GPT protective MBR (type 0xEE) detected; refusing to edit");
         return false;
     }
 
@@ -565,12 +565,12 @@ fn loadInteractiveDisk(dev: u8, st: *InteractiveState) bool {
         st.sig = generateDiskSig(dev);
         st.preserve_boot = false;
         if (st.holds_fat_vbr) {
-            tdos.io.writeFmt(
+            tdos.io.screenFmt(
                 "WARNING: Disk {d} holds a FAT volume without a partition table.\r\nWriting a partition table will erase all its files!\r\n",
                 .{dev},
             );
         } else {
-            tdos.io.writeLine("No valid MBR found; editing empty MBR table in memory.");
+            tdos.io.screenLine("No valid MBR found; editing empty MBR table in memory.");
         }
     }
     return true;
@@ -581,7 +581,7 @@ fn selectDiskInteractive(st: *InteractiveState) bool {
     var count: u16 = 0;
     const rc0 = tdos.tdos.diskioDevInfo(0, &dinfo, &count);
     if (count == 0 or rc0 != tdos.tdos.DISKIO_OK) {
-        tdos.io.writeLine("No local disk devices found");
+        tdos.io.screenLine("No local disk devices found");
         return false;
     }
     const max_devs: usize = @min(@as(usize, count), 32);
@@ -596,7 +596,7 @@ fn selectDiskInteractive(st: *InteractiveState) bool {
         const line = tdos.io.readPromptLine("Select disk number (or Q to quit): ", &line_buf) orelse continue;
         if (std.ascii.eqlIgnoreCase(line, "Q") or std.ascii.eqlIgnoreCase(line, "QUIT")) return false;
         const dev = parseDevNum(line) orelse {
-            tdos.io.writeLine("Invalid disk number");
+            tdos.io.screenLine("Invalid disk number");
             continue;
         };
         if (loadInteractiveDisk(dev, st)) return true;
@@ -606,7 +606,7 @@ fn selectDiskInteractive(st: *InteractiveState) bool {
 fn promptSlot(line_buf: *[130]u8) ?usize {
     const s = tdos.io.readPromptLine("Partition slot (1-4): ", line_buf) orelse return null;
     const slot = parseSlotNum(s) orelse {
-        tdos.io.writeLine("Invalid slot (must be 1..4)");
+        tdos.io.screenLine("Invalid slot (must be 1..4)");
         return null;
     };
     return slot;
@@ -638,27 +638,27 @@ fn runInteractive(initial_dev: ?u8) usize {
             'N' => {
                 const slot = promptSlot(&line_buf) orelse continue;
                 if (st.entries[slot].part_type != mbr.TYPE_EMPTY) {
-                    tdos.io.writeFmt("Partition slot {d} is already in use\r\n", .{slot + 1});
+                    tdos.io.screenFmt("Partition slot {d} is already in use\r\n", .{slot + 1});
                     continue;
                 }
                 const sz_str = tdos.io.readPromptLine("Size in MB (0 or Enter for max): ", &line_buf);
                 const size_mb: u64 = if (sz_str) |s| (std.fmt.parseInt(u64, s, 10) catch {
-                    tdos.io.writeLine("Invalid size");
+                    tdos.io.screenLine("Invalid size");
                     continue;
                 }) else 0;
 
                 const req_sectors = std.math.mul(u64, size_mb, 2048) catch {
-                    tdos.io.writeLine("Requested size too large");
+                    tdos.io.screenLine("Requested size too large");
                     continue;
                 };
                 const gap = mbr.findFreeGap(&st.entries, st.dinfo.sector_count, req_sectors) orelse {
-                    tdos.io.writeLine("No contiguous free space available");
+                    tdos.io.screenLine("No contiguous free space available");
                     continue;
                 };
 
                 const t_str = tdos.io.readPromptLine("Type (AUTO, FAT12, FAT16, FAT32, or hex) [AUTO]: ", &line_buf) orelse "AUTO";
                 const spec = parseTypeSpec(t_str) orelse {
-                    tdos.io.writeLine("Invalid partition type");
+                    tdos.io.screenLine("Invalid partition type");
                     continue;
                 };
                 const ptype = resolveTypeSpec(spec, gap.sector_count, gap.start_lba);
@@ -687,7 +687,7 @@ fn runInteractive(initial_dev: ?u8) usize {
             'D' => {
                 const slot = promptSlot(&line_buf) orelse continue;
                 if (st.entries[slot].part_type == mbr.TYPE_EMPTY) {
-                    tdos.io.writeFmt("Partition slot {d} is already empty\r\n", .{slot + 1});
+                    tdos.io.screenFmt("Partition slot {d} is already empty\r\n", .{slot + 1});
                     continue;
                 }
                 st.entries[slot] = .{};
@@ -697,12 +697,12 @@ fn runInteractive(initial_dev: ?u8) usize {
             'T' => {
                 const slot = promptSlot(&line_buf) orelse continue;
                 if (st.entries[slot].part_type == mbr.TYPE_EMPTY) {
-                    tdos.io.writeFmt("Partition slot {d} is empty\r\n", .{slot + 1});
+                    tdos.io.screenFmt("Partition slot {d} is empty\r\n", .{slot + 1});
                     continue;
                 }
                 const t_str = tdos.io.readPromptLine("Type (AUTO, FAT12, FAT16, FAT32, or hex): ", &line_buf) orelse continue;
                 const spec = parseTypeSpec(t_str) orelse {
-                    tdos.io.writeLine("Invalid partition type");
+                    tdos.io.screenLine("Invalid partition type");
                     continue;
                 };
                 const new_type = resolveTypeSpec(spec, st.entries[slot].sector_count, st.entries[slot].start_lba);
@@ -717,7 +717,7 @@ fn runInteractive(initial_dev: ?u8) usize {
             'A' => {
                 const slot = promptSlot(&line_buf) orelse continue;
                 if (!mbr.setActive(&st.entries, slot)) {
-                    tdos.io.writeFmt("Partition slot {d} is empty\r\n", .{slot + 1});
+                    tdos.io.screenFmt("Partition slot {d} is empty\r\n", .{slot + 1});
                     continue;
                 }
                 st.dirty = true;
@@ -725,7 +725,7 @@ fn runInteractive(initial_dev: ?u8) usize {
             },
             'W' => {
                 if (!hasPrivilege()) {
-                    tdos.io.writeLine("TDFDISK requires privileged logon");
+                    tdos.io.screenLine("TDFDISK requires privileged logon");
                     continue;
                 }
                 if (!checkWritable(&st.dinfo)) continue;
@@ -734,7 +734,7 @@ fn runInteractive(initial_dev: ?u8) usize {
                     continue;
                 };
                 if (st.holds_fat_vbr) {
-                    tdos.io.writeFmt("WARNING: Disk {d} holds a FAT volume; all its files will be lost!\r\n", .{st.dev});
+                    tdos.io.screenFmt("WARNING: Disk {d} holds a FAT volume; all its files will be lost!\r\n", .{st.dev});
                 }
                 var msg_buf: [80]u8 = undefined;
                 const msg = std.fmt.bufPrint(&msg_buf, "Write MBR to Disk {d} (y/N)? ", .{st.dev}) catch "Write MBR (y/N)? ";
@@ -761,7 +761,7 @@ fn runInteractive(initial_dev: ?u8) usize {
                 return 0;
             },
             else => {
-                tdos.io.writeLine("Commands: N)ew D)elete T)ype A)ctive P)rint W)rite S)elect Q)uit");
+                tdos.io.screenLine("Commands: N)ew D)elete T)ype A)ctive P)rint W)rite S)elect Q)uit");
             },
         }
     }
@@ -806,7 +806,7 @@ fn runMain() usize {
 
     const parsed = parseCliTail(tail) catch |err| {
         switch (err) {
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
             error.TooManyArgs => printUsage(),
         }
         return 1;
@@ -818,7 +818,7 @@ fn runMain() usize {
     }
 
     if (tdos.tdos.diskioLookup() == null) {
-        tdos.io.writeLine("No local disk driver (DISKIO unavailable)");
+        tdos.io.screenLine("No local disk driver (DISKIO unavailable)");
         return 1;
     }
 
@@ -841,7 +841,7 @@ fn runMain() usize {
             return 1;
         }
         const dev = parseDevNum(parsed.args[1]) orelse {
-            tdos.io.writeLine("Invalid disk number");
+            tdos.io.screenLine("Invalid disk number");
             return 1;
         };
         return cmdPrint(dev);
@@ -853,7 +853,7 @@ fn runMain() usize {
             return 1;
         }
         const dev = parseDevNum(parsed.args[1]) orelse {
-            tdos.io.writeLine("Invalid disk number");
+            tdos.io.screenLine("Invalid disk number");
             return 1;
         };
         return cmdInit(dev, parsed.opt_n);
@@ -865,19 +865,19 @@ fn runMain() usize {
             return 1;
         }
         const dev = parseDevNum(parsed.args[1]) orelse {
-            tdos.io.writeLine("Invalid disk number");
+            tdos.io.screenLine("Invalid disk number");
             return 1;
         };
         const slot = parseSlotNum(parsed.args[2]) orelse {
-            tdos.io.writeLine("Invalid slot (must be 1..4)");
+            tdos.io.screenLine("Invalid slot (must be 1..4)");
             return 1;
         };
         const spec = parseTypeSpec(parsed.args[3]) orelse {
-            tdos.io.writeLine("Invalid partition type");
+            tdos.io.screenLine("Invalid partition type");
             return 1;
         };
         const size_mb: u64 = if (parsed.argc == 5) (std.fmt.parseInt(u64, parsed.args[4], 10) catch {
-            tdos.io.writeLine("Invalid size_mb");
+            tdos.io.screenLine("Invalid size_mb");
             return 1;
         }) else 0;
         return cmdAdd(dev, slot, spec, size_mb, parsed.opt_n);
@@ -889,11 +889,11 @@ fn runMain() usize {
             return 1;
         }
         const dev = parseDevNum(parsed.args[1]) orelse {
-            tdos.io.writeLine("Invalid disk number");
+            tdos.io.screenLine("Invalid disk number");
             return 1;
         };
         const slot = parseSlotNum(parsed.args[2]) orelse {
-            tdos.io.writeLine("Invalid slot (must be 1..4)");
+            tdos.io.screenLine("Invalid slot (must be 1..4)");
             return 1;
         };
         return cmdDel(dev, slot, parsed.opt_n);
@@ -905,15 +905,15 @@ fn runMain() usize {
             return 1;
         }
         const dev = parseDevNum(parsed.args[1]) orelse {
-            tdos.io.writeLine("Invalid disk number");
+            tdos.io.screenLine("Invalid disk number");
             return 1;
         };
         const slot = parseSlotNum(parsed.args[2]) orelse {
-            tdos.io.writeLine("Invalid slot (must be 1..4)");
+            tdos.io.screenLine("Invalid slot (must be 1..4)");
             return 1;
         };
         const spec = parseTypeSpec(parsed.args[3]) orelse {
-            tdos.io.writeLine("Invalid partition type");
+            tdos.io.screenLine("Invalid partition type");
             return 1;
         };
         return cmdType(dev, slot, spec, parsed.opt_n);
@@ -925,11 +925,11 @@ fn runMain() usize {
             return 1;
         }
         const dev = parseDevNum(parsed.args[1]) orelse {
-            tdos.io.writeLine("Invalid disk number");
+            tdos.io.screenLine("Invalid disk number");
             return 1;
         };
         const slot = parseSlotNum(parsed.args[2]) orelse {
-            tdos.io.writeLine("Invalid slot (must be 1..4)");
+            tdos.io.screenLine("Invalid slot (must be 1..4)");
             return 1;
         };
         return cmdActive(dev, slot, parsed.opt_n);

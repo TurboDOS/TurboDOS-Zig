@@ -392,27 +392,27 @@ fn readLine(out: []u8) []const u8 {
     _ = tdos.sys.cReadStr(&rbuf);
     const n: usize = @min(@as(usize, rbuf[1]), out.len);
     @memcpy(out[0..n], rbuf[2 .. 2 + n]);
-    tdos.io.writeStr("\r\n");
+    tdos.io.writeScreen("\r\n");
     return trimAscii(out[0..n]);
 }
 
 fn promptYesNo(prompt: []const u8) bool {
-    tdos.io.writeStr(prompt);
+    tdos.io.writeScreen(prompt);
     var buf: [32]u8 = undefined;
     const line = readLine(&buf);
     return line.len > 0 and (line[0] == 'Y' or line[0] == 'y');
 }
 
 fn reportInUseCluster(clus: u32) void {
-    tdos.io.writeFmt("Cluster {d} is in use by a file or directory (left unchanged)\r\n", .{clus});
+    tdos.io.screenFmt("Cluster {d} is in use by a file or directory (left unchanged)\r\n", .{clus});
 }
 
 fn printUsage() void {
-    tdos.io.writeLine("Usage: VERIFY d: {;R} {;N}");
-    tdos.io.writeLine("  Scans every sector of local drive d: and optionally marks free bad");
-    tdos.io.writeLine("  FAT clusters with the Microsoft BAD cluster marker.");
-    tdos.io.writeLine("  ;R  Repeat continuously until Ctrl-C");
-    tdos.io.writeLine("  ;N  Skip initial <CR> prompt");
+    tdos.io.screenLine("Usage: VERIFY d: {;R} {;N}");
+    tdos.io.screenLine("  Scans every sector of local drive d: and optionally marks free bad");
+    tdos.io.screenLine("  FAT clusters with the Microsoft BAD cluster marker.");
+    tdos.io.screenLine("  ;R  Repeat continuously until Ctrl-C");
+    tdos.io.screenLine("  ;N  Skip initial <CR> prompt");
 }
 
 const MAX_BAD_CLUSTERS: usize = 2048;
@@ -469,33 +469,33 @@ fn verifyOnce(opts: *const CliOpts) usize {
 
     var dinfo: tdos.tdos.LocalDriveInfo = .{};
     if (tdos.tdos.diskioDriveInfo(opts.drv, &dinfo) != tdos.tdos.DISKIO_OK) {
-        tdos.io.writeFmt("Drive {c}: is not a local disk drive\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: is not a local disk drive\r\n", .{drv_ch});
         return 1;
     }
     if (!opts.opt_n) {
-        tdos.io.writeFmt("Insert disk to be verified in drive {c}\r\n", .{drv_ch});
-        tdos.io.writeStr("Enter <CR> to begin verifying: ");
+        tdos.io.screenFmt("Insert disk to be verified in drive {c}\r\n", .{drv_ch});
+        tdos.io.writeScreen("Enter <CR> to begin verifying: ");
         var dummy: [32]u8 = undefined;
         _ = readLine(&dummy);
     }
 
     if (tdos.tdos.tdosLockDrive(opts.drv, true) != 0) {
-        tdos.io.writeLine("Unable to lockout verify drive");
+        tdos.io.screenLine("Unable to lockout verify drive");
         return 1;
     }
     defer _ = tdos.tdos.tdosLockDrive(opts.drv, false);
 
     // The disk that is in the drive now: another one can have been put in at the prompt.
     if (tdos.tdos.diskioDriveInfo(opts.drv, &dinfo) != tdos.tdos.DISKIO_OK) {
-        tdos.io.writeLine("Verify drive not ready");
+        tdos.io.screenLine("Verify drive not ready");
         return 1;
     }
     if (dinfo.dev_sectors == 0) {
-        tdos.io.writeLine("Verify drive not ready");
+        tdos.io.screenLine("Verify drive not ready");
         return 1;
     }
     if (dinfo.sector_size != 512) {
-        tdos.io.writeFmt("Drive {c}: unsupported sector size ({d})\r\n", .{ drv_ch, dinfo.sector_size });
+        tdos.io.screenFmt("Drive {c}: unsupported sector size ({d})\r\n", .{ drv_ch, dinfo.sector_size });
         return 1;
     }
 
@@ -504,17 +504,17 @@ fn verifyOnce(opts: *const CliOpts) usize {
 
     var lba0: [512]u8 = undefined;
     if (tdos.tdos.diskioReadSectors(dinfo.dev_idx, 0, &lba0) != tdos.tdos.DISKIO_OK) {
-        tdos.io.writeLine("Bad directory block");
-        tdos.io.writeLine("Verify completed - unable to read sector 0");
+        tdos.io.screenLine("Bad directory block");
+        tdos.io.screenLine("Verify completed - unable to read sector 0");
         return 1;
     }
     if (mbr.isGptProtective(&lba0)) {
-        tdos.io.writeLine("GPT partition table detected; only MBR and superfloppy volumes are supported");
+        tdos.io.screenLine("GPT partition table detected; only MBR and superfloppy volumes are supported");
         return 1;
     }
 
     const span = resolveDriveSpan(&dinfo, &lba0) orelse {
-        tdos.io.writeLine("Verify drive not ready");
+        tdos.io.screenLine("Verify drive not ready");
         return 1;
     };
 
@@ -544,7 +544,7 @@ fn verifyOnce(opts: *const CliOpts) usize {
         if (rc != tdos.tdos.DISKIO_OK) {
             // A disk that was taken out has no bad blocks.
             if (diskGone(opts.drv, &dinfo)) {
-                tdos.io.writeLine("\r\nVerify drive not ready");
+                tdos.io.screenLine("\r\nVerify drive not ready");
                 return 1;
             }
             // Isolate exact bad sector(s) inside the failed batch.
@@ -579,15 +579,15 @@ fn verifyOnce(opts: *const CliOpts) usize {
         done += chunk_secs;
         const pct: u64 = (done * 100) / total_secs;
         if (pct < 100 and (last_pct > 100 or pct >= last_pct + 5)) {
-            tdos.io.writeFmt("\rVerifying... {d}%", .{pct});
+            tdos.io.screenFmt("\rVerifying... {d}%", .{pct});
             last_pct = pct;
         }
     }
 
-    tdos.io.writeStr("\rVerifying... 100%\r\n");
+    tdos.io.writeScreen("\rVerifying... 100%\r\n");
 
     if (excessive) {
-        tdos.io.writeLine("Excessive bad blocks");
+        tdos.io.screenLine("Excessive bad blocks");
         return 1;
     }
 
@@ -611,7 +611,7 @@ fn verifyOnce(opts: *const CliOpts) usize {
     });
 
     const bpb = maybe_bpb orelse {
-        tdos.io.writeLine("Not a FAT volume; cannot mark bad clusters in FAT");
+        tdos.io.screenLine("Not a FAT volume; cannot mark bad clusters in FAT");
         return 1;
     };
 
@@ -620,7 +620,7 @@ fn verifyOnce(opts: *const CliOpts) usize {
     }
 
     if (dinfo.hw_ro != 0 or dinfo.sw_ro != 0) {
-        tdos.io.writeFmt("Drive {c}: is read-only; cannot mark bad clusters\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: is read-only; cannot mark bad clusters\r\n", .{drv_ch});
         return 1;
     }
 
@@ -639,13 +639,13 @@ fn verifyOnce(opts: *const CliOpts) usize {
     const summary = markBadClusters(sector_io, &bpb, bad_clusters[0..bad_cluster_count], reportInUseCluster);
     if (summary.marked > 0) {
         if (tdos.tdos.diskioFlushDrive(opts.drv) != tdos.tdos.DISKIO_OK) {
-            tdos.io.writeLine("Error marking bad blocks");
+            tdos.io.screenLine("Error marking bad blocks");
             return 1;
         }
     }
 
     if (summary.io_errors > 0) {
-        tdos.io.writeLine("Error marking bad blocks");
+        tdos.io.screenLine("Error marking bad blocks");
     }
     tdos.io.writeFmt("Marked {d} free bad cluster(s) as BAD in {s} FAT", .{
         summary.marked,
@@ -671,20 +671,20 @@ fn runMain() usize {
                 printUsage();
                 return 0;
             },
-            error.NoDrive => tdos.io.writeLine("No verify drive specified"),
-            error.InvalidDrive => tdos.io.writeLine("Invalid drive"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
+            error.NoDrive => tdos.io.screenLine("No verify drive specified"),
+            error.InvalidDrive => tdos.io.screenLine("Invalid drive"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
         }
         return 1;
     };
 
     if (!hasPrivilege()) {
-        tdos.io.writeLine("Non-privileged user");
+        tdos.io.screenLine("Non-privileged user");
         return 1;
     }
 
     if (tdos.tdos.diskioLookup() == null) {
-        tdos.io.writeLine("Verify drive not ready");
+        tdos.io.screenLine("Verify drive not ready");
         return 1;
     }
 

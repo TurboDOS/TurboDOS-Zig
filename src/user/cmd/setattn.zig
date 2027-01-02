@@ -28,7 +28,7 @@ export fn main() callconv(.c) usize {
 
     var st: tdos.tdos.ConCtlStatus = .{};
     if (tdos.tdos.conctlGetStatus(&st) != 0) {
-        tdos.io.writeLine("CONCTL module unavailable");
+        tdos.io.screenLine("CONCTL module unavailable");
         return 1;
     }
 
@@ -38,17 +38,17 @@ export fn main() callconv(.c) usize {
     };
 
     if (tdos.args.nextToken(&rest) != null) {
-        tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
+        tdos.io.screenLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
         return 1;
     }
 
     if (tok.len >= 3 and (std.mem.startsWith(u8, tok, "0x") or std.mem.startsWith(u8, tok, "0X"))) {
         const ch = std.fmt.parseInt(u8, tok[2..], 16) catch {
-            tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
+            tdos.io.screenLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
             return 1;
         };
         if (tdos.tdos.conctlSetAttentionChar(ch) != 0) {
-            tdos.io.writeLine("Failed to update attention character");
+            tdos.io.screenLine("Failed to update attention character");
             return 1;
         }
     } else {
@@ -63,18 +63,18 @@ export fn main() callconv(.c) usize {
             mode.atn_enable = false;
             mode.raw_8bit = true;
         } else {
-            tdos.io.writeLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
+            tdos.io.screenLine("Usage: SETATTN [ON | OFF | RAW | 0xXX]");
             return 1;
         }
 
         if (tdos.tdos.conctlSetSessionMode(mode) != 0) {
-            tdos.io.writeLine("Failed to update session console mode");
+            tdos.io.screenLine("Failed to update session console mode");
             return 1;
         }
     }
 
     if (tdos.tdos.conctlGetStatus(&st) != 0) {
-        tdos.io.writeLine("CONCTL status query failed");
+        tdos.io.screenLine("CONCTL status query failed");
         return 1;
     }
     printStatus(&st);

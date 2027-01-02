@@ -321,17 +321,17 @@ export fn main() callconv(.c) usize {
 
     var parsed = parseDoTail(tail) catch |err| {
         switch (err) {
-            error.MissingFilename => tdos.io.writeLine("Usage: DO [d:]filename {arg1 arg2 ...}"),
-            error.InvalidDrive => tdos.io.writeLine("Invalid drive"),
-            error.InvalidFilename => tdos.io.writeLine("Invalid filename"),
-            error.TooManyArgs => tdos.io.writeLine("Too many arguments"),
+            error.MissingFilename => tdos.io.screenLine("Usage: DO [d:]filename {arg1 arg2 ...}"),
+            error.InvalidDrive => tdos.io.screenLine("Invalid drive"),
+            error.InvalidFilename => tdos.io.screenLine("Invalid filename"),
+            error.TooManyArgs => tdos.io.screenLine("Too many arguments"),
         }
         return 1;
     };
 
     if (parsed.arg_count == 0) {
         if (tdos.sys.tdosActivateDo(&parsed.fcb) != 0) {
-            tdos.io.writeLine("Unable to activate DO file");
+            tdos.io.screenLine("Unable to activate DO file");
             return 1;
         }
         return 0;
@@ -354,7 +354,7 @@ export fn main() callconv(.c) usize {
         src_fcb[32] = 0;
         src_fcb[6] |= 0x80;
         if (tdos.sys.fOpen(&src_fcb) != 0) {
-            tdos.io.writeLine("Unable to activate DO file");
+            tdos.io.screenLine("Unable to activate DO file");
             return 1;
         }
     }
@@ -380,7 +380,7 @@ export fn main() callconv(.c) usize {
     if (tdos.sys.tdosMakeLen(&tmp_fcb) == 0) {
         tmp_exact = true;
     } else if (tdos.sys.fMake(&tmp_fcb) != 0) {
-        tdos.io.writeLine("Unable to create temporary DO file");
+        tdos.io.screenLine("Unable to create temporary DO file");
         return 1;
     }
     var tmp_open = true;
@@ -409,11 +409,11 @@ export fn main() callconv(.c) usize {
     };
 
     substituteStream(&reader, &writer, parsed.args[0..parsed.arg_count], del_spec) catch {
-        tdos.io.writeLine("Unable to write temporary DO file");
+        tdos.io.screenLine("Unable to write temporary DO file");
         return 1;
     };
     writer.finish() catch {
-        tdos.io.writeLine("Unable to write temporary DO file");
+        tdos.io.screenLine("Unable to write temporary DO file");
         return 1;
     };
 
@@ -423,7 +423,7 @@ export fn main() callconv(.c) usize {
     tmp_open = false;
 
     if (tdos.sys.tdosActivateDo(&tmp_fcb) != 0) {
-        tdos.io.writeLine("Unable to activate DO file");
+        tdos.io.screenLine("Unable to activate DO file");
         return 1;
     }
 

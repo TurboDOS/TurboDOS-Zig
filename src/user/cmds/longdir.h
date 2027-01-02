@@ -22,6 +22,10 @@ u16 longrows(void);
 #define CWD (longcwd() ? longcwd() : cwd)
 #define AREA (!tree || !*CWD)
 
+/* A message is on the screen, also with > in the command line */
+u8 longsay(const char *s);
+#define say longsay
+
 static void longline(const struct file *f)
 {
     u16 d = f->date, t = f->time;

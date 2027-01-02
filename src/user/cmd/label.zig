@@ -72,7 +72,7 @@ fn realGetLoginMask(_: *anyopaque) u16 {
 }
 
 fn realWriteStr(_: *anyopaque, s: []const u8) void {
-    tdos.io.writeStr(s);
+    tdos.io.writeScreen(s);
 }
 
 fn runMain() usize {

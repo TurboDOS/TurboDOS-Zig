@@ -34,14 +34,14 @@ export fn main() callconv(.c) usize {
     var buf: tdos.args.TailBuffer = undefined;
     const tail = tdos.args.readTail(&buf);
     if (tail.len == 0) {
-        tdos.io.writeLine("Usage: AUTOLOAD command {|command}...");
+        tdos.io.screenLine("Usage: AUTOLOAD command {|command}...");
         return 1;
     }
     var text: [buf.len + 2]u8 = undefined;
     for (text[0..tail.len], tail) |*to, ch| to.* = if (ch == '|') '\\' else ch;
     text[tail.len..][0..2].* = "\r\n".*;
     if (!write(text[0 .. tail.len + 2])) {
-        tdos.io.writeLine("Error creating auto load file");
+        tdos.io.screenLine("Error creating auto load file");
         return 1;
     }
     tdos.io.writeLine("Auto load file created");

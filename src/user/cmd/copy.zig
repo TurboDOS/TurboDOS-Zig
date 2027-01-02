@@ -15,7 +15,7 @@ const Both = struct {
 
 fn openSpec(folder: *Folder, spec: []const u8, use: Folder.Use) bool {
     folder.open(spec, use) catch |err| {
-        io.writeLine(switch (err) {
+        io.screenLine(switch (err) {
             error.InvalidFilename, error.NoDirectories => if (use == .files) "Invalid filename 1" else "Invalid filename 2",
             else => |e| Folder.message(e),
         });
@@ -31,23 +31,23 @@ fn copyOneFile(gpa: std.mem.Allocator, both: Both, item: *Folder.Item) error{Out
     var name_buf: [Folder.MAX_NAME]u8 = undefined;
     const name = to.targetName(item, &name_buf) catch |err| {
         switch (err) {
-            error.ShortNamesOnly => io.writeFmt("{s} not copied, drive {c} has only names of 8 and 3 characters\r\n", .{ item.name, 'A' + to.drive }),
-            error.InvalidFilename => io.writeLine("Invalid filename 2"),
+            error.ShortNamesOnly => io.screenFmt("{s} not copied, drive {c} has only names of 8 and 3 characters\r\n", .{ item.name, 'A' + to.drive }),
+            error.InvalidFilename => io.screenLine("Invalid filename 2"),
         }
         return false;
     };
     const there = to.find(gpa, name) catch |err| {
-        io.writeLine(if (err == error.InvalidFilename) "Invalid filename 2" else Folder.message(err));
+        io.screenLine(if (err == error.InvalidFilename) "Invalid filename 2" else Folder.message(err));
         return if (err == error.OutOfMemory) error.OutOfMemory else false;
     };
 
     // A long name can be typed in other capitals, or as the short name.
     if (from.same(to) and std.mem.eql(u8, item.name, if (there) |old| old.name else name)) {
-        io.writeFmt("{s} copy to same filename\r\n", .{item.name});
+        io.screenFmt("{s} copy to same filename\r\n", .{item.name});
         return false;
     }
     if (item.attr.fifo) {
-        io.writeFmt("{s} FIFO file, not copied\r\n", .{item.name});
+        io.screenFmt("{s} FIFO file, not copied\r\n", .{item.name});
         return false;
     }
     if (flags.opt_a and item.attr.archived) return true;
@@ -61,14 +61,14 @@ fn copyOneFile(gpa: std.mem.Allocator, both: Both, item: *Folder.Item) error{Out
 
     if (there) |*old| if (!old.directory and from.maybeSameFile(item, to, old, &buffer)) {
         // Nothing is deleted then, also with ;E.
-        writePath(to, old.name);
-        io.writeLine(" has the same contents, not copied");
+        io.screenFmt("{f} has the same contents, not copied\r\n", .{Shown{ .folder = to, .name = old.name }});
         return !flags.opt_e;
     };
 
+    const target: Shown = .{ .folder = to, .name = name };
     // Open the source first, before the destination is deleted.
     var file = from.openFile(item.name) catch {
-        io.writeLine("Unable to open source file");
+        io.screenLine("Unable to open source file");
         return false;
     };
     var is_open = true;
@@ -76,24 +76,22 @@ fn copyOneFile(gpa: std.mem.Allocator, both: Both, item: *Folder.Item) error{Out
 
     if (there) |old| {
         if (old.attr.read_only or old.directory) {
-            io.writeLine("Unable to create destination file");
+            io.screenLine("Unable to create destination file");
             return false;
         }
         if (flags.opt_y or !flags.opt_n and !flags.opt_r and !(from.isPattern() and both.mode == .all)) {
             Folder.goHome();
-            writePath(to, name);
-            if (!io.promptYesNo(" already exists, delete (y/n)? ")) return true;
+            if (!io.askYesNo("{f} already exists, delete (y/n)? ", .{target})) return true;
         }
         to.delete(name) catch {
-            io.writeLine("Unable to create destination file");
+            io.screenLine("Unable to create destination file");
             return false;
         };
-        writePath(to, name);
-        io.writeLine(" already exists, deleted");
+        io.writeFmt("{f} already exists, deleted\r\n", .{target});
     }
 
     to.copyFrom(&file, name, &buffer) catch |err| {
-        io.writeLine(switch (err) {
+        io.screenLine(switch (err) {
             error.NotCreated => "Unable to create destination file",
             error.ReadError => "Unable to read source file",
             error.WriteError => "Unable to write destination file",
@@ -105,42 +103,44 @@ fn copyOneFile(gpa: std.mem.Allocator, both: Both, item: *Folder.Item) error{Out
     to.keepDate(name, item);
     is_open = false;
     file.close() catch {
-        io.writeLine("Unable to close source file");
+        io.screenLine("Unable to close source file");
         return false;
     };
-    writePath(from, item.name);
-    io.writeStr(" copied to ");
-    writePath(to, name);
-    io.writeStr("\r\n");
+    const source: Shown = .{ .folder = from, .name = item.name };
+    io.writeFmt("{f} copied to {f}\r\n", .{ source, target });
 
     if (flags.opt_a) {
         var attr = item.attr;
         attr.archived = true;
         from.setAttributes(item, attr) catch {
-            io.writeLine("Unable to set attributes on source file");
+            io.screenLine("Unable to set attributes on source file");
             return false;
         };
     }
     if (flags.opt_e) {
-        writePath(from, item.name);
         if (item.attr.read_only) {
-            io.writeLine(" read-only, not deleted");
+            io.screenFmt("{f} read-only, not deleted\r\n", .{source});
             return false;
         }
         from.delete(item.name) catch {
-            io.writeLine(" not deleted");
+            io.screenFmt("{f} not deleted\r\n", .{source});
             return false;
         };
-        io.writeLine(" deleted");
+        io.writeFmt("{f} deleted\r\n", .{source});
     }
     return true;
 }
 
 /// `0B:Letters/To the bank.txt`
-fn writePath(folder: *const Folder, name: []const u8) void {
-    const dir, const slash = folder.shownDir();
-    io.writeFmt("{d}{c}:{s}{s}{s}", .{ folder.user, 'A' + folder.drive, dir, slash, name });
-}
+const Shown = struct {
+    folder: *const Folder,
+    name: []const u8,
+
+    pub fn format(self: Shown, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const dir, const slash = self.folder.shownDir();
+        try w.print("{d}{c}:{s}{s}{s}", .{ self.folder.user, 'A' + self.folder.drive, dir, slash, self.name });
+    }
+};
 
 fn runCopyCore(gpa: std.mem.Allocator, src: []const u8, dst: []const u8, flags: tdos.prompt.OptionFlags) usize {
     var from: Folder = undefined;
@@ -148,15 +148,15 @@ fn runCopyCore(gpa: std.mem.Allocator, src: []const u8, dst: []const u8, flags: 
     if (!openSpec(&from, src, .files) or !openSpec(&to, dst, .target)) return 1;
 
     if (tdos.sys.drvRoVec() >> @intCast(to.drive) & 1 != 0) {
-        io.writeLine("Destination drive read-only");
+        io.screenLine("Destination drive read-only");
         return 1;
     }
     const items = from.list(gpa, .files) catch |err| {
-        io.writeLine(if (err == error.InvalidFilename) "Invalid filename 1" else Folder.message(err));
+        io.screenLine(if (err == error.InvalidFilename) "Invalid filename 1" else Folder.message(err));
         return 1;
     };
     if (items.len == 0) {
-        io.writeLine("File not found");
+        io.screenLine("File not found");
         return 1;
     }
     Folder.goHome();
@@ -195,9 +195,9 @@ fn runMain() usize {
 
     const parsed = tdos.prompt.parseArgs(tail, 2, copy_allowed) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: COPY {[d:][path/]src} {[d:][path/]dst} {;A ;E ;N ;R ;X ;Y}"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
-            error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+            error.TooManyArgs => tdos.io.screenLine("Usage: COPY {[d:][path/]src} {[d:][path/]dst} {;A ;E ;N ;R ;X ;Y}"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
+            error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
         }
         return 1;
     };
@@ -206,7 +206,7 @@ fn runMain() usize {
         return runCopy(parsed.positional[0], parsed.positional[1], parsed.flags);
     }
     if (parsed.count == 1) {
-        tdos.io.writeLine("Usage: COPY {[d:][path/]src} {[d:][path/]dst} {;A ;E ;N ;R ;X ;Y}");
+        tdos.io.screenLine("Usage: COPY {[d:][path/]src} {[d:][path/]dst} {;A ;E ;N ;R ;X ;Y}");
         return 1;
     }
 
@@ -214,14 +214,14 @@ fn runMain() usize {
     while (tdos.prompt.readInteractiveSpec(&line_buf)) |line| {
         const lp = tdos.prompt.parseArgs(line, 2, copy_allowed) catch |err| {
             switch (err) {
-                error.TooManyArgs => tdos.io.writeLine("Usage: [d:][path/]src [d:][path/]dst {;A ;E ;N ;R ;X ;Y}"),
-                error.InvalidOption => tdos.io.writeLine("Invalid option"),
-                error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+                error.TooManyArgs => tdos.io.screenLine("Usage: [d:][path/]src [d:][path/]dst {;A ;E ;N ;R ;X ;Y}"),
+                error.InvalidOption => tdos.io.screenLine("Invalid option"),
+                error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
             }
             continue;
         };
         if (lp.count != 2) {
-            tdos.io.writeLine("Usage: [d:][path/]src [d:][path/]dst {;A ;E ;N ;R ;X ;Y}");
+            tdos.io.screenLine("Usage: [d:][path/]src [d:][path/]dst {;A ;E ;N ;R ;X ;Y}");
             continue;
         }
         const merged = tdos.prompt.mergeOptions(parsed.flags, lp.flags);

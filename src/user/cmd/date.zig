@@ -13,18 +13,18 @@ fn interactiveSet(t: *tdos.tdos.TdosTime) bool {
     var line_buf: [130]u8 = undefined;
     if (tdos.io.readPromptLine("Date: ", &line_buf)) |date_str| {
         const ymd = tdos.date.parseDateStr(date_str) orelse {
-            tdos.io.writeLine("Invalid date (valid 1948..2099)");
+            tdos.io.screenLine("Invalid date (valid 1948..2099)");
             return false;
         };
         t.days = tdos.date.ymdToCpmDays(ymd.year, ymd.month, ymd.day) orelse {
-            tdos.io.writeLine("Invalid date (valid 1948..2099)");
+            tdos.io.screenLine("Invalid date (valid 1948..2099)");
             return false;
         };
     }
 
     if (tdos.io.readPromptLine("Time: ", &line_buf)) |time_str| {
         const hms = tdos.date.parseTimeStr(time_str) orelse {
-            tdos.io.writeLine("Invalid time (use HH:MM[:SS])");
+            tdos.io.screenLine("Invalid time (use HH:MM[:SS])");
             return false;
         };
         t.hour = hms.hour;
@@ -37,7 +37,7 @@ fn interactiveSet(t: *tdos.tdos.TdosTime) bool {
 export fn main() callconv(.c) usize {
     var t: tdos.tdos.TdosTime = .{};
     if (tdos.sys.tGet(&t) != 0) {
-        tdos.io.writeLine("Unable to read date/time");
+        tdos.io.screenLine("Unable to read date/time");
         return 1;
     }
 
@@ -50,14 +50,14 @@ export fn main() callconv(.c) usize {
     };
 
     if (!std.ascii.eqlIgnoreCase(tok1, "SET") or tdos.args.nextToken(&rest) != null) {
-        tdos.io.writeLine("Usage: DATE [SET]");
+        tdos.io.screenLine("Usage: DATE [SET]");
         return 1;
     }
 
     if (!interactiveSet(&t)) return 1;
 
     if (tdos.sys.tSet(&t) != 0) {
-        tdos.io.writeLine("Unable to set date/time");
+        tdos.io.screenLine("Unable to set date/time");
         return 1;
     }
 

@@ -48,7 +48,7 @@ next_found: usize = 0,
 dma: *[128]u8 = undefined,
 /// What the user answers to all questions.
 answer: u8 = 'Y',
-/// As with `<` in the command line, and then the keys for `io.readKey`.
+/// As with `<` in the command line; and the keys for `io.readKey`, or the lines that are typed.
 input: ?[]const u8 = null,
 keys: []const u8 = "",
 rows: u16 = 24,
@@ -123,6 +123,13 @@ fn handle(self: *Fake, func: usize, a0: usize, a1: usize) !usize {
             if (input.len == 0) return 0x1A;
             self.input = input[1..];
             return input[0];
+        },
+        10 => {
+            const buf: [*]u8 = @ptrFromInt(a0);
+            const line = std.mem.sliceTo(self.keys, '\r');
+            self.keys = self.keys[@min(line.len + 1, self.keys.len)..];
+            buf[1] = @intCast(line.len);
+            @memcpy(buf[2..][0..line.len], line);
         },
         14 => self.drive = @truncate(a0),
         24 => return self.login,

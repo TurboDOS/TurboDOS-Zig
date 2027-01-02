@@ -18,31 +18,31 @@ fn formatSetAttrs(attr: Folder.Attributes, buf: *[6]u8) []const u8 {
 
 fn setDrive(drive: u8, flags: tdos.prompt.OptionFlags) usize {
     if (tdos.sys.drvLoginVec() >> @intCast(drive) & 1 == 0) {
-        io.writeLine("Invalid drive");
+        io.screenLine("Invalid drive");
         return 1;
     }
     const read_only = flags.set_r orelse {
-        io.writeLine("Invalid option");
+        io.screenLine("Invalid option");
         return 1;
     };
     if (flags.hasNonDriveAttrOps()) {
-        io.writeLine("Invalid option");
+        io.screenLine("Invalid option");
         return 1;
     }
     if (read_only) {
         const before = tdos.sys.drvGet();
         if (drive != before and tdos.sys.drvSet(drive) != 0) {
-            io.writeLine("Invalid drive");
+            io.screenLine("Invalid drive");
             return 1;
         }
         const answer = tdos.sys.drvWriteProtect();
         if (drive != before) _ = tdos.sys.drvSet(before);
         if (answer != 0) {
-            io.writeLine("Unable to set drive read-only");
+            io.screenLine("Unable to set drive read-only");
             return 1;
         }
     } else if (tdos.sys.drvReset(@as(u16, 1) << @intCast(drive)) != 0) {
-        io.writeLine("Unable to set drive read/write");
+        io.screenLine("Unable to set drive read/write");
         return 1;
     }
     io.writeFmt("Drive {c} set to {s}\r\n", .{ 'A' + drive, if (read_only) "read-only" else "read/write" });
@@ -51,7 +51,7 @@ fn setDrive(drive: u8, flags: tdos.prompt.OptionFlags) usize {
 
 fn runSetCore(gpa: std.mem.Allocator, spec: []const u8, flags: tdos.prompt.OptionFlags) usize {
     if (!flags.hasAttrOps()) {
-        io.writeLine("Usage: SET [d:][path/]filespec {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;+D ;-D ;N ;Y}");
+        io.screenLine("Usage: SET [d:][path/]filespec {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;+D ;-D ;N ;Y}");
         return 1;
     }
     // Only a drive: `SET B:`.
@@ -61,24 +61,24 @@ fn runSetCore(gpa: std.mem.Allocator, spec: []const u8, flags: tdos.prompt.Optio
 
     var folder: Folder = undefined;
     folder.open(spec, .files) catch |err| {
-        io.writeLine(Folder.message(err));
+        io.screenLine(Folder.message(err));
         return 1;
     };
     if (folder.leaf.len == 0) {
-        io.writeLine("Invalid filename");
+        io.screenLine("Invalid filename");
         return 1;
     }
     if (tdos.sys.drvRoVec() >> @intCast(folder.drive) & 1 != 0) {
-        io.writeLine("Destination drive read only");
+        io.screenLine("Destination drive read only");
         return 1;
     }
     // On a FAT drive nothing makes a directory of a file, or the other way round.
     const items = folder.list(gpa, if (folder.fat and flags.set_d != null) .all else .files) catch |err| {
-        io.writeLine(Folder.message(err));
+        io.screenLine(Folder.message(err));
         return 1;
     };
     if (items.len == 0) {
-        io.writeLine("File not found");
+        io.screenLine("File not found");
         return 1;
     }
     Folder.goHome();
@@ -96,7 +96,7 @@ fn runSetCore(gpa: std.mem.Allocator, spec: []const u8, flags: tdos.prompt.Optio
         if (flags.set_r) |v| attr.read_only = v;
         if (flags.set_d) |v| attr.directory = v;
         folder.setAttributes(item, attr) catch {
-            io.writeFmt("{s} not set\r\n", .{item.name});
+            io.screenFmt("{s} not set\r\n", .{item.name});
             failed = true;
             continue;
         };
@@ -125,9 +125,9 @@ fn runMain() usize {
 
     const parsed = tdos.prompt.parseArgs(tail, 1, set_allowed) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: SET {[d:][path/]filespec} {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;+D ;-D ;N ;Y}"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
-            error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+            error.TooManyArgs => tdos.io.screenLine("Usage: SET {[d:][path/]filespec} {;+A ;-A ;+F ;-F ;+G ;-G ;+R ;-R ;+D ;-D ;N ;Y}"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
+            error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
         }
         return 1;
     };
@@ -140,9 +140,9 @@ fn runMain() usize {
     while (tdos.prompt.readInteractiveSpec(&line_buf)) |line| {
         const lp = tdos.prompt.parseArgs(line, 1, set_allowed) catch |err| {
             switch (err) {
-                error.TooManyArgs => tdos.io.writeLine("Usage: [d:][path/]filespec {;options}"),
-                error.InvalidOption => tdos.io.writeLine("Invalid option"),
-                error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+                error.TooManyArgs => tdos.io.screenLine("Usage: [d:][path/]filespec {;options}"),
+                error.InvalidOption => tdos.io.screenLine("Invalid option"),
+                error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
             }
             continue;
         };

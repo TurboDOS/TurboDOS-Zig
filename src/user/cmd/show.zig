@@ -23,7 +23,7 @@ fn writeAttributes(to_list: bool, attr: Folder.Attributes) void {
 
 fn showDrive(drive: u8, to_list: bool) usize {
     if (tdos.sys.drvLoginVec() >> @intCast(drive) & 1 == 0) {
-        io.writeLine("Invalid drive");
+        io.screenLine("Invalid drive");
         return 1;
     }
     const read_only = tdos.sys.drvRoVec() >> @intCast(drive) & 1 != 0;
@@ -40,15 +40,15 @@ fn runShowCore(gpa: std.mem.Allocator, spec: []const u8, flags: tdos.prompt.Opti
 
     var folder: Folder = undefined;
     folder.open(spec, .files) catch |err| {
-        io.writeLine(Folder.message(err));
+        io.screenLine(Folder.message(err));
         return 1;
     };
     const items = folder.list(gpa, .all) catch |err| {
-        io.writeLine(Folder.message(err));
+        io.screenLine(Folder.message(err));
         return 1;
     };
     if (items.len == 0) {
-        io.writeLine("File not found");
+        io.screenLine("File not found");
         return 1;
     }
     Folder.goHome();
@@ -69,16 +69,16 @@ const show_allowed: tdos.prompt.AllowedOptions = .{
 };
 
 fn waitForCr() void {
-    io.writeStr("Enter <CR> to continue");
+    io.writeScreen("Enter <CR> to continue");
     while (true) {
         const ch: u8 = @truncate(tdos.sys.ecall(6, 0xFD, 0, 0));
         switch (ch) {
             '\r', '\n' => {
-                io.writeStr("\r\n");
+                io.writeScreen("\r\n");
                 return;
             },
             0x03 => {
-                io.writeStr("^C\r\n");
+                io.writeScreen("^C\r\n");
                 tdos.sys.exit();
             },
             else => {},
@@ -98,9 +98,9 @@ fn runMain() usize {
 
     const parsed = tdos.prompt.parseArgs(tail, 1, show_allowed) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: SHOW {[d:][path/]filespec} {;L ;N ;Y}"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
-            error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+            error.TooManyArgs => tdos.io.screenLine("Usage: SHOW {[d:][path/]filespec} {;L ;N ;Y}"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
+            error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
         }
         return 1;
     };
@@ -113,9 +113,9 @@ fn runMain() usize {
     while (tdos.prompt.readInteractiveSpec(&line_buf)) |line| {
         const lp = tdos.prompt.parseArgs(line, 1, show_allowed) catch |err| {
             switch (err) {
-                error.TooManyArgs => tdos.io.writeLine("Usage: [d:][path/]filespec {;L ;N ;Y}"),
-                error.InvalidOption => tdos.io.writeLine("Invalid option"),
-                error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+                error.TooManyArgs => tdos.io.screenLine("Usage: [d:][path/]filespec {;L ;N ;Y}"),
+                error.InvalidOption => tdos.io.screenLine("Invalid option"),
+                error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
             }
             continue;
         };

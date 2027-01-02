@@ -7,8 +7,8 @@ export fn main() callconv(.c) usize {
 
     const parsed = tdos.prompt.parseArgs(tail, 1, .{ .l = true }) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: DRIVE [d:] [;L]"),
-            error.InvalidOption, error.ConflictingOptions => tdos.io.writeLine("Invalid option"),
+            error.TooManyArgs => tdos.io.screenLine("Usage: DRIVE [d:] [;L]"),
+            error.InvalidOption, error.ConflictingOptions => tdos.io.screenLine("Invalid option"),
         }
         return 1;
     };
@@ -18,12 +18,12 @@ export fn main() callconv(.c) usize {
         const tok = parsed.positional[0];
         const clean = if (tok.len == 2 and tok[1] == ':') tok[0..1] else tok;
         if (clean.len != 1) {
-            tdos.io.writeLine("Invalid drive");
+            tdos.io.screenLine("Invalid drive");
             return 1;
         }
         const c = std.ascii.toUpper(clean[0]);
         if (c < 'A' or c > 'P') {
-            tdos.io.writeLine("Invalid drive");
+            tdos.io.screenLine("Invalid drive");
             return 1;
         }
         drv = c - 'A';
@@ -33,10 +33,10 @@ export fn main() callconv(.c) usize {
     var ai: tdos.tdos.TdosAllocInfo = .{ .drv = drv };
     const rc = tdos.sys.tdosAllocInfo(&ai);
     if (rc == 0xFFFE) {
-        tdos.io.writeLine("Network error");
+        tdos.io.screenLine("Network error");
         return 1;
     } else if (rc != 0) {
-        tdos.io.writeLine("Invalid drive");
+        tdos.io.screenLine("Invalid drive");
         return 1;
     }
 
