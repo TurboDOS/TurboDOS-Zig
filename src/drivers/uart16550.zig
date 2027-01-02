@@ -53,6 +53,15 @@ pub const RegOps = struct {
 
 var reg_ops: RegOps = .{};
 
+/// Looks at each byte that comes in, in the interrupt. Null: it isn't input
+/// (`pano_far.zig`).
+pub var input_filter: ?*const fn (b: u8) ?u8 = null;
+
+fn receiveByte() ?u8 {
+    const b = regRead(REG_RBR);
+    return if (input_filter) |f| f(b) else b;
+}
+
 noinline fn regRead(offset: usize) u8 {
     if (reg_ops.read) |f| return f(uart_base, offset);
     return @as(*volatile u8, @ptrFromInt(uart_base + offset)).*;
@@ -209,7 +218,10 @@ pub fn handleInterrupt() IrqEvents {
                 updateIer();
                 break;
             }
-            const b = regRead(REG_RBR);
+            const b = receiveByte() orelse {
+                events.rx_ready = true;
+                continue;
+            };
             if (atn_char != null and b == atn_char.?) {
                 if (atn_mark == null) atn_mark = head;
                 atn_seen = true;
@@ -228,7 +240,10 @@ pub fn handleInterrupt() IrqEvents {
             events.rx_ready = true;
             continue;
         }
-        const b = regRead(REG_RBR);
+        const b = receiveByte() orelse {
+            events.rx_ready = true;
+            continue;
+        };
         // While a request is open, another attention character stays in the
         // input, in its place among the keys.
         if (atn_char != null and b == atn_char.? and atn_mark == null) {
@@ -348,6 +363,23 @@ pub fn tryWriteByteLocked(ch: u8) bool {
         updateIer();
     }
     return true;
+}
+
+/// How many bytes the software TX ring can accept. Caller must hold interrupts disabled.
+pub fn txRoomLocked() usize {
+    return (tx_tail -% tx_head -% 1) & TX_BUF_MASK;
+}
+
+/// Sends one byte of a full TX ring, for a caller that can't wait for the interrupt.
+/// Gives up when the other side takes nothing. Caller must hold interrupts disabled.
+pub fn makeRoomLocked() void {
+    if (uart_base == 0 or tx_tail == tx_head) return;
+    for (0..100_000) |_| {
+        if ((regRead(REG_LSR) & LSR_THRE) == 0) continue;
+        regWrite(REG_THR, tx_buf[tx_tail]);
+        tx_tail = (tx_tail + 1) & TX_BUF_MASK;
+        return;
+    }
 }
 
 /// Drains any remaining bytes in the software TX ring using polled LSR_THRE.

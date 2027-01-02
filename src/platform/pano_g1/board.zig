@@ -17,6 +17,7 @@ const csr = @import("../../arch/riscv/csr.zig");
 const ctx_mod = @import("../../arch/riscv/context.zig");
 const uart = @import("../../drivers/uart16550.zig");
 const vga = @import("../../drivers/pano_vga.zig");
+const far = @import("../../drivers/pano_far.zig");
 const isp1760 = @import("../../drivers/isp1760.zig");
 const usb = @import("../usb_system.zig");
 const pano_eth = @import("../../drivers/pano_eth.zig");
@@ -168,6 +169,7 @@ pub fn init(_: usize, _: usize) void {
         powerOff(true);
     }
     if (build_options.has_convga) vga.init(VGA_BASE, deviceTyped);
+    if (build_options.has_concpu) far.init();
     ram_size = ioReg(SYS_RAM_SIZE).*;
     if (build_options.has_cpupan and second_cpu.init(SYS_CPU)) {
         ram_size /= 2; // the upper half is the second core's
@@ -383,6 +385,7 @@ pub const driver_process: ?hal.DriverProcess = if (build_options.has_usbmgr) usb
 fn consoleWritePolled(bytes: []const u8) void {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
+    if (build_options.has_concpu) return far.writePolled(bytes);
     if (build_options.has_convga) vga.screens.write(bytes);
     uart.write(bytes);
 }
@@ -415,7 +418,7 @@ pub fn setAttentionChar(ch: ?u8) void {
 }
 
 pub fn setSessionKeyHandler(handler: *const fn (number: u8) void) void {
-    @import("../../drivers/hid_keys.zig").sessionKey = handler;
+    if (build_options.has_concpu) far.sessionKey = handler else @import("../../drivers/hid_keys.zig").sessionKey = handler;
 }
 
 pub fn takeAttentionFlag() bool {
@@ -455,16 +458,31 @@ pub fn consoleWaitTx() void {
 pub fn consoleTryWrite(ch: u8) bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
+    if (build_options.has_concpu) return far.tryWrite(ch);
     if (!uart.tryWriteByteLocked(ch)) return false;
     if (build_options.has_convga) vga.screens.write(&.{ch});
     return true;
 }
 
-pub const has_screens = build_options.has_convga;
-pub const screens = vga.screens;
+/// The second core's are on the first one.
+pub const has_screens = build_options.has_convga or build_options.has_concpu;
+pub const screens = if (build_options.has_concpu) far.screens else vga.screens;
 
-/// Without the screen.
+pub fn screensReady() bool {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    return !build_options.has_concpu or far.ready();
+}
+
+pub fn showSecondCpu(on: bool) void {
+    const prev = disableInterrupts();
+    defer restoreInterrupts(prev);
+    if (build_options.has_convga) vga.setSecond(if (on) .on else .off);
+}
+
+/// Without the screen. The second core has nothing else.
 pub fn consoleTryWriteSerial(ch: u8) bool {
+    if (build_options.has_concpu) return true;
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
     return uart.tryWriteByteLocked(ch);
@@ -473,7 +491,7 @@ pub fn consoleTryWriteSerial(ch: u8) bool {
 pub fn consoleTxReady() bool {
     const prev = disableInterrupts();
     defer restoreInterrupts(prev);
-    return uart.hasTxSpaceLocked();
+    return if (build_options.has_concpu) far.ready() else uart.hasTxSpaceLocked();
 }
 
 pub fn setTxWaitHandler(handler: ?hal.TxWaitHandler) void {
@@ -527,6 +545,12 @@ pub fn ramStart() usize {
 
 pub fn ramSize() usize {
     return ram_size;
+}
+
+pub fn startScreen() hal.StartScreen {
+    const second = ioReg(SYS_CPU).* & 1 != 0;
+    const two = second or build_options.has_cpupan and second_cpu.isAvailable();
+    return .{ .machine = "Pano G1", .cpu = if (second) 2 else 1, .cpus = if (two) 2 else 1 };
 }
 
 pub fn ramInstalled() u64 {

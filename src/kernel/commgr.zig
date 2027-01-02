@@ -13,6 +13,9 @@ pub const enabled = has_comm;
 const hal = if (builtin.is_test) Fake else @import("hal");
 const dspchr = if (builtin.is_test) Fake else @import("dspchr.zig");
 const netreq = if (builtin.is_test) Fake else @import("netreq.zig");
+const cpucon = if (builtin.is_test) struct {
+    const enabled = false;
+} else @import("cpucon.zig");
 const sysgen_par = @import("sysgen_par.zig");
 const osntry = if (builtin.is_test) Fake else @import("osntry.zig");
 
@@ -68,6 +71,9 @@ pub fn init() void {
     if (!has_comm) return;
     const cfg = sysgen_par.readConfig();
     table = cfg.comast;
+    for (&table) |*port| if (hal.isSecondCpuConsole(port.*)) {
+        port.* = 0;
+    };
     hal.setInterruptHandler(.comm, changed);
     hal.commSetPlaces(cfg.usbcom);
 }
@@ -79,6 +85,7 @@ fn portOf(channel: usize) u8 {
 fn changed() void {
     changes +%= 1;
     for (waiting) |w| if (w) |p| dspchr.wakeDelayed(p);
+    if (cpucon.enabled) cpucon.wake();
 }
 
 /// `func` is a T-function. Null: not one of these.
@@ -194,8 +201,6 @@ fn giveBack(channel: usize) void {
 
 /// What was typed for one program is not for the next. It can be a password.
 fn dropInput(channel: usize) void {
-    // The console of a second core waits for whoever shows it next (`CPU2`).
-    if (hal.isSecondCpuConsole(portOf(channel))) return;
     // More can come in meanwhile, but not for ever.
     for (0..4096) |_| if (hal.commRead(portOf(channel)) == null) return;
 }
