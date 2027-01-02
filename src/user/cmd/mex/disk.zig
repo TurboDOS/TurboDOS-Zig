@@ -1,5 +1,7 @@
-//! 8.3 files through FCBs, so MEX works on CP/M, tdfsd and FAT drives.
+//! Files for MEX: 8.3 names, `/` paths on FATDIR drives, and exact lengths
+//! through T-44, T-45, T-48 and T-49 where the drive has them.
 
+const std = @import("std");
 const tdos = @import("libtdos");
 
 const sys = tdos.sys;
@@ -14,79 +16,211 @@ pub const File = struct {
     rec_len: u8 = 0,
     writing: bool = false,
     eof: bool = false,
+    exact: bool = false,
+    left: u32 = 0,
+    written: u32 = 0,
+    saved: tdos.tdos.SavedCwd = .{},
+};
+
+const Spec = struct {
+    fcb: [36]u8,
+    drv: u8,
+    dir: []const u8,
+    leaf: []const u8,
 };
 
 pub fn setDma() void {
     _ = sys.fDmaOff(&dma);
 }
 
+fn parseSpec(spec: []const u8, wild: bool) ?Spec {
+    const sp = tdos.path.splitDirAndLeaf(spec) catch return null;
+    if (sp.leaf.len == 0) return null;
+    const parsed = tdos.path.parseFcb(sp.leaf) catch return null;
+    if (!parsed.has_name) return null;
+    if (!wild and parsed.has_wild) return null;
+    var fcb = parsed.fcb;
+    const drv = sp.drive orelse sys.drvGet();
+    fcb[0] = drv + 1;
+    return .{ .fcb = fcb, .drv = drv, .dir = sp.dir_path, .leaf = sp.leaf };
+}
+
+fn enter(spec: Spec, saved: *tdos.tdos.SavedCwd) bool {
+    if (spec.dir.len == 0) return true;
+    const caps = tdos.fs_cap.probeDrive(spec.drv);
+    const user = sys.fUserNum(0xFF);
+    if (!caps.has_fatdir or (user != 0 and caps.kind != .fat)) return false;
+    return saved.enter(spec.drv, spec.dir);
+}
+
+pub fn leaf(spec: []const u8) []const u8 {
+    const parsed = parseSpec(spec, true) orelse return spec;
+    return parsed.leaf;
+}
+
 pub fn parse(spec: []const u8) ?[36]u8 {
-    const parsed = tdos.path.parseFcb(spec) catch return null;
-    if (!parsed.has_name or parsed.has_wild) return null;
+    const parsed = parseSpec(spec, false) orelse return null;
     return parsed.fcb;
 }
 
 pub fn parseWild(spec: []const u8) ?[36]u8 {
-    const parsed = tdos.path.parseFcb(if (spec.len == 0) "*.*" else spec) catch return null;
-    if (!parsed.has_name) return null;
+    const parsed = parseSpec(if (spec.len == 0) "*.*" else spec, true) orelse return null;
     return parsed.fcb;
 }
 
-pub fn exists(spec: []const u8) bool {
-    var fcb = parse(spec) orelse return false;
-    setDma();
-    const ok = sys.fOpen(&fcb) < 4;
-    if (ok) _ = sys.fClose(&fcb);
-    return ok;
-}
-
-pub fn openRead(spec: []const u8, file: *File) bool {
-    file.* = .{};
-    file.fcb = parse(spec) orelse return false;
-    setDma();
-    if (sys.fOpen(&file.fcb) >= 4) return false;
-    file.open = true;
-    file.fcb[32] = 0;
-    return true;
-}
-
-/// Record count times 128, as YM.COM reported the YMODEM length field.
-pub fn byteSize(file: *File) u32 {
-    if (!file.open) return 0;
-    setDma();
-    _ = sys.fSize(&file.fcb);
-    const recs = @as(u32, file.fcb[33]) | (@as(u32, file.fcb[34]) << 8) | (@as(u32, file.fcb[35]) << 16);
+fn resetSeq(file: *File) void {
+    file.fcb[12] = 0;
+    file.fcb[14] = 0;
     file.fcb[32] = 0;
     file.rec = 0;
     file.rec_len = 0;
     file.eof = false;
+}
+
+fn takeLen(fcb: *[36]u8) u32 {
+    return std.mem.readInt(u32, fcb[32..36], .little);
+}
+
+fn putLen(fcb: *[36]u8, n: u32) void {
+    std.mem.writeInt(u32, fcb[32..36], n, .little);
+}
+
+pub fn rewind(file: *File) void {
+    if (!file.open or file.writing) return;
+    resetSeq(file);
+    if (file.exact) {
+        file.left = file.written;
+    }
+}
+
+pub fn exists(spec: []const u8) bool {
+    var file: File = .{};
+    if (!openRead(spec, &file)) return false;
+    close(&file);
+    return true;
+}
+
+pub fn openRead(spec: []const u8, file: *File) bool {
+    file.* = .{};
+    const parsed = parseSpec(spec, false) orelse return false;
+    if (!enter(parsed, &file.saved)) return false;
+    file.fcb = parsed.fcb;
+    setDma();
+    file.fcb[32] = 1; // T-44 open read-only, exact length
+    if (sys.tdosOpenLen(&file.fcb) == 0) {
+        file.exact = true;
+        file.left = takeLen(&file.fcb);
+        file.written = file.left;
+        resetSeq(file);
+    } else {
+        resetSeq(file);
+        file.fcb[6] |= 0x80;
+        if (sys.fOpen(&file.fcb) >= 4) {
+            file.saved.restore();
+            return false;
+        }
+        resetSeq(file);
+    }
+    file.open = true;
+    return true;
+}
+
+/// Exact length from T-49, or the record count times 128.
+pub fn byteSize(file: *File) u32 {
+    if (!file.open) return 0;
+    if (file.exact) return file.written;
+    setDma();
+    if (sys.tdosGetLen(&file.fcb) == 0) {
+        const n = takeLen(&file.fcb);
+        resetSeq(file);
+        file.exact = true;
+        file.left = n;
+        file.written = n;
+        return n;
+    }
+    setDma();
+    _ = sys.fSize(&file.fcb);
+    const recs = @as(u32, file.fcb[33]) | (@as(u32, file.fcb[34]) << 8) | (@as(u32, file.fcb[35]) << 16);
+    resetSeq(file);
     return recs * 128;
+}
+
+fn makeNew(parsed: Spec, file: *File) bool {
+    file.fcb = parsed.fcb;
+    setDma();
+    _ = sys.fDelete(&file.fcb);
+    file.fcb = parsed.fcb;
+    if (sys.tdosMakeLen(&file.fcb) == 0) {
+        file.exact = true;
+    } else {
+        file.fcb = parsed.fcb;
+        if (sys.fMake(&file.fcb) >= 4) return false;
+        file.exact = false;
+    }
+    resetSeq(file);
+    file.open = true;
+    file.writing = true;
+    file.written = 0;
+    @memset(&file.hold, 0);
+    return true;
 }
 
 pub fn create(spec: []const u8, file: *File) bool {
     file.* = .{};
-    file.fcb = parse(spec) orelse return false;
-    setDma();
-    _ = sys.fDelete(&file.fcb);
-    file.fcb = parse(spec) orelse return false;
-    if (sys.fMake(&file.fcb) >= 4) return false;
-    file.open = true;
+    const parsed = parseSpec(spec, false) orelse return false;
+    if (!enter(parsed, &file.saved)) return false;
+    if (!makeNew(parsed, file)) {
+        file.saved.restore();
+        return false;
+    }
+    return true;
+}
+
+/// Opens an existing file at its end, or creates it.
+pub fn openAppend(spec: []const u8, file: *File) bool {
+    if (!exists(spec)) return create(spec, file);
+    if (!openRead(spec, file)) return false;
+    const size = byteSize(file);
+    rewind(file);
+    var left = size;
+    while (left > 0) {
+        _ = readByte(file) orelse break;
+        left -= 1;
+    }
+    if (file.rec >= 128) {
+        file.rec = 0;
+        @memset(&file.hold, 0);
+    }
     file.writing = true;
-    file.fcb[32] = 0;
-    @memset(&file.hold, 0x1A);
+    file.eof = false;
+    file.written = size;
+    file.rec_len = 0;
     return true;
 }
 
 pub fn close(file: *File) void {
-    if (!file.open) return;
+    if (!file.open) {
+        file.saved.restore();
+        return;
+    }
     if (file.writing) _ = flush(file);
+    if (file.writing and file.exact) {
+        putLen(&file.fcb, file.written);
+        setDma();
+        _ = sys.tdosSetLen(&file.fcb);
+    }
     setDma();
     _ = sys.fClose(&file.fcb);
     file.open = false;
+    file.saved.restore();
 }
 
 pub fn readByte(file: *File) ?u8 {
     if (!file.open or file.eof or file.writing) return null;
+    if (file.exact and file.left == 0) {
+        file.eof = true;
+        return null;
+    }
     if (file.rec >= file.rec_len) {
         setDma();
         if (sys.fReadSeq(&file.fcb) != 0) {
@@ -96,9 +230,11 @@ pub fn readByte(file: *File) ?u8 {
         file.hold = dma;
         file.rec = 0;
         file.rec_len = 128;
+        if (file.exact and file.left < 128) file.rec_len = @intCast(file.left);
     }
     const ch = file.hold[file.rec];
     file.rec += 1;
+    if (file.exact) file.left -= 1;
     return ch;
 }
 
@@ -106,12 +242,13 @@ pub fn writeByte(file: *File, ch: u8) bool {
     if (!file.open or !file.writing) return false;
     file.hold[file.rec] = ch;
     file.rec += 1;
+    file.written += 1;
     if (file.rec == 128) {
         setDma();
         dma = file.hold;
         if (sys.fWriteSeq(&file.fcb) != 0) return false;
         file.rec = 0;
-        @memset(&file.hold, 0x1A);
+        @memset(&file.hold, 0);
     }
     return true;
 }
@@ -120,19 +257,26 @@ pub fn flush(file: *File) bool {
     if (!file.open or !file.writing) return false;
     if (file.rec == 0) return true;
     setDma();
-    @memset(&dma, 0x1A);
+    @memset(&dma, if (file.exact) 0 else 0x1A);
     @memcpy(dma[0..file.rec], file.hold[0..file.rec]);
     if (sys.fWriteSeq(&file.fcb) != 0) return false;
     file.rec = 0;
-    @memset(&file.hold, 0x1A);
+    @memset(&file.hold, 0);
     return true;
 }
 
 pub fn readRecord(file: *File, buf: *[128]u8) bool {
     if (!file.open or file.writing) return false;
+    if (file.exact and file.left == 0) return false;
     setDma();
     if (sys.fReadSeq(&file.fcb) != 0) return false;
     buf.* = dma;
+    if (file.exact) {
+        if (file.left < 128) {
+            @memset(buf[file.left..], 0);
+            file.left = 0;
+        } else file.left -= 128;
+    }
     return true;
 }
 
@@ -140,39 +284,58 @@ pub fn writeRecord(file: *File, buf: *const [128]u8) bool {
     if (!file.open or !file.writing) return false;
     setDma();
     dma = buf.*;
-    return sys.fWriteSeq(&file.fcb) == 0;
+    if (sys.fWriteSeq(&file.fcb) != 0) return false;
+    file.written += 128;
+    return true;
 }
 
-pub fn bakName(spec: []const u8, out: *[16]u8) []const u8 {
+pub fn bakName(spec: []const u8, out: *[80]u8) []const u8 {
+    const leaf_name = leaf(spec);
+    const prefix_len = spec.len - leaf_name.len;
     var n: usize = 0;
+    if (prefix_len > 0 and prefix_len < out.len) {
+        @memcpy(out[0..prefix_len], spec[0..prefix_len]);
+        n = prefix_len;
+    }
     var i: usize = 0;
-    while (i < spec.len and spec[i] != '.' and n < 12) : (i += 1) {
-        out[n] = spec[i];
+    while (i < leaf_name.len and leaf_name[i] != '.' and n + 1 < out.len) : (i += 1) {
+        out[n] = leaf_name[i];
         n += 1;
     }
     const bak = ".BAK";
-    @memcpy(out[n .. n + 4], bak);
-    return out[0 .. n + 4];
+    if (n + 4 <= out.len) {
+        @memcpy(out[n .. n + 4], bak);
+        n += 4;
+    }
+    return out[0..n];
 }
 
 pub fn makeBak(spec: []const u8) void {
     if (!exists(spec)) return;
-    var bak_buf: [16]u8 = undefined;
+    var bak_buf: [80]u8 = undefined;
     const bak = bakName(spec, &bak_buf);
     _ = delete(bak);
     _ = rename(spec, bak);
 }
 
 pub fn delete(spec: []const u8) bool {
-    var fcb = parseWild(spec) orelse return false;
+    const parsed = parseSpec(spec, true) orelse return false;
+    var saved: tdos.tdos.SavedCwd = .{};
+    if (!enter(parsed, &saved)) return false;
+    defer saved.restore();
+    var fcb = parsed.fcb;
     setDma();
     return sys.fDelete(&fcb) < 4;
 }
 
 pub fn rename(old: []const u8, new: []const u8) bool {
-    var fcb = parse(old) orelse return false;
-    const dest = parse(new) orelse return false;
-    @memcpy(fcb[16..28], dest[0..12]);
+    const src = parseSpec(old, false) orelse return false;
+    const dst = parseSpec(new, false) orelse return false;
+    var saved: tdos.tdos.SavedCwd = .{};
+    if (!enter(src, &saved)) return false;
+    defer saved.restore();
+    var fcb = src.fcb;
+    @memcpy(fcb[16..28], dst.fcb[0..12]);
     setDma();
     return sys.fRename(&fcb) < 4;
 }
@@ -203,14 +366,21 @@ pub fn nameFromDir(entry: *const [32]u8, out: *[12]u8) []const u8 {
     return out[0..n];
 }
 
-pub fn forEach(spec: []const u8, ctx: anytype, comptime visit: fn (@TypeOf(ctx), []const u8) bool) void {
-    var fcb = parseWild(spec) orelse return;
+pub fn forEach(spec_in: []const u8, ctx: anytype, comptime visit: fn (@TypeOf(ctx), []const u8) bool) void {
+    const spec = if (spec_in.len == 0) "*.*" else spec_in;
+    const parsed = parseSpec(spec, true) orelse return;
+    var saved: tdos.tdos.SavedCwd = .{};
+    if (!enter(parsed, &saved)) return;
+    defer saved.restore();
+    var fcb = parsed.fcb;
     setDma();
     var code = sys.fSearchFirst(&fcb);
     while (code < 4) {
         const slot = @as(usize, code) * 32;
         var name_buf: [12]u8 = undefined;
         const name = nameFromDir(dma[slot..][0..32], &name_buf);
+        // Stay in the directory while visiting: opening `SUB/NAME` again would
+        // chdir `SUB` from inside `SUB` and fail.
         if (!visit(ctx, name)) return;
         setDma();
         code = sys.fSearchNext(&fcb);

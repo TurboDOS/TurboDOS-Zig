@@ -173,10 +173,10 @@ A transfer needs the other end to be ready: `R` on one machine and `S` on the ot
 
 ## Capture, ASCII send, and the disk
 
-`TERM file` opens a capture file. `TERMA file` appends. `WRT` writes the buffer and
-closes it. `DEL` throws the buffer away. `VIEW` shows it. The buffer holds 16,384 bytes.
-`STAT BUFFER` shows how full it is. `STAT TSTAMP ON` puts the date and time in the
-capture when terminal mode starts.
+`TERM file` opens a capture file and writes to it as characters arrive. `TERMA file`
+appends. `WRT` closes it. `DEL` closes it and deletes it. `VIEW` shows the last 16,384
+bytes. `STAT BUFFER` shows how many bytes have been written. `STAT TSTAMP ON` puts the
+date and time in the capture when terminal mode starts.
 
 `TRANSMIT file` sends a file as ASCII. `TRANSMIT file S` waits between characters
 (`STAT WCHAR`). `SENDOUT text` sends a string, then waits `STAT REPLY` seconds for a
@@ -184,7 +184,9 @@ reply, up to `STAT RETRY` times. `PREFIX` and `SUFFIX` wrap that string. The def
 suffix is RETURN.
 
 Inside MEX, `DIR`, `ERA`, `TYPE`, `REN old new`, `LOG` and a drive/user such as `B:` or
-`5A:` work on the current drive. `TYPE file P` turns paging off. `ALT` remembers the
+`5A:` work on the current drive. On a FAT or tdfsd drive a name can have a `/` path,
+as in `TYPE SUB/FILE.TXT` or `YS SUB/FILE.TXT`. The length of a file is the exact one
+where the drive has T-44 to T-49. `TYPE file P` turns paging off. `ALT` remembers the
 drive and user for `STAT SEARCH`. `CLS` sends Ctrl-Z to the console.
 
 ## STAT, SET and SSET
@@ -244,16 +246,23 @@ clock. `BELL n` rings the console.
 ## Limits
 
 - One channel at a time. `SET CHANNEL` releases the old one and claims the new one.
-- Capture is 16,384 bytes. After that, further bytes are dropped.
+- `VIEW` shows the last 16,384 bytes of the capture. The file itself has every byte.
 - Phone library: 36 entries. Keys: one string for each character.
-- File names are 8.3, as on CP/M and tdfsd drives.
+- File names are 8.3. A FAT or tdfsd drive can also take a `/` path.
 - `.CMD` MEX under `TZ80` is the original 8080 program. This `MEX` is the native one.
+
+## Tests
+
+`python3 tests/run_mex.py`, on all three CPUs: XMODEM, YMODEM, ZMODEM and Kermit
+against a host that speaks the same protocol, a file whose length is not a multiple of
+128, a `/` path, and capture written through to the file.
 
 ## The source
 
 `src/user/cmd/mex/mex.zig` is the command loop. `modem.zig` is T-34 to T-40.
 `xmodem.zig`, `ymodem.zig`, `zmodem.zig`, `kermit.zig` and `cis.zig` are the protocols.
-`disk.zig` is the 8.3 files. YMODEM follows Chuck Forsberg's note and Michael J. Winter's
+`disk.zig` is the files. YMODEM follows Chuck Forsberg's note and Michael J. Winter's
 `YM.COM` (`YM.DOC`, `YMSND.MAC`, `YMRCV.MAC`, `YMCMN.MAC`). ZMODEM follows Forsberg's
-public note. The manuals used are the 8086 Programmer's Guide, chapters 3 and 5
-(T-functions 34 to 40), the MEX1 User's Guide, and `MEX.HLP`.
+public note. The manuals used are the 8086 Programmer's Guide, chapters 2, 3 and 5
+(file sharing and lengths, T-functions 34 to 40 and 44 to 49), the MEX1 User's Guide,
+and `MEX.HLP`.

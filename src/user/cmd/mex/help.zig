@@ -30,12 +30,7 @@ fn eqlName(a: []const u8, b: []const u8) bool {
 
 fn readRecord(file: *disk.File, rec: u16, buf: *[128]u8) bool {
     // Sequential only: rewind and skip. Help files are small enough.
-    file.fcb[12] = 0;
-    file.fcb[14] = 0;
-    file.fcb[32] = 0;
-    file.rec = 0;
-    file.rec_len = 0;
-    file.eof = false;
+    disk.rewind(file);
     var i: u16 = 0;
     while (i <= rec) : (i += 1) {
         if (!disk.readRecord(file, buf)) return false;

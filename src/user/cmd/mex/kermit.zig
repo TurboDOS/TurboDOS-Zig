@@ -103,10 +103,10 @@ fn encode(src: []const u8, dst: []u8) usize {
             n += 1;
             dst[n] = ctl(ch);
             n += 1;
-        } else if (ch == '#') {
+        } else if (ch == '#' or ch == '&') {
             dst[n] = '#';
             n += 1;
-            dst[n] = '#';
+            dst[n] = ch;
             n += 1;
         } else if (ch > 127) {
             dst[n] = '&';
@@ -116,6 +116,11 @@ fn encode(src: []const u8, dst: []u8) usize {
                 dst[n] = '#';
                 n += 1;
                 dst[n] = ctl(low);
+                n += 1;
+            } else if (low == '#' or low == '&') {
+                dst[n] = '#';
+                n += 1;
+                dst[n] = low;
                 n += 1;
             } else {
                 dst[n] = low;
@@ -146,7 +151,7 @@ fn decode(src: []const u8, dst: []u8) usize {
             if (i >= src.len) break;
             ch = src[i];
             i += 1;
-            if (ch != '#') ch = ctl(ch);
+            if (ch != '#' and ch != '&') ch = ctl(ch);
         }
         if (hibit) ch |= 0x80;
         dst[n] = ch;
@@ -180,11 +185,7 @@ fn sendFileOne(spec: []const u8, seq_in: *u8) bool {
 
     var name_buf: [16]u8 = undefined;
     var nlen: usize = 0;
-    for (spec) |ch| {
-        if (ch == ':') {
-            nlen = 0;
-            continue;
-        }
+    for (disk.leaf(spec)) |ch| {
         if (nlen < name_buf.len) {
             name_buf[nlen] = if (ch >= 'a' and ch <= 'z') ch - 32 else ch;
             nlen += 1;
@@ -199,7 +200,7 @@ fn sendFileOne(spec: []const u8, seq_in: *u8) bool {
         if (recvPacket(&pkt) and pkt.typ == 'Y' and pkt.seq == seq_in.*) break;
     } else return false;
 
-    var raw: [64]u8 = undefined;
+    var raw: [24]u8 = undefined;
     while (true) {
         if (modem.consoleCtrlC()) return false;
         var n: usize = 0;

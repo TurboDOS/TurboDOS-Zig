@@ -191,6 +191,7 @@ The service `SERIALD` gives channels sessions, which begin with `LOGON`. See `do
 
 ```sh
 TDFSD_BIN=/path/to/tdfsd python3 tests/run_serial.py
+TDFSD_BIN=/path/to/tdfsd python3 tests/run_mex.py
 ```
 
 USB adapters:

@@ -181,7 +181,7 @@ fn sendOne(spec: []const u8) bool {
     if (!waitCrcStart()) return false;
 
     var hdr: [128]u8 = undefined;
-    fillBlock0(spec, size, &hdr);
+    fillBlock0(disk.leaf(spec), size, &hdr);
     if (!sendBlock(0, &hdr, false)) return false;
     if (!waitCrcStart()) return false;
 

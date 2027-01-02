@@ -479,7 +479,7 @@ fn sendFile(spec: []const u8, crc32_on: bool) bool {
     if (!quiet) io.writeFmt("Sending {s} ({d})\r\n", .{ spec, size });
 
     var info: [128]u8 = undefined;
-    const info_len = fillInfo(spec, size, &info);
+    const info_len = fillInfo(disk.leaf(spec), size, &info);
     var tries: u8 = 0;
     var offset: u32 = 0;
     while (tries < 10) : (tries += 1) {

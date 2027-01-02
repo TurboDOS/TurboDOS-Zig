@@ -74,10 +74,12 @@ var xline_on: bool = false;
 var echo_mode: enum { none, remote, local } = .none;
 var capture: [16384]u8 = undefined;
 var capture_len: usize = 0;
-var capture_name: [16]u8 = @splat(0);
+var capture_written: u32 = 0;
+var capture_name: [80]u8 = @splat(0);
 var capture_name_len: u8 = 0;
 var capture_on: bool = false;
 var capture_open: bool = false;
+var capture_file: disk.File = .{};
 var running: bool = true;
 var read_depth: u8 = 0;
 var skip_next: bool = false;
@@ -472,13 +474,22 @@ fn doCall(args: []const u8, then_term: bool) void {
     ret_value = 0;
 }
 
-fn captureByte(ch: u8) void {
-    if (!capture_on or !capture_open) return;
-    if (ch == 0x1A) return;
+fn keepTail(ch: u8) void {
     if (capture_len < capture.len) {
         capture[capture_len] = ch;
         capture_len += 1;
+        return;
     }
+    std.mem.copyForwards(u8, capture[0 .. capture.len - 1], capture[1..]);
+    capture[capture.len - 1] = ch;
+}
+
+fn captureByte(ch: u8) void {
+    if (!capture_on or !capture_open) return;
+    if (ch == 0x1A) return;
+    if (!disk.writeByte(&capture_file, ch)) return;
+    capture_written += 1;
+    keepTail(ch);
 }
 
 fn stampCapture() void {
@@ -499,44 +510,48 @@ fn openCapture(name: []const u8, append: bool) void {
         err("TERM file already open");
         return;
     }
+    if (capture_open) closeCapture(false);
     capture_name_len = @intCast(@min(name.len, capture_name.len));
     @memcpy(capture_name[0..capture_name_len], name[0..capture_name_len]);
+    const spec = capture_name[0..capture_name_len];
+    const ok = if (append) disk.openAppend(spec, &capture_file) else disk.create(spec, &capture_file);
+    if (!ok) {
+        err("Can't write TERM file");
+        return;
+    }
     capture_open = true;
     capture_on = true;
-    if (!append) capture_len = 0;
+    capture_len = 0;
+    capture_written = 0;
     if (append) {
         var file: disk.File = .{};
-        if (openSearch(name, &file)) {
-            capture_len = 0;
+        if (openSearch(spec, &file)) {
             while (disk.readByte(&file)) |ch| {
                 if (ch == 0x1A) break;
-                if (capture_len < capture.len) {
-                    capture[capture_len] = ch;
-                    capture_len += 1;
-                }
+                capture_written += 1;
+                keepTail(ch);
             }
             disk.close(&file);
         }
     }
-    io.writeFmt("Capture {s}\r\n", .{capture_name[0..capture_name_len]});
+    io.writeFmt("Capture {s}\r\n", .{spec});
 }
 
-fn writeCapture() void {
+fn closeCapture(say: bool) void {
     if (!capture_open) {
-        err("No TERM file");
+        if (say) err("No TERM file");
         return;
     }
-    var file: disk.File = .{};
-    if (!disk.create(capture_name[0..capture_name_len], &file)) {
-        err("Can't write TERM file");
-        return;
-    }
-    for (capture[0..capture_len]) |ch| _ = disk.writeByte(&file, ch);
-    disk.close(&file);
-    io.writeFmt("Wrote {s}\r\n", .{capture_name[0..capture_name_len]});
+    disk.close(&capture_file);
+    if (say) io.writeFmt("Wrote {s}\r\n", .{capture_name[0..capture_name_len]});
     capture_open = false;
     capture_on = false;
     capture_len = 0;
+    capture_written = 0;
+}
+
+fn writeCapture() void {
+    closeCapture(true);
 }
 
 fn printableTerm(ch: u8) bool {
@@ -995,7 +1010,7 @@ fn doStat(args: []const u8) void {
         return;
     }
     if (starts(key, "BUFF")) {
-        io.writeFmt("Capture buffer {d} of {d}\r\n", .{ capture_len, capture.len });
+        io.writeFmt("Capture {d} bytes\r\n", .{capture_written});
         return;
     }
     if (starts(key, "CAP")) {
@@ -1184,17 +1199,19 @@ fn secondaryAndName(args: []const u8) struct { opts: []const u8, name: []const u
         return .{ .opts = global_opts[0..global_len], .name = first };
     }
     skipBlank(&rest);
-    if (rest.len == 0 and first.len > 1) {
-        var all_opt = true;
-        for (first) |ch| {
-            const u = upper(ch);
-            if (std.mem.indexOfScalar(u8, "ABDEKLQRSTVX", u) == null) all_opt = false;
-        }
-        if (all_opt) return .{ .opts = first, .name = "" };
-        return .{ .opts = global_opts[0..global_len], .name = first };
+    if (rest.len == 0 and allOptLetters(first)) {
+        return .{ .opts = first, .name = "" };
     }
     if (rest.len == 0) return .{ .opts = global_opts[0..global_len], .name = first };
     return .{ .opts = first, .name = restOf(rest) };
+}
+
+fn allOptLetters(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |ch| {
+        if (std.mem.indexOfScalar(u8, "ABDEKLQRSTVX", upper(ch)) == null) return false;
+    }
+    return true;
 }
 
 fn hasOpt(opts: []const u8, ch: u8) bool {
@@ -1586,9 +1603,14 @@ fn doCommand(line_in: []const u8) bool {
         return true;
     }
     if (eql(cmd, "DEL")) {
+        if (capture_open) {
+            disk.close(&capture_file);
+            _ = disk.delete(capture_name[0..capture_name_len]);
+        }
         capture_open = false;
         capture_on = false;
         capture_len = 0;
+        capture_written = 0;
         io.writeLine("TERM file discarded");
         return true;
     }
@@ -1749,6 +1771,26 @@ fn doCommand(line_in: []const u8) bool {
     if (eql(cmd, "INSTALL")) {
         io.writeLine("Optional MEX modules are built in on this system");
         return true;
+    }
+
+    if (cmd.len > 1 and allOptLetters(cmd[1..])) {
+        switch (upper(cmd[0])) {
+            'T' => {
+                const p = secondaryAndName(line[1..]);
+                if (p.name.len != 0) openCapture(p.name, hasOpt(p.opts, 'A'));
+                terminal(if (hasOpt(p.opts, 'L')) .local else if (hasOpt(p.opts, 'E')) .remote else .none, "");
+                return true;
+            },
+            'S' => {
+                doSend(line[1..], null);
+                return true;
+            },
+            'R' => {
+                doRecv(line[1..], null);
+                return true;
+            },
+            else => {},
+        }
     }
 
     if (extend_on) {
