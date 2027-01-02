@@ -161,7 +161,7 @@ def xmodem_recv(line: Line, timeout: float = 30) -> bytes:
             line.send(b"\x15")
             continue
         data += body
-        block = (block + 1) & 0xFF or 1
+        block = (block + 1) & 0xFF
         line.send(b"\x06")
     raise AssertionError(f"XMODEM receive timeout, got {len(data)} bytes")
 
@@ -194,7 +194,7 @@ def xmodem_send(line: Line, payload: bytes, timeout: float = 30) -> None:
         else:
             raise AssertionError("XMODEM no ACK")
         off += 128
-        block = (block + 1) & 0xFF or 1
+        block = (block + 1) & 0xFF
         if off >= len(payload):
             break
     for _ in range(10):
@@ -248,7 +248,7 @@ def ymodem_recv(line: Line, timeout: float = 40) -> tuple[str, bytes]:
             line.send(b"\x15")
             continue
         data += body
-        block = (block + 1) & 0xFF or 1
+        block = (block + 1) & 0xFF
         line.send(b"\x06")
     raise AssertionError("YMODEM receive timeout")
 
@@ -264,7 +264,7 @@ def ymodem_send(line: Line, name: str, payload: bytes, timeout: float = 40) -> N
         chunk = payload[off : off + 128].ljust(128, b"\x1a")
         _ymodem_put(line, block, chunk, deadline)
         off += 128
-        block = (block + 1) & 0xFF or 1
+        block = (block + 1) & 0xFF
     for _ in range(10):
         line.send(b"\x04")
         reply = _getc(line, time.monotonic() + 3)
@@ -641,7 +641,7 @@ def kermit_recv(line: Line, timeout: float = 40) -> tuple[str, bytes]:
             continue
         seq, typ, body = pkt
         if typ == "S":
-            line.send(_kpack(seq, "Y", bytes([80 + 32, 5 + 32, 0 + 32, 0, 13 + 32]) + b"#N1"))
+            line.send(_kpack(seq, "Y", bytes([80 + 32, 5 + 32, 0 + 32, 64, 13 + 32]) + b"#&1"))
             continue
         if typ == "F":
             name = body.decode("ascii", "replace")
@@ -664,13 +664,13 @@ def kermit_recv(line: Line, timeout: float = 40) -> tuple[str, bytes]:
 def kermit_send(line: Line, name: str, payload: bytes, timeout: float = 40) -> None:
     deadline = time.monotonic() + timeout
     seq = 0
-    line.send(_kpack(seq, "S", bytes([80 + 32, 5 + 32, 0 + 32, 0, 13 + 32]) + b"#N1"))
+    line.send(_kpack(seq, "S", bytes([80 + 32, 5 + 32, 0 + 32, 64, 13 + 32]) + b"#&1"))
     pkt = None
     while time.monotonic() < deadline:
         pkt = _kget(line, deadline)
         if pkt and pkt[1] == "Y":
             break
-        line.send(_kpack(seq, "S", bytes([80 + 32, 5 + 32, 0 + 32, 0, 13 + 32]) + b"#N1"))
+        line.send(_kpack(seq, "S", bytes([80 + 32, 5 + 32, 0 + 32, 64, 13 + 32]) + b"#&1"))
     else:
         raise AssertionError("Kermit no ACK on S")
     seq = 1
@@ -846,6 +846,178 @@ def test_capture(m) -> None:
         got = h.read_drive("LOG.TXT")
         assert b"hello capture from the line" in got, got[:80]
         assert len(got) > 16384, len(got)
+
+
+def test_big(m) -> None:
+    """More than 255 blocks: the number after 255 is 0."""
+    big = bytes(range(251)) * 133
+    assert len(big) > 256 * 128
+    with Host(m, {"SEND.BIN": big}) as h:
+        start_mex(h)
+        h.mex("SET BAUD 115200")
+        h.prompt()
+        for cmd, recv in (("SQ", lambda line: ("", xmodem_recv(line))), ("YSQ", ymodem_recv)):
+            t, got, err = _run_peer(recv, h.line)
+            h.mex(f"{cmd} SEND.BIN")
+            _finish(t, err, h)
+            assert got[0][1][: len(big)] == big, (cmd, len(got[0][1]))
+        for cmd, send in (("RQ BIG.BIN", xmodem_send), ("YRQ", lambda line, data: ymodem_send(line, "BIG.BIN", data))):
+            t, got, err = _run_peer(send, h.line, big)
+            h.mex(cmd)
+            _finish(t, err, h)
+            assert h.read_drive("BIG.BIN")[: len(big)] == big, cmd
+            os.remove(os.path.join(h.drive, "BIG.BIN"))
+        leave_mex(h)
+
+
+def test_again(m) -> None:
+    """An answer gets lost, so the other end sends the same block or packet again."""
+    with Host(m, {}) as h:
+        start_mex(h)
+        h.mex("RQ TWICE.BIN")
+        deadline = time.monotonic() + 20
+        while _getc(h.line, deadline) != ord("C"):
+            pass
+        for block, text in ((1, b"a"), (2, b"b"), (2, b"b"), (3, b"c")):
+            body = text * 128
+            h.line.send(bytes([1, block, 255 - block]) + body + crc16(body).to_bytes(2, "big"))
+            while (answer := _getc(h.line, deadline)) == ord("C"):
+                pass
+            assert answer == 6, (block, answer)
+        for wanted in (0x15, 6):
+            h.line.send(b"\x04")
+            assert _getc(h.line, deadline) == wanted
+        h.prompt()
+        assert h.read_drive("TWICE.BIN") == b"a" * 128 + b"b" * 128 + b"c" * 128
+        h.mex("KRQ")
+        packets = [(0, "S", b"~* @-#Y1"), (1, "F", b"TWICE.TXT"), (2, "D", b"one "), (2, "D", b"one "), (3, "D", b"two")]
+        for seq, typ, body in [*packets, (4, "Z", b""), (5, "B", b"")]:
+            h.line.send(_kpack(seq, typ, body))
+            _kwait_y(h.line, seq, time.monotonic() + 20)
+        h.prompt()
+        assert h.read_drive("TWICE.TXT") == b"one two"
+        leave_mex(h)
+
+
+def test_zmodem_damaged(m) -> None:
+    """The last data is damaged. The ZEOF after it must not end the file."""
+    with Host(m, {"EMPTY.BIN": b""}) as h:
+        start_mex(h)
+        h.mex("ZRQ")
+        z, deadline = ZBuf(h.line), time.monotonic() + 30
+
+        def wait_rpos(pos: int) -> None:
+            while (hdr := z.hdr(deadline)) is None or hdr[0] != ZRPOS:
+                pass
+            assert int.from_bytes(hdr[1], "little") == pos, hdr
+
+        h.line.send(_zbin(4, bytes(4), True) + _zdata(b"bad.bin\0%d\0" % len(PAYLOAD), ZCRCW, True))
+        wait_rpos(0)
+        end = _zdata(PAYLOAD[128:], ZCRCE, True)
+        zeof = _zhex(ZEOF, len(PAYLOAD).to_bytes(4, "little"), True)
+        h.line.send(_zbin(10, bytes(4), True) + _zdata(PAYLOAD[:128], ZCRCG, True))
+        h.line.send(bytes([end[0] ^ 1]) + end[1:] + zeof)
+        wait_rpos(128)
+        h.line.send(_zbin(10, (128).to_bytes(4, "little"), True) + end + zeof)
+        while (hdr := z.hdr(deadline)) is None or hdr[0] != 1:
+            pass
+        h.line.send(_zhex(8, bytes(4)))
+        while (hdr := z.hdr(deadline)) is None or hdr[0] != 8:
+            pass
+        h.line.send(b"OO")
+        h.prompt()
+        assert h.read_drive("BAD.BIN") == PAYLOAD
+        t, got, err = _run_peer(zmodem_recv, h.line)
+        h.mex("ZSQ EMPTY.BIN")
+        _finish(t, err, h)
+        assert got[0][1] == b"", got[0]
+        leave_mex(h)
+
+
+def test_kept(m) -> None:
+    """A file stays until the new one is complete, and one Ctrl-C ends a transfer."""
+    with Host(m, {"OLD.TXT": b"my only copy\r\n", "SEND.BIN": PAYLOAD}) as h:
+        start_mex(h)
+        for cmd in ("R OLD.TXT", "S SEND.BIN", "YR", "ZR", "ZS SEND.BIN", "KR", "KS SEND.BIN"):
+            h.mex(cmd)
+            time.sleep(1.5)
+            h.sess.proc.stdin.write(b"\x03")
+            h.sess.proc.stdin.flush()
+            h.prompt(8)
+            time.sleep(0.2)
+            while h.line.more(0.1):
+                pass
+            h.line.buf = b""
+        assert h.read_drive("OLD.TXT") == b"my only copy\r\n"
+        t, _, err = _run_peer(xmodem_send, h.line, PAYLOAD)
+        h.mex("RQ OLD.TXT")
+        _finish(t, err, h)
+        assert h.read_drive("OLD.TXT")[: len(PAYLOAD)] == PAYLOAD
+        assert not [name for name in os.listdir(h.drive) if "$" in name], os.listdir(h.drive)
+        leave_mex(h)
+
+
+def test_append(m) -> None:
+    logs = {f"LOG{n}.TXT": bytes(65 + i % 26 for i in range(n)) for n in (100, 128, 300)}
+    with Host(m, dict(logs)) as h:
+        start_mex(h)
+        for name in logs:
+            h.mex(f"TERMA {name}")
+            h.prompt()
+            h.mex("T")
+            h.sess.wait_for(b"Terminal mode")
+            time.sleep(0.3)
+            h.line.send(b"new text")
+            h.sess.wait_for(b"new text")
+            h.sess.proc.stdin.write(b"\nE")
+            h.sess.proc.stdin.flush()
+            h.prompt()
+            h.mex("WRT")
+            h.prompt()
+        leave_mex(h)
+        for name, old in logs.items():
+            assert h.read_drive(name) == old + b"new text", (name, h.read_drive(name)[-40:])
+
+
+def _program(h: Host, args: list[str], cwd: str, cmd: str) -> None:
+    """Runs a program of the host with the line as its terminal."""
+    while h.line.more(0.2):
+        pass
+    h.line.buf = b""
+    h.line.s.settimeout(None)
+    p = subprocess.Popen(args, stdin=h.line.s, stdout=h.line.s, stderr=subprocess.DEVNULL, cwd=cwd)
+    try:
+        h.mex(cmd)
+        h.prompt(60)
+        assert p.wait(20) == 0, (args, p.returncode)
+    finally:
+        p.kill()
+
+
+def test_programs(m) -> None:
+    """With the real programs, which don't share a mistake with this file."""
+    if missing := [name for name in ("sz", "rz", "gkermit") if not shutil.which(name)]:
+        print(f"{m.arch}: SKIPPED test_programs, needs {', '.join(missing)} (packages lrzsz, gkermit)", flush=True)
+        return
+    data = (b"Salt & pepper #1, 100% ~tilde & more\r\n" + bytes(range(256))) * 8
+    cwd = os.path.join(m.tmp, f"host{m.runs}")
+    kermit = ["gkermit", "-X", "-i", "-w"]
+    os.makedirs(cwd)
+    with Host(m, {"OUT.BIN": data}) as h:
+        start_mex(h)
+        with open(os.path.join(cwd, "in.bin"), "wb") as f:
+            f.write(data)
+        for cmd, args in (("ZSQ", ["rz", "-b"]), ("YSQ", ["rb", "-b"]), ("KSQ", [*kermit, "-r"])):
+            _program(h, args, cwd, f"{cmd} OUT.BIN")
+            (name,) = [name for name in os.listdir(cwd) if name.lower() == "out.bin"]
+            with open(os.path.join(cwd, name), "rb") as f:
+                assert f.read() == data, cmd
+            os.remove(os.path.join(cwd, name))
+        for cmd, args in (("ZRQ", ["sz", "-b"]), ("YRQ", ["sb", "-b"]), ("KRQ", [*kermit, "-s"])):
+            _program(h, [*args, "in.bin"], cwd, cmd)
+            assert h.read_drive("IN.BIN") == data, cmd
+            os.remove(os.path.join(h.drive, "IN.BIN"))
+        leave_mex(h)
 
 
 HERE = "10.99.0.1"
@@ -1073,7 +1245,10 @@ def test_telnet_xmodem(m) -> None:
 
 SERIAL_TESTS = [
     t
-    for t in (test_xmodem, test_ymodem, test_zmodem, test_kermit, test_path, test_capture, test_no_tcpip)
+    for t in (
+        test_xmodem, test_ymodem, test_zmodem, test_kermit, test_path, test_capture, test_no_tcpip,
+        test_big, test_again, test_zmodem_damaged, test_kept, test_append, test_programs,
+    )
     if os.environ.get("ONLY", "") in t.__name__
 ]
 TCP_TESTS = [

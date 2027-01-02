@@ -179,23 +179,69 @@ pub fn create(spec: []const u8, file: *File) bool {
 /// Opens an existing file at its end, or creates it.
 pub fn openAppend(spec: []const u8, file: *File) bool {
     if (!exists(spec)) return create(spec, file);
-    if (!openRead(spec, file)) return false;
-    const size = byteSize(file);
-    rewind(file);
-    var left = size;
-    while (left > 0) {
-        _ = readByte(file) orelse break;
-        left -= 1;
+    file.* = .{};
+    const parsed = parseSpec(spec, false) orelse return false;
+    if (!enter(parsed, &file.saved)) return false;
+    file.fcb = parsed.fcb;
+    resetSeq(file);
+    setDma();
+    if (sys.fOpen(&file.fcb) >= 4) {
+        file.saved.restore();
+        return false;
     }
-    if (file.rec >= 128) {
-        file.rec = 0;
-        @memset(&file.hold, 0);
+    file.open = true;
+    const size = byteSize(file);
+    file.written = size;
+    if (size != 0 and !lastRecord(file, size)) {
+        close(file);
+        return false;
     }
     file.writing = true;
-    file.eof = false;
-    file.written = size;
-    file.rec_len = 0;
     return true;
+}
+
+/// Goes to the end. What the last record holds already is written again with what follows.
+fn lastRecord(file: *File, size: u32) bool {
+    file.fcb[33..36].* = .{
+        @truncate((size - 1) >> 7), @truncate((size - 1) >> 15), @truncate((size - 1) >> 23),
+    };
+    setDma();
+    // The next sequential call is for the same record.
+    if (sys.fReadRand(&file.fcb) != 0) return false;
+    var used: usize = (size - 1) % 128 + 1;
+    if (!file.exact) used = std.mem.indexOfScalar(u8, &dma, 0x1A) orelse 128;
+    file.written = size - @as(u32, @intCast((size - 1) % 128 + 1)) + @as(u32, @intCast(used));
+    if (used == 128) return sys.fReadSeq(&file.fcb) == 0;
+    @memcpy(file.hold[0..used], dma[0..used]);
+    @memset(file.hold[used..], 0);
+    file.rec = @intCast(used);
+    return true;
+}
+
+/// A file that is being received has the type $$$, so that an older one of its name
+/// stays until the new one is complete.
+pub fn createTemp(spec: []const u8, file: *File) bool {
+    var buf: [80]u8 = undefined;
+    return create(withType(spec, ".$$$", &buf), file);
+}
+
+pub fn discardTemp(spec: []const u8, file: *File) void {
+    close(file);
+    var buf: [80]u8 = undefined;
+    _ = delete(withType(spec, ".$$$", &buf));
+}
+
+/// The file is complete: it gets the name `dest`, in place of an older one. `dest` has
+/// the name and the directory of `spec`.
+pub fn keepTemp(spec: []const u8, dest: []const u8, file: *File, bak: bool) bool {
+    close(file);
+    var buf: [80]u8 = undefined;
+    const temp = withType(spec, ".$$$", &buf);
+    if (std.ascii.eqlIgnoreCase(temp, dest)) return true;
+    if (bak) makeBak(dest) else if (exists(dest)) _ = delete(dest);
+    if (rename(temp, dest)) return true;
+    tdos.io.writeFmt("Can't replace {s}, the new file is {s}\r\n", .{ dest, temp });
+    return false;
 }
 
 pub fn close(file: *File) void {
@@ -289,31 +335,19 @@ pub fn writeRecord(file: *File, buf: *const [128]u8) bool {
     return true;
 }
 
-pub fn bakName(spec: []const u8, out: *[80]u8) []const u8 {
+fn withType(spec: []const u8, comptime typ: *const [4]u8, out: *[80]u8) []const u8 {
     const leaf_name = leaf(spec);
-    const prefix_len = spec.len - leaf_name.len;
-    var n: usize = 0;
-    if (prefix_len > 0 and prefix_len < out.len) {
-        @memcpy(out[0..prefix_len], spec[0..prefix_len]);
-        n = prefix_len;
-    }
-    var i: usize = 0;
-    while (i < leaf_name.len and leaf_name[i] != '.' and n + 1 < out.len) : (i += 1) {
-        out[n] = leaf_name[i];
-        n += 1;
-    }
-    const bak = ".BAK";
-    if (n + 4 <= out.len) {
-        @memcpy(out[n .. n + 4], bak);
-        n += 4;
-    }
-    return out[0..n];
+    const stem = std.mem.indexOfScalar(u8, leaf_name, '.') orelse leaf_name.len;
+    const n = @min(spec.len - leaf_name.len + stem, out.len - typ.len);
+    @memcpy(out[0..n], spec[0..n]);
+    @memcpy(out[n..][0..typ.len], typ);
+    return out[0 .. n + typ.len];
 }
 
 pub fn makeBak(spec: []const u8) void {
     if (!exists(spec)) return;
     var bak_buf: [80]u8 = undefined;
-    const bak = bakName(spec, &bak_buf);
+    const bak = withType(spec, ".BAK", &bak_buf);
     _ = delete(bak);
     _ = rename(spec, bak);
 }

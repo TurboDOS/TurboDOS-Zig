@@ -4,10 +4,10 @@
 const std = @import("std");
 const tdos = @import("libtdos");
 const telnet = @import("telnet.zig");
+const stop = @import("stop.zig");
 
 const socket = tdos.socket;
 const wait = tdos.wait;
-const sys = tdos.sys;
 const io = tdos.io;
 
 pub const Target = struct {
@@ -76,7 +76,7 @@ pub fn connect(target: Target) socket.Error!void {
     var items = [_]wait.Item{wait.Item.ofSocket(s, .{ .writable = true })};
     var ticks: u32 = 0;
     while (ticks < 1500) : (ticks += 1) {
-        if (consoleCtrlC()) {
+        if (stop.hit()) {
             s.abort();
             return error.TimedOut;
         }
@@ -187,7 +187,7 @@ pub fn waitChar(ticks: u16) ?u8 {
     var left = ticks;
     while (left > 0) : (left -= 1) {
         if (read()) |ch| return ch;
-        if (consoleCtrlC()) return null;
+        if (stop.hit()) return null;
         fill(1);
     }
     return read();
@@ -250,12 +250,16 @@ fn writeAll(data: []const u8) void {
 
 fn sendAll(s: socket.Socket, data: []const u8) void {
     var off: usize = 0;
+    var seconds: u8 = 0;
     while (off < data.len) {
-        const n = s.send(data[off..], 50) catch {
+        // The other end may be busy and take nothing for a while.
+        off += s.send(data[off..], 50) catch |err| {
+            seconds += 1;
+            if (err == error.Again and seconds < 60 and !stop.hit()) continue;
             lost = true;
             return;
         };
-        off += n;
+        seconds = 0;
     }
 }
 
@@ -265,11 +269,6 @@ fn flushAnswers() void {
     var out: [64]u8 = undefined;
     const n = tel.takeAnswers(&out);
     sendAll(s, out[0..n]);
-}
-
-fn consoleCtrlC() bool {
-    if (sys.cRawIo(0xFE) == 0) return false;
-    return sys.cRawIo(0xFF) == 0x03;
 }
 
 pub fn sayError(err: socket.Error) void {

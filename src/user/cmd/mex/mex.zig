@@ -9,6 +9,7 @@ const tdos = @import("libtdos");
 const disk = @import("disk.zig");
 const modem = @import("modem.zig");
 const net = @import("net.zig");
+const stop = @import("stop.zig");
 const xmodem = @import("xmodem.zig");
 const ymodem = @import("ymodem.zig");
 const zmodem = @import("zmodem.zig");
@@ -537,18 +538,11 @@ fn openCapture(name: []const u8, append: bool) void {
     capture_name_len = @intCast(@min(name.len, capture_name.len));
     @memcpy(capture_name[0..capture_name_len], name[0..capture_name_len]);
     const spec = capture_name[0..capture_name_len];
-    const ok = if (append) disk.openAppend(spec, &capture_file) else disk.create(spec, &capture_file);
-    if (!ok) {
-        err("Can't write TERM file");
-        return;
-    }
-    capture_open = true;
-    capture_on = true;
     capture_len = 0;
     capture_written = 0;
     if (append) {
         var file: disk.File = .{};
-        if (openSearch(spec, &file)) {
+        if (disk.openRead(spec, &file)) {
             while (disk.readByte(&file)) |ch| {
                 if (ch == 0x1A) break;
                 capture_written += 1;
@@ -557,6 +551,13 @@ fn openCapture(name: []const u8, append: bool) void {
             disk.close(&file);
         }
     }
+    const ok = if (append) disk.openAppend(spec, &capture_file) else disk.create(spec, &capture_file);
+    if (!ok) {
+        err("Can't write TERM file");
+        return;
+    }
+    capture_open = true;
+    capture_on = true;
     io.writeFmt("Capture {s}\r\n", .{spec});
 }
 
@@ -610,6 +611,7 @@ fn terminal(mode: @TypeOf(echo_mode), filename: []const u8) void {
                         buf[0] = 127;
                         _ = sys.cReadStr(&buf);
                         if (io.parseReadStrBuf(&buf)) |name| sendAscii(name, false);
+                        stop.clear();
                     },
                     else => {
                         modem.write(esc_char);
@@ -622,7 +624,7 @@ fn terminal(mode: @TypeOf(echo_mode), filename: []const u8) void {
                 pending_esc = true;
                 continue;
             }
-            if (keys[ch].len != 0) {
+            if (ch < keys.len and keys[ch].len != 0) {
                 sendDelayed(keys[ch].text[0..keys[ch].len]);
             } else {
                 modem.write(ch);
@@ -632,6 +634,7 @@ fn terminal(mode: @TypeOf(echo_mode), filename: []const u8) void {
         while (modem.read()) |ch| {
             if (cis_on and !debug_on and ch == 0x10) {
                 _ = cis.onDle();
+                stop.clear();
                 continue;
             }
             if (cis_on and ch == 0x05) {
@@ -1099,7 +1102,7 @@ fn doKey(args: []const u8) void {
         }
         return;
     }
-    if (a.len >= 2 and a[1] == '=') {
+    if (a.len >= 2 and a[1] == '=' and a[0] < keys.len) {
         const k = a[0];
         var text = a[2..];
         if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') text = text[1 .. text.len - 1];
@@ -1169,14 +1172,14 @@ fn doRead(args: []const u8) void {
         return;
     }
     var rest = args;
-    var spec_buf: [16]u8 = undefined;
+    var spec_buf: [80]u8 = undefined;
     var spec = token(&rest);
     if (spec.len == 0) {
         err("No filename");
         return;
     }
     if (std.mem.indexOfScalar(u8, spec, '.') == null) {
-        const n = @min(spec.len, 8);
+        const n = @min(spec.len, spec_buf.len - 4);
         @memcpy(spec_buf[0..n], spec[0..n]);
         @memcpy(spec_buf[n .. n + 4], ".MEX");
         spec = spec_buf[0 .. n + 4];
@@ -1375,7 +1378,7 @@ fn doWait(args: []const u8) void {
         var t: sys.TdosTime = .{};
         _ = sys.tGet(&t);
         const ymd = tdos.date.cpmDaysToYmd(t.days);
-        if (eql(kind, "TIME") and spec.len >= 4) {
+        if (eql(kind, "TIME") and spec.len >= 5) {
             const hh = std.fmt.parseInt(u8, spec[0..2], 10) catch 0;
             const mm = std.fmt.parseInt(u8, spec[3..5], 10) catch 0;
             if (t.hour > hh or (t.hour == hh and t.min >= mm)) return;
@@ -1464,6 +1467,7 @@ fn doCommand(line_in: []const u8) bool {
     if (line.len == 0) return true;
     if (line[0] == ';') return true;
     if (line[0] == '*') return doCommand(line[1..]);
+    stop.clear();
 
     var rest = line;
     const cmd = token(&rest);
@@ -1615,8 +1619,8 @@ fn doCommand(line_in: []const u8) bool {
     }
     if (eql(cmd, "SLEEP")) {
         const secs = parseNum(args) orelse 1;
-        var i: u16 = 0;
-        while (i < secs * 50) : (i += 1) {
+        var i: u32 = 0;
+        while (i < @as(u32, secs) * 50) : (i += 1) {
             if (modem.consoleCtrlC()) break;
             _ = sys.pDelay(1);
         }
@@ -1787,11 +1791,11 @@ fn doCommand(line_in: []const u8) bool {
         return true;
     }
     if (eql(cmd, "KBYE")) {
-        _ = kermit.serverCmd('F', "");
+        _ = kermit.serverCmd('L', "");
         return true;
     }
     if (eql(cmd, "KFIN")) {
-        _ = kermit.serverCmd('X', "");
+        _ = kermit.serverCmd('F', "");
         return true;
     }
     if (eql(cmd, "KLOG")) {

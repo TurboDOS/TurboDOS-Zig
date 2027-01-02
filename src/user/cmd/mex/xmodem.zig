@@ -52,7 +52,7 @@ fn abortPair() void {
 }
 
 pub fn sendFile(spec: []const u8) bool {
-    if (use_1k) return sendFile1k(spec);
+    const len: usize = if (use_1k) 1024 else 128;
     var file: disk.File = .{};
     if (!disk.openRead(spec, &file)) {
         io.writeFmt("File {s} not found\r\n", .{spec});
@@ -60,13 +60,13 @@ pub fn sendFile(spec: []const u8) bool {
     }
     defer disk.close(&file);
 
-    if (!quiet) io.writeFmt("Sending {s}\r\n", .{spec});
+    if (!quiet) io.writeFmt("Sending {s}{s}\r\n", .{ spec, if (use_1k) " (1K)" else "" });
 
     var crc_mode = false;
     var tries: u8 = 0;
     while (tries < 20) : (tries += 1) {
-        const ch = modem.waitChar(waitTicks() * 3) orelse {
-            if (modem.consoleCtrlC()) {
+        const ch = modem.waitChar(waitTicks() *| 3) orelse {
+            if (modem.ended()) {
                 abortPair();
                 return false;
             }
@@ -82,23 +82,24 @@ pub fn sendFile(spec: []const u8) bool {
         io.writeLine("No start from receiver");
         return false;
     }
+    modem.flushInput(); // more of them may have come before
 
     var block: u8 = 1;
-    var rec: [128]u8 = undefined;
+    var rec: [1024]u8 = undefined;
     while (true) {
-        if (modem.consoleCtrlC()) {
+        if (modem.ended()) {
             abortPair();
             return false;
         }
         @memset(&rec, SUB);
         var n: usize = 0;
-        while (n < 128) : (n += 1) {
+        while (n < len) : (n += 1) {
             rec[n] = disk.readByte(&file) orelse {
                 if (n == 0) {
-                    modem.write(EOT);
                     var t: u8 = 0;
-                    while (t < 10) : (t += 1) {
-                        const ack = modem.waitChar(waitTicks() * 2) orelse continue;
+                    while (t < 10 and !modem.ended()) : (t += 1) {
+                        modem.write(EOT);
+                        const ack = modem.waitChar(waitTicks() *| 2) orelse continue;
                         if (ack == ACK) {
                             if (!quiet) io.writeLine("\r\nSent");
                             return true;
@@ -111,17 +112,17 @@ pub fn sendFile(spec: []const u8) bool {
                 break;
             };
         }
-        if (!sendBlock(block, &rec, crc_mode)) return false;
+        if (!sendBlock(block, rec[0..len], crc_mode, block == 1)) return false;
         block +%= 1;
-        if (block == 0) block = 1;
         if (!quiet) io.writeStr(".");
     }
 }
 
-fn sendBlock(block: u8, rec: *const [128]u8, crc_mode: bool) bool {
+/// `first`: the other end may still ask with `C` for the first block.
+pub fn sendBlock(block: u8, rec: []const u8, crc_mode: bool, first: bool) bool {
     var tries: u8 = 0;
-    while (tries < 10) : (tries += 1) {
-        modem.write(SOH);
+    while (tries < 10 and !modem.ended()) : (tries += 1) {
+        modem.write(if (rec.len == 1024) STX else SOH);
         modem.write(block);
         modem.write(~block);
         for (rec) |b| modem.write(b);
@@ -132,18 +133,30 @@ fn sendBlock(block: u8, rec: *const [128]u8, crc_mode: bool) bool {
         } else {
             modem.write(checksum(rec));
         }
-        const reply = modem.waitChar(waitTicks() * 3) orelse continue;
-        if (reply == ACK) return true;
-        if (reply == CAN) return false;
+        while (modem.waitChar(waitTicks() *| 3)) |reply| {
+            if (reply == ACK) return true;
+            if (reply == CAN) return false;
+            if (reply == NAK or (first and reply == CRCCHR)) break;
+        }
     }
-    io.writeLine("\r\nToo many errors");
+    if (!modem.ended()) io.writeLine("\r\nToo many errors");
     abortPair();
     return false;
 }
 
 const STX: u8 = 0x02;
 
-fn recvBlock(len: usize, rec: []u8, crc_mode: bool) bool {
+const Got = enum { new, again, bad };
+
+/// A block after its SOH or STX. `again` is the one before: its answer got lost.
+pub fn recvBlock(block: u8, rec: []u8, crc_mode: bool) Got {
+    const b = modem.waitChar(waitTicks()) orelse return .bad;
+    const nb = modem.waitChar(waitTicks()) orelse return .bad;
+    if (nb != ~b or !recvData(rec.len, rec, crc_mode)) return .bad;
+    return if (b == block) .new else if (b == block -% 1) .again else .bad;
+}
+
+fn recvData(len: usize, rec: []u8, crc_mode: bool) bool {
     var i: usize = 0;
     while (i < len) : (i += 1) {
         rec[i] = modem.waitChar(waitTicks()) orelse return false;
@@ -152,34 +165,15 @@ fn recvBlock(len: usize, rec: []u8, crc_mode: bool) bool {
         const hi = modem.waitChar(waitTicks()) orelse return false;
         const lo = modem.waitChar(waitTicks()) orelse return false;
         const got = (@as(u16, hi) << 8) | lo;
-        return got == crc16slice(rec[0..len]);
+        return got == crc16(rec[0..len]);
     }
     const cs = modem.waitChar(waitTicks()) orelse return false;
-    return cs == checksumSlice(rec[0..len]);
-}
-
-fn crc16slice(data: []const u8) u16 {
-    var crc: u16 = 0;
-    for (data) |b| {
-        crc ^= @as(u16, b) << 8;
-        var i: u8 = 0;
-        while (i < 8) : (i += 1) {
-            if (crc & 0x8000 != 0) crc = (crc << 1) ^ 0x1021 else crc <<= 1;
-        }
-    }
-    return crc;
-}
-
-fn checksumSlice(data: []const u8) u8 {
-    var s: u8 = 0;
-    for (data) |b| s +%= b;
-    return s;
+    return cs == checksum(rec[0..len]);
 }
 
 pub fn recvFile(spec: []const u8) bool {
-    if (bakfile) disk.makeBak(spec);
     var file: disk.File = .{};
-    if (!disk.create(spec, &file)) {
+    if (!disk.createTemp(spec, &file)) {
         io.writeLine("Can't create file");
         return false;
     }
@@ -190,179 +184,73 @@ pub fn recvFile(spec: []const u8) bool {
     var tries: u8 = 0;
     var block: u8 = 1;
     var started = false;
-    var rec1k: [1024]u8 = undefined;
+    var eot = false;
+    var rec: [1024]u8 = undefined;
 
-    while (tries < 20) {
-        if (modem.consoleCtrlC()) {
-            abortPair();
-            disk.close(&file);
-            _ = disk.delete(spec);
-            return false;
-        }
+    while (tries < 20 and !modem.ended()) {
         if (!started) modem.write(if (crc_mode) CRCCHR else NAK);
-        const ch = modem.waitChar(if (started) waitTicks() * 3 else waitTicks()) orelse {
+        const ch = modem.waitChar(if (started) waitTicks() *| 3 else waitTicks()) orelse {
             tries += 1;
+            if (started) modem.write(NAK);
             if (!started and tries == 8) crc_mode = false;
             continue;
         };
         if (ch == CAN) {
-            disk.close(&file);
-            _ = disk.delete(spec);
+            disk.discardTemp(spec, &file);
             return false;
         }
-        if (ch == EOT) {
+        if (ch == EOT and eot) {
             modem.write(ACK);
-            disk.close(&file);
-            if (!quiet) io.writeLine("\r\nReceived");
-            return true;
+            const ok = disk.keepTemp(spec, spec, &file, bakfile);
+            if (!quiet and ok) io.writeLine("\r\nReceived");
+            return ok;
         }
-        const one_k = ch == STX;
-        if (ch != SOH and !one_k) {
-            if (started) modem.write(NAK);
+        const got: Got = if (ch == SOH) recvBlock(block, rec[0..128], crc_mode) //
+            else if (ch == STX) recvBlock(block, &rec, crc_mode) else .bad;
+        if (got == .bad or (got == .again and !started)) {
+            tries += 1;
+            modem.settle();
+            if (!started and ch != SOH and ch != STX and ch != EOT) continue;
+            // A damaged SOH can look like EOT, so a real one has to come twice.
+            eot = ch == EOT;
+            modem.write(NAK);
+            continue;
+        }
+        tries = 0;
+        eot = false;
+        if (got == .again) {
+            modem.write(ACK);
             continue;
         }
         started = true;
-        tries = 0;
-        const b = modem.waitChar(waitTicks()) orelse {
-            modem.write(NAK);
-            continue;
-        };
-        const nb = modem.waitChar(waitTicks()) orelse {
-            modem.write(NAK);
-            continue;
-        };
-        const len: usize = if (one_k) 1024 else 128;
-        const buf: []u8 = if (one_k) rec1k[0..] else rec1k[0..128];
-        if ((b != block) or (nb != ~block) or !recvBlock(len, buf, crc_mode)) {
-            modem.write(NAK);
-            continue;
-        }
-        var off: usize = 0;
-        while (off < len) : (off += 128) {
-            var rec: [128]u8 = undefined;
-            @memcpy(&rec, buf[off .. off + 128]);
-            if (!disk.writeRecord(&file, &rec)) {
+        const data = rec[0..if (ch == STX) 1024 else 128];
+        for (0..data.len / 128) |i| {
+            if (!disk.writeRecord(&file, data[i * 128 ..][0..128])) {
                 io.writeLine("Disk full");
                 abortPair();
-                disk.close(&file);
+                disk.discardTemp(spec, &file);
                 return false;
             }
         }
         modem.write(ACK);
         block +%= 1;
-        if (block == 0) block = 1;
         if (!quiet) io.writeStr(".");
-        if (view) {
-            var v: usize = 0;
-            while (v < len) : (v += 1) {
-                const c = buf[v];
-                if (c >= 32 and c < 127) sys.cWrite(c);
-            }
-        }
+        if (view) for (data) |c| if (c >= 32 and c < 127) sys.cWrite(c);
     }
-    io.writeLine("Receive timeout");
+    if (!modem.ended()) io.writeLine("Receive timeout");
     abortPair();
-    disk.close(&file);
-    _ = disk.delete(spec);
-    return false;
-}
-
-fn sendFile1k(spec: []const u8) bool {
-    var file: disk.File = .{};
-    if (!disk.openRead(spec, &file)) {
-        io.writeFmt("File {s} not found\r\n", .{spec});
-        return false;
-    }
-    defer disk.close(&file);
-    if (!quiet) io.writeFmt("Sending {s} (1K)\r\n", .{spec});
-
-    var crc_mode = false;
-    var tries: u8 = 0;
-    while (tries < 20) : (tries += 1) {
-        const ch = modem.waitChar(waitTicks() * 3) orelse {
-            if (modem.consoleCtrlC()) {
-                abortPair();
-                return false;
-            }
-            continue;
-        };
-        if (ch == CRCCHR and prefer_crc) {
-            crc_mode = true;
-            break;
-        }
-        if (ch == NAK) break;
-        if (ch == CAN) return false;
-    } else {
-        io.writeLine("No start from receiver");
-        return false;
-    }
-
-    var block: u8 = 1;
-    var rec: [1024]u8 = undefined;
-    while (true) {
-        if (modem.consoleCtrlC()) {
-            abortPair();
-            return false;
-        }
-        @memset(&rec, SUB);
-        var n: usize = 0;
-        while (n < 1024) : (n += 1) {
-            rec[n] = disk.readByte(&file) orelse {
-                if (n == 0) {
-                    modem.write(EOT);
-                    var t: u8 = 0;
-                    while (t < 10) : (t += 1) {
-                        const ack = modem.waitChar(waitTicks() * 2) orelse continue;
-                        if (ack == ACK) {
-                            if (!quiet) io.writeLine("\r\nSent");
-                            return true;
-                        }
-                        if (ack == CAN) return false;
-                    }
-                    io.writeLine("No ACK on EOT");
-                    return false;
-                }
-                break;
-            };
-        }
-        if (!sendBlock1k(block, &rec, crc_mode)) return false;
-        block +%= 1;
-        if (block == 0) block = 1;
-        if (!quiet) io.writeStr(".");
-    }
-}
-
-fn sendBlock1k(block: u8, rec: *const [1024]u8, crc_mode: bool) bool {
-    var tries: u8 = 0;
-    while (tries < 10) : (tries += 1) {
-        modem.write(STX);
-        modem.write(block);
-        modem.write(~block);
-        for (rec) |b| modem.write(b);
-        if (crc_mode) {
-            const c = crc16slice(rec);
-            modem.write(@truncate(c >> 8));
-            modem.write(@truncate(c));
-        } else {
-            modem.write(checksumSlice(rec));
-        }
-        const reply = modem.waitChar(waitTicks() * 3) orelse continue;
-        if (reply == ACK) return true;
-        if (reply == CAN) return false;
-    }
-    io.writeLine("\r\nToo many errors");
-    abortPair();
+    disk.discardTemp(spec, &file);
     return false;
 }
 
 fn sendName(name: []const u8) bool {
     for (name) |ch| {
         modem.write(ch);
-        const ack = modem.waitChar(waitTicks() * 3) orelse return false;
+        const ack = modem.waitChar(waitTicks() *| 3) orelse return false;
         if (ack != ACK) return false;
     }
     modem.write(0x1A);
-    const ack = modem.waitChar(waitTicks() * 3) orelse return false;
+    const ack = modem.waitChar(waitTicks() *| 3) orelse return false;
     return ack == ACK;
 }
 
@@ -371,14 +259,14 @@ fn recvName(out: *[16]u8) ?[]const u8 {
     var tries: u8 = 0;
     while (tries < 20) : (tries += 1) {
         modem.write(NAK);
-        const ch = modem.waitChar(waitTicks() * 2) orelse continue;
+        const ch = modem.waitChar(waitTicks() *| 2) orelse continue;
         if (ch == EOT or ch == 0) return out[0..0];
         if (ch == CAN) return null;
         out[0] = ch;
         n = 1;
         modem.write(ACK);
         while (n < 15) {
-            const c = modem.waitChar(waitTicks() * 2) orelse break;
+            const c = modem.waitChar(waitTicks() *| 2) orelse break;
             if (c == 0x1A or c == 0 or c == '\r') {
                 modem.write(ACK);
                 return out[0..n];

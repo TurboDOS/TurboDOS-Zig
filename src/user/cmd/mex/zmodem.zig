@@ -201,12 +201,14 @@ fn readEscaped(ticks: u16) ?u8 {
 
 fn getHdr(ticks: u16) ?Hdr {
     var waited: u16 = 0;
-    while (waited < ticks) : (waited += 1) {
-        if (modem.consoleCtrlC()) {
+    // Characters that go by are no waiting.
+    while (waited < ticks) {
+        if (modem.ended()) {
             cancel();
             return null;
         }
         const ch = modem.read() orelse {
+            waited += 1;
             _ = sys.pDelay(1);
             continue;
         };
@@ -217,7 +219,14 @@ fn getHdr(ticks: u16) ?Hdr {
             if (lead == ZPAD) lead = readRaw(waitTicks()) orelse continue;
         }
         if (lead != ZDLE) continue;
-        const kind = readRaw(waitTicks()) orelse continue;
+        var kind = readRaw(waitTicks()) orelse continue;
+        // Five CAN, which is the same character, end a session.
+        var cans: u8 = 1;
+        while (kind == ZDLE) {
+            cans += 1;
+            if (cans == 5) return .{ .typ = ZCAN };
+            kind = readRaw(waitTicks()) orelse break;
+        }
         var h = Hdr{};
         if (kind == ZHEX) {
             var raw: [7]u8 = undefined;
@@ -330,6 +339,7 @@ fn recvData(out: []u8, crc32_on: bool) ?struct { n: usize, end: u8 } {
             continue;
         }
         const nch = readRaw(waitTicks()) orelse return null;
+        if (nch == ZDLE) return null; // the other end gives up
         if (nch == ZCRCE or nch == ZCRCG or nch == ZCRCQ or nch == ZCRCW) {
             crc16v = crc16Byte(crc16v, nch);
             crc32v = crc32Byte(crc32v, nch);
@@ -439,14 +449,14 @@ fn sendRest(file: *disk.File, size: u32, sent_in: u32, crc32_on: bool) ?u32 {
     var sent = sent_in;
     var pkt: [1024]u8 = undefined;
     while (sent < size) {
-        if (modem.consoleCtrlC()) {
+        if (modem.ended()) {
             cancel();
             return null;
         }
         if (modem.read()) |ch| {
             modem.unread(ch);
             if (ch == ZPAD or ch == ZDLE) {
-                const hdr = getHdr(waitTicks() * 4) orelse continue;
+                const hdr = getHdr(waitTicks() *| 4) orelse continue;
                 if (hdr.typ == ZRPOS) return hdrPos(hdr);
                 if (hdr.typ == ZFIN or hdr.typ == ZCAN or hdr.typ == ZABORT) return null;
             } else {
@@ -458,7 +468,10 @@ fn sendRest(file: *disk.File, size: u32, sent_in: u32, crc32_on: bool) ?u32 {
         while (n < want) : (n += 1) {
             pkt[n] = disk.readByte(file) orelse break;
         }
-        if (n == 0) break;
+        if (n == 0) { // shorter than it was
+            cancel();
+            return null;
+        }
         sent += @intCast(n);
         sendData(pkt[0..n], if (sent >= size) ZCRCE else ZCRCG, crc32_on);
         if (!quiet) io.writeStr(".");
@@ -482,10 +495,10 @@ fn sendFile(spec: []const u8, crc32_on: bool) bool {
     const info_len = fillInfo(disk.leaf(spec), size, &info);
     var tries: u8 = 0;
     var offset: u32 = 0;
-    while (tries < 10) : (tries += 1) {
+    while (tries < 10 and !modem.ended()) : (tries += 1) {
         sendBin(flagsHdr(ZFILE, ZCBIN, 0, 0, 0), crc32_on);
         sendData(info[0..info_len], ZCRCW, crc32_on);
-        const reply = getHdr(waitTicks() * 20) orelse continue;
+        const reply = getHdr(waitTicks() *| 20) orelse continue;
         if (reply.typ == ZSKIP) return true;
         if (reply.typ == ZRPOS) {
             offset = hdrPos(reply);
@@ -499,21 +512,19 @@ fn sendFile(spec: []const u8, crc32_on: bool) bool {
     }
 
     while (true) {
-        if (offset != 0 and !seekFile(&file, spec, offset)) return false;
-        if (offset == 0) {
-            disk.close(&file);
-            if (!disk.openRead(spec, &file)) return false;
-        }
-        sendBin(posHdr(ZDATA, offset), crc32_on);
-        const sent = sendRest(&file, size, offset, crc32_on) orelse return false;
-        if (sent < size) {
-            offset = sent;
-            continue;
+        if (offset < size) {
+            if (!seekFile(&file, spec, offset)) {
+                cancel();
+                return false;
+            }
+            sendBin(posHdr(ZDATA, offset), crc32_on);
+            offset = sendRest(&file, size, offset, crc32_on) orelse return false;
+            if (offset < size) continue;
         }
         tries = 0;
-        while (tries < 10) : (tries += 1) {
+        while (tries < 10 and !modem.ended()) : (tries += 1) {
             sendHex(posHdr(ZEOF, size), true);
-            const reply = getHdr(waitTicks() * 20) orelse continue;
+            const reply = getHdr(waitTicks() *| 20) orelse continue;
             if (reply.typ == ZRINIT) {
                 if (!quiet) io.writeLine("\r\nSent");
                 return true;
@@ -524,8 +535,6 @@ fn sendFile(spec: []const u8, crc32_on: bool) bool {
             }
             if (reply.typ == ZFIN or reply.typ == ZCAN) return false;
         } else return false;
-        if (tries < 10) continue;
-        return false;
     }
 }
 
@@ -533,9 +542,9 @@ pub fn sendBatch(spec: []const u8) bool {
     modem.writeStr("rz\r");
     var tries: u8 = 0;
     var crc32_on = false;
-    while (tries < 12) : (tries += 1) {
+    while (tries < 12 and !modem.ended()) : (tries += 1) {
         sendHex(flagsHdr(ZRQINIT, 0, 0, 0, 0), true);
-        const h = getHdr(waitTicks() * 10) orelse continue;
+        const h = getHdr(waitTicks() *| 10) orelse continue;
         if (h.typ == ZRINIT) {
             crc32_on = (h.b[3] & CANFC32) != 0;
             break;
@@ -560,9 +569,9 @@ pub fn sendBatch(spec: []const u8) bool {
     disk.forEach(if (spec.len == 0) "*.*" else spec, &ctx, Ctx.one);
 
     tries = 0;
-    while (tries < 10) : (tries += 1) {
+    while (tries < 10 and !modem.ended()) : (tries += 1) {
         sendHex(flagsHdr(ZFIN, 0, 0, 0, 0), false);
-        const h = getHdr(waitTicks() * 10) orelse continue;
+        const h = getHdr(waitTicks() *| 10) orelse continue;
         if (h.typ == ZFIN) {
             modem.write('O');
             modem.write('O');
@@ -576,12 +585,16 @@ fn recvZrinit() void {
     sendHex(flagsHdr(ZRINIT, CANFDX | CANOVIO | CANFC32, 0, 0, 0), true);
 }
 
+/// As long as the longest subpacket there is (`sz -8`).
+var packet: [8192]u8 = undefined;
+
 pub fn recvBatch() bool {
     recvZrinit();
     var idle: u8 = 0;
     while (true) {
-        const h = getHdr(waitTicks() * 20) orelse {
+        const h = getHdr(waitTicks() *| 20) orelse {
             idle += 1;
+            if (modem.ended()) return false;
             if (idle >= 8) {
                 io.writeLine("Receive timeout");
                 return false;
@@ -607,6 +620,7 @@ pub fn recvBatch() bool {
             sendHex(posHdr(ZACK, 0), false);
             continue;
         }
+        if (h.typ == ZCAN) return false;
         if (h.typ != ZFILE) continue;
         var info: [1024]u8 = undefined;
         const got = recvData(&info, last_crc32) orelse {
@@ -619,64 +633,74 @@ pub fn recvBatch() bool {
             sendHex(flagsHdr(ZSKIP, 0, 0, 0, 0), true);
             continue;
         }
-        if (bakfile) disk.makeBak(parsed.name);
         var file: disk.File = .{};
-        if (!disk.create(parsed.name, &file)) {
+        if (!disk.createTemp(parsed.name, &file)) {
+            io.writeFmt("Can't create {s}\r\n", .{parsed.name});
             sendHex(flagsHdr(ZSKIP, 0, 0, 0, 0), true);
             continue;
         }
         if (!quiet) io.writeFmt("Receiving {s}\r\n", .{parsed.name});
-        sendHex(posHdr(ZRPOS, 0), true);
+        if (!recvOne(&file)) {
+            disk.discardTemp(parsed.name, &file);
+            cancel();
+            return false;
+        }
+        if (disk.keepTemp(parsed.name, parsed.name, &file, bakfile) and !quiet) io.writeLine("\r\nReceived");
+        recvZrinit();
+    }
+}
 
-        var written: u32 = 0;
-        file_loop: while (true) {
-            if (modem.consoleCtrlC()) {
-                cancel();
-                disk.close(&file);
-                _ = disk.delete(parsed.name);
-                return false;
-            }
-            const fh = getHdr(waitTicks() * 20) orelse {
-                sendHex(posHdr(ZRPOS, written), true);
-                continue;
-            };
-            if (fh.typ == ZDATA) {
-                var pkt: [1024]u8 = undefined;
+/// The data of one file, up to its ZEOF.
+fn recvOne(file: *disk.File) bool {
+    var written: u32 = 0;
+    var errors: u8 = 0;
+    sendHex(posHdr(ZRPOS, 0), true);
+    while (errors < 15 and !modem.ended()) {
+        const h = getHdr(waitTicks() *| 10) orelse {
+            errors += 1;
+            sendHex(posHdr(ZRPOS, written), true);
+            continue;
+        };
+        switch (h.typ) {
+            ZDATA => {
+                // Data that is on its way after an error goes on at another place.
+                if (hdrPos(h) != written) {
+                    errors += 1;
+                    sendHex(posHdr(ZRPOS, written), true);
+                    continue;
+                }
                 while (true) {
-                    const sub = recvData(&pkt, last_crc32) orelse {
+                    const sub = recvData(&packet, last_crc32) orelse {
+                        errors += 1;
                         sendHex(posHdr(ZRPOS, written), true);
-                        continue :file_loop;
+                        break;
                     };
-                    var i: usize = 0;
-                    while (i < sub.n) : (i += 1) {
-                        if (parsed.size) |lim| {
-                            if (written >= lim) break;
-                        }
-                        if (!disk.writeByte(&file, pkt[i])) {
+                    errors = 0;
+                    for (packet[0..sub.n]) |c| {
+                        if (!disk.writeByte(file, c)) {
                             io.writeLine("Disk full");
-                            cancel();
-                            disk.close(&file);
                             return false;
                         }
-                        written += 1;
-                        if (view and pkt[i] >= 32 and pkt[i] < 127) sys.cWrite(pkt[i]);
+                        if (view and c >= 32 and c < 127) sys.cWrite(c);
                     }
+                    written += @intCast(sub.n);
                     if (!quiet) io.writeStr(".");
                     if (sub.end == ZCRCW or sub.end == ZCRCQ) sendHex(posHdr(ZACK, written), false);
-                    if (sub.end == ZCRCE) break;
+                    if (sub.end == ZCRCW or sub.end == ZCRCE) break; // a header follows
                 }
-                continue;
-            }
-            if (fh.typ == ZEOF) {
-                disk.close(&file);
-                if (!quiet) io.writeLine("\r\nReceived");
-                recvZrinit();
-                break;
-            }
-            if (fh.typ == ZFIN or fh.typ == ZCAN) {
-                disk.close(&file);
-                return false;
-            }
+            },
+            // At another place, it is one from before an error.
+            ZEOF => if (hdrPos(h) == written) return true,
+            // The sender has not seen our ZRPOS.
+            ZFILE => {
+                errors += 1;
+                _ = recvData(&packet, last_crc32);
+                sendHex(posHdr(ZRPOS, written), true);
+            },
+            ZFIN, ZCAN, ZABORT => return false,
+            else => {},
         }
     }
+    if (!modem.ended()) io.writeLine("\r\nReceive timeout");
+    return false;
 }

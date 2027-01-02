@@ -167,16 +167,20 @@ Secondary options sit between the command letter and the name, as in `STQ FILE.T
 | `V` | `R` `S` | view the transfer as ASCII |
 | `X` | `R` `S` | disconnect and leave MEX after the transfer |
 
-`GLOBAL KQ` sets defaults for those options. `STAT BAKFILE ON` renames an existing file
-to `.BAK` before a receive. With `BAKFILE` off, YMODEM receive follows `YM.COM`: it
-renames the existing file to a free `.$J`, `x$` or `xy$` name, or writes the new file as
-`.$$$`.
+`GLOBAL KQ` sets defaults for those options.
+
+A file that is being received has the type `.$$$`. When it is complete, it gets its own
+name and takes the place of an older file. `STAT BAKFILE ON` keeps the older one as
+`.BAK`. With `BAKFILE` off, YMODEM receive follows `YM.COM`: it renames the older file to
+a free `.$J`, `x$` or `xy$` name, or leaves the new file as `.$$$`. When a transfer
+fails, the `.$$$` file goes and the older file stays. One Ctrl-C ends a transfer.
 
 XMODEM waits for NAK or `C`, sends 128-byte blocks (1K with `K`), and pads the last
 block with Ctrl-Z. MODEM7 sends each name a character at a time before the file.
 YMODEM sends block 0 with the name and the length, then the file, and a null block 0
 at the end. ZMODEM streams with CRC-16 or CRC-32 and can restart from a receiver's
-`ZRPOS`. Kermit uses classic packets. `KGET`, `KPUT`, `KBYE`, `KFIN` and `KLOG` talk to
+`ZRPOS`. Kermit uses classic packets, and `&` before characters over 127 if the other
+end knows that. `KGET`, `KPUT`, `KBYE`, `KFIN` and `KLOG` talk to
 a Kermit server. `KSET` shows its argument.
 
 `STAT RTIME` is the wait, in seconds, for a transfer reply. `STAT CRC OFF` or
@@ -271,13 +275,14 @@ clock. `BELL n` rings the console.
 `python3 tests/run_mex.py`, on all three CPUs: XMODEM, YMODEM, ZMODEM and Kermit
 against a host that speaks the same protocol, a file whose length is not a multiple of
 128, a `/` path, capture written through to the file, and TCP and Telnet calls to a
-host listener. The TCP tests need `unshare`, `ip` and `/dev/net/tun`, as
+host listener. Also more than 255 blocks, blocks that come twice, damaged ZMODEM data,
+Ctrl-C, `TERMA`, and the programs of `lrzsz` and `gkermit` if the host has them. The TCP tests need `unshare`, `ip` and `/dev/net/tun`, as
 `tests/run_sockets.py` does.
 
 ## The source
 
 `src/user/cmd/mex/mex.zig` is the command loop. `modem.zig` is T-34 to T-40, or the
-TCP call when one is open. `net.zig` is the socket. `telnet.zig` is the Telnet client.
+TCP call when one is open. `stop.zig` is Ctrl-C. `net.zig` is the socket. `telnet.zig` is the Telnet client.
 `xmodem.zig`, `ymodem.zig`, `zmodem.zig`, `kermit.zig` and `cis.zig` are the protocols.
 `disk.zig` is the files. YMODEM follows Chuck Forsberg's note and Michael J. Winter's
 `YM.COM` (`YM.DOC`, `YMSND.MAC`, `YMRCV.MAC`, `YMCMN.MAC`). ZMODEM follows Forsberg's

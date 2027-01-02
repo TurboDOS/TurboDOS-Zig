@@ -3,6 +3,7 @@
 
 const tdos = @import("libtdos");
 const net = @import("net.zig");
+const stop = @import("stop.zig");
 
 const comm = tdos.comm;
 const sys = tdos.sys;
@@ -85,7 +86,10 @@ pub fn write(ch: u8) void {
         var sent: usize = 0;
         while (sent < 1) {
             sent += comm.writeBlock(channel, b[sent..]) catch break;
-            if (sent < 1) _ = sys.pDelay(1);
+            if (sent < 1) {
+                if (stop.hit()) return;
+                _ = sys.pDelay(1);
+            }
         }
         return;
     }
@@ -157,9 +161,17 @@ pub fn waitChar(ticks: u16) ?u8 {
 }
 
 pub fn consoleCtrlC() bool {
-    if (sys.cRawIo(0xFE) == 0) return false;
-    const ch = sys.cRawIo(0xFF);
-    return ch == 0x03;
+    return stop.hit();
+}
+
+/// A transfer has to end: Ctrl-C, or the TCP connection is gone.
+pub fn ended() bool {
+    return stop.hit() or (net.active() and !net.carrier() and !hasInput());
+}
+
+/// Lets the rest of a damaged block go by, until the line is quiet.
+pub fn settle() void {
+    for (0..16384) |_| _ = waitChar(5) orelse return;
 }
 
 pub fn flushInput() void {
