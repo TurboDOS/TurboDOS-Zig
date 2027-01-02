@@ -58,14 +58,36 @@ never gets to the second one: Ctrl-S Ctrl-C ends the line.
 RETURN one more line, and `q` or Ctrl-C ends it. The key comes from the keyboard, also in a do-file. If
 its own output goes to a file, `more` doesn't ask. Patterns and quotes work as with `ls`.
 
+### `cat`, `grep` and `sort`
+
+| Command | What it does |
+|---|---|
+| `cat [name ...]` | Writes the files one after the other: `cat ONE.TXT TWO.TXT > BOTH.TXT` |
+| `grep [-i] [-v] word [name ...]` | Writes the lines that have the word. `-i` ignores capitals (A to Z), `-v` gives the other lines. The word is plain text and not a pattern; with spaces it takes quotes. With several files, each line starts with the name of its file. The exit code is 1 if there is no line |
+| `sort [-r] [name ...]` | Writes the lines in order, `-r` backwards. The order is that of `ls`: capitals don't count, and punctuation and digits come before letters |
+
+- Without names they read the input, as in `DIR | grep TXT`. Without that they take what is typed, until
+  a line with Ctrl-Z (or Ctrl-D): `cat > NOTE.TXT` writes a short text.
+- They are for text. Every line they write ends with CR LF, also if the file has LF alone or no end
+  in the last line. To copy a file as it is, use `cp` or `COPY`.
+- `sort` keeps all lines in the memory of the program (`TPAMB`), and says so if that isn't enough. `grep` takes
+  lines of up to 64 KB.
+- `>` empties the file before the program starts, so `sort X.TXT > X.TXT` loses the text. `sort X.TXT | cat > X.TXT`
+  works: its last program starts when `sort` has ended.
+
 ## What goes where
 
 Everything a program writes with the console functions goes to the file. These stay on the screen:
 
 - what the kernel itself writes: questions about a disk that isn't ready, the message of a program
   that is stopped, and the keys of Ctrl-S;
-- errors of `ls`, `cp` and `rm`, and `stderr` in C programs;
-- the questions of our own commands, such as `Ok to delete (y/n)?`, with the answers.
+- the errors of our own commands, how to use them, and `stderr` in C programs;
+- the questions of our own commands, such as `Ok to delete (y/n)?` and the `*`, with the answers, and how
+  far `VERIFY`, `FORMAT` and others are.
+
+So the file has the results: `COPY *.TXT B: ;N > LOG.TXT` lists what was copied, and a file that wasn't is on
+the screen. `MOUNT` is an exception, because its source is shared with the Z80 and the 8086: all it writes goes
+to the file. The same holds for the programs of other systems.
 
 A program that stops after each screen of text does so here too, if it doesn't look at the status
 below. Its question is then in the file, and a key goes on. `DIR`, `TYPE` and the others of this
@@ -100,8 +122,8 @@ A program need not know about any of this. One that wants to can ask the local T
 - Function 5: waits for a key and returns it in `AL`, also when the input comes from a file or a
   do-file.
 
-In Zig these are `io.isRedirected`, `io.isInputRedirected`, `io.writeScreen`, `io.screenFmt` and
-`io.readKey` of `libtdos`. In C,
+In Zig these are `io.isRedirected`, `io.isInputRedirected`, `io.writeScreen`, `io.screenLine`,
+`io.screenFmt` and `io.readKey` of `libtdos`. In C,
 `isatty(0)` and `isatty(1)` say 0 for a file, and `stderr` is the screen. C programs find the end of
 the input as `EOF`.
 
@@ -120,6 +142,6 @@ byte longer for a moment and looks whether the input grows.
 ## Tests
 
 `python3 tests/run_redirect.py [RV64 RV32 X64]` uses a `tdfsd` drive, a FAT32 and a FAT12 disk: our
-commands, C and `.386` programs, quotes, user areas, errors, a full disk, Ctrl-S Ctrl-C, do-files, pipes
-and `more`.
+commands, C and `.386` programs, quotes, user areas, errors, a full disk, Ctrl-S Ctrl-C, do-files, pipes,
+`more`, `cat`, `grep` and `sort`, and the messages of the commands.
 The rules for lines and characters have unit tests in `cmdint.zig` and `conrdr.zig`.

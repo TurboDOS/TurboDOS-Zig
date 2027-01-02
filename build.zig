@@ -777,6 +777,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "CP", .src = "src/user/cmd/cp.zig" },
             .{ .name = "RM", .src = "src/user/cmd/rm.zig" },
             .{ .name = "MORE", .src = "src/user/cmd/more.zig" },
+            .{ .name = "CAT", .src = "src/user/cmd/cat.zig" },
+            .{ .name = "GREP", .src = "src/user/cmd/grep.zig" },
+            .{ .name = "SORT", .src = "src/user/cmd/sort.zig" },
             .{ .name = "SET", .src = "src/user/cmd/set.zig" },
             .{ .name = "SHOW", .src = "src/user/cmd/show.zig" },
             .{ .name = "DUMP", .src = "src/user/cmd/dump.zig" },
@@ -1432,6 +1435,27 @@ pub fn build(b: *std.Build) void {
     });
     more_test_mod.addImport("libtdos", libtdos_host_mod);
     const more_tests = b.addTest(.{ .root_module = more_test_mod });
+    const cat_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/cat.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    cat_test_mod.addImport("libtdos", libtdos_host_mod);
+    const cat_tests = b.addTest(.{ .root_module = cat_test_mod });
+    const grep_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/grep.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    grep_test_mod.addImport("libtdos", libtdos_host_mod);
+    const grep_tests = b.addTest(.{ .root_module = grep_test_mod });
+    const sort_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/sort.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    sort_test_mod.addImport("libtdos", libtdos_host_mod);
+    const sort_tests = b.addTest(.{ .root_module = sort_test_mod });
     const set_test_mod = b.createModule(.{
         .root_source_file = b.path("src/user/cmd/set.zig"),
         .target = b.graph.host,
@@ -1558,6 +1582,9 @@ pub fn build(b: *std.Build) void {
     const run_cp_tests = b.addRunArtifact(cp_tests);
     const run_rm_tests = b.addRunArtifact(rm_tests);
     const run_more_tests = b.addRunArtifact(more_tests);
+    const run_cat_tests = b.addRunArtifact(cat_tests);
+    const run_grep_tests = b.addRunArtifact(grep_tests);
+    const run_sort_tests = b.addRunArtifact(sort_tests);
     const run_set_tests = b.addRunArtifact(set_tests);
     const run_show_tests = b.addRunArtifact(show_tests);
     const run_label_tests = b.addRunArtifact(label_tests);
@@ -1676,6 +1703,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_cp_tests.step);
     test_step.dependOn(&run_rm_tests.step);
     test_step.dependOn(&run_more_tests.step);
+    test_step.dependOn(&run_cat_tests.step);
+    test_step.dependOn(&run_grep_tests.step);
+    test_step.dependOn(&run_sort_tests.step);
     test_step.dependOn(&run_set_tests.step);
     test_step.dependOn(&run_show_tests.step);
     test_step.dependOn(&run_label_tests.step);

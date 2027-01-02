@@ -58,6 +58,11 @@ pub fn writeScreen(s: []const u8) void {
     if (!isRedirected() or !tdos.conctlWriteScreen(s)) writeStr(s);
 }
 
+pub fn screenLine(s: []const u8) void {
+    writeScreen(s);
+    writeScreen("\r\n");
+}
+
 pub fn screenFmt(comptime fmt: []const u8, args: anytype) void {
     var out: Out = .{ .to = .screen };
     out.writer.print(fmt, args) catch unreachable;
@@ -125,7 +130,7 @@ pub fn parseReadStrBuf(buf: *const [130]u8) ?[]const u8 {
 pub fn readPromptLine(prompt_str: []const u8, buf: *[130]u8) ?[]const u8 {
     buf.* = @splat(0);
     buf[0] = 127;
-    writeStr(prompt_str);
+    writeScreen(prompt_str);
     _ = sys.cReadStr(buf);
     return parseReadStrBuf(buf);
 }

@@ -232,7 +232,7 @@ const File = struct {
 };
 
 fn say(text: []const u8) usize {
-    io.writeLine(text);
+    io.screenLine(text);
     return 1;
 }
 

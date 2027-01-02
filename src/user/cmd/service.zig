@@ -7,12 +7,12 @@ const io = tdos.io;
 const service = tdos.service;
 
 fn usage() usize {
-    io.writeLine("Usage:");
-    io.writeLine("  SERVICE");
-    io.writeLine("  SERVICE START name");
-    io.writeLine("  SERVICE STOP name");
-    io.writeLine("  SERVICE RESTART name");
-    io.writeLine("  SERVICE LOG {name}");
+    io.screenLine("Usage:");
+    io.screenLine("  SERVICE");
+    io.screenLine("  SERVICE START name");
+    io.screenLine("  SERVICE STOP name");
+    io.screenLine("  SERVICE RESTART name");
+    io.screenLine("  SERVICE LOG {name}");
     return 1;
 }
 
@@ -93,11 +93,11 @@ fn startDriver(index: usize, d: *service.DriverEntry) usize {
     switch (service.startDriver(index)) {
         .ok => {},
         .not_privileged => {
-            io.writeLine("Privileged users only");
+            io.screenLine("Privileged users only");
             return 1;
         },
         .already => {
-            io.writeFmt("{s} is already running\r\n", .{name});
+            io.screenFmt("{s} is already running\r\n", .{name});
             return 1;
         },
         else => {
@@ -113,14 +113,14 @@ fn startDriver(index: usize, d: *service.DriverEntry) usize {
         switch (d.state) {
             .running => io.writeFmt("{s}: {s}\r\n", .{ name, text }),
             .failed => {
-                io.writeFmt("{s} failed: {s}\r\n", .{ name, text });
+                io.screenFmt("{s} failed: {s}\r\n", .{ name, text });
                 return 1;
             },
             else => continue,
         }
         return 0;
     }
-    io.writeFmt("{s} fits no device\r\n", .{name});
+    io.screenFmt("{s} fits no device\r\n", .{name});
     return 1;
 }
 
@@ -129,19 +129,19 @@ fn control(op: service.Operation, index: usize, e: *service.Entry) usize {
     switch (service.control(op, index)) {
         .ok => {},
         .not_privileged => {
-            io.writeLine("Privileged users only");
+            io.screenLine("Privileged users only");
             return 1;
         },
         .already => {
-            io.writeFmt("{s} is {s}\r\n", .{ name, if (op == .stop) "not running" else "already running" });
+            io.screenFmt("{s} is {s}\r\n", .{ name, if (op == .stop) "not running" else "already running" });
             return 1;
         },
         .timeout => {
-            io.writeFmt("{s} has not ended yet\r\n", .{name});
+            io.screenFmt("{s} has not ended yet\r\n", .{name});
             return 1;
         },
         else => {
-            io.writeFmt("Can't {s} {s} now\r\n", .{ @tagName(op), name });
+            io.screenFmt("Can't {s} {s} now\r\n", .{ @tagName(op), name });
             return 1;
         },
     }
@@ -161,7 +161,7 @@ fn control(op: service.Operation, index: usize, e: *service.Entry) usize {
                 return 0;
             },
             .failed, .pausing => {
-                io.writeFmt("{s} failed: {s}\r\n", .{ name, after.why() });
+                io.screenFmt("{s} failed: {s}\r\n", .{ name, after.why() });
                 return 1;
             },
             else => {},
@@ -227,7 +227,7 @@ export fn main() callconv(.c) usize {
     var rest = tdos.args.readTail(&tail_buf);
 
     if (!service.available()) {
-        io.writeLine("SVCCTL module unavailable");
+        io.screenLine("SVCCTL module unavailable");
         return 1;
     }
 
@@ -246,12 +246,12 @@ export fn main() callconv(.c) usize {
     const index = find(name orelse return usage(), &entry) orelse {
         var d: service.DriverEntry = .{};
         const i = findDriver(name.?, &d) orelse {
-            io.writeFmt("{s} is not a service\r\n", .{name.?});
+            io.screenFmt("{s} is not a service\r\n", .{name.?});
             return 1;
         };
         if (is_log) return showDriverLog(name.?);
         if (op == .start) return startDriver(i, &d);
-        io.writeLine("A driver runs until the system stops");
+        io.screenLine("A driver runs until the system stops");
         return 1;
     };
     return if (op) |o| control(o, index, &entry) else showLog(@intCast(index));

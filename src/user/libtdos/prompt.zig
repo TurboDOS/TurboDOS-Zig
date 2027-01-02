@@ -252,7 +252,7 @@ pub fn parseReadStrBuf(buf: *const [130]u8) ?[]const u8 {
 pub fn readInteractiveSpec(buf: *[130]u8) ?[]const u8 {
     buf.* = @splat(0);
     buf[0] = 127;
-    io.writeStr("*");
+    io.writeScreen("*");
     _ = sys.cReadStr(buf);
     return parseReadStrBuf(buf);
 }
@@ -261,7 +261,7 @@ pub fn readInteractiveSpec(buf: *[130]u8) ?[]const u8 {
 pub fn readPromptLine(prompt_str: []const u8, buf: *[130]u8) ?[]const u8 {
     buf.* = @splat(0);
     buf[0] = 127;
-    io.writeStr(prompt_str);
+    io.writeScreen(prompt_str);
     _ = sys.cReadStr(buf);
     return parseReadStrBuf(buf);
 }

@@ -50,14 +50,14 @@ fn describe(info: Info) []const u8 {
 fn run() usize {
     var tail: tdos.args.TailBuffer = undefined;
     const word = parse(tdos.args.readTail(&tail)) orelse {
-        io.writeLine("Usage: CPU2 {START | STOP | STATUS}    (without a word: shows its console)");
+        io.screenLine("Usage: CPU2 {START | STOP | STATUS}    (without a word: shows its console)");
         return 1;
     };
     var name: [128]u8 = ("SECCPU  " ++ @as([120]u8, @splat(0))).*;
     const base = call(0, &name);
     var info: Info = .{};
     if (base == 0 or base == 0xFF or call(base, std.mem.asBytes(&info)) != 0) {
-        io.writeLine("This system has no second core, or the FPGA's design is too old for it");
+        io.screenLine("This system has no second core, or the FPGA's design is too old for it");
         return 1;
     }
     if (word == .status) {
@@ -67,7 +67,7 @@ fn run() usize {
     if (word != .show or info.running == 0 or info.power != 0) {
         var none: [128]u8 = @splat(0);
         if (call(base + @as(u8, if (word == .stop) 2 else 1), &none) != 0) {
-            io.writeLine("CPU2 requires privileged logon");
+            io.screenLine("CPU2 requires privileged logon");
             return 1;
         }
         io.writeLine(if (word == .stop) "The second core is stopped" else "The second core is starting");
@@ -75,7 +75,7 @@ fn run() usize {
     if (word != .show) return 0;
     var none: [128]u8 = @splat(0);
     if (call(base + 3, &none) != 0) {
-        io.writeLine("Only a session on the Pano's own console can show it");
+        io.screenLine("Only a session on the Pano's own console can show it");
         return 1;
     }
     return 0;

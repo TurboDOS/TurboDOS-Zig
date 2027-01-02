@@ -6,10 +6,10 @@ const io = tdos.io;
 
 fn say(err: anyerror, which: []const u8) usize {
     switch (err) {
-        error.InvalidDrive => io.writeLine("Invalid drive letter usage"),
-        error.InvalidUser => io.writeLine("Invalid user number usage"),
-        error.InvalidPath, error.InvalidFilename => io.writeFmt("Invalid filename {s}\r\n", .{which}),
-        else => |e| io.writeLine(Folder.message(@errorCast(e))),
+        error.InvalidDrive => io.screenLine("Invalid drive letter usage"),
+        error.InvalidUser => io.screenLine("Invalid user number usage"),
+        error.InvalidPath, error.InvalidFilename => io.screenFmt("Invalid filename {s}\r\n", .{which}),
+        else => |e| io.screenLine(Folder.message(@errorCast(e))),
     }
     return 1;
 }
@@ -34,13 +34,13 @@ fn runRenameCore(gpa: std.mem.Allocator, old_spec: []const u8, new_spec: []const
     from.openSplit(old, .files) catch |err| return say(err, "1");
     to.openSplit(new, .files) catch |err| return say(err, "2");
     if (isReadOnly(&from)) {
-        io.writeLine("Destination drive read only");
+        io.screenLine("Destination drive read only");
         return 1;
     }
     // A pattern doesn't rename directories.
     const items = from.list(gpa, if (from.isPattern()) .files else .all) catch |err| return say(err, "1");
     if (items.len == 0) {
-        io.writeLine("File not found");
+        io.screenLine("File not found");
         return 1;
     }
     Folder.goHome();
@@ -69,15 +69,15 @@ fn renameOne(gpa: std.mem.Allocator, from: *const Folder, to: *const Folder, ite
         _ = say(err, "2");
         return error.Failed;
     };
+    const old: Typed = .{ .folder = from, .name = item.name };
+    const new: Typed = .{ .folder = to, .name = name };
     const same_folder = from.same(to);
     if (same_folder and std.mem.eql(u8, item.name, name)) {
-        writeTyped(from, item.name);
-        io.writeLine(" rename to same filename");
+        io.screenFmt("{f} rename to same filename\r\n", .{old});
         return error.Failed;
     }
     if (item.attr.read_only and !item.directory) {
-        writeTyped(from, item.name);
-        io.writeLine(" read only");
+        io.screenFmt("{f} read only\r\n", .{old});
         return error.Failed;
     }
     const there = to.find(gpa, name) catch |err| {
@@ -86,39 +86,36 @@ fn renameOne(gpa: std.mem.Allocator, from: *const Folder, to: *const Folder, ite
     };
     // Its own name in other capitals is free.
     if (there) |other| if (!same_folder or !std.mem.eql(u8, other.name, item.name)) {
-        writeTyped(to, name);
-        io.writeLine(" already exists");
+        io.screenFmt("{f} already exists\r\n", .{new});
         return error.Failed;
     };
     if (mode == .ask_each) {
         Folder.goHome();
-        writeTyped(from, item.name);
-        io.writeStr(" to ");
-        writeTyped(to, name);
-        if (!io.promptYesNo(" Ok to rename (y/n)? ")) return false;
+        if (!io.askYesNo("{f} to {f} Ok to rename (y/n)? ", .{ old, new })) return false;
     }
     from.rename(item, to, name) catch {
         if (isReadOnly(from)) {
-            io.writeLine("Destination drive read only");
+            io.screenLine("Destination drive read only");
             return error.Stop;
         }
-        writeTyped(from, item.name);
-        io.writeLine(" rename failed");
+        io.screenFmt("{f} rename failed\r\n", .{old});
         return error.Failed;
     };
-    io.writeFmt(" {d}{c}:", .{ from.user, 'A' + from.drive });
-    writeTyped(from, item.name);
-    io.writeFmt(" renamed {d}{c}:", .{ to.user, 'A' + to.drive });
-    writeTyped(to, name);
-    io.writeStr("\r\n");
+    io.writeFmt(" {d}{c}:{f} renamed {d}{c}:{f}\r\n", .{ from.user, 'A' + from.drive, old, to.user, 'A' + to.drive, new });
     return true;
 }
 
 /// A name with its directory, as the user gave that.
-fn writeTyped(folder: *const Folder, name: []const u8) void {
-    const slash = if (folder.typed.len == 0 or std.mem.endsWith(u8, folder.typed, "/")) "" else "/";
-    io.writeFmt("{s}{s}{s}", .{ folder.typed, slash, name });
-}
+const Typed = struct {
+    folder: *const Folder,
+    name: []const u8,
+
+    pub fn format(self: Typed, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const typed = self.folder.typed;
+        const slash = if (typed.len == 0 or std.mem.endsWith(u8, typed, "/")) "" else "/";
+        try w.print("{s}{s}{s}", .{ typed, slash, self.name });
+    }
+};
 
 fn runRename(old_spec: []const u8, new_spec: []const u8, opt_n: bool, opt_y: bool) usize {
     defer Folder.goHome();
@@ -132,9 +129,9 @@ fn runMain() usize {
 
     const parsed_args = tdos.prompt.parseConfirmArgs(tail, 2) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: RENAME [d:][path/]oldname [path/]newname {;N|;Y}"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
-            error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+            error.TooManyArgs => tdos.io.screenLine("Usage: RENAME [d:][path/]oldname [path/]newname {;N|;Y}"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
+            error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
         }
         return 1;
     };
@@ -149,7 +146,7 @@ fn runMain() usize {
     }
 
     if (parsed_args.count == 1 or parsed_args.flags.opt_n or parsed_args.flags.opt_y) {
-        tdos.io.writeLine("Usage: RENAME [d:][path/]oldname [path/]newname {;N|;Y}");
+        tdos.io.screenLine("Usage: RENAME [d:][path/]oldname [path/]newname {;N|;Y}");
         return 1;
     }
 
@@ -157,14 +154,14 @@ fn runMain() usize {
     while (tdos.prompt.readInteractiveSpec(&line_buf)) |line| {
         const line_args = tdos.prompt.parseConfirmArgs(line, 2) catch |err| {
             switch (err) {
-                error.TooManyArgs => tdos.io.writeLine("Usage: [d:][path/]oldname [path/]newname {;N|;Y}"),
-                error.InvalidOption => tdos.io.writeLine("Invalid option"),
-                error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+                error.TooManyArgs => tdos.io.screenLine("Usage: [d:][path/]oldname [path/]newname {;N|;Y}"),
+                error.InvalidOption => tdos.io.screenLine("Invalid option"),
+                error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
             }
             continue;
         };
         if (line_args.count != 2) {
-            tdos.io.writeLine("Usage: [d:][path/]oldname [path/]newname {;N|;Y}");
+            tdos.io.screenLine("Usage: [d:][path/]oldname [path/]newname {;N|;Y}");
             continue;
         }
         _ = runRename(

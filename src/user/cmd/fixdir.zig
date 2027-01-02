@@ -39,7 +39,7 @@ fn readLine(out: []u8) []const u8 {
     _ = tdos.sys.cReadStr(&rbuf);
     const n: usize = @min(@as(usize, rbuf[1]), out.len);
     @memcpy(out[0..n], rbuf[2 .. 2 + n]);
-    tdos.io.writeStr("\r\n");
+    tdos.io.writeScreen("\r\n");
     return trimAscii(out[0..n]);
 }
 
@@ -50,8 +50,8 @@ fn isLocalDiskDrive(drv: u8) bool {
 }
 
 fn printUsage() void {
-    tdos.io.writeLine("Usage: FIXDIR d:");
-    tdos.io.writeLine("  Reorganizes a CP/M TurboDOS directory (T-42). Blocked on non-CP/M drives.");
+    tdos.io.screenLine("Usage: FIXDIR d:");
+    tdos.io.screenLine("  Reorganizes a CP/M TurboDOS directory (T-42). Blocked on non-CP/M drives.");
 }
 
 fn runMain() usize {
@@ -64,20 +64,20 @@ fn runMain() usize {
                 printUsage();
                 return 0;
             },
-            error.NoDrive => tdos.io.writeLine("No drive specified"),
-            error.InvalidDrive => tdos.io.writeLine("Invalid drive"),
+            error.NoDrive => tdos.io.screenLine("No drive specified"),
+            error.InvalidDrive => tdos.io.screenLine("Invalid drive"),
         }
         return 1;
     };
 
     if (!hasPrivilege()) {
-        tdos.io.writeLine("Non-privileged user");
+        tdos.io.screenLine("Non-privileged user");
         return 1;
     }
 
     const login_vec = tdos.sys.drvLoginVec();
     if ((login_vec & (@as(u16, 1) << @intCast(drv))) == 0) {
-        tdos.io.writeLine("Unable to reorganize directory");
+        tdos.io.screenLine("Unable to reorganize directory");
         return 1;
     }
 
@@ -86,27 +86,27 @@ fn runMain() usize {
     // FIXDIR is a CP/M / TurboDOS directory utility: block on FAT, tdfsd, and VFS LFN drives.
     const caps = tdos.fs_cap.probeDrive(drv);
     if (caps.kind != .cpm or isLocalDiskDrive(drv)) {
-        tdos.io.writeFmt("FIXDIR is only supported on CP/M drives (drive {c}: is not a CP/M drive)\r\n", .{drv_ch});
-        tdos.io.writeLine("Unable to reorganize directory");
+        tdos.io.screenFmt("FIXDIR is only supported on CP/M drives (drive {c}: is not a CP/M drive)\r\n", .{drv_ch});
+        tdos.io.screenLine("Unable to reorganize directory");
         return 1;
     }
 
     // T-42 converts between linear and hashed if the flag in the volume label has
     // changed. Nothing here can change it, so the directory keeps its format.
-    tdos.io.writeFmt("OK to reorganize directory on drive {c}? ", .{drv_ch});
+    tdos.io.screenFmt("OK to reorganize directory on drive {c}? ", .{drv_ch});
     var conf_buf: [32]u8 = undefined;
     const conf = readLine(&conf_buf);
     if (conf.len == 0 or (conf[0] != 'Y' and conf[0] != 'y')) return 0;
 
     if (tdos.tdos.tdosLockDrive(drv, true) != 0) {
-        tdos.io.writeLine("Unable to reorganize directory");
+        tdos.io.screenLine("Unable to reorganize directory");
         return 1;
     }
     defer _ = tdos.tdos.tdosLockDrive(drv, false);
 
-    tdos.io.writeLine("Reorganizing directory-DO NOT INTERRUPT");
+    tdos.io.screenLine("Reorganizing directory-DO NOT INTERRUPT");
     if (tdos.tdos.tdosReorgDir(drv) != 0) {
-        tdos.io.writeLine("Unable to reorganize directory");
+        tdos.io.screenLine("Unable to reorganize directory");
         return 1;
     }
 

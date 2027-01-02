@@ -28,6 +28,11 @@ var folder_dir: ?[:0]const u8 = null;
 /// The name came with a user area, such as `3B:`.
 var user: ?u8 = null;
 
+export fn longsay(text: [*:0]const u8) u8 {
+    tdos.io.screenLine(std.mem.span(text));
+    return 1;
+}
+
 export fn longtail(arg: *[*:0]u8, d: *u8, l: *u8) ?[*:0]const u8 {
     var rest = args.readTail(&tail);
     var name: []const u8 = "";

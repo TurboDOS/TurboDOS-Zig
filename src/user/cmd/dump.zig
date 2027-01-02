@@ -24,28 +24,28 @@ export fn main() callconv(.c) usize {
 
     const parsed_args = tdos.prompt.parseArgs(tail, 1, .{ .l = true }) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: DUMP [d:][path/]filename {;L}"),
-            error.InvalidOption, error.ConflictingOptions => tdos.io.writeLine("Invalid option"),
+            error.TooManyArgs => tdos.io.screenLine("Usage: DUMP [d:][path/]filename {;L}"),
+            error.InvalidOption, error.ConflictingOptions => tdos.io.screenLine("Invalid option"),
         }
         return 1;
     };
     if (parsed_args.count != 1) {
-        tdos.io.writeLine("Usage: DUMP [d:][path/]filename {;L}");
+        tdos.io.screenLine("Usage: DUMP [d:][path/]filename {;L}");
         return 1;
     }
 
     var folder: tdos.Folder = undefined;
     defer tdos.Folder.goHome();
     folder.open(parsed_args.positional[0], .files) catch |err| {
-        tdos.io.writeLine(tdos.Folder.message(err));
+        tdos.io.screenLine(tdos.Folder.message(err));
         return 1;
     };
     if (folder.isPattern()) {
-        tdos.io.writeLine("Invalid filename");
+        tdos.io.screenLine("Invalid filename");
         return 1;
     }
     var file = folder.openFile(folder.leaf) catch |err| {
-        tdos.io.writeLine(if (err == error.NotUnique) tdos.Folder.message(error.NotUnique) else "File not found");
+        tdos.io.screenLine(if (err == error.NotUnique) tdos.Folder.message(error.NotUnique) else "File not found");
         return 1;
     };
     defer file.close() catch {};
@@ -56,7 +56,7 @@ export fn main() callconv(.c) usize {
     var offset: u64 = 0;
     while (true) {
         const got = file.read(&buf) catch {
-            tdos.io.writeLine("Unable to read file");
+            tdos.io.screenLine("Unable to read file");
             return 1;
         };
         var rows = std.mem.window(u8, buf[0..got], 16, 16);

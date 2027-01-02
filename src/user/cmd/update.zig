@@ -342,17 +342,17 @@ fn findStick() ?u8 {
         const drive: u8 = @intCast(d);
         if (!isLocal(drive) or !isStick(drive)) continue;
         if (found) |first| {
-            io.writeFmt("{c}: and {c}: both have " ++ SYSTEM ++ ". Say which one, as in UPDATE {c}:\r\n", .{ 'A' + first, 'A' + drive, 'A' + first });
+            io.screenFmt("{c}: and {c}: both have " ++ SYSTEM ++ ". Say which one, as in UPDATE {c}:\r\n", .{ 'A' + first, 'A' + drive, 'A' + first });
             return null;
         }
         found = drive;
     }
-    if (found == null) io.writeLine("No local drive has " ++ SYSTEM);
+    if (found == null) io.screenLine("No local drive has " ++ SYSTEM);
     return found;
 }
 
 fn usage() usize {
-    io.writeLine("Usage: UPDATE {d:} {d:/directory} {;N}");
+    io.screenLine("Usage: UPDATE {d:} {d:/directory} {;N}");
     return 1;
 }
 
@@ -370,7 +370,7 @@ fn run() usize {
 
     var node: tdos.tdos.TdosNodeInfo = .{};
     if (sys.tdosNodeInfo(&node) != 0 or node.priv & 0x80 == 0) {
-        io.writeLine("UPDATE requires privileged logon");
+        io.screenLine("UPDATE requires privileged logon");
         return 1;
     }
     // Only user 0 has directories.
@@ -380,7 +380,7 @@ fn run() usize {
 
     const to: Place = .{ .drive = drive orelse findStick() orelse return 1 };
     if (drive != null and (!isLocal(to.drive) or !isStick(to.drive))) {
-        io.writeFmt("{c}: is not a local drive with " ++ SYSTEM ++ "\r\n", .{'A' + to.drive});
+        io.screenFmt("{c}: is not a local drive with " ++ SYSTEM ++ "\r\n", .{'A' + to.drive});
         return 1;
     }
 
@@ -400,7 +400,7 @@ fn renew(from: Place, to: Place, source: []const u8, no_question: bool) usize {
     const letter = 'A' + to.drive;
     const text = if (from.enter("")) from.readText(&comptime name11(LISTING).?, &listing_text) else null;
     if (text == null or !parseListing(text.?, &wanted)) {
-        io.writeFmt("No files for a stick in {s} (" ++ LISTING ++ " is missing or damaged)\r\n", .{source});
+        io.screenFmt("No files for a stick in {s} (" ++ LISTING ++ " is missing or damaged)\r\n", .{source});
         return 1;
     }
 
@@ -424,9 +424,9 @@ fn renew(from: Place, to: Place, source: []const u8, no_question: bool) usize {
 
     for (wanted.all()) |*f| if (f.state != .same) {
         if (copy(from, to, f)) |why| {
-            io.writeFmt("{s}: {s}\r\n", .{ f.path, why });
+            io.screenFmt("{s}: {s}\r\n", .{ f.path, why });
             removeNew(to, wanted.all());
-            io.writeFmt("{c}: still has the old files\r\n", .{letter});
+            io.screenFmt("{c}: still has the old files\r\n", .{letter});
             return 1;
         }
         io.writeFmt("{s} copied and checked\r\n", .{f.path});
@@ -440,7 +440,7 @@ fn renew(from: Place, to: Place, source: []const u8, no_question: bool) usize {
     var failed = false;
     for (wanted.all()) |*f| if (f.state != .same) {
         if (swap(to, f)) |why| {
-            io.writeFmt("{s}: {s}\r\n", .{ f.path, why });
+            io.screenFmt("{s}: {s}\r\n", .{ f.path, why });
             failed = true;
             break; // a new driver may need the new system
         }
@@ -454,7 +454,7 @@ fn renew(from: Place, to: Place, source: []const u8, no_question: bool) usize {
     }
     if (failed) {
         removeNew(to, wanted.all());
-        io.writeFmt("{c}: has {d} of {d} new files\r\n", .{ letter, done, todo });
+        io.screenFmt("{c}: has {d} of {d} new files\r\n", .{ letter, done, todo });
         return 1;
     }
     io.writeFmt("{c}: is updated, and counts from the next start (SHUTDOWN). Old files: .OLD\r\n", .{letter});

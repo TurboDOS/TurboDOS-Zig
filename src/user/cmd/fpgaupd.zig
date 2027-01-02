@@ -96,7 +96,7 @@ fn readFile(drive: u8, name: *const [11]u8, buf: []u8) ?[]u8 {
     fcb[14] = 0;
     fcb[32..36].* = @splat(0);
     if (size != SIZE) return buf[0..0];
-    io.writeLine("Reading the file ...");
+    io.screenLine("Reading the file ...");
     var at: usize = 0;
     while (at < SIZE) : (at += 128) {
         _ = sys.fDmaOff(buf[at..][0..128]);
@@ -106,7 +106,7 @@ fn readFile(drive: u8, name: *const [11]u8, buf: []u8) ?[]u8 {
 }
 
 fn usage() usize {
-    io.writeLine("Usage: FPGAUPD {d:/path/file} {;N}    (;N writes without asking)");
+    io.screenLine("Usage: FPGAUPD {d:/path/file} {;N}    (;N writes without asking)");
     return 1;
 }
 
@@ -122,17 +122,17 @@ fn run() usize {
     const name = parsed.fcb[1..12].*;
 
     const base = findModule() orelse {
-        io.writeLine("This system has no flash with an FPGA design, or the design is too old to change it");
+        io.screenLine("This system has no flash with an FPGA design, or the design is too old to change it");
         return 1;
     };
     var node: tdos.tdos.TdosNodeInfo = .{};
     if (sys.tdosNodeInfo(&node) != 0 or node.priv & 0x80 == 0) {
-        io.writeLine("FPGAUPD requires privileged logon");
+        io.screenLine("FPGAUPD requires privileged logon");
         return 1;
     }
     const heap = tdos.tdos.tpaHeapSlice();
     if (heap.len < SIZE) {
-        io.writeLine("Not enough memory");
+        io.screenLine("Not enough memory");
         return 1;
     }
 
@@ -148,11 +148,11 @@ fn run() usize {
         if (tdos.tdos.fatdirChdir(drive, if (dir.len == 0) "/" else dir) != 0) break :blk null;
         break :blk readFile(drive, &name, heap);
     } orelse {
-        io.writeFmt("{s} can't be read\r\n", .{source});
+        io.screenFmt("{s} can't be read\r\n", .{source});
         return 1;
     };
     if (check(image)) |why| {
-        io.writeFmt("{s}: {s}\r\n", .{ source, why });
+        io.screenFmt("{s}: {s}\r\n", .{ source, why });
         return 1;
     }
     return update(base, image, args.flags.opt_n);
@@ -162,28 +162,28 @@ fn update(base: u8, image: []u8, no_question: bool) usize {
     var there: [TRAILER]u8 = undefined;
     var request: Request = .{ .addr = SIZE - TRAILER, .len = TRAILER, .data_ptr = @intFromPtr(&there) };
     if (call(base + 1, std.mem.asBytes(&request)) != 0) {
-        io.writeLine("The flash can't be read");
+        io.screenLine("The flash can't be read");
         return 1;
     }
     const old: *const Trailer = .of(&there);
-    io.writeFmt("In the flash: {s}\r\nNew:          {s}\r\n", .{ if (old.isDesign()) old.name() else "another design", Trailer.of(image).name() });
+    io.screenFmt("In the flash: {s}\r\nNew:          {s}\r\n", .{ if (old.isDesign()) old.name() else "another design", Trailer.of(image).name() });
     if (!no_question and !io.promptYesNo("Ok to update the FPGA (y/n)? ")) return 1;
 
-    io.writeStr("Don't switch off: writing ");
+    io.writeScreen("Don't switch off: writing ");
     request = .{ .len = SIZE, .data_ptr = @intFromPtr(image.ptr) };
     const result = call(base + 2, std.mem.asBytes(&request));
-    io.writeStr("\r\n");
+    io.writeScreen("\r\n");
     switch (result) {
         0 => {
             io.writeLine("The flash has the new design, read back and the same. It counts from the next time that the Pano is switched off and on.");
             return 0;
         },
         5 => {
-            io.writeLine("The flash did NOT take the new design. Leave the Pano switched on, and run FPGAUPD again: switched off, it may not start any more.");
+            io.screenLine("The flash did NOT take the new design. Leave the Pano switched on, and run FPGAUPD again: switched off, it may not start any more.");
             return 1;
         },
         else => {
-            io.writeLine("The system refused it. The flash is as it was.");
+            io.screenLine("The system refused it. The flash is as it was.");
             return 1;
         },
     }

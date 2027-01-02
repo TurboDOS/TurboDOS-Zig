@@ -8,7 +8,7 @@ export fn main() callconv(.c) usize {
 
     const arg = tdos.args.nextToken(&rest);
     if (arg != null and tdos.args.nextToken(&rest) != null) {
-        tdos.io.writeLine("Invalid directory.");
+        tdos.io.screenLine("Invalid directory.");
         return 1;
     }
 
@@ -17,12 +17,12 @@ export fn main() callconv(.c) usize {
     var rel: []const u8 = "";
     if (arg) |a| {
         const split = tdos.path.splitUser(tdos.args.unquote(a, &name_buf) catch a) catch {
-            tdos.io.writeLine("Invalid user number.");
+            tdos.io.screenLine("Invalid user number.");
             return 1;
         };
         user = split.user;
         const sp = tdos.path.splitDrive(split.path) catch {
-            tdos.io.writeLine("Invalid drive.");
+            tdos.io.screenLine("Invalid drive.");
             return 1;
         };
         if (sp.drive) |d| drv = d;
@@ -31,13 +31,13 @@ export fn main() callconv(.c) usize {
 
     const caps = tdos.fs_cap.probeDrive(drv);
     if (!caps.has_fatdir) {
-        tdos.io.writeLine("Not a FAT drive.");
+        tdos.io.screenLine("Not a FAT drive.");
         return 1;
     }
 
     // A FAT drive has no user areas: `0B:` is allowed there, as in the other commands.
     if (user orelse 0 != 0 or caps.kind != .fat and (user != null or tdos.sys.fUserNum(0xFF) != 0)) {
-        tdos.io.writeLine("Directories belong to user 0.");
+        tdos.io.screenLine("Directories belong to user 0.");
         return 1;
     }
 
@@ -47,7 +47,7 @@ export fn main() callconv(.c) usize {
         var path_buf: [124]u8 = @splat(0);
         const cwd = tdos.tdos.fatdirGetcwd(drv, &path_buf);
         if (cwd.al != 0) {
-            tdos.io.writeLine("Unable to get current directory.");
+            tdos.io.screenLine("Unable to get current directory.");
             return 1;
         }
         const raw = tdos.path.trimNul(&path_buf);
@@ -59,13 +59,13 @@ export fn main() callconv(.c) usize {
     }
 
     if (std.mem.indexOfScalar(u8, rel, '\\') != null) {
-        tdos.io.writeLine("Invalid directory.");
+        tdos.io.screenLine("Invalid directory.");
         return 1;
     }
 
     const al = tdos.tdos.fatdirChdir(drv, rel);
     if (al != 0) {
-        tdos.io.writeLine("Invalid directory.");
+        tdos.io.screenLine("Invalid directory.");
         return 1;
     }
     return 0;
@@ -75,7 +75,7 @@ fn longNames(drv: u8, rel: []const u8) usize {
     var buf: [1026]u8 = undefined;
     if (rel.len == 0) {
         const now = tdos.files.currentDirectory(drv, &buf) catch {
-            tdos.io.writeLine("Unable to get current directory.");
+            tdos.io.screenLine("Unable to get current directory.");
             return 1;
         };
         tdos.io.writeFmt("{c}:{s}\r\n", .{ 'A' + drv, now });
@@ -83,7 +83,7 @@ fn longNames(drv: u8, rel: []const u8) usize {
     }
     const path = std.fmt.bufPrint(&buf, "{c}:{s}", .{ 'A' + drv, rel }) catch rel;
     tdos.files.changeDirectory(path) catch |err| {
-        tdos.io.writeLine(if (err == error.NameTooLong) "The path is too long." else "Invalid directory.");
+        tdos.io.screenLine(if (err == error.NameTooLong) "The path is too long." else "Invalid directory.");
         return 1;
     };
     return 0;

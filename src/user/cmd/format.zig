@@ -484,13 +484,13 @@ fn parseCli(tail: []const u8) ParseCliError!CliOpts {
 }
 
 fn printUsage() void {
-    tdos.io.writeLine("Usage: FORMAT d: [;N] [;V] [;R] [;Q] [;S] [;FAT12|;FAT16|;FAT32] [;L=label]");
-    tdos.io.writeLine("  ;N       No confirmation prompt");
-    tdos.io.writeLine("  ;V       Verify sectors only (no writes)");
-    tdos.io.writeLine("  ;R       Repeat prompt for another disk");
-    tdos.io.writeLine("  ;Q       Quick format (skip read-verify pass)");
-    tdos.io.writeLine("  ;S       Superfloppy format at LBA 0 (ignore MBR)");
-    tdos.io.writeLine("  ;L=name  Set 1..11 char volume label");
+    tdos.io.screenLine("Usage: FORMAT d: [;N] [;V] [;R] [;Q] [;S] [;FAT12|;FAT16|;FAT32] [;L=label]");
+    tdos.io.screenLine("  ;N       No confirmation prompt");
+    tdos.io.screenLine("  ;V       Verify sectors only (no writes)");
+    tdos.io.screenLine("  ;R       Repeat prompt for another disk");
+    tdos.io.screenLine("  ;Q       Quick format (skip read-verify pass)");
+    tdos.io.screenLine("  ;S       Superfloppy format at LBA 0 (ignore MBR)");
+    tdos.io.screenLine("  ;L=name  Set 1..11 char volume label");
 }
 
 fn hasPrivilege() bool {
@@ -500,32 +500,32 @@ fn hasPrivilege() bool {
 
 fn printDiskIoErr(rc: u8) void {
     switch (rc) {
-        tdos.tdos.DISKIO_BUSY => tdos.io.writeLine("Disk is in use by an open file"),
-        tdos.tdos.DISKIO_RO => tdos.io.writeLine("Disk is read-only"),
-        tdos.tdos.DISKIO_NOPERM => tdos.io.writeLine("Privileged logon required"),
-        tdos.tdos.DISKIO_IOERR => tdos.io.writeLine("Disk I/O error"),
-        else => tdos.io.writeLine("Disk operation failed"),
+        tdos.tdos.DISKIO_BUSY => tdos.io.screenLine("Disk is in use by an open file"),
+        tdos.tdos.DISKIO_RO => tdos.io.screenLine("Disk is read-only"),
+        tdos.tdos.DISKIO_NOPERM => tdos.io.screenLine("Privileged logon required"),
+        tdos.tdos.DISKIO_IOERR => tdos.io.screenLine("Disk I/O error"),
+        else => tdos.io.screenLine("Disk operation failed"),
     }
 }
 
 fn promptConfirm(msg: []const u8) bool {
-    tdos.io.writeStr(msg);
+    tdos.io.writeScreen(msg);
     while (true) {
         const ch: u8 = @truncate(tdos.sys.ecall(6, 0xFD, 0, 0));
         switch (ch) {
             'Y', 'y' => {
-                tdos.io.writeStr("Y\r\n");
+                tdos.io.writeScreen("Y\r\n");
                 return true;
             },
             'N', 'n', '\r', '\n' => {
-                tdos.io.writeStr("N\r\n");
+                tdos.io.writeScreen("N\r\n");
                 return false;
             },
             0x03 => {
-                tdos.io.writeStr("^C\r\n");
+                tdos.io.writeScreen("^C\r\n");
                 tdos.sys.exit();
             },
-            else => tdos.io.writeByte(0x07),
+            else => tdos.io.writeScreen("\x07"),
         }
     }
 }
@@ -633,11 +633,11 @@ fn verifyPartitionRange(dev_idx: u8, start_lba: u64, sector_count: u64, buf: *[4
         done += chunk_secs;
         const pct: u64 = (done * 100) / sector_count;
         if (pct < 100 and (last_pct > 100 or pct >= last_pct + 5)) {
-            tdos.io.writeFmt("\rVerifying... {d}%", .{pct});
+            tdos.io.screenFmt("\rVerifying... {d}%", .{pct});
             last_pct = pct;
         }
     }
-    tdos.io.writeStr("\rVerifying... 100%\r\n");
+    tdos.io.writeScreen("\rVerifying... 100%\r\n");
     return tdos.tdos.DISKIO_OK;
 }
 
@@ -646,27 +646,27 @@ fn formatOnce(opts: *const CliOpts) usize {
 
     var dinfo: tdos.tdos.LocalDriveInfo = .{};
     if (tdos.tdos.diskioDriveInfo(opts.drv, &dinfo) != tdos.tdos.DISKIO_OK) {
-        tdos.io.writeFmt("Drive {c}: is not a local disk drive\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: is not a local disk drive\r\n", .{drv_ch});
         return 1;
     }
     if (dinfo.dev_sectors == 0) {
-        tdos.io.writeFmt("Drive {c}: is not ready (disk not present)\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: is not ready (disk not present)\r\n", .{drv_ch});
         return 1;
     }
     if (dinfo.hw_ro != 0 or dinfo.sw_ro != 0) {
-        tdos.io.writeFmt("Drive {c}: is read-only\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: is read-only\r\n", .{drv_ch});
         return 1;
     }
     if (dinfo.busy != 0) {
-        tdos.io.writeFmt("Drive {c}: is in use by an open file or locked by another session\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: is in use by an open file or locked by another session\r\n", .{drv_ch});
         return 1;
     }
     if (dinfo.sector_size != 512) {
-        tdos.io.writeFmt("Drive {c}: unsupported disk geometry\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: unsupported disk geometry\r\n", .{drv_ch});
         return 1;
     }
     if (opts.opt_s and dinfo.part_sel >= 1 and dinfo.part_sel <= 4) {
-        tdos.io.writeFmt(
+        tdos.io.screenFmt(
             "Cannot use ;S (superfloppy) on drive {c}: (assigned to fixed partition {d})\r\n",
             .{ drv_ch, dinfo.part_sel },
         );
@@ -681,7 +681,7 @@ fn formatOnce(opts: *const CliOpts) usize {
     }
 
     if (mbr.isGptProtective(&lba0)) {
-        tdos.io.writeLine("GPT partition table detected; only MBR and superfloppy volumes are supported");
+        tdos.io.screenLine("GPT partition table detected; only MBR and superfloppy volumes are supported");
         return 1;
     }
 
@@ -691,13 +691,13 @@ fn formatOnce(opts: *const CliOpts) usize {
 
     if (dinfo.part_sel >= 1 and dinfo.part_sel <= 4) {
         if (!mbr.isValidMbr(&lba0)) {
-            tdos.io.writeFmt("Drive {c}: expects MBR partition {d}, but no valid MBR found\r\n", .{ drv_ch, dinfo.part_sel });
+            tdos.io.screenFmt("Drive {c}: expects MBR partition {d}, but no valid MBR found\r\n", .{ drv_ch, dinfo.part_sel });
             return 1;
         }
         const entries = mbr.parseEntries(&lba0);
         const e = entries[dinfo.part_sel - 1];
         if (e.part_type == mbr.TYPE_EMPTY or e.start_lba == 0 or e.sector_count == 0) {
-            tdos.io.writeFmt("Drive {c}: MBR partition {d} is empty\r\n", .{ drv_ch, dinfo.part_sel });
+            tdos.io.screenFmt("Drive {c}: MBR partition {d} is empty\r\n", .{ drv_ch, dinfo.part_sel });
             return 1;
         }
         part_lba = e.start_lba;
@@ -721,7 +721,7 @@ fn formatOnce(opts: *const CliOpts) usize {
                 }
             }
             if (!found) {
-                tdos.io.writeLine("No FAT partition found in MBR; run TDFDISK first or use ;S for superfloppy");
+                tdos.io.screenLine("No FAT partition found in MBR; run TDFDISK first or use ;S for superfloppy");
                 return 1;
             }
         } else {
@@ -732,7 +732,7 @@ fn formatOnce(opts: *const CliOpts) usize {
     }
 
     if (part_sectors == 0 or part_lba + part_sectors > dinfo.dev_sectors) {
-        tdos.io.writeFmt("Drive {c}: partition exceeds device capacity\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: partition exceeds device capacity\r\n", .{drv_ch});
         return 1;
     }
 
@@ -740,12 +740,12 @@ fn formatOnce(opts: *const CliOpts) usize {
 
     if (opts.opt_v) {
         var lock = FormatLock.acquire(opts.drv, dinfo.dev_idx, part_lba == 0) orelse {
-            tdos.io.writeFmt("Drive {c}: is in use or locked by another session\r\n", .{drv_ch});
+            tdos.io.screenFmt("Drive {c}: is in use or locked by another session\r\n", .{drv_ch});
             return 1;
         };
         defer lock.release();
 
-        tdos.io.writeFmt("Verifying Drive {c}: ({d} sectors)...\r\n", .{ drv_ch, part_sectors });
+        tdos.io.screenFmt("Verifying Drive {c}: ({d} sectors)...\r\n", .{ drv_ch, part_sectors });
         const vrc = verifyPartitionRange(dinfo.dev_idx, part_lba, part_sectors, &buf);
         if (vrc != tdos.tdos.DISKIO_OK) {
             printDiskIoErr(vrc);
@@ -756,13 +756,13 @@ fn formatOnce(opts: *const CliOpts) usize {
     }
 
     const layout = computeFormatLayout(part_sectors, part_lba, opts.req_fat, mbr_type) catch {
-        tdos.io.writeFmt("Drive {c}: volume size ({d} sectors) incompatible with requested FAT format\r\n", .{ drv_ch, part_sectors });
+        tdos.io.screenFmt("Drive {c}: volume size ({d} sectors) incompatible with requested FAT format\r\n", .{ drv_ch, part_sectors });
         return 1;
     };
 
     if (!opts.opt_n) {
         if (opts.opt_s and dinfo.part_sel == 0 and mbr.isValidMbr(&lba0)) {
-            tdos.io.writeFmt(
+            tdos.io.screenFmt(
                 "WARNING: Superfloppy mode (;S) will erase the MBR partition table and ALL partitions on Disk {d}!\r\n",
                 .{dinfo.dev_idx},
             );
@@ -774,13 +774,13 @@ fn formatOnce(opts: *const CliOpts) usize {
             .{ drv_ch, layout.fat_type.label(), part_sectors / 2 },
         ) catch "Confirm format (y/N)? ";
         if (!promptConfirm(msg)) {
-            tdos.io.writeLine("Format cancelled");
+            tdos.io.screenLine("Format cancelled");
             return 1;
         }
     }
 
     var lock = FormatLock.acquire(opts.drv, dinfo.dev_idx, layout.part_lba == 0) orelse {
-        tdos.io.writeFmt("Drive {c}: is in use or locked by another session\r\n", .{drv_ch});
+        tdos.io.screenFmt("Drive {c}: is in use or locked by another session\r\n", .{drv_ch});
         return 1;
     };
     defer lock.release();
@@ -922,21 +922,21 @@ fn runMain() usize {
                 return 0;
             },
             error.Usage => printUsage(),
-            error.InvalidDrive => tdos.io.writeLine("Invalid drive"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
-            error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
-            error.InvalidLabel => tdos.io.writeLine("Invalid volume label"),
+            error.InvalidDrive => tdos.io.screenLine("Invalid drive"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
+            error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
+            error.InvalidLabel => tdos.io.screenLine("Invalid volume label"),
         }
         return 1;
     };
 
     if (tdos.tdos.diskioLookup() == null) {
-        tdos.io.writeLine("No local disk driver (DISKIO unavailable)");
+        tdos.io.screenLine("No local disk driver (DISKIO unavailable)");
         return 1;
     }
 
     if (!hasPrivilege()) {
-        tdos.io.writeLine("FORMAT requires privileged logon");
+        tdos.io.screenLine("FORMAT requires privileged logon");
         return 1;
     }
 

@@ -12,23 +12,23 @@ export fn main() callconv(.c) usize {
     };
 
     if (tdos.args.nextToken(&rest) != null) {
-        tdos.io.writeLine("Invalid user number (0..31)");
+        tdos.io.screenLine("Invalid user number (0..31)");
         return 1;
     }
 
     const n = std.fmt.parseInt(u8, tok, 10) catch {
-        tdos.io.writeLine("Invalid user number (0..31)");
+        tdos.io.screenLine("Invalid user number (0..31)");
         return 1;
     };
     if (n > 31) {
-        tdos.io.writeLine("Invalid user number (0..31)");
+        tdos.io.screenLine("Invalid user number (0..31)");
         return 1;
     }
 
     const drv = tdos.sys.drvGet();
     const caps = tdos.fs_cap.probeDrive(drv);
     if (caps.kind == .fat and n != 0) {
-        tdos.io.writeLine("Warning: FAT drive uses user 0 only");
+        tdos.io.screenLine("Warning: FAT drive uses user 0 only");
     }
 
     var cmd_buf: [8]u8 = @splat(0);

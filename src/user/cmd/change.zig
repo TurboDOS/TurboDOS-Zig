@@ -99,7 +99,7 @@ fn readLine(out: []u8) []const u8 {
     _ = tdos.sys.cReadStr(&rbuf);
     const n: usize = @min(@as(usize, rbuf[1]), out.len);
     @memcpy(out[0..n], rbuf[2 .. 2 + n]);
-    tdos.io.writeStr("\r\n");
+    tdos.io.writeScreen("\r\n");
     return trimAscii(out[0..n]);
 }
 
@@ -112,10 +112,10 @@ fn unlockMask(mask: u16) void {
 }
 
 fn printUsage() void {
-    tdos.io.writeLine("Usage: CHANGE {drivelist} {;N}");
-    tdos.io.writeLine("  Flushes and releases drives before media removal or shutdown.");
-    tdos.io.writeLine("  drivelist  Drive letters A..P (e.g. BCD) or * for all active drives");
-    tdos.io.writeLine("  ;N         Bypass pause for <CR>");
+    tdos.io.screenLine("Usage: CHANGE {drivelist} {;N}");
+    tdos.io.screenLine("  Flushes and releases drives before media removal or shutdown.");
+    tdos.io.screenLine("  drivelist  Drive letters A..P (e.g. BCD) or * for all active drives");
+    tdos.io.screenLine("  ;N         Bypass pause for <CR>");
 }
 
 fn runMain() usize {
@@ -128,19 +128,19 @@ fn runMain() usize {
                 printUsage();
                 return 0;
             },
-            error.InvalidDrive => tdos.io.writeLine("Invalid drive(s) requested"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
+            error.InvalidDrive => tdos.io.screenLine("Invalid drive(s) requested"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
         }
         return 1;
     };
 
     if (opts.needs_prompt) {
-        tdos.io.writeStr("Change drive(s): ");
+        tdos.io.writeScreen("Change drive(s): ");
         var line_buf: [64]u8 = undefined;
         const line = readLine(&line_buf);
         if (line.len == 0) return 0;
         parseDriveList(line, &opts.drive_mask, &opts.wildcard) catch {
-            tdos.io.writeLine("Invalid drive(s) requested");
+            tdos.io.screenLine("Invalid drive(s) requested");
             return 1;
         };
         if (opts.drive_mask == 0 and !opts.wildcard) return 0;
@@ -152,7 +152,7 @@ fn runMain() usize {
         target_mask |= login_vec;
     }
     if (target_mask == 0 or (target_mask & ~login_vec) != 0) {
-        tdos.io.writeLine("Invalid drive(s) requested");
+        tdos.io.screenLine("Invalid drive(s) requested");
         return 1;
     }
 
@@ -174,7 +174,7 @@ fn runMain() usize {
 
     if (busy_mask != 0) {
         unlockMask(locked_mask);
-        tdos.io.writeFmt("Following drive(s) in use: {s}\r\n", .{formatDriveMask(busy_mask, &list_buf)});
+        tdos.io.screenFmt("Following drive(s) in use: {s}\r\n", .{formatDriveMask(busy_mask, &list_buf)});
         return 1;
     }
     defer unlockMask(locked_mask);
@@ -190,13 +190,13 @@ fn runMain() usize {
     }
 
     if (fail_mask != 0) {
-        tdos.io.writeFmt("Unable to free drive(s): {s}\r\n", .{formatDriveMask(fail_mask, &list_buf)});
+        tdos.io.screenFmt("Unable to free drive(s): {s}\r\n", .{formatDriveMask(fail_mask, &list_buf)});
         return 1;
     }
 
     // Step 3: Wait for operator unless ;N was specified.
     if (!opts.opt_n) {
-        tdos.io.writeStr("Enter <CR> when change complete ");
+        tdos.io.writeScreen("Enter <CR> when change complete ");
         var dummy: [32]u8 = undefined;
         _ = readLine(&dummy);
 

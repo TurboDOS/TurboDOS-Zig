@@ -39,7 +39,7 @@ fn readLine(out: []u8) []const u8 {
     _ = tdos.sys.cReadStr(&rbuf);
     const n: usize = @min(@as(usize, rbuf[1]), out.len);
     @memcpy(out[0..n], rbuf[2 .. 2 + n]);
-    tdos.io.writeStr("\r\n");
+    tdos.io.writeScreen("\r\n");
     return trimAscii(out[0..n]);
 }
 
@@ -56,8 +56,8 @@ fn queryFreeBlocks(drv: u8) ?u16 {
 }
 
 fn printUsage() void {
-    tdos.io.writeLine("Usage: FIXMAP d:");
-    tdos.io.writeLine("  Regenerates a CP/M TurboDOS allocation map (T-11). Blocked on non-CP/M drives.");
+    tdos.io.screenLine("Usage: FIXMAP d:");
+    tdos.io.screenLine("  Regenerates a CP/M TurboDOS allocation map (T-11). Blocked on non-CP/M drives.");
 }
 
 fn runMain() usize {
@@ -70,20 +70,20 @@ fn runMain() usize {
                 printUsage();
                 return 0;
             },
-            error.NoDrive => tdos.io.writeLine("No drive specified"),
-            error.InvalidDrive => tdos.io.writeLine("Invalid drive"),
+            error.NoDrive => tdos.io.screenLine("No drive specified"),
+            error.InvalidDrive => tdos.io.screenLine("Invalid drive"),
         }
         return 1;
     };
 
     if (!hasPrivilege()) {
-        tdos.io.writeLine("Non-privileged user");
+        tdos.io.screenLine("Non-privileged user");
         return 1;
     }
 
     const login_vec = tdos.sys.drvLoginVec();
     if ((login_vec & (@as(u16, 1) << @intCast(drv))) == 0) {
-        tdos.io.writeLine("Unable to regenerate disk map");
+        tdos.io.screenLine("Unable to regenerate disk map");
         return 1;
     }
 
@@ -92,26 +92,26 @@ fn runMain() usize {
     // FIXMAP is a CP/M / TurboDOS allocation map utility: block on FAT, tdfsd, and VFS LFN drives.
     const caps = tdos.fs_cap.probeDrive(drv);
     if (caps.kind != .cpm or isLocalDiskDrive(drv)) {
-        tdos.io.writeFmt("FIXMAP is only supported on CP/M drives (drive {c}: is not a CP/M drive)\r\n", .{drv_ch});
-        tdos.io.writeLine("Unable to regenerate disk map");
+        tdos.io.screenFmt("FIXMAP is only supported on CP/M drives (drive {c}: is not a CP/M drive)\r\n", .{drv_ch});
+        tdos.io.screenLine("Unable to regenerate disk map");
         return 1;
     }
 
-    tdos.io.writeFmt("OK to regenerate disk map on drive {c}? ", .{drv_ch});
+    tdos.io.screenFmt("OK to regenerate disk map on drive {c}? ", .{drv_ch});
     var conf_buf: [32]u8 = undefined;
     const conf = readLine(&conf_buf);
     if (conf.len == 0 or (conf[0] != 'Y' and conf[0] != 'y')) return 0;
 
     if (tdos.tdos.tdosLockDrive(drv, true) != 0) {
-        tdos.io.writeLine("Unable to regenerate disk map");
+        tdos.io.screenLine("Unable to regenerate disk map");
         return 1;
     }
     defer _ = tdos.tdos.tdosLockDrive(drv, false);
 
     const before_free = queryFreeBlocks(drv);
-    tdos.io.writeLine("Regenerating disk map");
+    tdos.io.screenLine("Regenerating disk map");
     if (tdos.tdos.tdosRebuildMap(drv) != 0) {
-        tdos.io.writeLine("Unable to regenerate disk map");
+        tdos.io.screenLine("Unable to regenerate disk map");
         return 1;
     }
 

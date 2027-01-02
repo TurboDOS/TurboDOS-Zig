@@ -19,7 +19,7 @@ import time
 from run_386 import build_t386
 from run_fat_ro import EXTRA_X64, QemuSession, build_fat_bundle, run_tool, rv32_bios_args, start_tdfsd
 
-COMMANDS = "AUTOLOAD CLONG COPY CP DELETE DIR DO LS MKDIR MORE RM SET SHUTDOWN SPIN TYPE USER VER WAITKEY".split()
+COMMANDS = "AUTOLOAD CAT CD CLONG COPY CP DATE DELETE DIR DO DUMP GREP LS MKDIR MORE RENAME RM RMDIR SET SHOW SHUTDOWN SORT SPIN TYPE USER VER WAITKEY".split()
 BIG = b"".join(b"%05d this is a line of a longer text\r\n" % i for i in range(1000))
 
 NUMBERED = b"1=one\r\n2=two\r\n3=three\r\n4=\r\n5=last"
@@ -111,6 +111,88 @@ def pipes(s: QemuSession, do, quiet, put, get, label: str) -> None:
         do("T386 HELLO | CLONG LINES", "1=")
         do("TYPE LINES.TXT | T386 HELLO")
     for name in ("KEEP.TXT", "PIPE.LST", "PAGE.DO"):
+        do(f"DELETE {name}")
+
+
+def messages(s: QemuSession, do, quiet, put, get) -> None:
+    """Errors and questions of the commands are on the screen, and results in the file."""
+    for line, error in {
+        "TYPE NONE.TXT": "File not found",
+        "TYPE": "Usage: TYPE",
+        "DUMP NONE.TXT": "File not found",
+        "DIR NONE/X.TXT": "Directory not found",
+        "DIR X.TXT ;Q": "Invalid option",
+        "COPY NONE.TXT B:": "File not found",
+        "COPY LINES.TXT LINES.TXT": "copy to same filename",
+        "DELETE NONE.TXT": "File not found",
+        "DELETE LOCKED.TXT": "LOCKED.TXT read-only, not deleted",
+        "RENAME LINES.TXT BIG.TXT": "BIG.TXT already exists",
+        "SET NONE.TXT ;+A": "File not found",
+        "SHOW NONE.TXT": "File not found",
+        "CD NONE": "Invalid directory.",
+        "MKDIR NONE/X": "Path not found.",
+        "RMDIR NONE": "Directory not found.",
+        "USER 77": "Invalid user number (0..31)",
+        "DATE X": "Usage: DATE",
+    }.items():
+        out = do(line + " > MSG.LST", error)
+        assert get("MSG.LST") == b"", (line, out, get("MSG.LST"))
+    quiet("COPY LINES.TXT B:MSG.TXT > MSG.LST")
+    assert get("MSG.LST") == b"0A:LINES.TXT copied to 0B:MSG.TXT\r\n", get("MSG.LST")
+    put("KEYS.TXT", b"y")
+    out = do("COPY BIG.TXT B:MSG.TXT < KEYS.TXT > MSG.LST")
+    assert out == "0B:MSG.TXT already exists, delete (y/n)? Y\n", out
+    assert get("MSG.LST") == b"0B:MSG.TXT already exists, deleted\r\n0A:BIG.TXT copied to 0B:MSG.TXT\r\n", get("MSG.LST")
+    quiet("RENAME B:MSG.TXT MSG2.TXT > MSG.LST")
+    assert get("MSG.LST") == b" 0B:MSG.TXT renamed 0B:MSG2.TXT\r\n", get("MSG.LST")
+    # What is typed at a question is on the screen too.
+    s.proc.stdin.write(b"DELETE > MSG.LST\r")
+    s.wait_for(b"*")
+    s.proc.stdin.write(b"B:MSG2.TXT\r")
+    out = s.wait_for(b"*")
+    assert b"B:MSG2.TXT\r\n" in out, out
+    s.proc.stdin.write(b"\r")
+    s.wait_for(b"0A}")
+    assert get("MSG.LST") == b"MSG2.TXT\r\n", get("MSG.LST")
+
+
+def texts(s: QemuSession, do, quiet, put, get) -> None:
+    """CAT, GREP and SORT."""
+    put("FRUIT.TXT", b"pear\r\nApple\nbanana\r\n\r\napple")
+    quiet("cat LINES.TXT FRUIT.TXT > CAT.LST")
+    assert get("CAT.LST") == b"one\r\ntwo\r\nthree\r\n\r\nlast\r\npear\r\nApple\r\nbanana\r\n\r\napple\r\n", get("CAT.LST")
+    quiet("cat BIG.TXT | cat > B:CAT.LST")
+    assert do("CLONG LINES < B:CAT.LST", "1000=00999 ").endswith("1000 lines, in 0 out 1 err 1\n")
+    # Typed text, with the line editor.
+    s.proc.stdin.write(b"cat > CAT.LST\r")
+    s.wait_for(b"end the text\r\n")
+    s.proc.stdin.write(b"hellp\x08o\r\rlast\r\x1a\r")
+    s.wait_for(b"0A}")
+    assert get("CAT.LST") == b"hello\r\n\r\nlast\r\n", get("CAT.LST")
+    s.proc.stdin.write(b"cat\\VER\r")
+    s.wait_for(b"end the text\r\n")
+    s.proc.stdin.write(b"\x03")
+    assert b"^C" in s.wait_for(b"0A}")
+
+    assert do("sort FRUIT.TXT") == "\nApple\napple\nbanana\npear\n"
+    assert do("cat FRUIT.TXT | sort -r") == "pear\nbanana\napple\nApple\n\n"
+    out = do("sort -r BIG.TXT BIG.TXT | grep 0099")
+    assert out == "".join(f"{i:05} this is a line of a longer text\n" * 2 for i in (*range(999, 989, -1), 99)), out
+    # A line of its own can sort a file: the output is opened when its program starts.
+    quiet("sort FRUIT.TXT | cat > FRUIT.TXT")
+    assert get("FRUIT.TXT") == b"\r\nApple\r\napple\r\nbanana\r\npear\r\n", get("FRUIT.TXT")
+
+    assert do("grep an FRUIT.TXT") == "banana\n"
+    assert do("grep -i APP FRUIT.TXT LINES.TXT") == "FRUIT.TXT:Apple\nFRUIT.TXT:apple\n"
+    assert do("DIR | grep -i big.txt").count("BIG.TXT") == 1
+    assert do("grep -v \"this is\" < BIG.TXT") == ""
+    assert do("grep -v e LINES.TXT | sort") == "\nlast\ntwo\n"
+    for name in ("cat", "sort", "grep x"):
+        assert do(f"{name} NONE.TXT > CAT.LST") == f"{name.split()[0]}: NONE.TXT: File not found\n"
+        assert get("CAT.LST") == b""
+    do("grep > CAT.LST", "Usage: grep")
+    do("sort -x", "Usage: sort")
+    for name in ("CAT.LST", "B:CAT.LST", "FRUIT.TXT"):
         do(f"DELETE {name}")
 
 
@@ -305,6 +387,8 @@ def run_arch(tmp: str, label: str) -> None:
             assert "not" not in do(f"DELETE {drive}:SPIN.LST", "SPIN.LST")
 
         pipes(s, do, quiet, put, get, label)
+        messages(s, do, quiet, put, get)
+        texts(s, do, quiet, put, get)
 
         # A full disk ends the line, and the disk is all right.
         quiet("TYPE C:OUT.TXT > C:AGAIN.TXT")

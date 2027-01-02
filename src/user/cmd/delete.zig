@@ -12,19 +12,19 @@ fn askOkToDelete(name: []const u8) bool {
 fn runDeleteCore(gpa: std.mem.Allocator, spec: []const u8, opt_n: bool, opt_y: bool) usize {
     var folder: Folder = undefined;
     folder.open(spec, .files) catch |err| {
-        io.writeLine(Folder.message(err));
+        io.screenLine(Folder.message(err));
         return 1;
     };
     if (folder.leaf.len == 0) {
-        io.writeLine("Invalid filename");
+        io.screenLine("Invalid filename");
         return 1;
     }
     const items = folder.list(gpa, .files) catch |err| {
-        io.writeLine(Folder.message(err));
+        io.screenLine(Folder.message(err));
         return 1;
     };
     if (items.len == 0) {
-        io.writeLine("File not found");
+        io.screenLine("File not found");
         return 1;
     }
     Folder.goHome();
@@ -32,7 +32,7 @@ fn runDeleteCore(gpa: std.mem.Allocator, spec: []const u8, opt_n: bool, opt_y: b
     var failed = false;
     for (items) |*item| {
         if (item.attr.read_only) {
-            io.writeFmt("{s} read-only, not deleted\r\n", .{item.name});
+            io.screenFmt("{s} read-only, not deleted\r\n", .{item.name});
             failed = true;
             continue;
         }
@@ -40,7 +40,7 @@ fn runDeleteCore(gpa: std.mem.Allocator, spec: []const u8, opt_n: bool, opt_y: b
         if (folder.delete(item.name)) |_| {
             io.writeLine(item.name);
         } else |_| {
-            io.writeFmt("{s} not deleted\r\n", .{item.name});
+            io.screenFmt("{s} not deleted\r\n", .{item.name});
             failed = true;
         }
     }
@@ -59,9 +59,9 @@ fn runMain() usize {
 
     const parsed_args = tdos.prompt.parseConfirmArgs(tail, 1) catch |err| {
         switch (err) {
-            error.TooManyArgs => tdos.io.writeLine("Usage: DELETE {[u][d:][path/]filespec} {;N|;Y}"),
-            error.InvalidOption => tdos.io.writeLine("Invalid option"),
-            error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+            error.TooManyArgs => tdos.io.screenLine("Usage: DELETE {[u][d:][path/]filespec} {;N|;Y}"),
+            error.InvalidOption => tdos.io.screenLine("Invalid option"),
+            error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
         }
         return 1;
     };
@@ -71,7 +71,7 @@ fn runMain() usize {
     }
 
     if (parsed_args.flags.opt_n or parsed_args.flags.opt_y) {
-        tdos.io.writeLine("Usage: DELETE {[u][d:][path/]filespec} {;N|;Y}");
+        tdos.io.screenLine("Usage: DELETE {[u][d:][path/]filespec} {;N|;Y}");
         return 1;
     }
 
@@ -79,9 +79,9 @@ fn runMain() usize {
     while (tdos.prompt.readInteractiveSpec(&line_buf)) |line| {
         const line_args = tdos.prompt.parseConfirmArgs(line, 1) catch |err| {
             switch (err) {
-                error.TooManyArgs => tdos.io.writeLine("Usage: [u][d:][path/]filespec {;N|;Y}"),
-                error.InvalidOption => tdos.io.writeLine("Invalid option"),
-                error.ConflictingOptions => tdos.io.writeLine("Conflicting options"),
+                error.TooManyArgs => tdos.io.screenLine("Usage: [u][d:][path/]filespec {;N|;Y}"),
+                error.InvalidOption => tdos.io.screenLine("Invalid option"),
+                error.ConflictingOptions => tdos.io.screenLine("Conflicting options"),
             }
             continue;
         };

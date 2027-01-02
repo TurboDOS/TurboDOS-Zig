@@ -2,12 +2,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const tdos = @import("libtdos");
 const unix = @import("unix.zig");
-const Folder = tdos.Folder;
+const texts = @import("text.zig");
 const io = tdos.io;
 
 const USAGE = "Usage: more [name ...], or ... | more";
 const PROMPT = "--More--";
-const CTRL_Z = 0x1A;
 
 /// Counts the lines on the screen, and asks when it is full.
 const Pager = struct {
@@ -88,77 +87,33 @@ const Pager = struct {
     }
 };
 
-/// The lines of the input end with CR.
-fn showInput(pager: *Pager) void {
-    while (true) {
-        const ch = io.readInput();
-        if (ch == CTRL_Z) return;
-        if (!pager.put(if (ch == '\r') "\r\n" else &.{ch})) return;
-    }
-}
+const More = struct {
+    pager: Pager,
+    first: bool = true,
 
-fn showFile(pager: *Pager, folder: *const Folder, name: []const u8) error{ Quit, Unreadable, NotFound }!void {
-    var file = folder.openFile(name) catch return error.NotFound;
-    defer file.close() catch {};
-    var buf: [512]u8 = undefined;
-    var last: u8 = '\n';
-    while (true) {
-        const got = file.read(&buf) catch return error.Unreadable;
-        const text = if (file.isRecords()) std.mem.sliceTo(buf[0..got], CTRL_Z) else buf[0..got];
-        for (text, 0..) |ch, i| {
-            // A line can also end with LF alone.
-            if (ch == '\n' and last != '\r' and !pager.put("\r")) return error.Quit;
-            if (!pager.put(text[i..][0..1])) return error.Quit;
-            last = ch;
+    pub fn text(self: *More, from: *texts.Text, _: []const u8, name: []const u8, several: bool) error{ Unreadable, Quit }!void {
+        if (several) {
+            if (!self.first) try self.put("\r\n");
+            try self.put(name);
+            try self.put(":\r\n");
         }
-        if (text.len < buf.len) break;
+        self.first = false;
+        while (try from.next()) |ch| try self.put(if (ch == '\n') "\r\n" else &.{ch});
     }
-    if (last != '\n' and !pager.put("\r\n")) return error.Quit;
-}
 
-fn showNamed(memory: *unix.Memory, pager: *Pager, typed: []const u8, heading: bool, first: *bool) error{Quit}!bool {
-    const start = memory.end_index;
-    defer memory.end_index = start;
-    defer Folder.goHome();
-    var folder: Folder = undefined;
-    unix.open(&folder, typed, .target) catch |err| return unix.complainOf("more", typed, Folder.message(err));
-    if (folder.leaf.len == 0) return unix.complainOf("more", typed, "is a directory");
-    const items = unix.list(memory.allocator(), &folder, false) catch |err| return unix.complainOf("more", typed, Folder.message(err));
-    if (items.len == 0) return unix.complainOf("more", typed, "File not found");
-    var right = true;
-    for (items) |*item| {
-        if (item.directory) {
-            right = unix.complain("more", &folder, item.name, "is a directory");
-            continue;
-        }
-        if (heading or items.len > 1) {
-            if (!first.* and !pager.put("\r\n")) return error.Quit;
-            for ([_][]const u8{ item.name, ":\r\n" }) |text| if (!pager.put(text)) return error.Quit;
-        }
-        first.* = false;
-        showFile(pager, &folder, item.name) catch |err| switch (err) {
-            error.Quit => return error.Quit,
-            error.NotFound => right = unix.complain("more", &folder, item.name, "can't be opened"),
-            error.Unreadable => right = unix.complain("more", &folder, item.name, "can't be read"),
-        };
+    fn put(self: *More, part: []const u8) error{Quit}!void {
+        if (!self.pager.put(part)) return error.Quit;
     }
-    return right;
-}
+};
 
 fn run(memory: *unix.Memory, tail: []const u8) usize {
     const line = unix.parse(memory.allocator(), "more", USAGE, "", tail) orelse return 1;
-    var pager: Pager = .init();
-    if (line.names.len == 0) {
-        if (!io.isInputRedirected()) {
-            io.writeScreen(USAGE ++ "\r\n");
-            return 1;
-        }
-        showInput(&pager);
-        return 0;
+    if (line.names.len == 0 and !io.isInputRedirected()) {
+        io.screenLine(USAGE);
+        return 1;
     }
-    var right = true;
-    var first = true;
-    for (line.names) |name| right = (showNamed(memory, &pager, name, line.names.len > 1, &first) catch return 0) and right;
+    var more: More = .{ .pager = .init() };
+    const right = texts.each(memory, "more", line.names, &more) catch return 0; // enough
     return @intFromBool(!right);
 }
 
@@ -179,7 +134,7 @@ comptime {
 const t = std.testing;
 var space: [256 * 1024]u8 align(16) = undefined;
 
-fn more(tail: []const u8) usize {
+fn show(tail: []const u8) usize {
     var memory: unix.Memory = .init(&space);
     return run(&memory, tail);
 }
@@ -190,36 +145,36 @@ test "more: pages, lines, quit, and the end" {
     var fake: tdos.Fake = .{ .rows = 4 };
     defer fake.deinit();
     fake.start();
-    try t.expectEqual(1, more(""));
+    try t.expectEqual(1, show(""));
     try fake.expectOut(USAGE ++ "\r\n");
 
     fake.input = "1\r2\r3\r4\r5\r6\r7\r8";
     fake.keys = " x\r q";
-    try t.expectEqual(0, more(""));
-    try fake.expectOut("1\r\n2\r\n3\r\n" ++ ERASE ++ "4\r\n5\r\n6\r\n" ++ PROMPT ++ "\x07\r        \r7\r\n" ++ ERASE ++ "8");
+    try t.expectEqual(0, show(""));
+    try fake.expectOut("1\r\n2\r\n3\r\n" ++ ERASE ++ "4\r\n5\r\n6\r\n" ++ PROMPT ++ "\x07\r        \r7\r\n" ++ ERASE ++ "8\r\n");
     try t.expectEqualStrings("q", fake.keys);
 
     // A full screen and no more: no question.
     fake.input = "1\r2\r3\r";
     fake.keys = "";
-    try t.expectEqual(0, more(""));
+    try t.expectEqual(0, show(""));
     try fake.expectOut("1\r\n2\r\n3\r\n");
     fake.input = "1\r2\r3\r\r4";
     fake.keys = "q";
-    try t.expectEqual(0, more(""));
+    try t.expectEqual(0, show(""));
     try fake.expectOut("1\r\n2\r\n3\r\n" ++ ERASE);
 
     // Long lines, codes for colours, tabs and UTF-8.
     fake.cols = 10;
     fake.input = "\x1B[31m0123456789abcdefghij\x1B[0m\r\tx\xC3\xA4z\r";
     fake.keys = "q";
-    try t.expectEqual(0, more(""));
+    try t.expectEqual(0, show(""));
     try fake.expectOut("\x1B[31m0123456789abcdefghij\x1B[0m\r\n\tx\xC3\xA4" ++ ERASE);
 
     // Into a file.
     fake.redirected = true;
     fake.input = "1\r2\r3\r4\r5\r";
-    try t.expectEqual(0, more(""));
+    try t.expectEqual(0, show(""));
     try fake.expectOut("1\r\n2\r\n3\r\n4\r\n5\r\n");
 }
 
@@ -229,9 +184,9 @@ test "more: files" {
     fake.start();
     _ = try fake.add(0, 0, "/", "ONE.TXT", "a\nb\r\nc");
     _ = try fake.add(0, 0, "/", "TWO.TXT", "");
-    try t.expectEqual(0, more("one.txt"));
+    try t.expectEqual(0, show("one.txt"));
     try fake.expectOut("a\r\nb\r\nc\r\n");
-    try t.expectEqual(1, more("*.TXT none"));
+    try t.expectEqual(1, show("*.TXT none"));
     try fake.expectOut("ONE.TXT:\r\na\r\nb\r\nc\r\n\r\nTWO.TXT:\r\nmore: none: File not found\r\n");
     try t.expect(fake.allClosed());
 }

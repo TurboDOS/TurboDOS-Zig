@@ -2,11 +2,11 @@ const std = @import("std");
 const tdos = @import("libtdos");
 
 fn printUsage() void {
-    tdos.io.writeLine("Usage:");
-    tdos.io.writeLine("  SESSION [LIST]");
-    tdos.io.writeLine("  SESSION NEW [SWITCH | ;S]");
-    tdos.io.writeLine("  SESSION SWITCH <id>");
-    tdos.io.writeLine("  SESSION END <id>");
+    tdos.io.screenLine("Usage:");
+    tdos.io.screenLine("  SESSION [LIST]");
+    tdos.io.screenLine("  SESSION NEW [SWITCH | ;S]");
+    tdos.io.screenLine("  SESSION SWITCH <id>");
+    tdos.io.screenLine("  SESSION END <id>");
 }
 
 fn parseSessionId(tok: []const u8) ?u16 {
@@ -19,7 +19,7 @@ fn listSessions() usize {
     var list: tdos.tdos.SesCtlList = .{};
     var shown: u16 = 0;
     if (tdos.tdos.sesctlList(&list, 0) != 0) {
-        tdos.io.writeLine("SESCTL module unavailable");
+        tdos.io.screenLine("SESCTL module unavailable");
         return 1;
     }
 
@@ -73,7 +73,7 @@ export fn main() callconv(.c) usize {
     var rest = tdos.args.readTail(&tail_buf);
 
     if (tdos.tdos.sesctlLookup() == null) {
-        tdos.io.writeLine("SESCTL module unavailable");
+        tdos.io.screenLine("SESCTL module unavailable");
         return 1;
     }
 
@@ -124,7 +124,7 @@ export fn main() callconv(.c) usize {
         }
 
         const new_id = tdos.tdos.sesctlSpawn(make_fg) orelse {
-            tdos.io.writeLine("Failed to start session");
+            tdos.io.screenLine("Failed to start session");
             return 1;
         };
         tdos.io.writeFmt("Session {d} started\r\n", .{new_id});
@@ -141,11 +141,11 @@ export fn main() callconv(.c) usize {
             return 1;
         }
         const id = parseSessionId(id_tok) orelse {
-            tdos.io.writeLine("Invalid session ID");
+            tdos.io.screenLine("Invalid session ID");
             return 1;
         };
         if (tdos.tdos.sesctlSwitch(id) != 0) {
-            tdos.io.writeFmt("Session {d} not found or exiting\r\n", .{id});
+            tdos.io.screenFmt("Session {d} not found or exiting\r\n", .{id});
             return 1;
         }
         return 0;
@@ -161,7 +161,7 @@ export fn main() callconv(.c) usize {
             return 1;
         }
         const id = parseSessionId(id_tok) orelse {
-            tdos.io.writeLine("Invalid session ID");
+            tdos.io.screenLine("Invalid session ID");
             return 1;
         };
         switch (tdos.tdos.sesctlEnd(id)) {
@@ -170,19 +170,19 @@ export fn main() callconv(.c) usize {
                 return 0;
             },
             1 => {
-                tdos.io.writeLine("Cannot end the last active session");
+                tdos.io.screenLine("Cannot end the last active session");
                 return 1;
             },
             2 => {
-                tdos.io.writeFmt("Session {d} is still exiting (timed out waiting)\r\n", .{id});
+                tdos.io.screenFmt("Session {d} is still exiting (timed out waiting)\r\n", .{id});
                 return 1;
             },
             3 => {
-                tdos.io.writeLine("Not your session");
+                tdos.io.screenLine("Not your session");
                 return 1;
             },
             else => {
-                tdos.io.writeFmt("Session {d} not found\r\n", .{id});
+                tdos.io.screenFmt("Session {d} not found\r\n", .{id});
                 return 1;
             },
         }
