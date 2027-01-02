@@ -59,6 +59,13 @@ fn copyOneFile(gpa: std.mem.Allocator, both: Both, item: *Folder.Item) error{Out
     if (flags.opt_r and there == null) return true;
     if (flags.opt_x and there != null) return true;
 
+    if (there) |*old| if (!old.directory and from.maybeSameFile(item, to, old, &buffer)) {
+        // Nothing is deleted then, also with ;E.
+        writePath(to, old.name);
+        io.writeLine(" has the same contents, not copied");
+        return !flags.opt_e;
+    };
+
     // Open the source first, before the destination is deleted.
     var file = from.openFile(item.name) catch {
         io.writeLine("Unable to open source file");
@@ -335,6 +342,31 @@ test "COPY handles >512 wildcard matches without cap and reports Insufficient me
     fake.out.clearRetainingCapacity();
     try t.expectEqual(1, runCopyCore(fba.allocator(), "*.TMP", "B:", .{ .opt_n = true }));
     try fake.expectOut("Insufficient memory\r\n");
+}
+
+test "COPY: one file with two paths stays" {
+    var fake: tdos.Fake = .{ .alias = 1 };
+    defer fake.deinit();
+    fake.start();
+    _ = try fake.add(0, 0, "/", "ONE.TXT", "the only copy");
+    for ([_]bool{ false, true }) |erase| {
+        try t.expectEqual(@intFromBool(erase), copyIn(&fake, "A:ONE.TXT", "B:", .{ .opt_n = true, .opt_e = erase }));
+        try fake.expectOut("0B:ONE.TXT has the same contents, not copied\r\n");
+    }
+    try t.expectEqualStrings("the only copy", fake.get(0, 0, "/", "ONE.TXT").?.data.items);
+    try t.expect(fake.allClosed());
+}
+
+test "COPY refuses a directory whose path FATDIR cuts" {
+    var fake: tdos.Fake = .{};
+    defer fake.deinit();
+    fake.kinds[1] = .tdfsd;
+    fake.start();
+    _ = try fake.add(0, 0, "/", "ONE.TXT", "1");
+    try t.expectEqual(1, copyIn(&fake, "A:ONE.TXT", "B:DEEP", .{}));
+    try fake.expectOut("The path of the directory is too long\r\n");
+    try t.expectEqualStrings("/", fake.dirs[1]);
+    try t.expectEqual(1, fake.files.items.len);
 }
 
 test "COPY rejects non-UG5 ;B and ;C options" {

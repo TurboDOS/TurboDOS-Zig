@@ -401,6 +401,28 @@ def check_lines(s: QemuSession, drive_a: str) -> None:
         assert answer in out, out
 
 
+def check_short_paths(s: QemuSession, drive_a: str) -> None:
+    """On tdfsd: a directory whose path FATDIR cuts, and E:, which is A: again."""
+    above = "/".join(f"DIRECT{i:02}" for i in range(7))
+    deep = above + "/DIRECT07"
+    os.makedirs(os.path.join(drive_a, deep))
+    files = {above + "/KEEP.TXT": b"above", deep + "/KEEP.TXT": b"deep", "ONCE.TXT": b"the only copy"}
+    for name, data in files.items():
+        with open(os.path.join(drive_a, name), "wb") as f:
+            f.write(data)
+    for command in (f"DELETE {deep}/KEEP.TXT", f"COPY ONCE.TXT {deep} ;N"):
+        out = s.run_cmd(command)
+        # A newer tdfsd refuses such a directory itself.
+        assert "The path of the directory is too long" in out or "Directory not found" in out, out
+    for option in ("N", "NE"):
+        out = s.run_cmd("COPY A:ONCE.TXT E: ;" + option)
+        assert "0E:ONCE.TXT has the same contents, not copied" in out, out
+    for name, data in files.items():
+        with open(os.path.join(drive_a, name), "rb") as f:
+            assert f.read() == data, name
+    assert sorted(os.listdir(os.path.join(drive_a, above))) == ["DIRECT07", "KEEP.TXT"]
+
+
 def check_written(disk: str, offset: int, wanted: dict[str, bytes | None], stage: str) -> None:
     os.mkdir(stage)
     run_tool(["mcopy", "-s", "-i", mtools_spec(disk, offset), "::New here", stage])
@@ -422,7 +444,7 @@ def run_arch(tmp: str, label: str) -> None:
         "X64": ("ARCH_X86_64", "PLAT_PC", "tdos-x64.elf", "X64", ["qemu-system-x86_64", "-no-reboot", *EXTRA_X64], 16),
     }[label]
     elf, bin_dir = build_fat_bundle(tmp, f"{label}FILES", arch, platform, elf_name,
-                                    "0x80,(0x0101), 0x00,(0x0000), 0x01,(0x0000), 0x02,(0x0000)", tpamb=tpamb)
+                                    "0x80,(0x0101), 0x00,(0x0000), 0x01,(0x0000), 0x02,(0x0000), 0x80,(0x0101)", tpamb=tpamb)
     drive_a = os.path.join(tmp, f"{label}_a")
     os.mkdir(drive_a)
     for name in ("FILETST", "CD", "RMDIR", "MKDIR", "DRIVE", "TYPE", "USER", "COPY", "RENAME", "SET", "SHUTDOWN", "CLONG", "DO", "VER", "DELETE", "DIR", "MOUNT", "SHOW", "DUMP"):
@@ -450,6 +472,7 @@ def run_arch(tmp: str, label: str) -> None:
         m.fails("D P:", "NoDrive")
 
         check_lines(s, drive_a)
+        check_short_paths(s, drive_a)
 
         # Three times, so that nothing stays open.
         for _ in range(3):

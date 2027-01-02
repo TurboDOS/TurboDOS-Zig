@@ -221,6 +221,12 @@ show long names on FAT drives, and short ones elsewhere.
 - No command shortens a name. `COPY` to a drive with short names reports "My long one.txt not copied,
   drive A has only names of 8 and 3 characters", and goes on with the other files. Give a name then:
   `COPY "My long one.txt" A:LONGONE.TXT`.
+- After `MOUNT`, two drive letters can be the same drive. `COPY` between two drives of the same kind
+  therefore leaves a file alone that has the same contents already, and says so: deleting the old
+  file first could delete the source. `;E` doesn't delete the source then.
+- On drives with short names, the commands that change or read files refuse a directory whose path
+  has 63 characters or more ("The path of the directory is too long"): `FATDIR` gives such a path
+  without its end.
 - `RENAME` never replaces a file. It changes only the capitals, too. A new name without a directory is
   one in the current directory, so `RENAME B:/Letters/a.txt b.txt` also moves the file.
 - `DIR` has one line per file on drives with directories, also those of `tdfsd`, and an `R` in front
