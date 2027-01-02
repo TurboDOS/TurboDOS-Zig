@@ -15,7 +15,12 @@ export fn main() callconv(.c) usize {
         return 1;
     }
 
-    const sp = tdos.path.splitDrive(tdos.args.unquote(arg, &name_buf) catch arg) catch {
+    const spec = tdos.args.unquote(arg, &name_buf) catch arg;
+    const split = tdos.path.splitUser(spec) catch {
+        tdos.io.writeLine("Invalid user number.");
+        return 1;
+    };
+    const sp = tdos.path.splitDrive(split.path) catch {
         tdos.io.writeLine("Invalid drive.");
         return 1;
     };
@@ -25,6 +30,24 @@ export fn main() callconv(.c) usize {
     }
 
     const drv = sp.drive orelse tdos.sys.drvGet();
+    if (tdos.fs_cap.hasLongNames(drv)) {
+        tdos.files.removeDirectory(split.path, split.user) catch |err| {
+            tdos.io.writeLine(switch (err) {
+                error.NotFound, error.NotDirectory => "Directory not found.",
+                error.NoDrive => "Invalid drive.",
+                error.Invalid => "Invalid directory name.",
+                error.NameTooLong => "The name is too long.",
+                error.ReadOnlyDisk => "The disk is read-only.",
+                else => "Unable to remove directory (not empty, in use, or access denied).",
+            });
+            return 1;
+        };
+        return 0;
+    }
+    if (split.user != null) {
+        tdos.io.writeLine("Invalid drive.");
+        return 1;
+    }
     const al = tdos.tdos.fatdirRmdir(drv, sp.rest);
     switch (al) {
         0 => return 0,

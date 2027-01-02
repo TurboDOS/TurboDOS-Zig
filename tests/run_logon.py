@@ -305,7 +305,7 @@ def test_fat(m: Machine) -> None:
         sess.run_cmd("LOGOFF", ID)
         sess.run_cmd("joe", b"Enter activity: ")
         sess.run_cmd("Two", b"\nA}")
-        out = expect(sess.run_cmd("DIR", b"\nA}"), "PRIVATE")
+        out = expect(sess.run_cmd("DIR PR*", b"\nA}"), "PRIVATE") + sess.run_cmd("DIR M*", b"\nA}")
         assert "MYDIR" not in out and "MINE" not in out, out
         sess.run_cmd("LOGOFF", ID)
         sess.run_cmd("joe", b"Enter activity: ")

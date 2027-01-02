@@ -725,7 +725,7 @@ def run_arch_suite(
         out = sess.run_cmd("RENAME B:H.DAT B:HX.DAT ;N")
         assert "renamed" not in out.lower(), f"{label}: RENAME B:H.DAT unexpectedly succeeded:\n{out}"
         out = sess.run_cmd("DIR B:H.DAT")
-        assert "H       .DAT" in out, f"{label}: H.DAT missing after refused RENAME:\n{out}"
+        assert "  H.DAT" in out, f"{label}: H.DAT missing after refused RENAME:\n{out}"
 
         out = sess.run_cmd("COPY A:ONE.TXT B:H.DAT ;N")
         assert "Unable to create destination file" in out, (
@@ -912,7 +912,7 @@ def run_blkdebug_sessions_test(tmp: str, elf: str, bin_dir: str) -> None:
         dir_out = sess.run_cmd("DIR B:", timeout=5.0)
         dir_elapsed = time.monotonic() - t0
         assert dir_elapsed < 5.0, f"DIR B: took too long ({dir_elapsed:.2f}s)"
-        assert "H       .DAT" in dir_out, f"H.DAT missing in DIR B::\n{dir_out}"
+        assert "  H.DAT" in dir_out, f"H.DAT missing in DIR B::\n{dir_out}"
 
         p2_err = pty_read_once(sess, 2, ticks=40)
         if "A (background session)" not in p2_err:

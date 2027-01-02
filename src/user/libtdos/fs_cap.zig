@@ -56,6 +56,7 @@ pub fn probeDrive(drv: u8) DriveCaps {
     };
 }
 
-fn hasLongNames(drv: u8) bool {
+/// The calls of `files.zig` work on this drive.
+pub fn hasLongNames(drv: u8) bool {
     return (files.testDrive(drv) catch return false) & files.LONG_NAMES != 0;
 }

@@ -2844,6 +2844,15 @@ fn isOpenByOtherSession(drv: u8, dir_cluster: u32, dir_idx: u32) bool {
     return false;
 }
 
+fn isOpenByPath(drv: u8, dir_cluster: u32, dir_idx: u32) bool {
+    for (&open_handles) |*h| {
+        if (!h.used or !h.by_path) continue;
+        const sf = &shared_files[h.shared_idx];
+        if (sf.drv == drv and sf.dir_cluster == dir_cluster and sf.dir_idx == dir_idx) return true;
+    }
+    return false;
+}
+
 fn isDirOpenByOtherSession(drv: u8, dir_cluster: u32) bool {
     const cur_sid = currentFs().session_id;
     for (&open_handles) |*h| {
@@ -4957,7 +4966,7 @@ pub fn deletePath(drv: u8, current_user: u8, path: []const u8) (Error || PathErr
     if (target.dir != null) return error.IsDirectory;
     const found = &target.found.?;
     if (found.entry.attr & ATTR_READ_ONLY != 0) return error.NoAccess;
-    if (findSharedFileIdx(drv, target.parent, found.idx) != null) return error.InUse;
+    if (isOpenByOtherSession(drv, target.parent, found.idx) or isOpenByPath(drv, target.parent, found.idx)) return error.InUse;
     try removeFile(vol, target.parent, found.idx, &found.entry);
 }
 
@@ -8419,6 +8428,13 @@ test "by path: writing with two sessions, a user who may only read, a disk that 
     try t.expectEqual(1, try writeHandle(shared, "2"));
     try closeHandle(shared);
     try t.expectEqual(129, (try stat(1, 0, 0, "/Shared file.txt", P.buf)).size);
+
+    // An FCB of the same session is closed, as with function 19: a do-file deletes itself.
+    try P.make("/Own.txt");
+    fcb = makeFcb(2, "OWN     TXT");
+    try t.expectEqual(0, try fOpen(1, 0, 0, &fcb));
+    try deletePath(1, 0, "/Own.txt");
+    try t.expectError(error.NotFound, deletePath(1, 0, "/Own.txt"));
 
     // User 3 may read what is Global, and change nothing.
     try changePath(1, 0, "/Shared file.txt", .{ .attr = ATTR_SYSTEM });

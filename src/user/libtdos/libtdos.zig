@@ -14,6 +14,9 @@ pub const path = @import("path.zig");
 pub const args = @import("args.zig");
 pub const date = @import("date.zig");
 pub const io = @import("io.zig");
+pub const Folder = @import("folder.zig");
+/// For host tests.
+pub const Fake = if (@import("builtin").is_test) @import("fake.zig") else void;
 pub const files = @import("files.zig");
 pub const wildcard = @import("wildcard.zig");
 pub const prompt = @import("prompt.zig");

@@ -759,6 +759,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "DELETE", .src = "src/user/cmd/delete.zig" },
             .{ .name = "RENAME", .src = "src/user/cmd/rename.zig" },
             .{ .name = "COPY", .src = "src/user/cmd/copy.zig" },
+            .{ .name = "LS", .src = "src/user/cmd/ls.zig" },
+            .{ .name = "CP", .src = "src/user/cmd/cp.zig" },
+            .{ .name = "RM", .src = "src/user/cmd/rm.zig" },
             .{ .name = "SET", .src = "src/user/cmd/set.zig" },
             .{ .name = "SHOW", .src = "src/user/cmd/show.zig" },
             .{ .name = "DUMP", .src = "src/user/cmd/dump.zig" },
@@ -783,11 +786,18 @@ pub fn build(b: *std.Build) void {
         };
 
         // The commands that are one C source for the Z80, the 8086 and here (src/user/cmds/README.md).
-        for ([_]TestProg{
-            .{ .name = "DIR", .src = "dir.c" },
+        const CCommand = struct { name: []const u8, src: []const u8, long: ?[]const u8 = null };
+        for ([_]CCommand{
+            .{ .name = "DIR", .src = "dir.c", .long = "src/user/cmds/longdir.zig" },
             .{ .name = "MOUNT", .src = "mount.c" },
         }) |prog| {
-            const mod = b.createModule(.{ .target = user_target, .optimize = .ReleaseSmall, .strip = true });
+            const mod = b.createModule(.{
+                .root_source_file = if (prog.long) |path| b.path(path) else null,
+                .target = user_target,
+                .optimize = .ReleaseSmall,
+                .strip = true,
+            });
+            if (prog.long != null) mod.addImport("libtdos", libtdos_mod);
             mod.addIncludePath(b.path("src/user/cmds"));
             mod.addIncludePath(b.path("src/user/libtdos/include"));
             mod.addCSourceFiles(.{
@@ -805,6 +815,7 @@ pub fn build(b: *std.Build) void {
                     "-fno-asynchronous-unwind-tables",
                     "-ffunction-sections",
                     "-fdata-sections",
+                    if (prog.long != null) "-DLONGDIR" else "-ULONGDIR",
                 },
             });
             const c_exe = b.addExecutable(.{
@@ -1343,6 +1354,30 @@ pub fn build(b: *std.Build) void {
     });
     copy_test_mod.addImport("libtdos", libtdos_host_mod);
     const copy_tests = b.addTest(.{ .root_module = copy_test_mod });
+
+    const ls_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/ls.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    ls_test_mod.addImport("libtdos", libtdos_host_mod);
+    const ls_tests = b.addTest(.{ .root_module = ls_test_mod });
+
+    const cp_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/cp.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    cp_test_mod.addImport("libtdos", libtdos_host_mod);
+    const cp_tests = b.addTest(.{ .root_module = cp_test_mod });
+
+    const rm_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/rm.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    rm_test_mod.addImport("libtdos", libtdos_host_mod);
+    const rm_tests = b.addTest(.{ .root_module = rm_test_mod });
     const set_test_mod = b.createModule(.{
         .root_source_file = b.path("src/user/cmd/set.zig"),
         .target = b.graph.host,
@@ -1430,6 +1465,9 @@ pub fn build(b: *std.Build) void {
     const run_delete_tests = b.addRunArtifact(delete_tests);
     const run_rename_tests = b.addRunArtifact(rename_tests);
     const run_copy_tests = b.addRunArtifact(copy_tests);
+    const run_ls_tests = b.addRunArtifact(ls_tests);
+    const run_cp_tests = b.addRunArtifact(cp_tests);
+    const run_rm_tests = b.addRunArtifact(rm_tests);
     const run_set_tests = b.addRunArtifact(set_tests);
     const run_show_tests = b.addRunArtifact(show_tests);
     const run_label_tests = b.addRunArtifact(label_tests);
@@ -1537,6 +1575,9 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_delete_tests.step);
     test_step.dependOn(&run_rename_tests.step);
     test_step.dependOn(&run_copy_tests.step);
+    test_step.dependOn(&run_ls_tests.step);
+    test_step.dependOn(&run_cp_tests.step);
+    test_step.dependOn(&run_rm_tests.step);
     test_step.dependOn(&run_set_tests.step);
     test_step.dependOn(&run_show_tests.step);
     test_step.dependOn(&run_label_tests.step);

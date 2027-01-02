@@ -3,6 +3,7 @@
 //! `FILETST L path` lists a directory, `S path` shows an entry, `C path` reads a file and
 //! shows its length and CRC-32. `N path` makes a file with its own path in it, `U path`
 //! deletes one, `R old|new` renames, `M path` and `K path` make and remove a directory, and
+//! `J d:old|new` renames in the current directory with an FCB, as an old program does, and
 //! `F path` writes a file until the disk is full. `X d:` and `W d:` try the rest, with `W`
 //! for what changes the disk.
 //! In a path `%41` is the character with that code, and names are shown the same way.
@@ -32,6 +33,7 @@ export fn main() callconv(.c) usize {
         'N' => make(path),
         'U' => files.delete(path, null),
         'R' => if (std.mem.indexOfScalar(u8, path, '|')) |i| files.rename(path[0..i], path[i + 1 ..], null) else error.Usage,
+        'J' => renameFcb(path),
         'M' => files.makeDirectory(path, null),
         'K' => files.removeDirectory(path, null),
         'F' => fillDisk(path),
@@ -39,6 +41,13 @@ export fn main() callconv(.c) usize {
     };
     result catch |err| io.writeFmt("ERROR {s}\r\n", .{@errorName(err)});
     return 0;
+}
+
+fn renameFcb(text: []const u8) !void {
+    const i = std.mem.indexOfScalar(u8, text, '|') orelse return error.Usage;
+    var fcb = (try tdos.path.parseFcb(text[0..i])).fcb;
+    fcb[17..28].* = (try tdos.path.parseFcb(text[i + 1 ..])).fcb[1..12].*;
+    if (sys.fRename(&fcb) != 0) return error.NotRenamed;
 }
 
 fn decode(text: []const u8, buf: []u8) []const u8 {

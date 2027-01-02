@@ -1,10 +1,9 @@
 # Files and directories by path, with long names
 
 Functions 256 to 261 open files and directories by their path, such as
-`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3, 4
-and 6 of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`). `tdfsd`
-drives and the commands (`DIR`, `COPY`, ...) come in later steps; until then the commands show
-and take short names, as before. C programs use them through the C library, see below.
+`B:/Letters/To the bank.txt`, and work with a handle instead of an FCB. They are steps 3, 4,
+6 and 7 of the plan for long file names. **So far they work on FAT drives** (`VFS_FAT32`); `tdfsd`
+drives come in a later step. The commands use them, and C programs through the C library: see below.
 
 Programs in Zig use `files` in `libtdos` (`src/user/libtdos/files.zig`):
 
@@ -91,7 +90,9 @@ label. Function 259 with offset 0 from the start begins again; other positions a
 
 ### Writing
 
-- **Delete** is refused (-16) for a file that is open, also in the program's own session.
+- **Delete** is refused (-16) for a file that another session has open, or that has a handle in
+  the program's own session. An FCB of its own session is closed, as with function 19. So a
+  do-file can delete itself.
 - **Rename** never replaces a file (-17). It moves within a drive; to another drive it is -18,
   and the program copies. Changing capitals only is fine. A file that only this session has
   open can be renamed, and stays open.
@@ -155,7 +156,7 @@ two bits of the entry (`readme.txt`) is in the long name only.
 | -9 | no such handle, not in this session, or not opened for this |
 | -13 | a read-only file, a user who may not change this, or nobody is logged on any more |
 | -14 | a bad address |
-| -16 | another session has the file, or has locked the drive or a record; to delete: it is open |
+| -16 | another session has the file, or has locked the drive or a record; to delete: it has a handle |
 | -17 | there is one with this name |
 | -18 | the new name is on another drive |
 | -19 | no such drive |
@@ -206,6 +207,88 @@ path doesn't fit.
 
 Not there yet: locks by handle, and a rename that replaces the old file.
 
+## The commands
+
+`DIR`, `COPY`, `DELETE`, `RENAME`, `SET`, `SHOW`, `TYPE`, `DUMP`, `CD`, `MKDIR` and `RMDIR` take and
+show long names on FAT drives, and short ones elsewhere.
+
+- Quotes around a name with spaces: `COPY "B:My Letters/Old one.txt" C:`, `CD B:"My Letters"`.
+- `*` is any number of characters, `?` is one, and `*.*` is every file. Only the long name counts.
+  `RENAME *.txt *.old` changes what is behind the last period.
+- The short name still finds a file or a directory: `TYPE LETTER~1.TXT`.
+- `0B:` asks for the rights of user area 0, and `1B:` to `31B:` are an error ("Invalid user number").
+- A new file gets its name as typed, or as the source has it, with its capitals.
+- No command shortens a name. `COPY` to a drive with short names reports "My long one.txt not copied,
+  drive A has only names of 8 and 3 characters", and goes on with the other files. Give a name then:
+  `COPY "My long one.txt" A:LONGONE.TXT`.
+- After `MOUNT`, two drive letters can be the same drive. `COPY` between two drives of the same kind
+  therefore leaves a file alone that has the same contents already, and says so: deleting the old
+  file first could delete the source. `;E` doesn't delete the source then.
+- Two such letters have one current directory too. `folder.zig` therefore enters the directory again
+  each time a command goes from one drive to the other.
+- On drives with short names, the commands that change or read files refuse a directory whose path
+  has 63 characters or more ("The path of the directory is too long"): `FATDIR` gives such a path
+  without its end.
+- `RENAME` never replaces a file. It changes only the capitals, too. A new name without a directory is
+  one in the current directory, so `RENAME B:/Letters/a.txt b.txt` also moves the file.
+- `DIR` has one line per file on drives with directories, also those of `tdfsd`, and an `R` in front
+  of the name of a read-only file. Drives without directories keep the columns:
+
+```
+Directory of B:/Letters   FAT    local
+2027-01-04 14:30
+2027-01-01  12:05    <DIR>          Old ones
+2026-12-28  09:14          18,204   Quarterly Report.txt
+2026-12-20  16:40           1,024 R README.TXT
+1 SUBDIRECTORY, 2 FILES 19K, 2,345K free
+```
+
+### `ls`, `cp` and `rm`
+
+They work as in Unix, on every kind of drive and next to the commands above.
+
+```
+ls [-l] [-a] [name ...]
+cp [-r] [-i] name ... name-or-directory
+rm [-r] [-i] [-f] name ...
+```
+
+- `ls` shows the names in columns, a directory with a `/` behind it. `-l` shows one file per line with
+  its size in bytes, date and time, and `-a` the hidden files too. A file is hidden if its name starts
+  with a period or if it has the FAT attribute.
+- Neither `cp` nor `rm` asks. With `-i` they do, before a file is replaced or deleted. `DELETE` and
+  `COPY` ask as before.
+- `-r` takes directories with all that is in them. Without it a directory is refused.
+- `rm` leaves read-only files alone; `-f` deletes them too, and doesn't mind a name that isn't there.
+  `rm` refuses a whole drive, `.` and `..`. Use `rm -r B:*` for what is on a drive.
+- `cp` doesn't replace a read-only file, and doesn't copy a directory into itself. It says nothing
+  about a file that has the same contents already. A copy has the present date and no attributes.
+- Options can be together (`-rf`) and anywhere in the line; `--` ends them, for a name such as `-x`.
+- `*` is every file on all drives, also on those with 8.3 names, where `DELETE *` takes only names
+  without an extension. It leaves out hidden files, as in Unix.
+- All is well if nothing is shown. An error starts with the command, and the program then ends with 1.
+- `>`, `<` and `|` are refused outside of quotes, until there are redirection and pipes. So is `;`,
+  because the options start with `-`.
+- On a `tdfsd` drive a symbolic link looks like the directory it leads to, so `rm -r` deletes what is
+  in that one. The directories of the user areas 1 to 31 are left out; `1A:` leads to them.
+
+The prompt still shows the short names of directories. `DO` takes short names only, and so does a
+program name at the prompt. A line typed at the `*` of `COPY`, `DELETE` and the others has up to 127
+characters. A copy gets the present date, as before.
+
+`Folder` in `libtdos` (`src/user/libtdos/folder.zig`) is what the commands share: the files of a
+directory or a user area on any kind of drive, with these calls where the drive has them and FCBs
+elsewhere.
+
+```zig
+var from: Folder = undefined;
+try from.open("B:/Letters/*.txt", .files);
+const items = try from.list(gpa, .files);
+Folder.goHome(); // the current user area and directories, before waiting for the user
+```
+
+`fake.zig` is a kernel for the unit tests of the commands, with CP/M and `tdfsd` drives in memory.
+
 ## The C library
 
 `open`, `fopen`, `rename`, `unlink`, `mkdir`, `rmdir`, `chdir` and `getcwd` take and give long
@@ -229,5 +312,5 @@ TDFSD_BIN=/path/to/tdfsd python3 tests/run_files.py            # needs mtools an
 ```
 
 It makes FAT32, FAT16 and FAT12 disks with long names, damages some, and runs `FILETST` on
-them. Then it writes on all three, and mtools and `fsck.fat` check the disks. `CLONG` does the same
+them. Then it writes on all three, the commands work there with long names, and mtools and `fsck.fat` check the disks. `CLONG` does the same
 through the C library, also on a `tdfsd` drive.
