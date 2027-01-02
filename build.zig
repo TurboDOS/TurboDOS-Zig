@@ -781,6 +781,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "SESSION", .src = "src/user/cmd/session.zig" },
             .{ .name = "TDFDISK", .src = "src/user/cmd/tdfdisk.zig" },
             .{ .name = "FORMAT", .src = "src/user/cmd/format.zig" },
+            .{ .name = "VERIFY", .src = "src/user/cmd/verify.zig" },
+            .{ .name = "CHANGE", .src = "src/user/cmd/change.zig" },
+            .{ .name = "FIXDIR", .src = "src/user/cmd/fixdir.zig" },
+            .{ .name = "FIXMAP", .src = "src/user/cmd/fixmap.zig" },
             .{ .name = "SERVICE", .src = "src/user/cmd/service.zig" },
             .{ .name = "LOGON", .src = "src/user/cmd/logon.zig" },
             .{ .name = "LOGOFF", .src = "src/user/cmd/logoff.zig" },
@@ -794,6 +798,12 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ATTACHD", .src = "src/user/cmd/attachd.zig" },
             .{ .name = "SERIALD", .src = "src/user/cmd/seriald.zig" },
             .{ .name = "MEX", .src = "src/user/cmd/mex/mex.zig" },
+            .{ .name = "RZ", .src = "src/user/cmd/mex/rz.zig" },
+            .{ .name = "SZ", .src = "src/user/cmd/mex/sz.zig" },
+            .{ .name = "RX", .src = "src/user/cmd/mex/rx.zig" },
+            .{ .name = "SX", .src = "src/user/cmd/mex/sx.zig" },
+            .{ .name = "RB", .src = "src/user/cmd/mex/rb.zig" },
+            .{ .name = "SB", .src = "src/user/cmd/mex/sb.zig" },
         };
 
         // The commands that are one C source for the Z80, the 8086 and here (src/user/cmds/README.md).
@@ -1466,6 +1476,34 @@ pub fn build(b: *std.Build) void {
     });
     view_test_mod.addImport("libtdos", libtdos_host_mod);
     const view_tests = b.addTest(.{ .root_module = view_test_mod });
+    const verify_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/verify.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    verify_test_mod.addImport("libtdos", libtdos_host_mod);
+    const verify_tests = b.addTest(.{ .root_module = verify_test_mod });
+    const change_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/change.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    change_test_mod.addImport("libtdos", libtdos_host_mod);
+    const change_tests = b.addTest(.{ .root_module = change_test_mod });
+    const fixdir_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/fixdir.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    fixdir_test_mod.addImport("libtdos", libtdos_host_mod);
+    const fixdir_tests = b.addTest(.{ .root_module = fixdir_test_mod });
+    const fixmap_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/user/cmd/fixmap.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    fixmap_test_mod.addImport("libtdos", libtdos_host_mod);
+    const fixmap_tests = b.addTest(.{ .root_module = fixmap_test_mod });
     const run_par_tests = b.addRunArtifact(par_tests);
     const run_mem_tests = b.addRunArtifact(mem_tests);
     const run_link_tests = b.addRunArtifact(link_tests);
@@ -1505,6 +1543,10 @@ pub fn build(b: *std.Build) void {
     const run_label_tests = b.addRunArtifact(label_tests);
     const run_do_tests = b.addRunArtifact(do_tests);
     const run_format_tests = b.addRunArtifact(format_tests);
+    const run_verify_tests = b.addRunArtifact(verify_tests);
+    const run_change_tests = b.addRunArtifact(change_tests);
+    const run_fixdir_tests = b.addRunArtifact(fixdir_tests);
+    const run_fixmap_tests = b.addRunArtifact(fixmap_tests);
     const test_step = b.step("test", "Run host unit tests for sysgen_par, memmgr, link_v3, msgfmt, netmgr, netreq, vfs, cmdint, domgr, user_mem, elf_load, par_tool, libtdos, blkdev, and virtio_blk");
     test_step.dependOn(&run_par_tests.step);
     const fat_read_tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -1621,4 +1663,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(fpgaupd_tests).step);
     test_step.dependOn(&b.addRunArtifact(cpu2_tests).step);
     test_step.dependOn(&b.addRunArtifact(view_tests).step);
+    test_step.dependOn(&run_verify_tests.step);
+    test_step.dependOn(&run_change_tests.step);
+    test_step.dependOn(&run_fixdir_tests.step);
+    test_step.dependOn(&run_fixmap_tests.step);
 }

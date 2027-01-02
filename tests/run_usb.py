@@ -2,7 +2,7 @@
 """USB on a PC (USBXHC) and the FAT stick that starts it, in QEMU.
 
     tests/run_usb.py [--no-build] [CHECK ...]       CHECK: drives hs own loader
-                                                        sysdsk
+                                                        sysdsk verify
 
 drives  the image of `zig build stick` starts the PC. Files go to a second stick
         and back, a stick is changed while the system runs, and a keyboard behind
@@ -15,6 +15,7 @@ loader  what the loader says when there is nothing it can start.
 sysdsk  two sticks with a system, started from each of them in both plugs, by a BIOS
         and by a UEFI: services and commands come from the one it was started from.
         Also two equal sticks, and a stick that the system has no driver for.
+verify  VERIFY and CHANGE: another stick at the prompt, and one pulled out too early.
 Needs mtools, dosfstools and sfdisk. Environment: TDFSD_BIN.
 """
 import os
@@ -130,6 +131,58 @@ def drives(name, work, controller):
         with open(m.img, "rb") as f:
             assert f.read() == m.before, "the boot stick has changed"
         return "keyboard behind a hub, files to a stick and back, change of a stick"
+    finally:
+        m.close()
+
+
+def verify(name, work):
+    def stick(file, megabytes, holds):
+        path = os.path.join(work, file)
+        with open(path, "wb") as f:
+            f.truncate(megabytes << 20)
+        sh("mkfs.fat", "-F", "16", path)
+        sh("mcopy", "-i", path, run_pc.__file__, "::" + holds)
+        return path
+
+    # The last quarter of the large one can't be read.
+    small, large = stick("small.img", 32, "SMALL.TXT"), stick("large.img", 64, "LARGE.TXT")
+    bad = os.path.join(work, "bad.conf")
+    with open(bad, "w") as f:
+        f.write(f'[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "{48 << 11}"\n')
+    run_pc.MACHINES[name] = [
+        "-machine", "q35", "-m", "1024", "-device", "qemu-xhci,id=x", *run_pc.STICK,
+        "-device", "usb-storage,drive=s,bus=x.0,port=1,bootindex=1",
+        "-drive", f"if=none,id=f,format=raw,file={small}", "-device", "usb-storage,drive=f,bus=x.0,port=2,id=first",
+        *run_pc.NO_COM1]
+    m = run_pc.Machine(name, work, IMAGE)
+
+    def prompt(lines):
+        return [x for x in lines if x][-1].endswith("0A}")
+
+    try:
+        m.wait("0A}", 60)
+        time.sleep(3)
+        m.type("verify l:\n")
+        m.wait("begin verifying")
+        m.command("device_del", id="first")
+        time.sleep(1.5)
+        m.monitor(f"drive_add 0 if=none,id=t,format=raw,file=blkdebug:{bad}:{large}")
+        m.command("device_add", driver="usb-storage", drive="t", bus="x.0", port="2", id="second")
+        time.sleep(2.5)
+        m.type("\n")
+        m.wait("1 bad block(s) found", 60)
+        m.wait("(y/n)?")
+        m.type("n\n")
+        m.wait(prompt)
+        m.type("change l:\n")
+        m.wait("change complete")
+        m.command("device_del", id="second")
+        time.sleep(1.5)
+        m.type("\n")
+        m.wait(prompt)
+        m.type("verify l: ;n\n")
+        m.wait("Verify drive not ready")
+        return "the stick that is in after the prompt, none"
     finally:
         m.close()
 
@@ -359,6 +412,7 @@ CHECKS = {
     "own": own,
     "loader": loader,
     "sysdsk": sysdsk,
+    "verify": verify,
 }
 
 

@@ -466,3 +466,15 @@ pub fn tdosActivateDo(fcb: ?*const [36]u8) u8 {
 pub fn tdosLockDrive(drv: u8, lock: bool) u8 {
     return @truncate(ecall(250, drv, if (lock) 0xFF else 0x00, 0));
 }
+
+pub fn tdosRebuildMap(drv: u8) u8 {
+    return @truncate(ecall(251, drv, 0, 0));
+}
+
+pub fn tdosFlushBuffers(drv: u8, flags: u8) u8 {
+    return @truncate(ecall(252, drv, flags, 0));
+}
+
+pub fn tdosReorgDir(drv: u8) u8 {
+    return @truncate(ecall(253, drv, 0, 0));
+}

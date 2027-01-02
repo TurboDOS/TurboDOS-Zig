@@ -120,8 +120,22 @@ pub fn sendFile(spec: []const u8) bool {
 
 /// `first`: the other end may still ask with `C` for the first block.
 pub fn sendBlock(block: u8, rec: []const u8, crc_mode: bool, first: bool) bool {
+    return switch (tryBlock(block, rec, crc_mode, first, 10)) {
+        .ack => true,
+        .cancelled => false,
+        .none => {
+            if (!modem.ended()) io.writeLine("\r\nToo many errors");
+            abortPair();
+            return false;
+        },
+    };
+}
+
+const Answer = enum { ack, cancelled, none };
+
+pub fn tryBlock(block: u8, rec: []const u8, crc_mode: bool, first: bool, limit: u8) Answer {
     var tries: u8 = 0;
-    while (tries < 10 and !modem.ended()) : (tries += 1) {
+    while (tries < limit and !modem.ended()) : (tries += 1) {
         modem.write(if (rec.len == 1024) STX else SOH);
         modem.write(block);
         modem.write(~block);
@@ -134,14 +148,12 @@ pub fn sendBlock(block: u8, rec: []const u8, crc_mode: bool, first: bool) bool {
             modem.write(checksum(rec));
         }
         while (modem.waitChar(waitTicks() *| 3)) |reply| {
-            if (reply == ACK) return true;
-            if (reply == CAN) return false;
+            if (reply == ACK) return .ack;
+            if (reply == CAN) return .cancelled;
             if (reply == NAK or (first and reply == CRCCHR)) break;
         }
     }
-    if (!modem.ended()) io.writeLine("\r\nToo many errors");
-    abortPair();
-    return false;
+    return .none;
 }
 
 const STX: u8 = 0x02;

@@ -130,23 +130,10 @@ fn call(t: *TFunc, fcb: *[36]u8, rec: *[128]u8) osntry.Error!bool {
             t.bl = if (status.bl != 0) 0xFF else 0;
             t.bh = if (status.bh != 0) 0xFF else 0;
         },
-        11, 25, 26, 42 => { // the maintenance commands
-            const drv = try vfs.resolveDriveIndex(t.dl & 0x0F);
-            if (vfs.isLocalDrive(drv)) {
-                switch (func) {
-                    25 => t.al = @truncate(try osntry.tdosLockDrive(t.dl & 0x0F, t.dh)),
-                    26 => {
-                        vfs.flushAll();
-                        t.al = 0;
-                    },
-                    else => t.al = 0xFF,
-                }
-            } else if (func != 26 and vfs.isDriveRo(drv)) {
-                t.al = 0xFF;
-            } else {
-                try remote(t, null, null, null);
-            }
-        },
+        11 => t.al = @truncate(try osntry.tdosRebuildMap(t.dl & 0x0F)),
+        25 => t.al = @truncate(try osntry.tdosLockDrive(t.dl & 0x0F, t.dh)),
+        26 => t.al = @truncate(try osntry.tdosFlushBuffers(t.dl & 0x0F, t.dh)),
+        42 => t.al = @truncate(try osntry.tdosReorgDir(t.dl & 0x0F)),
         23, 24 => try remote(t, null, null, null), // the server's buffers
         34...40 => t.al = (try commgr.call(func, t.dh, t.dl)).?, // comm channels
         44...49 => {
