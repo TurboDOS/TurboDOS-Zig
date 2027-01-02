@@ -674,10 +674,14 @@ def main() -> int:
     tmp = tempfile.mkdtemp(prefix="tdos-disk-maint-")
     try:
         part = sys.argv[1] if len(sys.argv) > 1 else ""
-        if part in ("", "rv64"): run_arch_suite(tmp, "rv64", "RV64", "ARCH_RV64", "PLAT_QEMU_VIRT", "tdos-rv64.elf", "R64")
-        if part in ("", "rv32"): run_arch_suite(tmp, "rv32", "RV32", "ARCH_RV32", "PLAT_QEMU_VIRT", "tdos-rv32.elf", "R32")
-        if part in ("", "x64"): run_arch_suite(tmp, "x64", "X64", "ARCH_X86_64", "PLAT_PC", "tdos-x64.elf", "X64")
-        if part in ("", "bad"): run_rv64_unprivileged_and_blkdebug(tmp)
+        if part in ("", "rv64"):
+            run_arch_suite(tmp, "rv64", "RV64", "ARCH_RV64", "PLAT_QEMU_VIRT", "tdos-rv64.elf", "R64")
+        if part in ("", "rv32"):
+            run_arch_suite(tmp, "rv32", "RV32", "ARCH_RV32", "PLAT_QEMU_VIRT", "tdos-rv32.elf", "R32")
+        if part in ("", "x64"):
+            run_arch_suite(tmp, "x64", "X64", "ARCH_X86_64", "PLAT_PC", "tdos-x64.elf", "X64")
+        if part in ("", "bad"):
+            run_rv64_unprivileged_and_blkdebug(tmp)
         print("ALL STEP 3B DISK MAINTENANCE TESTS PASSED (RV64, RV32, X64)")
         return 0
     finally:
